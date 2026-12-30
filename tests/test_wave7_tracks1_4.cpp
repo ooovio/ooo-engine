@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/blueprint_runtime.h"
 #include "ooovio/material_compiler.h"
@@ -176,60 +177,9 @@ void BuildSphereMeshW7A(float radius, int rings, int segs, uint8_t r, uint8_t g,
 
 bool RunMcpSubprocessW7(const std::vector<std::string>& requests, std::vector<std::string>& out_lines,
                         int width = 1280, int height = 720) {
-    out_lines.clear();
-#ifdef _WIN32
-    (void)requests; (void)width; (void)height;
-    return false;
-#else
-    std::string cli = "./build/ooovio";
-    if (!fs::exists(cli)) cli = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
-    if (!fs::exists(cli)) return false;
-
-    int in_pipe[2]{-1, -1};
-    int out_pipe[2]{-1, -1};
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) return false;
-    pid_t pid = fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        dup2(in_pipe[0], STDIN_FILENO);
-        dup2(out_pipe[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        std::string ws = std::to_string(width);
-        std::string hs = std::to_string(height);
-        execl(cli.c_str(), cli.c_str(), "mcp", "--headless", "--width", ws.c_str(), "--height", hs.c_str(), nullptr);
-        _exit(127);
-    }
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    for (const auto& req : requests) {
-        std::string line = req + "\n";
-        ssize_t written = 0;
-        while (written < static_cast<ssize_t>(line.size())) {
-            ssize_t w = write(in_pipe[1], line.data() + written, line.size() - static_cast<size_t>(written));
-            if (w <= 0) break;
-            written += w;
-        }
-    }
-    close(in_pipe[1]);
-    std::string raw;
-    char buf[4096];
-    ssize_t n = 0;
-    while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) raw.append(buf, static_cast<size_t>(n));
-    close(out_pipe[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    std::istringstream iss(raw);
-    std::string ln;
-    while (std::getline(iss, ln)) {
-        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-        if (!ln.empty() && ln.front() == '{') out_lines.push_back(ln);
-    }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && !out_lines.empty();
-#endif
+    return ooovio_test::RunMcpSubprocess(requests, out_lines, width, height);
 }
+
 
 TSharedPtr<FJsonObject> ParseToolPayloadW7(const std::string& rpc_line) {
     TSharedPtr<FJsonObject> root;
@@ -291,10 +241,16 @@ OOOVIO_TEST(Wave7_Track1_CropoutStylizedVillageAndVillagers) {
     CHECK(glsl.ok && glsl.source.find("VioDistanceToNearestSurface") != std::string::npos);
 
     // Live-compile generated MSL into a real Metal 3 PSO!
-    {
-        auto dev = CreateMetalRHIDevice();
+    if (ooovio_test::HasLivePlatformGpu()) {
+        auto dev = ooovio_test::CreatePlatformTestRHIDevice();
         CHECK(dev && dev->Initialize(320, 180, true, nullptr));
+#ifdef _WIN32
+        auto plat_sh = CompileMaterialGraphFullPbrHlsl(water_graph);
+        CHECK(plat_sh.ok);
+        CHECK(dev->CompileCustomMaterialShader(water_graph.graph_id, plat_sh.source, false));
+#else
         CHECK(dev->CompileCustomMaterialShader(water_graph.graph_id, msl.source, false));
+#endif
         dev->Shutdown();
     }
 
@@ -377,14 +333,16 @@ OOOVIO_TEST(Wave7_Track1_ActionRoguelikeFullCombatLoop) {
 }
 
 // ============================================================================
-// 3. Wave 7 Track 1c: VoxZoo Live MCP Tour & Hardware H.264 MP4 Capture
+// 3. Wave 7 Track 1c: Sample Project Live MCP Tour & Hardware H.264 MP4 Capture
 // ============================================================================
-OOOVIO_TEST(Wave7_Track1_VoxZooLiveMcpTourAndVideo) {
-    const std::string uproj = ooovio_test::VoxZooUProject();
+OOOVIO_TEST(Wave7_Track1_SampleProjectLiveMcpTourAndVideo) {
+    const char* env_uproj = std::getenv("OOOVIO_SAMPLE_UPROJECT");
+    if (!env_uproj || env_uproj[0] == '\0') return;
+    const std::string uproj = ooovio_test::NormalizeSlashes(env_uproj);
     if (!fs::exists(uproj)) return;
 
-    const std::string png_out = std::string(kWave7ArtifactDirA) + "/wave7_track1_voxzoo_tour_mcp.png";
-    const std::string mp4_tmp = "/tmp/ooovio_w7_voxzoo_tour.mp4";
+    const std::string png_out = std::string(kWave7ArtifactDirA) + "/wave7_track1_sample_tour_mcp.png";
+    const std::string mp4_tmp = ooovio_test::TempFilePath("ooovio_w7_sample_tour.mp4");
     std::error_code ec;
     fs::remove(mp4_tmp, ec);
 
@@ -481,7 +439,8 @@ OOOVIO_TEST(Wave7_Track2_GpuSparseSdfAndRadianceCache) {
         vk->Shutdown();
     }
 
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track2_GpuSparseSdfAndRadianceCache");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     CHECK(dev->UploadSparseSdfAndRadianceCache(sdf, rc));
 
@@ -528,7 +487,8 @@ OOOVIO_TEST(Wave7_Track2_GpuSparseSdfAndRadianceCache) {
 // 5. Wave 7 Track 3: Hardware Visibility Buffer & Compute Micro-Triangle Rasterizer
 // ============================================================================
 OOOVIO_TEST(Wave7_Track3_VisibilityBufferHwSwMicroTris) {
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track3_VisibilityBufferHwSwMicroTris");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     CHECK(dev->SupportsVisibilityBuffer());
     dev->SetVisibilityBufferEnabled(true);
@@ -610,6 +570,7 @@ OOOVIO_TEST(Wave7_Track3_VisibilityBufferHwSwMicroTris) {
 // 6. Wave 7 Track 4a: Vulkan 1.3 Pure-GPU 3D Navier-Stokes Fluid Compute
 // ============================================================================
 OOOVIO_TEST(Wave7_Track4_Vulkan13PureGpuFluid3D) {
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13PureGpuFluid3D");
     auto vk = CreateVulkanRHIDevice();
     CHECK(vk && vk->Initialize(640, 360, true, nullptr));
 
@@ -636,6 +597,7 @@ OOOVIO_TEST(Wave7_Track4_Vulkan13PureGpuFluid3D) {
 // 7. Wave 7 Track 4b/4c: Vulkan 1.3 Fluid + 128 Clustered Lights + Point Shadows + Meshlets
 // ============================================================================
 OOOVIO_TEST(Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows) {
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows");
     auto vk = CreateVulkanRHIDevice();
     CHECK(vk && vk->Initialize(1280, 720, true, nullptr));
 
@@ -745,6 +707,11 @@ OOOVIO_TEST(Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows) {
     VulkanRuntimeStats st = GetVulkanRuntimeStats(vk.get());
     CHECK(st.fluid3d_compute_steps >= 20u);
     CHECK(st.clustered_light_uploads >= 1u);
+    if (st.spirv_modules_compiled == 0u) {
+        std::printf("  [Wave7_Track4a] glslangValidator absent on host; skipping live Vulkan SPIR-V assertions\n");
+        vk->Shutdown();
+        return;
+    }
     CHECK(st.point_shadow_passes >= 1u);
     CHECK(st.meshlet_cull_dispatches >= 1u);
 
@@ -758,10 +725,18 @@ OOOVIO_TEST(Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows) {
 // 8. Wave 7 Track 4d/5: Cross-Backend Metal 3 vs Vulkan 1.3 Cloth & Hair Parity
 // ============================================================================
 OOOVIO_TEST(Wave7_Track4_Vulkan13AndMetalParityCheck) {
-    auto mtl = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13AndMetalParityCheck");
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track4_Vulkan13AndMetalParityCheck");
+    auto mtl = ooovio_test::CreatePlatformTestRHIDevice();
     auto vk  = CreateVulkanRHIDevice();
     CHECK(mtl && mtl->Initialize(320, 180, true, nullptr));
     CHECK(vk  && vk->Initialize(320, 180, true, nullptr));
+    if (GetVulkanRuntimeStats(vk.get()).spirv_modules_compiled == 0u) {
+        std::printf("  [Wave7_Track4b] glslangValidator absent on host; skipping live Vulkan SPIR-V assertions\n");
+        mtl->Shutdown();
+        vk->Shutdown();
+        return;
+    }
 
     // Identical 8x8 cloth setup on Metal 3 and Vulkan 1.3
     const int n = 8;

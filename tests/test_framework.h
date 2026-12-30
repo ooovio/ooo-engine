@@ -11,10 +11,17 @@
 
 namespace ooovio_test {
 
+inline std::string NormalizeSlashes(std::string s) {
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+    }
+    return s;
+}
+
 inline std::string HomeDir() {
-    if (const char* h = std::getenv("HOME"); h && h[0] != '\0') return std::string(h);
+    if (const char* h = std::getenv("HOME"); h && h[0] != '\0') return NormalizeSlashes(h);
 #ifdef _WIN32
-    if (const char* p = std::getenv("USERPROFILE"); p && p[0] != '\0') return std::string(p);
+    if (const char* p = std::getenv("USERPROFILE"); p && p[0] != '\0') return NormalizeSlashes(p);
 #endif
     return std::string();
 }
@@ -28,31 +35,25 @@ inline std::string ArtifactDir() {
         dir = std::filesystem::temp_directory_path(ec) / "ooovio-test-artifacts";
     }
     std::filesystem::create_directories(dir, ec);
-    return dir.string();
+    return NormalizeSlashes(dir.string());
+}
+
+inline std::string TempFilePath(const std::string& filename) {
+    std::error_code ec;
+    return NormalizeSlashes((std::filesystem::temp_directory_path(ec) / filename).string());
 }
 
 inline std::string ActionRoguelikeRoot() {
     if (const char* env = std::getenv("OOOVIO_ACTIONROGUELIKE_DIR"); env && env[0] != '\0') {
-        return std::string(env);
+        return NormalizeSlashes(env);
     }
     const std::string h = HomeDir();
     return h.empty() ? std::string() : (h + "/ActionRoguelike");
 }
 
-inline std::string VoxZooUProject() {
-    if (const char* env = std::getenv("OOOVIO_VOXZOO_UPROJECT"); env && env[0] != '\0') {
-        return std::string(env);
-    }
-    if (const char* dir = std::getenv("OOOVIO_VOXZOO_DIR"); dir && dir[0] != '\0') {
-        return std::string(dir) + "/Unreal/VoxZoo.uproject";
-    }
-    const std::string h = HomeDir();
-    return h.empty() ? std::string() : (h + "/voxzoo-unreal/Unreal/VoxZoo.uproject");
-}
-
 inline std::string CropoutRoot() {
     if (const char* env = std::getenv("OOOVIO_CROPOUT_DIR"); env && env[0] != '\0') {
-        return std::string(env);
+        return NormalizeSlashes(env);
     }
     std::error_code ec;
     const std::string h = HomeDir();
@@ -65,7 +66,7 @@ inline std::string CropoutRoot() {
         return "/tmp/CropoutSampleProject53";
     }
 #endif
-    return (std::filesystem::temp_directory_path(ec) / "CropoutSampleProject53").string();
+    return NormalizeSlashes((std::filesystem::temp_directory_path(ec) / "CropoutSampleProject53").string());
 }
 
 struct TestCase {

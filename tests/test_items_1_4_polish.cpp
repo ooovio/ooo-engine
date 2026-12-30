@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/engine_host.h"
 #include "ooovio/blueprint_runtime.h"
 #include "ooovio/renderer.h"
@@ -217,7 +218,9 @@ OOOVIO_TEST(Items1_4_UhtBalancedMetaTMapClassKeysAndViewportCleanup) {
     const std::string gen_src = gss.str();
     CHECK(gen_src.find("\"Directors\"") != std::string::npos);
     CHECK(gen_src.find("\"ActorPoolClasses\"") != std::string::npos);
-    fs::remove_all(tmp_dir);
+    gcpp.close();
+    std::error_code rm_ec;
+    fs::remove_all(tmp_dir, rm_ec);
 
     // 2. Verify TMap<TSubclassOf<AActor>, int32> reflection setter hydration
     UClass* host_cls = ATestPoolHostActor::StaticClass();
@@ -327,7 +330,8 @@ OOOVIO_TEST(Items1_4_MeshletColorsDdcRoundtripAndMetalBufferDedup) {
     CHECK_EQ(mm2.lod_colors[0].G, 205u);
 
     // 2. Metal 3 GPU buffer deduplication + MTLResourceStorageModePrivate upload (>64 KB)
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Items1_4_GpuBufferDeduplication");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(128, 72, true, nullptr));
 
@@ -466,7 +470,8 @@ OOOVIO_TEST(Items1_4_RestirGiFireflySuppressionAndMultiBackendParity) {
     CHECK(ValidateVulkanShaderParity(&vk_rep));
 
     // 2. Live Metal 3 ReSTIR GI + 2-Bounce Reflection emissive bounce smoothness test
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Items1_4_ReStirGi");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(256, 144, true, nullptr));
 

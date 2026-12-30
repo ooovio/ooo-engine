@@ -38,7 +38,11 @@ OOOVIO_TEST(rhi_metal3_compute_skin_morph_and_pbr_render) {
         return;
     }
     CHECK(renderer.Device() != nullptr);
+#ifdef _WIN32
+    CHECK_EQ(static_cast<int>(renderer.Device()->BackendType()), static_cast<int>(ooovio::RHIBackendType::DirectX12));
+#elif defined(__APPLE__)
     CHECK_EQ(static_cast<int>(renderer.Device()->BackendType()), static_cast<int>(ooovio::RHIBackendType::Metal3));
+#endif
 
     // 3. Verify GPU Metal 3 skin_and_morph_kernel matches CPU reference bit-accurately!
     std::vector<ooovio::GpuSkinVertex> in_verts(64);
@@ -202,7 +206,7 @@ OOOVIO_TEST(rhi_metal3_compute_skin_morph_and_pbr_render) {
     CHECK(sum > 0);
     CHECK(max_r > min_r + 20);
 
-    const std::string png_path = "/tmp/ooovio_metal_test.png";
+    const std::string png_path = ooovio_test::TempFilePath("ooovio_metal_test.png");
     CHECK(renderer.SaveScreenshotPNG(png_path));
     CHECK(std::filesystem::file_size(png_path) > 500u);
     std::printf("  [Metal3] rendered %ux%u (%u draws, %u culled, %u tris, %.2f ms, RSS=%.1fMB, GPU=%.2fMB) -> %s\n",
@@ -309,7 +313,11 @@ OOOVIO_TEST(rhi_metal_aaa_pipeline_decals_custom_material_pso_and_taa) {
     graph.Metallic = c2;
     graph.Emissive = em;
 
+#ifdef _WIN32
+    auto compiled = ooovio::CompileMaterialGraphFullPbrHlsl(graph);
+#else
     auto compiled = ooovio::CompileMaterialGraphFullPbrMsl(graph);
+#endif
     CHECK(compiled.ok);
     CHECK(renderer.Device()->CompileCustomMaterialShader(graph.graph_id, compiled.source, false));
 

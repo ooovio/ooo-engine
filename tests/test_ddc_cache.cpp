@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/ddc.h"
 #include "ooovio/texture_decode.h"
 #include "ooovio/rhi_metal.h"
@@ -108,12 +109,13 @@ OOOVIO_TEST(DDC_Blake3PutGetTamperRejectAndLruEviction) {
 #if defined(__APPLE__)
 OOOVIO_TEST(DDC_MetalBinaryArchiveAutoPersistenceRoundTrip) {
     using namespace ooovio;
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("DDC_MetalBinaryArchiveAutoPersistenceRoundTrip");
     fs::path cache_file = fs::temp_directory_path() / ("ooovio_ba_" + Uuid7::New().ToString() + ".metallib");
     std::error_code ec;
     fs::remove(cache_file, ec);
 
     {
-        auto dev = CreateMetalRHIDevice();
+        auto dev = ooovio_test::CreatePlatformTestRHIDevice();
         CHECK(dev != nullptr);
         dev->SetShaderCachePath(cache_file.string());
         if (!dev->Initialize(64, 64, true, nullptr)) return;
@@ -123,7 +125,7 @@ OOOVIO_TEST(DDC_MetalBinaryArchiveAutoPersistenceRoundTrip) {
     CHECK(fs::is_regular_file(cache_file, ec));
 
     {
-        auto dev2 = CreateMetalRHIDevice();
+        auto dev2 = ooovio_test::CreatePlatformTestRHIDevice();
         dev2->SetShaderCachePath(cache_file.string());
         CHECK(dev2->Initialize(64, 64, true, nullptr));
         CHECK(dev2->WasLastShaderCacheHit());

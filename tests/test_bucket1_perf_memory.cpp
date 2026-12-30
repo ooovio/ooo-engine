@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/renderer.h"
 #include "ooovio/rhi_metal.h"
 #include "ooovio/texture_decode.h"
@@ -19,13 +20,14 @@
 namespace fs = std::filesystem;
 
 OOOVIO_TEST(Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps) {
-    const std::string cache_path = "/tmp/ooovio_test_pso_cache_" + ooovio::Uuid7::New().ToString() + ".metallib";
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps");
+    const std::string cache_path = ooovio_test::TempFilePath("ooovio_test_pso_cache_" + ooovio::Uuid7::New().ToString() + ".metallib");
     std::error_code ec;
     fs::remove(cache_path, ec);
 
     // Cold run: creates archive on disk
     {
-        auto dev = ooovio::CreateMetalRHIDevice();
+        auto dev = ooovio_test::CreatePlatformTestRHIDevice();
         CHECK(dev != nullptr);
         dev->SetShaderCachePath(cache_path);
         CHECK(dev->Initialize(256, 144, true, nullptr));
@@ -36,7 +38,7 @@ OOOVIO_TEST(Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps) {
 
     // Warm run: loads existing binary archive + verifies live ReloadShaders + GPU timestamp + memory breakdown
     {
-        auto dev = ooovio::CreateMetalRHIDevice();
+        auto dev = ooovio_test::CreatePlatformTestRHIDevice();
         CHECK(dev != nullptr);
         dev->SetShaderCachePath(cache_path);
         CHECK(dev->Initialize(256, 144, true, nullptr));
@@ -101,7 +103,8 @@ OOOVIO_TEST(Bucket1_GpuBlockCompressionEncodersAndStreamingPool) {
     auto bc7_mips = verifyCodec(ooovio::ECompressedTexFormat::BC7, 24.0);
 
     // Verify compressed GPU upload + VRAM reduction vs RGBA8 + FVioTextureStreamingPool LRU eviction
-    auto dev = ooovio::CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_CompressedTexturesAndStreamingPool");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(128, 128, true, nullptr));
     const uint64_t base_bytes = dev->AllocatedGpuBytes();
     const ooovio::Uuid7 tex_bc1 = ooovio::Uuid7::New();

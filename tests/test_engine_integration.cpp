@@ -136,24 +136,13 @@ OOOVIO_TEST(world_tick_integrated_subsystems_and_renderer_cvars_landscape_widget
 
         // Compile a real .uasset Material expression graph if sample project content is present
         fs::path proj_dir;
-        {
+        if (const char* env = std::getenv("OOOVIO_SAMPLE_PROJECT_DIR"); env && env[0] != '\0') {
             std::error_code ec;
-            fs::path parent = fs::current_path(ec).parent_path();
-            if (fs::is_directory(parent, ec)) {
-                for (const auto& e : fs::directory_iterator(parent, ec)) {
-                    if (!e.is_directory(ec)) continue;
-                    if (e.path().filename().string().rfind("voxzoo", 0) != 0) continue;
-                    for (const auto& sub : fs::directory_iterator(e.path(), ec)) {
-                        if (sub.is_directory(ec) && fs::is_directory(sub.path() / "Content" / "Generated", ec)) {
-                            proj_dir = sub.path();
-                            break;
-                        }
-                    }
-                }
-            }
+            fs::path cand(env);
+            if (fs::is_directory(cand / "Content" / "Generated", ec)) proj_dir = cand;
         }
-        const fs::path vox_mat = proj_dir / "Content" / "Generated" / "Fidelity_v1" / "M_Glasswing.uasset";
-        if (!proj_dir.empty() && fs::exists(vox_mat)) {
+        const fs::path sample_mat = proj_dir / "Content" / "Generated" / "Fidelity_v1" / "M_Glasswing.uasset";
+        if (!proj_dir.empty() && fs::exists(sample_mat)) {
             FPaths::SetProjectDir(proj_dir.string().c_str());
             auto* mat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Generated/Fidelity_v1/M_Glasswing.M_Glasswing"));
             CHECK(mat != nullptr);
@@ -168,7 +157,7 @@ OOOVIO_TEST(world_tick_integrated_subsystems_and_renderer_cvars_landscape_widget
 
 OOOVIO_TEST(asset_registry_direct_obj_wav_and_pak_v11_fallback) {
     // 1. Direct .obj load through LoadObject<UStaticMesh>
-    const std::string tmp_obj = "/tmp/ooovio_reg_test.obj";
+    const std::string tmp_obj = ooovio_test::TempFilePath("ooovio_reg_test.obj");
     {
         std::ofstream f(tmp_obj);
         f << "v 0 0 0\nv 100 0 0\nv 0 100 0\nf 1 2 3\n";

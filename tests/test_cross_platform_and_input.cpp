@@ -63,7 +63,7 @@ OOOVIO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
     mac_c.toolchain = EToolchainKind::ClangMacOS;
     mac_c.compiler_path = "/usr/bin/clang++";
     mac_c.sdk_path = "/SDKs/MacOSX.sdk";
-    mac_c.api_macro = "VOXZOO_API=DLLEXPORT";
+    mac_c.api_macro = "SAMPLEGAME_API=DLLEXPORT";
     mac_c.include_dirs = {"/engine/include"};
     mac_c.src_path = "/proj/Bar.cpp";
     mac_c.obj_path = "/proj/Bar.cpp.o";
@@ -73,10 +73,10 @@ OOOVIO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
 
     FModuleLinkCommandSpec mac_l;
     mac_l.toolchain = EToolchainKind::ClangMacOS;
-    mac_l.module_name = "VoxZoo";
+    mac_l.module_name = "SampleGame";
     mac_l.obj_paths = {"/proj/Bar.cpp.o"};
     mac_l.engine_lib_dir = "/engine/build";
-    mac_l.out_lib_path = "/proj/libVoxZoo.dylib";
+    mac_l.out_lib_path = "/proj/libSampleGame.dylib";
     std::string mac_lcmd = FormatModuleLinkCommand(mac_l);
     CHECK(mac_lcmd.find("-dynamiclib") != std::string::npos);
     CHECK(mac_lcmd.find("-looovio") != std::string::npos);
@@ -84,7 +84,7 @@ OOOVIO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
     // 4. Linux Clang + -shared
     FModuleLinkCommandSpec lin_l = mac_l;
     lin_l.toolchain = EToolchainKind::ClangLinux;
-    lin_l.out_lib_path = "/proj/libVoxZoo.so";
+    lin_l.out_lib_path = "/proj/libSampleGame.so";
     std::string lin_lcmd = FormatModuleLinkCommand(lin_l);
     CHECK(lin_lcmd.find("-shared") != std::string::npos);
     CHECK(lin_lcmd.find("-looovio") != std::string::npos);

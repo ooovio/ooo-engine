@@ -363,7 +363,7 @@ void UVioMediaTexture::AddReferencedObjects(FReferenceCollector& Collector) {
     if (MediaPlayer) Collector.AddReferencedObject(MediaPlayer);
 }
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
 namespace ooovio {
 
 bool DecodeVideoFileHardware(const std::string& /*file_path*/,

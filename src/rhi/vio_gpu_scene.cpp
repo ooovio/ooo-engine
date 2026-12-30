@@ -7,6 +7,7 @@
 #include "ue/Materials/MaterialInterface.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -99,16 +100,7 @@ inline float ComputeFallbackRadius(const FTransform& xf) {
 }
 
 inline uint32_t CountTrailingZeros64(uint64_t v) {
-#if defined(__GNUC__) || defined(__clang__)
-    return static_cast<uint32_t>(__builtin_ctzll(v));
-#else
-    uint32_t n = 0;
-    while ((v & 1ull) == 0ull) {
-        v >>= 1;
-        ++n;
-    }
-    return n;
-#endif
+    return static_cast<uint32_t>(std::countr_zero(v));
 }
 
 } // namespace

@@ -581,6 +581,20 @@ void CpuReferenceTraceSdfGIProbes(const FVioGlobalSDF& sdf,
                         sh.sh[3][c] += L[c] * static_cast<float>(dir.Z) * w * 1.5f;
                     }
                 }
+                for (uint32_t li = 0; li < pl_cnt; ++li) {
+                    const FVector lp(frame.point_lights[li].pos_radius[0],
+                                     frame.point_lights[li].pos_radius[1],
+                                     frame.point_lights[li].pos_radius[2]);
+                    const float lrad = std::max(frame.point_lights[li].pos_radius[3], 1.0f);
+                    const float ldist = static_cast<float>((lp - P).Size());
+                    if (ldist < lrad && ldist > 1.0f) {
+                        const float att = std::clamp(1.0f - ldist / lrad, 0.0f, 1.0f);
+                        const float k = frame.point_lights[li].color_inten[3] * 0.00018f * att * att;
+                        for (int c = 0; c < 3; ++c) {
+                            sh.sh[0][c] += frame.point_lights[li].color_inten[c] * k;
+                        }
+                    }
+                }
                 sh.sh[0][3] = std::clamp(sky_hits / static_cast<float>(kNumRays / 2), 0.0f, 1.0f);
                 out_probes[static_cast<size_t>((iz * ny + iy) * nx + ix)] = sh;
             }
@@ -701,6 +715,16 @@ float CpuReferenceAutoExposureHistogram(const float* hdr_rgba,
     return snap ? target_exp : (prev_exposure + (target_exp - prev_exposure) * 0.16f);
 }
 
+#ifdef OOOVIO_ENABLE_CUDA
+extern "C" int ooovio_cuda_sdf_gi_probe_trace_ex(
+    const float* d_sdf_voxels, int rx, int ry, int rz,
+    const float bounds_min[3], const float bounds_max[3],
+    int nx, int ny, int nz,
+    const float sun_dir[3], const float sun_color[3], const float sky_color[3],
+    const float* d_point_lights_8f, uint32_t pl_cnt,
+    float* d_out_sh4x4, void* cuda_stream);
+#endif
+
 bool CudaTraceSdfGIProbes(const FVioGlobalSDF& sdf,
                           const GpuFrameConstants& frame,
                           const FVector& bounds_min,
@@ -710,19 +734,31 @@ bool CudaTraceSdfGIProbes(const FVioGlobalSDF& sdf,
 #ifdef OOOVIO_ENABLE_CUDA
     if (QueryCudaDeviceInfo().available && sdf.IsBuilt() && nx > 0 && ny > 0 && nz > 0) {
         const uint32_t total = static_cast<uint32_t>(nx * ny * nz);
-        float *d_sdf = nullptr, *d_out = nullptr;
+        const uint32_t pl_cnt = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, frame.post_params[3])), 16u);
+        float *d_sdf = nullptr, *d_out = nullptr, *d_pl = nullptr;
         cudaMalloc(&d_sdf, sizeof(float) * sdf.Voxels().size());
         cudaMalloc(&d_out, sizeof(float) * total * 16u);
         cudaMemcpy(d_sdf, sdf.Voxels().data(), sizeof(float) * sdf.Voxels().size(), cudaMemcpyHostToDevice);
+        if (pl_cnt > 0u) {
+            float pl_pack[16 * 8]{};
+            for (uint32_t i = 0; i < pl_cnt; ++i) {
+                std::memcpy(pl_pack + i * 8, frame.point_lights[i].pos_radius, 16);
+                std::memcpy(pl_pack + i * 8 + 4, frame.point_lights[i].color_inten, 16);
+            }
+            cudaMalloc(&d_pl, sizeof(float) * pl_cnt * 8u);
+            cudaMemcpy(d_pl, pl_pack, sizeof(float) * pl_cnt * 8u, cudaMemcpyHostToDevice);
+        }
         float bmin[3] = {(float)bounds_min.X, (float)bounds_min.Y, (float)bounds_min.Z};
         float bmax[3] = {(float)bounds_max.X, (float)bounds_max.Y, (float)bounds_max.Z};
-        int rc = ooovio_cuda_sdf_gi_probe_trace(d_sdf, sdf.ResX(), sdf.ResY(), sdf.ResZ(),
-                                                bmin, bmax, nx, ny, nz,
-                                                frame.sun_dir, frame.sun_color, frame.sky_color, d_out, nullptr);
+        int rc = ooovio_cuda_sdf_gi_probe_trace_ex(d_sdf, sdf.ResX(), sdf.ResY(), sdf.ResZ(),
+                                                   bmin, bmax, nx, ny, nz,
+                                                   frame.sun_dir, frame.sun_color, frame.sky_color,
+                                                   d_pl, pl_cnt, d_out, nullptr);
         if (rc == 0) {
             out_probes.resize(total);
             cudaMemcpy(out_probes.data(), d_out, sizeof(float) * total * 16u, cudaMemcpyDeviceToHost);
         }
+        if (d_pl) cudaFree(d_pl);
         cudaFree(d_out); cudaFree(d_sdf);
         return rc == 0;
     }
@@ -1568,6 +1604,7 @@ bool CudaImportExternalMemory(ECudaExternalHandleType handle_type,
         } else {
             desc.type = cudaExternalMemoryHandleTypeOpaqueWin32;
             desc.handle.win32.handle = reinterpret_cast<void*>(static_cast<uintptr_t>(raw_handle_or_ptr));
+            desc.flags = cudaExternalMemoryDedicated;
         }
 #endif
         cudaExternalMemory_t ext_mem = nullptr;
@@ -1630,9 +1667,17 @@ bool CudaImportExternalSemaphore(ECudaExternalHandleType handle_type,
     if (QueryCudaDeviceInfo().available && raw_handle != 0u &&
         handle_type != ECudaExternalHandleType::SimulatedHostBuf) {
         cudaExternalSemaphoreHandleDesc desc{};
-        if (handle_type == ECudaExternalHandleType::OpaqueFd || handle_type == ECudaExternalHandleType::VulkanSemaphore) {
+        if (handle_type == ECudaExternalHandleType::OpaqueFd) {
             desc.type = cudaExternalSemaphoreHandleTypeTimelineSemaphoreFd;
             desc.handle.fd = static_cast<int>(raw_handle);
+        } else if (handle_type == ECudaExternalHandleType::VulkanSemaphore) {
+#ifdef _WIN32
+            desc.type = cudaExternalSemaphoreHandleTypeTimelineSemaphoreWin32;
+            desc.handle.win32.handle = reinterpret_cast<void*>(static_cast<uintptr_t>(raw_handle));
+#else
+            desc.type = cudaExternalSemaphoreHandleTypeTimelineSemaphoreFd;
+            desc.handle.fd = static_cast<int>(raw_handle);
+#endif
         }
 #ifdef _WIN32
         else {
@@ -1727,7 +1772,7 @@ bool CudaDispatchInteropSkinAndSignal(const GpuSkinVertex* in_verts,
             cudaMemcpy(d_deltas, morph_deltas, morph_delta_count * sizeof(GpuMorphDelta), cudaMemcpyHostToDevice);
         }
         ooovio_cuda_skin_and_morph(d_in, vertex_count, d_bones, bone_count, d_deltas, morph_delta_count,
-                                   static_cast<GpuVertex*>(out_ext_vertex_buf.mapped_device_ptr));
+                                   static_cast<GpuVertex*>(out_ext_vertex_buf.mapped_device_ptr), nullptr);
         cudaFree(d_in);
         if (d_bones) cudaFree(d_bones);
         if (d_deltas) cudaFree(d_deltas);
@@ -1781,6 +1826,49 @@ bool CudaRefitBvh(std::vector<BVHNode>& io_nodes,
                   const std::vector<BVHTriangle>& deformed_tris,
                   const std::vector<uint32_t>& tri_indices) {
     if (io_nodes.empty()) return false;
+#ifdef OOOVIO_ENABLE_CUDA
+    if (QueryCudaDeviceInfo().available && !deformed_tris.empty() && !tri_indices.empty()) {
+        const uint32_t node_count = static_cast<uint32_t>(io_nodes.size());
+        BVHNode* d_nodes = nullptr;
+        BVHTriangle* d_tris = nullptr;
+        uint32_t* d_tidx = nullptr;
+        if (cudaMalloc(&d_nodes, sizeof(BVHNode) * node_count) == cudaSuccess &&
+            cudaMalloc(&d_tris, sizeof(BVHTriangle) * deformed_tris.size()) == cudaSuccess &&
+            cudaMalloc(&d_tidx, sizeof(uint32_t) * tri_indices.size()) == cudaSuccess) {
+            cudaMemcpy(d_nodes, io_nodes.data(), sizeof(BVHNode) * node_count, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tris, deformed_tris.data(), sizeof(BVHTriangle) * deformed_tris.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tidx, tri_indices.data(), sizeof(uint32_t) * tri_indices.size(), cudaMemcpyHostToDevice);
+            const int rc = ooovio_cuda_bvh_refit(d_nodes, node_count, d_tris, d_tidx, nullptr);
+            if (rc == 0) {
+                cudaMemcpy(io_nodes.data(), d_nodes, sizeof(BVHNode) * node_count, cudaMemcpyDeviceToHost);
+                cudaDeviceSynchronize();
+            }
+            cudaFree(d_tidx);
+            cudaFree(d_tris);
+            cudaFree(d_nodes);
+            if (rc == 0) {
+                // Propagate internal parent bounds bottom-up from GPU-refitted leaves
+                for (int i = static_cast<int>(io_nodes.size()) - 1; i >= 0; --i) {
+                    BVHNode& n = io_nodes[static_cast<size_t>(i)];
+                    if (n.count > 0u) continue;
+                    const uint32_t l = n.left_or_first;
+                    const uint32_t r = l + 1u;
+                    if (l < io_nodes.size() && r < io_nodes.size()) {
+                        for (int a = 0; a < 3; ++a) {
+                            n.bmin[a] = std::min(io_nodes[l].bmin[a], io_nodes[r].bmin[a]);
+                            n.bmax[a] = std::max(io_nodes[l].bmax[a], io_nodes[r].bmax[a]);
+                        }
+                    }
+                }
+                return true;
+            }
+        } else {
+            if (d_tidx) cudaFree(d_tidx);
+            if (d_tris) cudaFree(d_tris);
+            if (d_nodes) cudaFree(d_nodes);
+        }
+    }
+#endif
     CpuReferenceRefitBvh(io_nodes, deformed_tris, tri_indices);
     return true;
 }
@@ -1859,8 +1947,155 @@ bool CudaStepXpbdCloth(std::vector<float>& io_pos_inv_mass,
                        float dt,
                        int solver_iterations) {
     if (io_pos_inv_mass.empty() || dt <= 0.0f) return false;
+#ifdef OOOVIO_ENABLE_CUDA
+    const uint32_t n = static_cast<uint32_t>(io_pos_inv_mass.size() / 4u);
+    if (QueryCudaDeviceInfo().available && n > 0u && io_vel.size() >= static_cast<size_t>(n) * 3u) {
+        std::vector<float> prev_pos(static_cast<size_t>(n) * 3u, 0.0f);
+        for (uint32_t i = 0; i < n; ++i) {
+            prev_pos[i * 3u + 0u] = io_pos_inv_mass[i * 4u + 0u];
+            prev_pos[i * 3u + 1u] = io_pos_inv_mass[i * 4u + 1u];
+            prev_pos[i * 3u + 2u] = io_pos_inv_mass[i * 4u + 2u];
+        }
+        float* d_pos = nullptr;
+        float* d_vel = nullptr;
+        if (cudaMalloc(&d_pos, sizeof(float) * static_cast<size_t>(n) * 4u) == cudaSuccess &&
+            cudaMalloc(&d_vel, sizeof(float) * static_cast<size_t>(n) * 3u) == cudaSuccess) {
+            cudaMemcpy(d_pos, io_pos_inv_mass.data(), sizeof(float) * static_cast<size_t>(n) * 4u, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_vel, io_vel.data(), sizeof(float) * static_cast<size_t>(n) * 3u, cudaMemcpyHostToDevice);
+            const int rc = ooovio_cuda_xpbd_cloth_step(d_pos, d_vel, n, gravity, wind, dt, nullptr);
+            if (rc == 0) {
+                cudaMemcpy(io_pos_inv_mass.data(), d_pos, sizeof(float) * static_cast<size_t>(n) * 4u, cudaMemcpyDeviceToHost);
+                cudaMemcpy(io_vel.data(), d_vel, sizeof(float) * static_cast<size_t>(n) * 3u, cudaMemcpyDeviceToHost);
+                cudaDeviceSynchronize();
+            }
+            cudaFree(d_vel);
+            cudaFree(d_pos);
+            if (rc == 0) {
+                const int iters = std::max(1, solver_iterations);
+                const float inv_dt2 = 1.0f / (dt * dt);
+                for (int it = 0; it < iters; ++it) {
+                    for (const auto& c : constraints) {
+                        if (c.i0 >= n || c.i1 >= n) continue;
+                        const float w0 = io_pos_inv_mass[c.i0 * 4u + 3u];
+                        const float w1 = io_pos_inv_mass[c.i1 * 4u + 3u];
+                        const float wsum = w0 + w1;
+                        if (wsum <= 0.0f) continue;
+                        const float dx = io_pos_inv_mass[c.i1 * 4u + 0u] - io_pos_inv_mass[c.i0 * 4u + 0u];
+                        const float dy = io_pos_inv_mass[c.i1 * 4u + 1u] - io_pos_inv_mass[c.i0 * 4u + 1u];
+                        const float dz = io_pos_inv_mass[c.i1 * 4u + 2u] - io_pos_inv_mass[c.i0 * 4u + 2u];
+                        const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (len < 1e-6f) continue;
+                        const float corr = (len - c.rest_len) / (wsum + c.compliance * inv_dt2);
+                        const float nx = dx / len, ny = dy / len, nz = dz / len;
+                        if (w0 > 0.0f) {
+                            io_pos_inv_mass[c.i0 * 4u + 0u] += nx * (corr * w0);
+                            io_pos_inv_mass[c.i0 * 4u + 1u] += ny * (corr * w0);
+                            io_pos_inv_mass[c.i0 * 4u + 2u] += nz * (corr * w0);
+                        }
+                        if (w1 > 0.0f) {
+                            io_pos_inv_mass[c.i1 * 4u + 0u] -= nx * (corr * w1);
+                            io_pos_inv_mass[c.i1 * 4u + 1u] -= ny * (corr * w1);
+                            io_pos_inv_mass[c.i1 * 4u + 2u] -= nz * (corr * w1);
+                        }
+                    }
+                }
+                const float inv_dt = 1.0f / dt;
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (io_pos_inv_mass[i * 4u + 3u] <= 0.0f) continue;
+                    io_vel[i * 3u + 0u] = (io_pos_inv_mass[i * 4u + 0u] - prev_pos[i * 3u + 0u]) * inv_dt;
+                    io_vel[i * 3u + 1u] = (io_pos_inv_mass[i * 4u + 1u] - prev_pos[i * 3u + 1u]) * inv_dt;
+                    io_vel[i * 3u + 2u] = (io_pos_inv_mass[i * 4u + 2u] - prev_pos[i * 3u + 2u]) * inv_dt;
+                }
+                return true;
+            }
+        } else {
+            if (d_vel) cudaFree(d_vel);
+            if (d_pos) cudaFree(d_pos);
+        }
+    }
+#endif
     CpuReferenceStepXpbdCloth(io_pos_inv_mass, io_vel, constraints, gravity, wind, dt, solver_iterations);
     return true;
+}
+
+bool CudaVerifyGraphCapture(uint32_t particle_count, float* out_max_err) {
+#ifdef OOOVIO_ENABLE_CUDA
+    if (!QueryCudaDeviceInfo().available || particle_count == 0u) return false;
+    GpuParticleSimParams sp{};
+    sp.gravity_dt[0] = 0.0f; sp.gravity_dt[1] = 0.0f; sp.gravity_dt[2] = -980.0f; sp.gravity_dt[3] = 1.0f / 60.0f;
+    sp.drag_curl[0] = 0.3f; sp.drag_curl[1] = 45.0f; sp.drag_curl[2] = 0.02f; sp.drag_curl[3] = 1.0f;
+    sp.start_color[0] = 1.0f; sp.start_color[1] = 0.6f; sp.start_color[2] = 0.2f; sp.start_color[3] = 1.0f;
+    sp.end_color[0] = 0.2f; sp.end_color[1] = 0.1f; sp.end_color[2] = 0.05f; sp.end_color[3] = 0.0f;
+    sp.count = particle_count;
+
+    std::vector<GpuParticleState> init_p(particle_count);
+    for (uint32_t i = 0; i < particle_count; ++i) {
+        init_p[i].pos_age[0] = static_cast<float>(i) * 1.5f;
+        init_p[i].pos_age[1] = static_cast<float>(i % 13) * 3.0f;
+        init_p[i].pos_age[2] = 25.0f;
+        init_p[i].pos_age[3] = 0.1f;
+        init_p[i].vel_life[0] = 20.0f;
+        init_p[i].vel_life[1] = -10.0f;
+        init_p[i].vel_life[2] = 150.0f;
+        init_p[i].vel_life[3] = 2.0f;
+        init_p[i].size_flags[0] = 8.0f;
+        init_p[i].size_flags[1] = 8.0f;
+        init_p[i].size_flags[2] = 2.0f;
+    }
+
+    std::vector<GpuParticleState> ref_p = init_p;
+    CpuReferenceParticleSim(sp, ref_p);
+
+    cudaStream_t stream = nullptr;
+    GpuParticleSimParams* d_params = nullptr;
+    GpuParticleState* d_particles = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+
+    bool ok = false;
+    float max_err = 999.0f;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
+        cudaMalloc(&d_params, sizeof(GpuParticleSimParams)) == cudaSuccess &&
+        cudaMalloc(&d_particles, sizeof(GpuParticleState) * particle_count) == cudaSuccess) {
+        cudaMemcpyAsync(d_params, &sp, sizeof(GpuParticleSimParams), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_particles, init_p.data(), sizeof(GpuParticleState) * particle_count, cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+            const int rc = ooovio_cuda_particle_sim(d_params, d_particles, particle_count, stream);
+            if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && rc == 0 && graph != nullptr) {
+                if (cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0) == cudaSuccess &&
+                    cudaGraphLaunch(graph_exec, stream) == cudaSuccess &&
+                    cudaStreamSynchronize(stream) == cudaSuccess) {
+                    std::vector<GpuParticleState> gpu_p(particle_count);
+                    if (cudaMemcpy(gpu_p.data(), d_particles, sizeof(GpuParticleState) * particle_count, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        max_err = 0.0f;
+                        for (uint32_t i = 0; i < particle_count; ++i) {
+                            for (int k = 0; k < 4; ++k) {
+                                max_err = std::max(max_err, std::fabs(gpu_p[i].pos_age[k] - ref_p[i].pos_age[k]));
+                                max_err = std::max(max_err, std::fabs(gpu_p[i].vel_life[k] - ref_p[i].vel_life[k]));
+                                max_err = std::max(max_err, std::fabs(gpu_p[i].color[k] - ref_p[i].color[k]));
+                            }
+                            max_err = std::max(max_err, std::fabs(gpu_p[i].size_flags[0] - ref_p[i].size_flags[0]));
+                        }
+                        ok = (max_err < 1e-3f);
+                    }
+                }
+            }
+        }
+    }
+    if (graph_exec) cudaGraphExecDestroy(graph_exec);
+    if (graph) cudaGraphDestroy(graph);
+    if (d_particles) cudaFree(d_particles);
+    if (d_params) cudaFree(d_params);
+    if (stream) cudaStreamDestroy(stream);
+    if (out_max_err) *out_max_err = max_err;
+    return ok;
+#else
+    (void)particle_count;
+    if (out_max_err) *out_max_err = -1.0f;
+    return false;
+#endif
 }
 
 } // namespace ooovio

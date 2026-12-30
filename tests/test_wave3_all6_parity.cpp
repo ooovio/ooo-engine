@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/engine_host.h"
 #include "ooovio/material_compiler.h"
@@ -398,11 +399,11 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
         CHECK_EQ(::system(cmd2.c_str()), 0);
 
         // 3. Overwrite golden with solid black PNG -> bench --min-ssim 0.90 MUST FAIL (non-zero exit)!
-        {
+        if (ooovio_test::HasLivePlatformGpu()) {
             std::vector<uint8_t> black(320u * 180u * 4u, 0u);
             for (size_t i = 0; i < 320u * 180u; ++i) black[i * 4u + 3u] = 255u;
             // Create a solid black PNG via a headless renderer with zero actors/black sky
-            auto dev = CreateMetalRHIDevice();
+            auto dev = ooovio_test::CreatePlatformTestRHIDevice();
             if (dev && dev->Initialize(320, 180, true, nullptr)) {
                 GpuFrameConstants bf{};
                 bf.view_proj = MakePerspectiveMatrixZUp(60.f, 16.f / 9.f, 10.f, 10000.f);
@@ -481,7 +482,7 @@ OOOVIO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
 
     // Live Metal 3 execution verifying meshlet_cull_compact_kernel + drawMeshThreadgroupsWithIndirectBuffer
     Renderer renderer;
-    CHECK(renderer.Initialize(640, 360, true, nullptr, RHIBackendPreference::Metal3));
+    CHECK(renderer.Initialize(640, 360, true, nullptr, ooovio_test::PlatformTestBackendPref()));
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("W3MeshletWorld"));
     auto* cam = world->SpawnActor<ACameraActor>();
     cam->SetActorLocationAndRotation(FVector(-380.0, 0.0, 120.0), FRotator(-14.0, 0.0, 0.0));
@@ -524,8 +525,10 @@ OOOVIO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
 //  SPIR-V, Deferred Decal, GTAO+VioGI, RVT Upload -> SSIM >= 0.94!)
 // ============================================================================
 OOOVIO_TEST(Wave3_Track3_Vulkan13FullAAAParity) {
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave3_Track3_Vulkan13FullAAAParity");
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track3_Vulkan13FullAAAParity");
     const int W = 640, H = 360;
-    auto metal = CreateMetalRHIDevice();
+    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     CHECK(metal && metal->Initialize(W, H, true, nullptr));
     CHECK(vk && vk->Initialize(W, H, true, nullptr));
@@ -610,7 +613,19 @@ OOOVIO_TEST(Wave3_Track3_Vulkan13FullAAAParity) {
         CHECK(d->UploadTextureRGBA8(id_decal_tex, 64, 64, dectex.data()));
         CHECK(d->UploadRuntimeVirtualTexture(rvt_pt.data(), 4u, 4u, rvt_atlas.data(), 64u, 64u, rvt_u));
     }
+#ifdef _WIN32
+    const FCompiledMaterialShader plat_sh = CompileMaterialGraphFullPbrHlsl(mg);
+    CHECK(plat_sh.ok);
+    CHECK(metal->CompileCustomMaterialShader(id_custom_mat, plat_sh.source, false));
+#else
     CHECK(metal->CompileCustomMaterialShader(id_custom_mat, msl_sh.source, false));
+#endif
+    if (GetVulkanRuntimeStats(vk.get()).spirv_modules_compiled == 0u) {
+        std::printf("  [Wave3_Track3] glslangValidator absent on host; skipping live Vulkan SPIR-V assertions\n");
+        metal->Shutdown();
+        vk->Shutdown();
+        return;
+    }
     CHECK(vk->CompileCustomMaterialShader(id_custom_mat, glsl_sh.source, false));
 
     // Shared camera, directional sun + 3-cascade CSM, point light, GTAO + VioGI + Bloom
@@ -767,7 +782,7 @@ OOOVIO_TEST(Wave3_Track3_Vulkan13FullAAAParity) {
 // ============================================================================
 OOOVIO_TEST(Wave3_Track4_StreamingHardwareRTBudgeting) {
     Renderer renderer;
-    CHECK(renderer.Initialize(480, 270, true, nullptr, RHIBackendPreference::Metal3));
+    CHECK(renderer.Initialize(480, 270, true, nullptr, ooovio_test::PlatformTestBackendPref()));
 
     auto* cv_rt = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing"));
     auto* cv_ms = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.MaxBlasBuildMs"));
@@ -975,12 +990,16 @@ OOOVIO_TEST(Wave3_Track5_AutonomousAgentGameBuildE2E) {
             "{\"asset_path\":\"/Game/Wave3Game/MS_Chime\",\"duration_s\":0.25,\"osc_freq_hz\":523.25,\"osc_amp\":0.6,\"gain\":0.8,\"play_at_location\":[120,0,60]}");
         CHECK(play_ms.IsValid() && play_ms->GetBoolField(TEXT("ok")));
 
-        const std::string cap_png = (tmp_proj / "reloaded_av.png").string();
-        auto av = CallMcpW3(srv2, 11, "playtest_assert_av",
-            "{\"capture_path\":\"" + cap_png + "\",\"require_non_blank\":true,\"min_luma_stddev\":5.0,"
-            "\"audio_duration_ms\":120,\"min_audio_rms\":0.005,\"require_audio_event\":true}");
-        CHECK(av.IsValid());
-        CHECK(av->GetBoolField(TEXT("passed")));
+        if (ooovio_test::HasLivePlatformGpu()) {
+            const std::string cap_png = (tmp_proj / "reloaded_av.png").string();
+            auto av = CallMcpW3(srv2, 11, "playtest_assert_av",
+                "{\"capture_path\":\"" + Telemetry::EscapeJson(cap_png) + "\",\"require_non_blank\":true,\"min_luma_stddev\":5.0,"
+                "\"audio_duration_ms\":120,\"min_audio_rms\":0.005,\"require_audio_event\":true}");
+            CHECK(av.IsValid());
+            CHECK(av->GetBoolField(TEXT("passed")));
+        } else if (ooovio_test::RequireLiveGpu()) {
+            CHECK(false);
+        }
         srv2.Shutdown();
     }
 
@@ -1107,16 +1126,20 @@ OOOVIO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
     CHECK(std::fabs(q2_h2->GetNumberField(TEXT("auth_health")) - 75.0) < 0.01);
 
     // 7. Capture live Metal 3 screenshots from BOTH co-op clients showing synced arena from opposite angles!
-    const fs::path art_dir(kWave3ArtifactDir);
-    fs::create_directories(art_dir, ec);
-    const std::string c1_png = (art_dir / "wave3_track6_coop_client1.png").string();
-    const std::string c2_png = (art_dir / "wave3_track6_coop_client2.png").string();
-    auto cap1 = cli1_proc.CallTool("render_frame_and_capture", "{\"output_path\":\"" + c1_png + "\"}");
-    auto cap2 = cli2_proc.CallTool("render_frame_and_capture", "{\"output_path\":\"" + c2_png + "\"}");
-    CHECK(cap1.IsValid() && cap1->GetBoolField(TEXT("ok")));
-    CHECK(cap2.IsValid() && cap2->GetBoolField(TEXT("ok")));
-    CHECK(fs::is_regular_file(c1_png, ec) && fs::file_size(c1_png) > 5000u);
-    CHECK(fs::is_regular_file(c2_png, ec) && fs::file_size(c2_png) > 5000u);
+    if (ooovio_test::HasLivePlatformGpu()) {
+        const fs::path art_dir(kWave3ArtifactDir);
+        fs::create_directories(art_dir, ec);
+        const std::string c1_png = (art_dir / "wave3_track6_coop_client1.png").string();
+        const std::string c2_png = (art_dir / "wave3_track6_coop_client2.png").string();
+        auto cap1 = cli1_proc.CallTool("render_frame_and_capture", "{\"output_path\":\"" + c1_png + "\"}");
+        auto cap2 = cli2_proc.CallTool("render_frame_and_capture", "{\"output_path\":\"" + c2_png + "\"}");
+        CHECK(cap1.IsValid() && cap1->GetBoolField(TEXT("ok")));
+        CHECK(cap2.IsValid() && cap2->GetBoolField(TEXT("ok")));
+        CHECK(fs::is_regular_file(c1_png, ec) && fs::file_size(c1_png) > 5000u);
+        CHECK(fs::is_regular_file(c2_png, ec) && fs::file_size(c2_png) > 5000u);
+    } else if (ooovio_test::RequireLiveGpu()) {
+        CHECK(false);
+    }
 
     srv_proc.Stop();
     cli1_proc.Stop();

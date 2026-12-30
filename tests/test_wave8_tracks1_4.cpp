@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/blueprint_runtime.h"
 #include "ooovio/material_compiler.h"
@@ -190,60 +191,9 @@ void BuildCheckerTexW8A(int size, uint8_t r0, uint8_t g0, uint8_t b0,
 
 bool RunMcpSubprocessW8(const std::vector<std::string>& requests, std::vector<std::string>& out_lines,
                         int width = 1280, int height = 720) {
-    out_lines.clear();
-#ifdef _WIN32
-    (void)requests; (void)width; (void)height;
-    return false;
-#else
-    std::string cli = "./build/ooovio";
-    if (!fs::exists(cli)) cli = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
-    if (!fs::exists(cli)) return false;
-
-    int in_pipe[2]{-1, -1};
-    int out_pipe[2]{-1, -1};
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) return false;
-    pid_t pid = fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        dup2(in_pipe[0], STDIN_FILENO);
-        dup2(out_pipe[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        std::string ws = std::to_string(width);
-        std::string hs = std::to_string(height);
-        execl(cli.c_str(), cli.c_str(), "mcp", "--headless", "--width", ws.c_str(), "--height", hs.c_str(), nullptr);
-        _exit(127);
-    }
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    for (const auto& req : requests) {
-        std::string line = req + "\n";
-        ssize_t written = 0;
-        while (written < static_cast<ssize_t>(line.size())) {
-            ssize_t w = write(in_pipe[1], line.data() + written, line.size() - static_cast<size_t>(written));
-            if (w <= 0) break;
-            written += w;
-        }
-    }
-    close(in_pipe[1]);
-    std::string raw;
-    char buf[4096];
-    ssize_t n = 0;
-    while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) raw.append(buf, static_cast<size_t>(n));
-    close(out_pipe[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    std::istringstream iss(raw);
-    std::string ln;
-    while (std::getline(iss, ln)) {
-        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-        if (!ln.empty() && ln.front() == '{') out_lines.push_back(ln);
-    }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && !out_lines.empty();
-#endif
+    return ooovio_test::RunMcpSubprocess(requests, out_lines, width, height);
 }
+
 
 TSharedPtr<FJsonObject> ParseToolPayloadW8(const std::string& rpc_line) {
     TSharedPtr<FJsonObject> root;
@@ -379,7 +329,8 @@ OOOVIO_TEST(Wave8_Track2_SmoothSpatialHashedSparseSdfGi) {
     }
     CHECK(cache.ProbeCount() >= 40u);
 
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track2_SmoothSpatialHashedSparseSdfGi");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     CHECK(dev->UploadSparseSdfAndRadianceCache(sdf, cache));
 
@@ -432,7 +383,8 @@ OOOVIO_TEST(Wave8_Track2_SmoothSpatialHashedSparseSdfGi) {
 // 4. Wave 8 Track 3a: Metal 3 Uber-Material VisBuf (Textures + CSM + Tile Classify + Depth Resolve)
 // ============================================================================
 OOOVIO_TEST(Wave8_Track3_MetalUberVisBufTexturesShadowsDepth) {
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track3_MetalUberVisBufTexturesShadowsDepth");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     CHECK(dev->SupportsVisibilityBuffer());
     dev->SetVisibilityBufferEnabled(true);
@@ -565,10 +517,11 @@ OOOVIO_TEST(Wave8_Track3_MetalUberVisBufTexturesShadowsDepth) {
 // 5. Wave 8 Track 3b: Vulkan 1.3 Visibility Buffer Parity (SW Raster + Tile Classify + Shade)
 // ============================================================================
 OOOVIO_TEST(Wave8_Track3_Vulkan13VisBufParity) {
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track3_Vulkan13VisBufParity");
     auto dev = CreateVulkanRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     const auto vk_stats = GetVulkanRuntimeStats(dev.get());
-    if (!vk_stats.hardware_active) {
+    if (!vk_stats.hardware_active || vk_stats.spirv_modules_compiled == 0u) {
         dev->Shutdown();
         return;
     }
@@ -650,10 +603,11 @@ OOOVIO_TEST(Wave8_Track3_Vulkan13VisBufParity) {
 // 6. Wave 8 Track 4a: Vulkan 1.3 3D Fluid Plume (CLAMP_TO_EDGE + Curl Turbulence, ZERO Top Ring!)
 // ============================================================================
 OOOVIO_TEST(Wave8_Track4_Vulkan13FluidCleanNoTopRing) {
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track4_Vulkan13FluidCleanNoTopRing");
     auto dev = CreateVulkanRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     const auto vk_stats = GetVulkanRuntimeStats(dev.get());
-    if (!vk_stats.hardware_active) {
+    if (!vk_stats.hardware_active || vk_stats.spirv_modules_compiled == 0u) {
         dev->Shutdown();
         return;
     }
@@ -717,6 +671,7 @@ OOOVIO_TEST(Wave8_Track4_Vulkan13FluidCleanNoTopRing) {
 // 7. Wave 8 Track 4b: Vulkan 1.3 Live 1,024 Clustered Lights + Omnidirectional Point Shadows
 // ============================================================================
 OOOVIO_TEST(Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows) {
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows");
     auto dev = CreateVulkanRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     const auto vk_stats = GetVulkanRuntimeStats(dev.get());
@@ -820,6 +775,11 @@ OOOVIO_TEST(Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows) {
 
     const auto after_stats = GetVulkanRuntimeStats(dev.get());
     CHECK(after_stats.clustered_light_uploads >= 1u);
+    if (after_stats.spirv_modules_compiled == 0u) {
+        std::printf("  [Wave8_Track4b] glslangValidator absent on host; skipping live Vulkan SPIR-V assertions\n");
+        dev->Shutdown();
+        return;
+    }
     CHECK(after_stats.point_shadow_passes >= 1u);
 
     const std::string png_out = std::string(kWave8ArtifactDirA) + "/wave8_track4_vulkan13_clustered_lights_shadows.png";
@@ -848,15 +808,14 @@ OOOVIO_TEST(Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows) {
 }
 
 // ============================================================================
-// 8. Wave 8 Track 4c: VoxZoo / ActionRoguelike Live Polish & Composition Check
+// 8. Wave 8 Track 4c: ActionRoguelike Live Polish & Composition Check
 // ============================================================================
-OOOVIO_TEST(Wave8_Track4_ActionRoguelikeAndVoxZooVisualCheck) {
-    const std::string vox_proj = ooovio_test::VoxZooUProject();
-    const std::string ar_proj  = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
-    const std::string uproj = fs::exists(vox_proj) ? vox_proj : (fs::exists(ar_proj) ? ar_proj : "");
+OOOVIO_TEST(Wave8_Track4_ActionRoguelikeVisualCheck) {
+    const std::string ar_proj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
+    const std::string uproj = fs::exists(ar_proj) ? ar_proj : "";
     if (uproj.empty()) return;
 
-    const std::string png_out = std::string(kWave8ArtifactDirA) + "/wave8_track4_voxzoo_and_ar_polish.png";
+    const std::string png_out = std::string(kWave8ArtifactDirA) + "/wave8_track4_ar_polish.png";
     std::vector<std::string> reqs = {
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})",
         std::string(R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project_load","arguments":{"uproject_path":")") + uproj + R"("}}})",

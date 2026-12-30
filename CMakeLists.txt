@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.22)
 
 if(APPLE)
-    project(ooovio-engine LANGUAGES C CXX OBJCXX)
+    project(ooo-engine LANGUAGES C CXX OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 else()
-    project(ooovio-engine LANGUAGES C CXX)
+    project(ooo-engine LANGUAGES C CXX)
 endif()
 
 set(CMAKE_C_STANDARD 11)
@@ -64,7 +64,9 @@ if(APPLE)
     file(GLOB OOOVIO_OBJCXX_SRCS CONFIGURE_DEPENDS "src/rhi/metal/*.mm" "src/engine/*.mm")
     set_source_files_properties(${OOOVIO_OBJCXX_SRCS} PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif(WIN32)
-    set(OOOVIO_PLATFORM_SRCS "src/rhi/dx12/window_win32.cpp")
+    set(OOOVIO_PLATFORM_SRCS
+        "src/rhi/dx12/window_win32.cpp"
+    )
 endif()
 
 add_library(ooovio SHARED
@@ -84,9 +86,19 @@ target_compile_definitions(ooovio PUBLIC
 )
 
 if(MSVC)
-    target_compile_options(ooovio PRIVATE /W3 /EHsc /bigobj /utf-8)
+    target_compile_options(ooovio PRIVATE
+        $<$<COMPILE_LANGUAGE:C,CXX>:/W3>
+        $<$<COMPILE_LANGUAGE:C,CXX>:/EHsc>
+        $<$<COMPILE_LANGUAGE:C,CXX>:/bigobj>
+        $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
+    )
     target_compile_definitions(ooovio PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-    set_target_properties(ooovio PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    set(OOOVIO_DEF_FILE "${CMAKE_BINARY_DIR}/ooovio.dir/$<CONFIG>/ooovio_exports.def")
+    target_link_options(ooovio PRIVATE "/DEF:${OOOVIO_DEF_FILE}")
+    add_custom_command(TARGET ooovio PRE_LINK
+        COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/scripts/gen_win64_exports.ps1" -CmakeExe "${CMAKE_COMMAND}" -ObjDir "${CMAKE_BINARY_DIR}/ooovio.dir/$<CONFIG>" -DefFile "${OOOVIO_DEF_FILE}"
+        COMMENT "Generate filtered Win64 DLL export table (<65,535 COFF limit)"
+    )
 else()
     target_compile_options(ooovio PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 endif()
@@ -118,6 +130,11 @@ elseif(WIN32)
         winmm
         bcrypt
         psapi
+        ole32
+        mfplat
+        mfreadwrite
+        mfuuid
+        windowscodecs
     )
     find_package(ZLIB QUIET)
     if(ZLIB_FOUND)
@@ -125,20 +142,40 @@ elseif(WIN32)
     endif()
     find_package(SQLite3 QUIET)
     if(SQLite3_FOUND)
-        target_link_libraries(ooovio PUBLIC SQLite::SQLite3)
+        if(TARGET SQLite3::SQLite3)
+            target_link_libraries(ooovio PUBLIC SQLite3::SQLite3)
+        else()
+            target_link_libraries(ooovio PUBLIC SQLite::SQLite3)
+        endif()
     endif()
 
-    find_program(OOOVIO_DXC_EXECUTABLE dxc)
+    file(GLOB OOOVIO_DXC_SDK_HINTS "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/*/x64")
+    list(SORT OOOVIO_DXC_SDK_HINTS ORDER DESCENDING)
+    find_program(OOOVIO_DXC_EXECUTABLE dxc HINTS ${OOOVIO_DXC_SDK_HINTS})
     if(OOOVIO_DXC_EXECUTABLE)
         set(OOOVIO_HLSL "${CMAKE_SOURCE_DIR}/src/rhi/dx12/shaders/ooovio_dx12.hlsl")
         add_custom_target(validate_hlsl_shaders
-            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E skin_and_morph_cs -Fo "${CMAKE_BINARY_DIR}/skin_and_morph_cs.dxil" "${OOOVIO_HLSL}"
-            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T vs_6_5 -E pbr_vs -Fo "${CMAKE_BINARY_DIR}/pbr_vs.dxil" "${OOOVIO_HLSL}"
-            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T ps_6_5 -E pbr_mrt_ps -Fo "${CMAKE_BINARY_DIR}/pbr_mrt_ps.dxil" "${OOOVIO_HLSL}"
-            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T vs_6_5 -E sky_atmosphere_vs -Fo "${CMAKE_BINARY_DIR}/sky_vs.dxil" "${OOOVIO_HLSL}"
-            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T ps_6_5 -E sky_atmosphere_mrt_ps -Fo "${CMAKE_BINARY_DIR}/sky_mrt_ps.dxil" "${OOOVIO_HLSL}"
-            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T vs_6_5 -E shadow_vs -Fo "${CMAKE_BINARY_DIR}/shadow_vs.dxil" "${OOOVIO_HLSL}"
-            COMMENT "Validate DX12 HLSL SM 6.5 shaders via dxc"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E skin_and_morph_cs -WX -Fo "${CMAKE_BINARY_DIR}/skin_and_morph_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T vs_6_5 -E pbr_vs -WX -Fo "${CMAKE_BINARY_DIR}/pbr_vs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T ps_6_5 -E pbr_mrt_ps -WX -Fo "${CMAKE_BINARY_DIR}/pbr_mrt_ps.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T ps_6_5 -E pick_vel_mrt_ps -WX -Fo "${CMAKE_BINARY_DIR}/pick_vel_mrt_ps.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T vs_6_5 -E sky_atmosphere_vs -WX -Fo "${CMAKE_BINARY_DIR}/sky_vs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T ps_6_5 -E sky_atmosphere_mrt_ps -WX -Fo "${CMAKE_BINARY_DIR}/sky_mrt_ps.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T vs_6_5 -E shadow_vs -WX -Fo "${CMAKE_BINARY_DIR}/shadow_vs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E visbuf_clear_cs -WX -Fo "${CMAKE_BINARY_DIR}/visbuf_clear_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E visbuf_sw_raster_cs -WX -Fo "${CMAKE_BINARY_DIR}/visbuf_sw_raster_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E visbuf_classify_cs -WX -Fo "${CMAKE_BINARY_DIR}/visbuf_classify_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E visbuf_shade_cs -WX -Fo "${CMAKE_BINARY_DIR}/visbuf_shade_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E sparse_sdf_gi_cs -WX -Fo "${CMAKE_BINARY_DIR}/sparse_sdf_gi_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E sparse_gi_atrous_cs -WX -Fo "${CMAKE_BINARY_DIR}/sparse_gi_atrous_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E cloth_predict_cs -WX -Fo "${CMAKE_BINARY_DIR}/cloth_predict_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E cloth_solve_cs -WX -Fo "${CMAKE_BINARY_DIR}/cloth_solve_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E cloth_apply_cs -WX -Fo "${CMAKE_BINARY_DIR}/cloth_apply_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E hair_sim_cs -WX -Fo "${CMAKE_BINARY_DIR}/hair_sim_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E fluid3d_advect_cs -WX -Fo "${CMAKE_BINARY_DIR}/fluid3d_advect_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E ocean_fft_pass_cs -WX -Fo "${CMAKE_BINARY_DIR}/ocean_fft_pass_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E indirect_cull_cs -WX -Fo "${CMAKE_BINARY_DIR}/indirect_cull_cs.dxil" "${OOOVIO_HLSL}"
+            COMMENT "Validate DX12 HLSL SM 6.5 shaders via dxc (-WX)"
         )
     endif()
 else()
@@ -152,8 +189,23 @@ else()
 endif()
 
 if(OOOVIO_ENABLE_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES "86;89;90")
+    endif()
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     find_package(CUDAToolkit REQUIRED)
+    file(GLOB OOOVIO_CUDA_KERNELS CONFIGURE_DEPENDS "src/rhi/cuda/kernels/*.cu")
+    target_sources(ooovio PRIVATE ${OOOVIO_CUDA_KERNELS})
     target_compile_definitions(ooovio PUBLIC OOOVIO_ENABLE_CUDA=1)
+    target_compile_options(ooovio PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v>)
+    if(MSVC)
+        target_compile_options(ooovio PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>
+        )
+    endif()
     target_link_libraries(ooovio PUBLIC CUDA::cudart CUDA::cuda_driver)
 endif()
 
@@ -173,6 +225,12 @@ if(APPLE)
     set_target_properties(ooovio-cli PROPERTIES
         BUILD_RPATH "@executable_path;${CMAKE_BINARY_DIR}"
     )
+endif()
+if(MSVC)
+    set_target_properties(ooovio-cli PROPERTIES
+        ARCHIVE_OUTPUT_NAME "ooovio-cli"
+    )
+    target_link_options(ooovio-cli PRIVATE "/IMPLIB:${CMAKE_CURRENT_BINARY_DIR}/ooovio-cli.lib")
 endif()
 target_link_libraries(ooovio-cli PRIVATE ooovio)
 if(NOT MSVC)
@@ -199,4 +257,35 @@ if(OOOVIO_BUILD_TESTS)
 
     enable_testing()
     add_test(NAME ooovio_unit_tests COMMAND ooovio-tests)
+endif()
+
+# Optional DirectX 12 Agility SDK bundling (provides D3D12Core.dll + d3d12SDKLayers.dll for live Debug/GBV validation)
+if(WIN32)
+    if(NOT D3D12_LIB AND CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
+        set(_winsdk_um_x64 "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/Lib/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/um/x64")
+        if(EXISTS "${_winsdk_um_x64}/d3d12.lib")
+            set(D3D12_LIB "${_winsdk_um_x64}/d3d12.lib" CACHE FILEPATH "Windows SDK d3d12.lib" FORCE)
+        endif()
+    endif()
+    find_package(directx12-agility CONFIG QUIET)
+    if(TARGET Microsoft::DirectX12-Agility)
+        set(OOOVIO_AGILITY_SDK_VERSION 621)
+        target_compile_definitions(ooovio-cli PRIVATE OOOVIO_D3D12_AGILITY_SDK_VERSION=${OOOVIO_AGILITY_SDK_VERSION})
+        add_custom_command(TARGET ooovio-cli POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ooovio-cli>/D3D12"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Core,IMPORTED_LOCATION_RELEASE>" "$<TARGET_FILE_DIR:ooovio-cli>/D3D12/D3D12Core.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Layers,IMPORTED_LOCATION_DEBUG>" "$<TARGET_FILE_DIR:ooovio-cli>/D3D12/d3d12SDKLayers.dll"
+            COMMAND_EXPAND_LISTS
+        )
+        if(TARGET ooovio-tests)
+            target_compile_definitions(ooovio-tests PRIVATE OOOVIO_D3D12_AGILITY_SDK_VERSION=${OOOVIO_AGILITY_SDK_VERSION})
+            add_custom_command(TARGET ooovio-tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ooovio-tests>/D3D12"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Core,IMPORTED_LOCATION_RELEASE>" "$<TARGET_FILE_DIR:ooovio-tests>/D3D12/D3D12Core.dll"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Layers,IMPORTED_LOCATION_DEBUG>" "$<TARGET_FILE_DIR:ooovio-tests>/D3D12/d3d12SDKLayers.dll"
+                COMMAND_EXPAND_LISTS
+            )
+        endif()
+        message(STATUS "DirectX 12 Agility SDK enabled (SDKVersion=${OOOVIO_AGILITY_SDK_VERSION}, D3D12Core + d3d12SDKLayers bundled)")
+    endif()
 endif()

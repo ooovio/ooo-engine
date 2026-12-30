@@ -19,6 +19,13 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(_WIN32) && defined(OOOVIO_D3D12_AGILITY_SDK_VERSION)
+extern "C" {
+__declspec(dllexport) extern const unsigned int D3D12SDKVersion = OOOVIO_D3D12_AGILITY_SDK_VERSION;
+__declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
+}
+#endif
+
 OOOVIO_TEST(uuid7_rfc9562_and_monotonic) {
     auto nil_id = ooovio::Uuid7::Nil();
     CHECK(nil_id.IsNil());
@@ -80,7 +87,7 @@ OOOVIO_TEST(blake3_official_vectors) {
 OOOVIO_TEST(crc32_standard) {
     const char* s = "123456789";
     CHECK_EQ(FCrc::MemCrc32(s, 9), 0xCBF43926u);
-    CHECK(FCrc::StrCrc32("VoxZoo") != 0u);
+    CHECK(FCrc::StrCrc32("OooEngine") != 0u);
 }
 
 OOOVIO_TEST(ue_math_rotator_quat_transform) {
@@ -149,8 +156,8 @@ OOOVIO_TEST(ue_math_rotator_quat_transform) {
 OOOVIO_TEST(ue_containers_fstring_fname_cmdline) {
     FString p = FString("/tmp/root") / TEXT("Park") / TEXT("path.vz");
     CHECK_EQ(p.Std(), std::string("/tmp/root/Park/path.vz"));
-    FString f = FString::Printf(TEXT("VoxZoo_%d_%s"), 42, *FString("Acorn"));
-    CHECK_EQ(f.Std(), std::string("VoxZoo_42_Acorn"));
+    FString f = FString::Printf(TEXT("OooEngine_%d_%s"), 42, *FString("Acorn"));
+    CHECK_EQ(f.Std(), std::string("OooEngine_42_Acorn"));
 
     // Case-insensitive FName backed by UUIDv7
     FName n1(TEXT("Pelvis"));
@@ -253,8 +260,8 @@ OOOVIO_TEST(ue_json_and_sqlite_and_uobject_uuid7) {
 }
 
 OOOVIO_TEST(ooovio_uht_generates_uclass_reflection) {
-    const std::string hdr = "/tmp/ooovio_uht_sample.h";
-    const std::string gen = "/tmp/ooovio_uht_sample.generated.h";
+    const std::string hdr = ooovio_test::TempFilePath("ooovio_uht_sample.h");
+    const std::string gen = ooovio_test::TempFilePath("ooovio_uht_sample.generated.h");
     FString sample = TEXT(
         "#pragma once\n"
         "#include \"GameFramework/GameModeBase.h\"\n"
@@ -284,6 +291,8 @@ int main(int argc, char** argv) {
     for (const auto& tc : ooovio_test::Registry()) {
         if (!filter.empty() && tc.name.find(filter) == std::string::npos) continue;
         ooovio_test::CurrentTestFails() = 0;
+        std::fflush(stdout);
+        std::fflush(stderr);
         tc.fn();
         if (ooovio_test::CurrentTestFails() == 0) {
             std::printf("[PASS] %s\n", tc.name.c_str());
@@ -292,6 +301,8 @@ int main(int argc, char** argv) {
             std::printf("[FAIL] %s (%d assertions failed)\n", tc.name.c_str(), ooovio_test::CurrentTestFails());
             failed++;
         }
+        std::fflush(stdout);
+        std::fflush(stderr);
     }
     std::printf("\nooovio-tests: %d passed, %d failed\n", passed, failed);
     return failed == 0 ? 0 : 1;

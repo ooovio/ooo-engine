@@ -7,6 +7,7 @@
 #include "ooovio/uasset_bytecode.h"
 #include "ooovio/vio_script_vm.h"
 #include "ooovio/vio_script_arm64_jit.h"
+#include "ooovio/vio_script_x64_jit.h"
 #include "ooovio/vio_gpu_scene.h"
 #include "ooovio/telemetry.h"
 #include "ooovio/builder.h"
@@ -348,7 +349,7 @@ bool McpServer::Initialize(const McpServerConfig& config) {
     int init_w = config_.width;
     int init_h = config_.height;
     if (!config_.headless) {
-        std::string title = "ooovio-engine";
+        std::string title = "ooo-engine";
         if (!config_.uproject_path.empty()) {
             title = fs::path(config_.uproject_path).stem().string();
         }
@@ -788,7 +789,7 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
         std::ostringstream ss;
         ss << "{\"protocolVersion\":\"2024-11-05\","
            << "\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false},\"prompts\":{\"listChanged\":false}},"
-           << "\"serverInfo\":{\"name\":\"ooovio-engine\",\"version\":\"1.0.0\",\"serverId\":\"" << server_id_.ToString() << "\"}}";
+           << "\"serverInfo\":{\"name\":\"ooo-engine\",\"version\":\"1.0.0\",\"serverId\":\"" << server_id_.ToString() << "\"}}";
         return MakeJsonRpcResult(id_raw, ss.str());
     }
 
@@ -856,7 +857,7 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
             params = pv->AsObject();
         }
         std::string pname = GetStr(params, "name");
-        std::string desc = "ooovio-engine agent workflow";
+        std::string desc = "ooo-engine agent workflow";
         std::string prompt_text = "Call world_get_snapshot, spawn or adjust actors by UUIDv7, set camera_set_view, and verify visually via render_frame_and_capture.";
         if (pname == "build_pbr_material_and_verify") {
             desc = "Create and live-compile a custom PBR material graph on Metal/DX12 and verify visually";
@@ -1409,7 +1410,8 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         if (w > 0 && h > 0 && (w != renderer_->Width() || h != renderer_->Height())) {
             renderer_->Resize(w, h);
         }
-        std::string out_path = GetStr(args, "output_path", "/tmp/ooovio_mcp_frame.png");
+        std::error_code tmp_ec;
+        std::string out_path = GetStr(args, "output_path", (fs::temp_directory_path(tmp_ec) / "ooovio_mcp_frame.png").string());
         bool ret_b64 = GetBool(args, "return_base64", false);
 
         if (!renderer_->RenderWorld(world_, hud_, window_ ? window_->GetNativeHandle() : nullptr, last_metrics_)) {
@@ -1733,8 +1735,12 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
 
         FCompiledMaterialShader compiled;
         bool gpu_pso_compiled = false;
-        if (target == "hlsl") {
-            compiled = CompileMaterialGraph(it->second, EShaderTargetLang::DirectX12HLSL);
+        const bool is_dx12_dev = (renderer_ && renderer_->Device() && renderer_->Device()->BackendType() == RHIBackendType::DirectX12);
+        if (target == "hlsl" || (target == "metal" && is_dx12_dev)) {
+            compiled = CompileMaterialGraphFullPbrHlsl(it->second);
+            if (compiled.ok && is_dx12_dev) {
+                gpu_pso_compiled = renderer_->Device()->CompileCustomMaterialShader(mid, compiled.source, is_translucent);
+            }
         } else {
             compiled = CompileMaterialGraphFullPbrMsl(it->second);
             if (compiled.ok && renderer_ && renderer_->Device()) {
@@ -2726,10 +2732,12 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         } else if (action == "seek") {
             replay_driver_->SeekToTime(world_, GetNum(args, "time_s", 0.0));
         } else if (action == "save") {
-            std::string path = GetStr(args, "path", "/tmp/ooovio_mcp.vioreplay");
+            std::error_code tmp_ec;
+            std::string path = GetStr(args, "path", (fs::temp_directory_path(tmp_ec) / "ooovio_mcp.vioreplay").string());
             if (!replay_driver_->SaveToFile(path)) return fail("Failed to save replay: " + path);
         } else if (action == "load") {
-            std::string path = GetStr(args, "path", "/tmp/ooovio_mcp.vioreplay");
+            std::error_code tmp_ec;
+            std::string path = GetStr(args, "path", (fs::temp_directory_path(tmp_ec) / "ooovio_mcp.vioreplay").string());
             if (!replay_driver_->LoadFromFile(path)) return fail("Failed to load replay: " + path);
         } else {
             replay_driver_->StartRecording(world_, 0.5f);
@@ -2781,7 +2789,8 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
 
     // 51. savegame_slot
     if (tool_name == "savegame_slot") {
-        std::string dir = GetStr(args, "directory", "/tmp/ooovio_mcp_saves");
+        std::error_code tmp_ec;
+        std::string dir = GetStr(args, "directory", (fs::temp_directory_path(tmp_ec) / "ooovio_mcp_saves").string());
         std::string slot = GetStr(args, "slot", "slot0");
         std::string action = LowerStr(GetStr(args, "action", "save"));
 
@@ -3526,7 +3535,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
     // 77. profiler_export_trace
     if (tool_name == "profiler_export_trace") {
         std::string path = GetStr(args, "path");
-        if (path.empty()) path = "/tmp/ooovio_trace.json";
+        if (path.empty()) { std::error_code tmp_ec; path = (fs::temp_directory_path(tmp_ec) / "ooovio_trace.json").string(); }
         size_t ev_count = 0;
         if (!Telemetry::Get().ExportChromeTraceJson(path, &ev_count)) {
             return fail("Failed to write Perfetto/Chrome trace JSON to: " + path);
@@ -3779,8 +3788,9 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         UMaterialInterface* mat = target_prim->GetMaterial(mat_slot);
         if (!mat) return fail("Material is null");
 
-        const std::string before_path = GetStr(args, "before_path", "/tmp/ooovio_mat_before.png");
-        const std::string after_path = GetStr(args, "after_path", "/tmp/ooovio_mat_after.png");
+        std::error_code tmp_ec;
+        const std::string before_path = GetStr(args, "before_path", (fs::temp_directory_path(tmp_ec) / "ooovio_mat_before.png").string());
+        const std::string after_path = GetStr(args, "after_path", (fs::temp_directory_path(tmp_ec) / "ooovio_mat_after.png").string());
         void* layer = window_ ? window_->GetNativeHandle() : nullptr;
 
         FrameMetrics fm{};
@@ -4015,7 +4025,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
     if (tool_name == "audio_capture_wav") {
         const int duration_ms = std::clamp(static_cast<int>(GetNum(args, "duration_ms", 250.0)), 50, 4000);
         std::string out_path = GetStr(args, "out_path", "");
-        if (out_path.empty()) out_path = "/tmp/ooovio_audio_" + Uuid7::New().ToString() + ".wav";
+        if (out_path.empty()) { std::error_code tmp_ec; out_path = (fs::temp_directory_path(tmp_ec) / ("ooovio_audio_" + Uuid7::New().ToString() + ".wav")).string(); }
         AudioCaptureMetrics m{};
         bool ok = AudioEngine::Get().CaptureAndAnalyze(duration_ms, out_path, m);
         std::ostringstream ss;
@@ -4847,7 +4857,8 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
             }
         }
 
-        const std::string tmp_wav = "/tmp/ooovio_av_assert_" + Uuid7::New().ToString() + ".wav";
+        std::error_code tmp_ec;
+        const std::string tmp_wav = (fs::temp_directory_path(tmp_ec) / ("ooovio_av_assert_" + Uuid7::New().ToString() + ".wav")).string();
         AudioCaptureMetrics am{};
         AudioEngine::Get().CaptureAndAnalyze(audio_ms, tmp_wav, am);
         std::error_code rm_ec;
@@ -5089,20 +5100,44 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
             if (vulkan_glsl_ok) {
                 std::string validator;
                 std::error_code ec_v;
+#ifdef _WIN32
+                if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0]) {
+                    fs::path p = fs::path(sdk) / "Bin" / "glslangValidator.exe";
+                    if (fs::is_regular_file(p, ec_v)) validator = p.string();
+                }
+                if (validator.empty()) {
+#ifdef OOOVIO_SOURCE_DIR
+                    if (fs::is_regular_file(OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslangValidator.exe", ec_v)) {
+                        validator = OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslangValidator.exe";
+                    } else
+#endif
+                    if (fs::is_regular_file("third_party/vulkan/bin/glslangValidator.exe", ec_v)) {
+                        validator = "third_party/vulkan/bin/glslangValidator.exe";
+                    } else if (fs::is_regular_file("./third_party/vulkan/bin/glslangValidator.exe", ec_v)) {
+                        validator = "./third_party/vulkan/bin/glslangValidator.exe";
+                    }
+                }
+#else
                 if (fs::is_regular_file("third_party/vulkan/bin/glslangValidator", ec_v)) {
                     validator = "third_party/vulkan/bin/glslangValidator";
                 } else if (fs::is_regular_file("./third_party/vulkan/bin/glslangValidator", ec_v)) {
                     validator = "./third_party/vulkan/bin/glslangValidator";
                 }
+#endif
                 if (!validator.empty()) {
-                    const std::string tmp_base = "/tmp/ooovio_mat_" + g.graph_id.ToString();
+                    std::error_code tmp_ec;
+                    const std::string tmp_base = (fs::temp_directory_path(tmp_ec) / ("ooovio_mat_" + g.graph_id.ToString())).string();
                     const std::string tmp_glsl = tmp_base + ".frag";
                     const std::string tmp_spv = tmp_base + ".spv";
                     {
                         std::ofstream gf(tmp_glsl, std::ios::trunc);
                         gf << glsl_res.source;
                     }
+#ifdef _WIN32
+                    std::string cmd = "\"\"" + validator + "\" -V --target-env vulkan1.3 -S frag \"" + tmp_glsl + "\" -o \"" + tmp_spv + "\" >NUL 2>&1\"";
+#else
                     std::string cmd = validator + " -V --target-env vulkan1.3 -S frag \"" + tmp_glsl + "\" -o \"" + tmp_spv + "\" >/dev/null 2>&1";
+#endif
                     vulkan_spirv_ok = (std::system(cmd.c_str()) == 0) && fs::is_regular_file(tmp_spv, ec_v);
                     fs::remove(tmp_glsl, ec_v);
                     fs::remove(tmp_spv, ec_v);
@@ -5113,9 +5148,16 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         Uuid7 mid = g.graph_id;
         bool gpu_pso_compiled = false;
         if (renderer_ && renderer_->Device()) {
-            const std::string& device_src = (renderer_->Device()->BackendType() == RHIBackendType::Vulkan && vulkan_glsl_ok)
-                ? glsl_res.source : msl_res.source;
-            gpu_pso_compiled = renderer_->Device()->CompileCustomMaterialShader(mid, device_src, is_translucent);
+            if (renderer_->Device()->BackendType() == RHIBackendType::DirectX12) {
+                FCompiledMaterialShader hlsl_res = CompileMaterialGraphFullPbrHlsl(g);
+                if (hlsl_res.ok) {
+                    gpu_pso_compiled = renderer_->Device()->CompileCustomMaterialShader(mid, hlsl_res.source, is_translucent);
+                }
+            } else {
+                const std::string& device_src = (renderer_->Device()->BackendType() == RHIBackendType::Vulkan && vulkan_glsl_ok)
+                    ? glsl_res.source : msl_res.source;
+                gpu_pso_compiled = renderer_->Device()->CompileCustomMaterialShader(mid, device_src, is_translucent);
+            }
         }
 
         std::string disk_path = resolveAuthorDiskPath(asset_path, ".viomat.json");
@@ -6783,6 +6825,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         double script_compile_ms = 0.0, script_jit_ms = 0.0, script_interp_ms = 0.0;
         int64_t jit_res = 0, interp_res = 0;
         const bool arm64_active = FVioArm64JitCompiler::IsSupportedOnHost();
+        const bool x64_active = !arm64_active && FVioX64JitCompiler::IsSupportedOnHost();
         if (arm64_active) {
             FVioArm64JitHotCache cache;
             const Uuid7 sid = Uuid7::New();
@@ -6792,6 +6835,17 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
                 int64_t status = 0;
                 const double t0 = FPlatformTime::Seconds();
                 FVioArm64JitCompiler::ExecuteInt64(*blk, regs, 8, iters * 8 + 64, jit_res, status);
+                script_jit_ms = (FPlatformTime::Seconds() - t0) * 1000.0;
+            }
+        } else if (x64_active) {
+            FVioX64JitHotCache cache;
+            const Uuid7 sid = Uuid7::New();
+            auto blk = cache.CompileOrGet(sid, 0xA11CE5EEDULL, prog, &script_compile_ms);
+            if (blk) {
+                int64_t regs[8] = {iters, 0, 0, 0, 0, 0, 0, 0};
+                int64_t status = 0;
+                const double t0 = FPlatformTime::Seconds();
+                FVioX64JitCompiler::ExecuteInt64(*blk, regs, 8, iters * 8 + 64, jit_res, status);
                 script_jit_ms = (FPlatformTime::Seconds() - t0) * 1000.0;
             }
         }
@@ -6805,9 +6859,11 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         }
         const double script_speedup = (script_jit_ms > 1e-6) ? (script_interp_ms / script_jit_ms) : 1.0;
 
+        const bool any_jit = arm64_active || x64_active;
         std::ostringstream ss;
         ss << "{\"ok\":" << (pcg_ok ? "true" : "false")
            << ",\"arm64_native_active\":" << (arm64_active ? "true" : "false")
+           << ",\"x64_native_active\":" << (x64_active ? "true" : "false")
            << ",\"point_count\":" << pt_cnt
            << ",\"compile_time_ms\":" << (pcg_compile_ms + script_compile_ms)
            << ",\"pcg_compile_ms\":" << pcg_compile_ms
@@ -6818,7 +6874,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
            << ",\"script_jit_ms\":" << script_jit_ms
            << ",\"script_interp_ms\":" << script_interp_ms
            << ",\"script_speedup\":" << script_speedup
-           << ",\"script_results_match\":" << ((!arm64_active || jit_res == interp_res) ? "true" : "false") << "}";
+           << ",\"script_results_match\":" << ((!any_jit || jit_res == interp_res) ? "true" : "false") << "}";
         return ss.str();
     }
 
@@ -6931,7 +6987,8 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
 }
 
 std::string McpServer::BuildToolsListJson() const {
-    return R"({
+    static const char* kChunks[] = {
+        R"({
   "tools": [
     {"name":"world_get_snapshot","description":"Capture a full UUIDv7 snapshot of every actor, transform, and component in the live world.","inputSchema":{"type":"object","properties":{}}},
     {"name":"world_diff","description":"Diff current world state against a prior snapshot_id (spawned, destroyed, moved UUIDv7s).","inputSchema":{"type":"object","properties":{"from_snapshot_id":{"type":"string"}}}},
@@ -6959,7 +7016,8 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"sequencer_scrub","description":"Add optional transform keyframes by target_actor_id (UUIDv7) and scrub the active VioLevelSequence to time.","inputSchema":{"type":"object","properties":{"target_actor_id":{"type":"string"},"key_time":{"type":"number"},"key_location":{"type":"array","items":{"type":"number"}},"key_rotation":{"type":"array","items":{"type":"number"}},"time":{"type":"number"}}}},
     {"name":"vioscript_eval","description":"Compile and execute a VioScriptVM bytecode expression (add, sub, mul, div, lt, gt, eq) on the live engine VM.","inputSchema":{"type":"object","required":["op","a","b"],"properties":{"op":{"type":"string"},"a":{"type":"number"},"b":{"type":"number"}}}},
     {"name":"profiler_get_metrics","description":"Return live frame metrics, RSS MB, GPU MB, draw/cull counts, and per-pass VioRDG timings.","inputSchema":{"type":"object","properties":{}}},
-    {"name":"project_load","description":"Dynamically load a compiled .uproject module, spawn its GlobalDefaultGameMode, GameInstance, HUD, and optional map, and run StartPlay().","inputSchema":{"type":"object","required":["uproject_path"],"properties":{"uproject_path":{"type":"string"},"map":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}}}},
+)",
+        R"(    {"name":"project_load","description":"Dynamically load a compiled .uproject module, spawn its GlobalDefaultGameMode, GameInstance, HUD, and optional map, and run StartPlay().","inputSchema":{"type":"object","required":["uproject_path"],"properties":{"uproject_path":{"type":"string"},"map":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}}}},
     {"name":"world_load_level","description":"Load a .umap binary level or JSON level descriptor into the live UWorld.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},
     {"name":"world_update_streaming","description":"Update open-world OFPA cell streaming and HLOD visibility around a viewer location.","inputSchema":{"type":"object","properties":{"viewer_location":{"type":"array","items":{"type":"number"}},"load_radius_cm":{"type":"number"},"unload_radius_cm":{"type":"number"}}}},
     {"name":"input_inject","description":"Inject keyboard (key_down/key_up/key_tap) and mouse (mouse_delta/mouse_pos) inputs into FirstPlayerController and step N frames.","inputSchema":{"type":"object","properties":{"key_down":{"type":"string"},"key_up":{"type":"string"},"key_tap":{"type":"string"},"mouse_delta":{"type":"array","items":{"type":"number"}},"mouse_pos":{"type":"array","items":{"type":"number"}},"steps":{"type":"integer"},"dt":{"type":"number"}}}},
@@ -6983,7 +7041,8 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"physics_water_buoyancy","description":"Spawn a Gerstner + shallow-water ripple UVioWaterBodyComponent with a multi-pontoon buoyant vessel and step simulation.","inputSchema":{"type":"object","properties":{"origin":{"type":"array","items":{"type":"number"}},"nx":{"type":"integer"},"ny":{"type":"integer"},"cell_size_cm":{"type":"number"},"splash_cm":{"type":"number"}}}},
     {"name":"audio_configure_scene","description":"Spawn an AAudioVolume reverb zone, evaluate BVH geometry occlusion + Doppler pitch, and mix polyphonic synth audio through UVioAudioSubmix.","inputSchema":{"type":"object","properties":{"reverb_location":{"type":"array","items":{"type":"number"}},"listener_pos":{"type":"array","items":{"type":"number"}},"source_pos":{"type":"array","items":{"type":"number"}},"source_vel":{"type":"array","items":{"type":"number"}},"reverb_wet":{"type":"number"},"reverb_rt60":{"type":"number"},"room_size":{"type":"number"},"freq_hz":{"type":"number"}}}},
     {"name":"net_replay_control","description":"Record world deltas, scrub/seek timestamps, and save/load VioLZ-compressed BLAKE3-verified .vioreplay streams.","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"keyframe_interval_s":{"type":"number"},"time_s":{"type":"number"},"path":{"type":"string"}}}},
-    {"name":"world_data_layer_set","description":"Create or toggle VioStream runtime Data Layers (Unloaded, Loaded, Activated) and attach actors by UUIDv7.","inputSchema":{"type":"object","properties":{"layer_id":{"type":"string"},"label":{"type":"string"},"actor_id":{"type":"string"},"state":{"type":"string"}}}},
+)",
+        R"(    {"name":"world_data_layer_set","description":"Create or toggle VioStream runtime Data Layers (Unloaded, Loaded, Activated) and attach actors by UUIDv7.","inputSchema":{"type":"object","properties":{"layer_id":{"type":"string"},"label":{"type":"string"},"actor_id":{"type":"string"},"state":{"type":"string"}}}},
     {"name":"savegame_slot","description":"Save, load, or list compressed BLAKE3 integrity-verified UVioSaveGame slots.","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"directory":{"type":"string"},"slot":{"type":"string"},"value":{"type":"string"},"score":{"type":"number"}}}},
     {"name":"localization_set","description":"Register localized string tables, switch active culture, and format parameterized FVioText strings.","inputSchema":{"type":"object","properties":{"culture":{"type":"string"},"en_text":{"type":"string"},"es_text":{"type":"string"},"arg0":{"type":"string"}}}},
     {"name":"ui_create_widget","description":"Create and mount a live VioUI viewport widget (CanvasPanel, NineSliceBox, RichTextBlock, Slider, CheckBox, optional clickable Button) rendered with smooth SDF typography.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"rich_text":{"type":"string"},"slider_value":{"type":"number"},"checked":{"type":"boolean"},"button_name":{"type":"string"},"button_label":{"type":"string"}}}},
@@ -7008,7 +7067,8 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"project_hot_reload","description":"Snapshot live UProperty state by UUIDv7, incrementally rebuild/reload the C++ project module, and restore actor state cleanly.","inputSchema":{"type":"object","properties":{"uproject_path":{"type":"string"},"module_lib_path":{"type":"string"}}}},
     {"name":"replay_record","description":"Start, step, stop, or save a deterministic world replay recording (.vioreplay) via UVioReplayDriver.","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"path":{"type":"string"},"dt":{"type":"number"},"keyframe_interval_s":{"type":"number"}}}},
     {"name":"replay_play","description":"Load, play, seek, or step a recorded .vioreplay stream against the live world.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"seek_time_s":{"type":"number"},"step_dt":{"type":"number"}}}},
-    {"name":"replay_assert_visual","description":"Render the current live frame, compare against a reference PNG via SSIM/PSNR, and assert SSIM, frame-time, and RSS memory budgets.","inputSchema":{"type":"object","required":["reference_png_path"],"properties":{"reference_png_path":{"type":"string"},"min_ssim":{"type":"number"},"max_frame_ms":{"type":"number"},"max_rss_mb":{"type":"number"}}}},
+)",
+        R"(    {"name":"replay_assert_visual","description":"Render the current live frame, compare against a reference PNG via SSIM/PSNR, and assert SSIM, frame-time, and RSS memory budgets.","inputSchema":{"type":"object","required":["reference_png_path"],"properties":{"reference_png_path":{"type":"string"},"min_ssim":{"type":"number"},"max_frame_ms":{"type":"number"},"max_rss_mb":{"type":"number"}}}},
     {"name":"profile_gpu_passes","description":"Return live per-pass GPU/CPU timings from LastPassTimings() and hardware frame GPU ms.","inputSchema":{"type":"object","properties":{"render_fresh_frame":{"type":"boolean"}}}},
     {"name":"profile_memory_breakdown","description":"Return aggregated GPU VRAM memory breakdown by resource category plus process RSS MB.","inputSchema":{"type":"object","properties":{}}},
     {"name":"audio_capture_wav","description":"Capture stereo 48kHz audio from live/recent voices into a 16-bit WAV file and return RMS, peak, dominant Hz, and recent sound events.","inputSchema":{"type":"object","properties":{"duration_ms":{"type":"integer"},"out_path":{"type":"string"}}}},
@@ -7031,7 +7091,8 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"input_mapping_create","description":"Author a persistent .vioinput.json Enhanced Input Mapping Context with UUIDv7 InputActions and key bindings, optionally registering on the live player subsystem.","inputSchema":{"type":"object","required":["asset_path","mappings"],"properties":{"asset_path":{"type":"string"},"mappings":{"type":"array","items":{"type":"object"}},"priority":{"type":"integer"},"apply_to_player":{"type":"boolean"}}}},
     {"name":"anim_montage_create","description":"Author a persistent .viomontage.json UAnimMontage with blend times, sections, and notifies, registered in AssetRegistry and optionally played on an actor by UUIDv7.","inputSchema":{"type":"object","required":["asset_path"],"properties":{"asset_path":{"type":"string"},"sequence_path":{"type":"string"},"slot_name":{"type":"string"},"blend_in":{"type":"number"},"blend_out":{"type":"number"},"length":{"type":"number"},"sections":{"type":"array","items":{"type":"object"}},"notifies":{"type":"array","items":{"type":"object"}},"apply_actor_id":{"type":"string"}}}},
     {"name":"level_author","description":"Compose a complete playable level with lighting, camera, geometry, materials, Blueprints, Behavior Trees, and optional NavMesh, persisting a reloadable .viomap.json on disk.","inputSchema":{"type":"object","required":["map_path"],"properties":{"map_path":{"type":"string"},"clear_world":{"type":"boolean"},"sun_pitch":{"type":"number"},"sun_yaw":{"type":"number"},"sun_intensity":{"type":"number"},"sky_intensity":{"type":"number"},"camera":{"type":"object"},"actors":{"type":"array","items":{"type":"object"}},"build_navmesh":{"type":"boolean"}}}},
-    {"name":"render_pick_actor_at_pixel","description":"Sample the GPU R32Uint semantic Actor-UUID pick buffer at pixel (x,y) and return the exact hit actor UUIDv7, class, and world transform.","inputSchema":{"type":"object","required":["x","y"],"properties":{"x":{"type":"integer"},"y":{"type":"integer"},"render_first":{"type":"boolean"}}}},
+)",
+        R"(    {"name":"render_pick_actor_at_pixel","description":"Sample the GPU R32Uint semantic Actor-UUID pick buffer at pixel (x,y) and return the exact hit actor UUIDv7, class, and world transform.","inputSchema":{"type":"object","required":["x","y"],"properties":{"x":{"type":"integer"},"y":{"type":"integer"},"render_first":{"type":"boolean"}}}},
     {"name":"render_get_visible_actors_2d_bboxes","description":"Scan the GPU R32Uint semantic pick buffer and return exact screen-space 2D bounding boxes [x0,y0,x1,y1], pixel counts, and screen coverage % for every visible actor UUIDv7.","inputSchema":{"type":"object","properties":{"render_first":{"type":"boolean"}}}},
     {"name":"render_capture_segmentation_mask","description":"Export a false-color semantic Actor-UUID segmentation PNG (with optional 2D bounding-box overlays) directly from the GPU R32Uint pick buffer.","inputSchema":{"type":"object","required":["output_path"],"properties":{"output_path":{"type":"string"},"draw_bboxes":{"type":"boolean"},"render_first":{"type":"boolean"}}}},
     {"name":"world_checkpoint","description":"Capture a full deterministic world state checkpoint (actors, transforms, GAS attributes, dynamic props, physics poses) keyed by UUIDv7.","inputSchema":{"type":"object","properties":{"rng_seed":{"type":"integer"}}}},
@@ -7050,11 +7111,16 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"scene_analyze_composition_and_lighting","description":"Analyze the live rendered frame's exposure histogram, Michelson contrast, luminance variance, and per-actor UUIDv7 screen-space framing coverage with actionable camera/lighting recommendations.","inputSchema":{"type":"object","properties":{"render_first":{"type":"boolean"}}}},
     {"name":"qa_run_autonomous_playtest_swarm","description":"Fork N parallel deterministic worlds via JobSystem, run autonomous playtest perturbations with transform/fall invariant checks, and automatically export a minimal failing .vioreplay record.","inputSchema":{"type":"object","properties":{"world_count":{"type":"integer"},"steps_per_world":{"type":"integer"},"seed":{"type":"integer"},"max_fall_z_cm":{"type":"number"},"inject_synthetic_fault":{"type":"boolean"},"force_export_replay":{"type":"boolean"},"export_failing_replay_path":{"type":"string"}}}},
     {"name":"render_inspect_gpu_scene_soa","description":"Inspect the persistent UUIDv7-keyed GPU-Resident Scene SoA instance table, sparse dirty-bit upload count, VRAM footprint, GPU cloth/groom step counts, and tile-classified VisBuf metrics.","inputSchema":{"type":"object","properties":{"sync_first":{"type":"boolean"}}}},
-    {"name":"jit_benchmark_pcg_and_script","description":"Compile and benchmark native Apple Silicon ARM64 NEON JIT vs scalar/interpreter execution for PCG density/transform batches and Blueprint numeric loops.","inputSchema":{"type":"object","properties":{"point_count":{"type":"integer"},"script_iters":{"type":"integer"}}}},
+    {"name":"jit_benchmark_pcg_and_script","description":"Compile and benchmark native ARM64 NEON / x86-64 AVX2 JIT vs scalar/interpreter execution for PCG density/transform batches and Blueprint numeric loops.","inputSchema":{"type":"object","properties":{"point_count":{"type":"integer"},"script_iters":{"type":"integer"}}}},
     {"name":"net_run_rollback_determinism_test","description":"Simulate delayed remote inputs against an oracle world using FVioDeterministicRollbackManager, trigger multi-frame rollbacks and resimulations, and assert bit-exact BLAKE3 world-state hash convergence.","inputSchema":{"type":"object","properties":{"total_frames":{"type":"integer"},"rollback_delay_frames":{"type":"integer"},"seed":{"type":"integer"}}}},
     {"name":"render_configure_uber_visbuf","description":"Toggle zero-stutter Uber-Material VioVisBuf, 16x16 tile material classification, and SW+HW depth resolve on the active GPU RHI and return live VisBuf telemetry.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"tile_classification":{"type":"boolean"},"sw_depth_resolve":{"type":"boolean"}}}}
   ]
-})";
+})"
+    };
+    std::string out;
+    out.reserve(32768);
+    for (const char* chunk : kChunks) out.append(chunk);
+    return out;
 }
 
 int McpServer::RunUnixSocketLoop(const std::string& socket_path, int max_frames) {

@@ -1,6 +1,8 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/mcp_server.h"
+#include "ooovio/telemetry.h"
 #include "ooovio/renderer.h"
 #include "ooovio/rhi.h"
 #include "ooovio/rhi_metal.h"
@@ -11,6 +13,7 @@
 #include "ooovio/vio_net_advanced.h"
 #include "ooovio/vio_pcg.h"
 #include "ooovio/vio_script_arm64_jit.h"
+#include "ooovio/vio_script_x64_jit.h"
 #include "ooovio/vio_sim_ext.h"
 #include "ooovio/vio_world_checkpoint.h"
 
@@ -135,6 +138,7 @@ OOOVIO_TEST(Wave8_Track5_PersistentGpuSceneSoA100k) {
 // 10. Wave 8 Track 5b: Live Renderer GPU Cloth & Groom Stepping + 1280x720 PNG
 // ============================================================================
 OOOVIO_TEST(Wave8_Track5_LiveRendererGpuClothAndGroom) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track5_LiveRendererGpuClothAndGroom");
     UWorld* world = NewObject<UWorld>();
 
     // Floor & backdrop
@@ -217,7 +221,7 @@ OOOVIO_TEST(Wave8_Track5_LiveRendererGpuClothAndGroom) {
     pc->SetViewTarget(cam);
 
     Renderer renderer;
-    CHECK(renderer.Initialize(1280, 720, true, nullptr, RHIBackendPreference::Metal3));
+    CHECK(renderer.Initialize(1280, 720, true, nullptr, ooovio_test::PlatformTestBackendPref()));
     if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Physics.GpuClothHair"))) {
         cv->Set(1);
     }
@@ -244,11 +248,18 @@ OOOVIO_TEST(Wave8_Track5_LiveRendererGpuClothAndGroom) {
 // 11. Wave 8 Track 6: ARM64 NEON JIT Expansion for PCG & Hot-Reload Script Cache
 // ============================================================================
 OOOVIO_TEST(Wave8_Track6_Arm64NeonJitPcgAndHotReload) {
-    CHECK(FVioArm64JitCompiler::IsSupportedOnHost());
+#if defined(__x86_64__) || defined(_M_X64)
+    using HostJit8 = FVioX64JitCompiler;
+    using HostJitCache8 = FVioX64JitHotCache;
+#else
+    using HostJit8 = FVioArm64JitCompiler;
+    using HostJitCache8 = FVioArm64JitHotCache;
+#endif
+    CHECK(HostJit8::IsSupportedOnHost());
 
-    // 1. Direct PCG NEON JIT kernel correctness
-    auto noise_blk = FVioArm64JitCompiler::CompilePcgKernel(EVioPcgJitKernelOp::PcgHashNoiseBatch);
-    auto filt_blk  = FVioArm64JitCompiler::CompilePcgKernel(EVioPcgJitKernelOp::PcgDensityFilterAndTransformBatch);
+    // 1. Direct PCG SIMD JIT kernel correctness
+    auto noise_blk = HostJit8::CompilePcgKernel(EVioPcgJitKernelOp::PcgHashNoiseBatch);
+    auto filt_blk  = HostJit8::CompilePcgKernel(EVioPcgJitKernelOp::PcgDensityFilterAndTransformBatch);
     CHECK(noise_blk != nullptr && noise_blk->is_pcg_kernel);
     CHECK(filt_blk  != nullptr && filt_blk->is_pcg_kernel);
 
@@ -265,16 +276,16 @@ OOOVIO_TEST(Wave8_Track6_Arm64NeonJitPcgAndHotReload) {
     p.offset_xyz[0] = 10.f; p.offset_xyz[1] = 20.f; p.offset_xyz[2] = 5.f;
     p.scale_xyz[0] = 2.f; p.scale_xyz[1] = 2.f; p.scale_xyz[2] = 1.f;
 
-    CHECK(FVioArm64JitCompiler::ExecutePcgHashNoiseBatch(*noise_blk, pts.data(), dens_a.data(), kN, &p));
-    CHECK(FVioArm64JitCompiler::ExecutePcgHashNoiseBatch(*noise_blk, pts.data(), dens_b.data(), kN, &p));
+    CHECK(HostJit8::ExecutePcgHashNoiseBatch(*noise_blk, pts.data(), dens_a.data(), kN, &p));
+    CHECK(HostJit8::ExecutePcgHashNoiseBatch(*noise_blk, pts.data(), dens_b.data(), kN, &p));
     for (size_t i = 0; i < kN; ++i) {
         CHECK(dens_a[i] >= 0.0f && dens_a[i] <= 1.0f);
         CHECK_NEAR(dens_a[i], dens_b[i], 1e-6f);
     }
 
     size_t kept = 0;
-    CHECK(FVioArm64JitCompiler::ExecutePcgTransformFilterBatch(*filt_blk, pts.data(), dens_a.data(),
-                                                               out_pts.data(), keep.data(), kN, &p, &kept));
+    CHECK(HostJit8::ExecutePcgTransformFilterBatch(*filt_blk, pts.data(), dens_a.data(),
+                                                   out_pts.data(), keep.data(), kN, &p, &kept));
     CHECK(kept > 0u && kept < kN);
     CHECK_NEAR(out_pts[0].x, pts[0].x * 2.f + 10.f, 1e-4f);
     CHECK_NEAR(out_pts[0].y, pts[0].y * 2.f + 20.f, 1e-4f);
@@ -292,7 +303,7 @@ OOOVIO_TEST(Wave8_Track6_Arm64NeonJitPcgAndHotReload) {
     FVioRegInstr b{}; b.op = EVioRegOp::Add; b.dst = 2; b.src_a = 0; b.src_b = 1; prog1.instrs.push_back(b);
     FVioRegInstr c{}; c.op = EVioRegOp::Return; c.src_a = 2; prog1.instrs.push_back(c);
 
-    FVioArm64JitHotCache hot_cache;
+    HostJitCache8 hot_cache;
     Uuid7 sid = Uuid7::New();
     double c_ms = 0.0;
     bool swapped = false;
@@ -306,7 +317,7 @@ OOOVIO_TEST(Wave8_Track6_Arm64NeonJitPcgAndHotReload) {
     CHECK(b2 != nullptr && swapped && hot_cache.HotSwapCount() == 1u && c_ms < 5.0);
     int64_t regs[4] = {100, 0, 0, 0};
     int64_t out_v = 0, st = 0;
-    CHECK(FVioArm64JitCompiler::ExecuteInt64(*b2, regs, 4, 1000, out_v, st));
+    CHECK(HostJit8::ExecuteInt64(*b2, regs, 4, 1000, out_v, st));
     CHECK_EQ(out_v, 142);
 }
 
@@ -370,7 +381,7 @@ OOOVIO_TEST(Wave8_Track7_DeterministicRollbackNetcodeConvergence) {
     CHECK_NEAR(o2->GetActorLocation().X, c2->GetActorLocation().X, 1e-4);
 
     // Export, save, load, and verify deterministic .vioreplay round-trip
-    const std::string rep_path = "/tmp/ooovio_w8_rollback_test.vioreplay";
+    const std::string rep_path = ooovio_test::TempFilePath("ooovio_w8_rollback_test.vioreplay");
     std::error_code ec;
     fs::remove(rep_path, ec);
     auto rec = oracle.ExportReplay("determinism_check");
@@ -433,7 +444,7 @@ OOOVIO_TEST(Wave8_Track8_McpAutonomousQaPlaytestSwarm) {
     CHECK(clean->TryGetNumberField(TEXT("failed"), failed) && failed == 0.0);
 
     // 2. Fault-injected swarm must catch invariant violation and auto-export .vioreplay
-    const std::string rep_path = "/tmp/ooovio_w8_qa_swarm_fail.vioreplay";
+    const std::string rep_path = ooovio_test::TempFilePath("ooovio_w8_qa_swarm_fail.vioreplay");
     std::error_code ec;
     fs::remove(rep_path, ec);
     auto fault = CallMcpW8(srv, 2, "qa_run_autonomous_playtest_swarm",
@@ -516,6 +527,7 @@ OOOVIO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
 // 16. Wave 8 Track 8d: Wave 8 Hero Showcase & G-Buffer Contact Sheet (1280x720)
 // ============================================================================
 OOOVIO_TEST(Wave8_Track8_VisualShowcaseContactSheet) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track8_VisualShowcaseContactSheet");
     McpServer srv;
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 1280; cfg.height = 720;
@@ -538,7 +550,8 @@ OOOVIO_TEST(Wave8_Track8_VisualShowcaseContactSheet) {
     CHECK(CallMcpW8(srv, 6, "gi_inspect_radiance_cache",
         R"({"voxel_size_cm":25,"cell_size_cm":60,"upload_to_gpu":true})").IsValid());
     // Render frame 1, then move actors slightly for crisp per-object motion vectors in quadrant 4
-    CHECK(CallMcpW8(srv, 7, "render_frame_and_capture", R"({"output_path":"/tmp/ooovio_w8_prev.png"})").IsValid());
+    CHECK(CallMcpW8(srv, 7, "render_frame_and_capture",
+        std::string(R"({"output_path":")") + Telemetry::EscapeJson(ooovio_test::TempFilePath("ooovio_w8_prev.png")) + R"("})").IsValid());
     CHECK(CallMcpW8(srv, 8, "actor_set_transform",
         std::string(R"({"actor_id":")") + id1.Std() + R"(","location":[230,-75,72]})").IsValid());
     CHECK(CallMcpW8(srv, 9, "actor_set_transform",

@@ -1,4 +1,4 @@
-# Contributing to ooovio-engine
+# Contributing to ooo-engine
 
 We follow strict Software Development Life Cycle (SDLC) standards across every change.
 

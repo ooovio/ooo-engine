@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/material_compiler.h"
 #include "ooovio/uasset_reader.h"
 #include "ooovio/vio_virtual_texture.h"
@@ -162,10 +163,19 @@ OOOVIO_TEST(P1_All26NewMaterialExpressionsWpoSubstrateAndHairCompile) {
     CHECK(hair_msl.ok);
 
     // 3. Live Metal 3 PSO compilation of BOTH shaders (verifies 0 MSL syntax/type errors on Apple Silicon GPU!)
-    auto rhi = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("P1_MaterialPsoCompile");
+    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
     if (rhi && rhi->Initialize(128, 128, true, nullptr)) {
+#ifdef _WIN32
+        FCompiledMaterialShader g_sh = CompileMaterialGraphFullPbrHlsl(g);
+        FCompiledMaterialShader hair_sh = CompileMaterialGraphFullPbrHlsl(hair_g);
+        CHECK(g_sh.ok && hair_sh.ok);
+        CHECK(rhi->CompileCustomMaterialShader(g.graph_id, g_sh.source, false));
+        CHECK(rhi->CompileCustomMaterialShader(hair_g.graph_id, hair_sh.source, false));
+#else
         CHECK(rhi->CompileCustomMaterialShader(g.graph_id, msl.source, false));
         CHECK(rhi->CompileCustomMaterialShader(hair_g.graph_id, hair_msl.source, false));
+#endif
         rhi->Shutdown();
     }
 }
@@ -222,7 +232,7 @@ OOOVIO_TEST(P1_RealActionRoguelikeChestMaterialAndMaterialFunctionInlining) {
     world->FirstPlayerController = pc;
 
     Renderer renderer;
-    if (renderer.Initialize(256, 144, true, nullptr, RHIBackendPreference::Metal3)) {
+    if (renderer.Initialize(256, 144, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
         FrameMetrics fm{};
         CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
         if (renderer.PendingAsyncShaderCount() > 0) {
@@ -342,7 +352,7 @@ OOOVIO_TEST(P1_GroomHairStrandsPhysicsAndTranslucentRefractionRender) {
     world->FirstPlayerController = pc;
 
     Renderer renderer;
-    if (renderer.Initialize(256, 144, true, nullptr, RHIBackendPreference::Metal3)) {
+    if (renderer.Initialize(256, 144, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
         FrameMetrics fm{};
         CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
         CHECK(fm.draw_calls >= 2u);
@@ -383,8 +393,14 @@ OOOVIO_TEST(P1_CustomCodeNamedInputsHlslToMslAndRootFailureCache) {
     CHECK(msl.source.find("float3 Fur") != std::string::npos);
 
     Renderer renderer;
-    if (renderer.Initialize(128, 128, true, nullptr, RHIBackendPreference::Metal3)) {
+    if (renderer.Initialize(128, 128, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
+#ifdef _WIN32
+        FCompiledMaterialShader plat_sh = CompileMaterialGraphFullPbrHlsl(g);
+        CHECK(plat_sh.ok);
+        CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), plat_sh.source, false));
+#else
         CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), msl.source, false));
+#endif
 
         // 2. Verify failing parent UMaterial is cached by root_m->ObjectId across multiple child MICs
         auto* bad_parent = NewObject<UMaterial>(nullptr, TEXT("M_BadCustomParent"));
@@ -464,8 +480,14 @@ OOOVIO_TEST(P1_PhotorealismIblContactShadowsFoliageAndHlslAttributes) {
     CHECK(msl.source.find("Fur.x") == std::string::npos);
 
     Renderer renderer;
-    if (renderer.Initialize(256, 144, true, nullptr, RHIBackendPreference::Metal3)) {
+    if (renderer.Initialize(256, 144, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
+#ifdef _WIN32
+        FCompiledMaterialShader plat_sh = CompileMaterialGraphFullPbrHlsl(g);
+        CHECK(plat_sh.ok);
+        CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), plat_sh.source, false));
+#else
         CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), msl.source, false));
+#endif
 
         // 2. Verify HDR Sky Cubemap IBL pass + large-radius shadow caster + sunlit-vs-shadow contrast + foliage & water
         UWorld* world = NewObject<UWorld>(nullptr, TEXT("P1PhotorealWorld"));
@@ -477,7 +499,7 @@ OOOVIO_TEST(P1_PhotorealismIblContactShadowsFoliageAndHlslAttributes) {
         sun->SetWorldRotation(FRotator(-45, -75, 0));
         sun->RegisterComponent();
         auto* sky = NewObject<USkyLightComponent>(sun_a, TEXT("Sky"));
-        sky->Intensity = 3.6f; // VoxZoo-style high skylight intensity that previously washed out shadows!
+        sky->Intensity = 3.6f; // High-intensity skylight that previously washed out shadows!
         sky->LightColor = FLinearColor(0.70f, 0.85f, 1.0f, 1.0f);
         sky->RegisterComponent();
 
@@ -692,7 +714,8 @@ OOOVIO_TEST(P1_ZeroBytePackedTangentsAndSkinnedTangentParity) {
     std::vector<GpuVertex> cpu_out(kVerts), gpu_out(kVerts);
     CpuReferenceSkinAndMorph(in_verts.data(), kVerts, &bone, 1, nullptr, 0, cpu_out.data());
 
-    auto rhi = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("P1_GpuSkinAndMorph");
+    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
     if (rhi && rhi->Initialize(128, 128, true, nullptr)) {
         CHECK(rhi->ComputeSkinAndMorph(in_verts.data(), kVerts, &bone, 1, nullptr, 0, gpu_out.data()));
         for (uint32_t i = 0; i < kVerts; ++i) {

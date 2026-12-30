@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "ooovio/telemetry.h"
 #include "ooovio/uasset_reader.h"
 #include "ooovio/uasset_media_decoders.h"
 #include "ooovio/material_compiler.h"
@@ -580,8 +581,12 @@ OOOVIO_TEST(Front5_McpAutonomousAgentTools) {
         R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"camera_set_view","arguments":{"location":[-320,0,120],"look_at":[0,0,80]}}})");
     CHECK(cam_resp.find("\\\"ok\\\":true") != std::string::npos);
 
+    const std::string before_png = ooovio_test::TempFilePath("ooovio_t_mat_before.png");
+    const std::string after_png = ooovio_test::TempFilePath("ooovio_t_mat_after.png");
+    const std::string pt_png = ooovio_test::TempFilePath("ooovio_t_pt.png");
     const std::string mat_call = std::string(R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"material_live_update_and_diff","arguments":{"actor_id":")") +
-        aid + R"(","vectors":{"BaseColor":[0.95,0.15,0.10,1.0]},"before_path":"/tmp/ooovio_t_mat_before.png","after_path":"/tmp/ooovio_t_mat_after.png"}}})";
+        aid + R"(","vectors":{"BaseColor":[0.95,0.15,0.10,1.0]},"before_path":")" + ooovio::Telemetry::EscapeJson(before_png) +
+        R"(","after_path":")" + ooovio::Telemetry::EscapeJson(after_png) + R"("}}})";
     const std::string mat_resp = server.HandleJsonRpcMessage(mat_call);
     CHECK(mat_resp.find("\\\"ok\\\":true") != std::string::npos);
     CHECK(mat_resp.find("ssim") != std::string::npos);
@@ -589,7 +594,7 @@ OOOVIO_TEST(Front5_McpAutonomousAgentTools) {
     // 4. playtest_run deterministic sequence with world_tick + capture + assert_actor + assert_perf!
     const std::string pt_call = std::string(R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"playtest_run","arguments":{"steps":[)") +
         R"({"op":"world_tick","dt":0.016,"steps":4},)" +
-        R"({"op":"capture","output_path":"/tmp/ooovio_t_pt.png"},)" +
+        R"({"op":"capture","output_path":")" + ooovio::Telemetry::EscapeJson(pt_png) + R"("},)" +
         R"({"op":"assert_actor","actor_id":")" + aid + R"(","exists":true,"near":[0,0,80],"max_dist_cm":10.0},)" +
         R"({"op":"assert_perf","max_frame_ms":200.0}]}}})";
     const std::string pt_resp = server.HandleJsonRpcMessage(pt_call);
@@ -598,8 +603,8 @@ OOOVIO_TEST(Front5_McpAutonomousAgentTools) {
     CHECK(pt_resp.find("\\\"assertions_failed\\\":0") != std::string::npos);
 
     std::error_code ec;
-    fs::remove("/tmp/ooovio_t_mat_before.png", ec);
-    fs::remove("/tmp/ooovio_t_mat_after.png", ec);
-    fs::remove("/tmp/ooovio_t_pt.png", ec);
+    fs::remove(before_png, ec);
+    fs::remove(after_png, ec);
+    fs::remove(pt_png, ec);
     server.Shutdown();
 }

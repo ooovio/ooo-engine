@@ -837,7 +837,7 @@ OOOVIO_TEST(net_ext_replay_driver_scrubbing_and_persistence) {
     CHECK(frames[24].DestroyedActorIds[0] == crateId);
 
     // Save to file with VioLZ compression + BLAKE3 integrity digest
-    const std::string replayPath = "/tmp/ooovio_test_replay_" + recorder->GetRecordingId().ToString() + ".vior";
+    const std::string replayPath = ooovio_test::TempFilePath("ooovio_test_replay_" + recorder->GetRecordingId().ToString() + ".vior");
     CHECK(recorder->SaveToFile(replayPath));
     CHECK(!recorder->GetLastFileDigest().IsZero());
     CHECK(recorder->GetLastCompressedBytes() < recorder->GetLastRawBytes());

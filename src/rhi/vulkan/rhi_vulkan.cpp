@@ -9,6 +9,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -23,8 +24,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace ooovio {
@@ -265,7 +270,11 @@ bool LoadVulkanDispatch(LoadedVulkanLib& out) {
     VIO_LOAD_VK(vkCreateAccelerationStructureKHR);
     VIO_LOAD_VK(vkDestroyAccelerationStructureKHR);
     VIO_LOAD_VK(vkCmdBuildAccelerationStructuresKHR);
+    VIO_LOAD_VK(vkGetInstanceProcAddr);
     VIO_LOAD_VK(vkCreateMetalSurfaceEXT);
+    VIO_LOAD_VK(vkCreateWin32SurfaceKHR);
+    VIO_LOAD_VK(vkGetPhysicalDeviceSurfaceSupportKHR);
+    VIO_LOAD_VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     VIO_LOAD_VK(vkDestroySurfaceKHR);
     VIO_LOAD_VK(vkCreateSwapchainKHR);
     VIO_LOAD_VK(vkDestroySwapchainKHR);
@@ -337,10 +346,22 @@ static void EnsureMacVulkanIcdEnv() {
 static std::string FindGlslangCompiler() {
     namespace fs = std::filesystem;
     std::error_code ec;
+#ifdef _WIN32
+    if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0]) {
+        fs::path p = fs::path(sdk) / "Bin" / "glslangValidator.exe";
+        if (fs::is_regular_file(p, ec)) return p.string();
+    }
+#endif
     const char* comp_cands[] = {
 #ifdef OOOVIO_SOURCE_DIR
+#ifdef _WIN32
+        OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslangValidator.exe",
+#endif
         OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslangValidator",
         OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslang",
+#endif
+#ifdef _WIN32
+        "third_party/vulkan/bin/glslangValidator.exe",
 #endif
         "third_party/vulkan/bin/glslangValidator",
         "/opt/homebrew/bin/glslangValidator",
@@ -349,8 +370,40 @@ static std::string FindGlslangCompiler() {
     for (const char* c : comp_cands) {
         if (fs::is_regular_file(c, ec)) return std::string(c);
     }
+#ifdef _WIN32
+    return "glslangValidator.exe";
+#else
     return "glslangValidator";
+#endif
 }
+
+#ifdef _WIN32
+static int RunGlslangCommandWin32(const std::string& compiler, const std::string& args) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hNull = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = (hNull != INVALID_HANDLE_VALUE) ? hNull : nullptr;
+    si.hStdError = (hNull != INVALID_HANDLE_VALUE) ? hNull : nullptr;
+    PROCESS_INFORMATION pi{};
+    std::string cmd = "\"" + compiler + "\" " + args;
+    const BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (hNull != INVALID_HANDLE_VALUE) CloseHandle(hNull);
+    if (!ok) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+#endif
 
 static bool CompileGlslSourceToSpirv(const char* stage_ext, const std::string& glsl_src, std::vector<uint32_t>& out_spirv) {
     out_spirv.clear();
@@ -367,16 +420,22 @@ static bool CompileGlslSourceToSpirv(const char* stage_ext, const std::string& g
     namespace fs = std::filesystem;
     std::error_code ec;
     const std::string compiler = FindGlslangCompiler();
-    const std::string tmp_src = "/tmp/ooovio_vk_src_" + ddc_key.substr(0, 16) + "." + std::string(stage_ext);
-    const std::string tmp_spv = "/tmp/ooovio_vk_src_" + ddc_key.substr(0, 16) + "_" + std::string(stage_ext) + ".spv";
+    const std::string tmp_src = (fs::temp_directory_path(ec) / ("ooovio_vk_src_" + ddc_key.substr(0, 16) + "." + std::string(stage_ext))).string();
+    const std::string tmp_spv = (fs::temp_directory_path(ec) / ("ooovio_vk_src_" + ddc_key.substr(0, 16) + "_" + std::string(stage_ext) + ".spv")).string();
     {
         std::ofstream f(tmp_src, std::ios::binary);
         if (!f) return false;
         f.write(glsl_src.data(), static_cast<std::streamsize>(glsl_src.size()));
     }
+#ifdef _WIN32
+    const std::string args = std::string("-V --target-env vulkan1.3 -S ") + stage_ext +
+                             " \"" + tmp_src + "\" -o \"" + tmp_spv + "\"";
+    const int rc = RunGlslangCommandWin32(compiler, args);
+#else
     const std::string cmd = "\"" + compiler + "\" -V --target-env vulkan1.3 -S " + stage_ext +
                             " \"" + tmp_src + "\" -o \"" + tmp_spv + "\" >/dev/null 2>&1";
     const int rc = std::system(cmd.c_str());
+#endif
     fs::remove(tmp_src, ec);
     if (rc != 0) {
         fs::remove(tmp_spv, ec);
@@ -423,10 +482,16 @@ static bool CompileGlslStageToSpirv(const char* stage_ext, const char* define_ma
     std::error_code ec;
     const std::string compiler = FindGlslangCompiler();
 
-    const std::string tmp_spv = "/tmp/ooovio_vk_" + ddc_key.substr(0, 16) + "_" + std::string(stage_ext) + ".spv";
+    const std::string tmp_spv = (fs::temp_directory_path(ec) / ("ooovio_vk_" + ddc_key.substr(0, 16) + "_" + std::string(stage_ext) + ".spv")).string();
+#ifdef _WIN32
+    const std::string args = std::string("-V --target-env vulkan1.3 -S ") + stage_ext +
+                             " -D" + define_macro + " \"" + glsl_path + "\" -o \"" + tmp_spv + "\"";
+    if (RunGlslangCommandWin32(compiler, args) != 0) {
+#else
     const std::string cmd = "\"" + compiler + "\" -V --target-env vulkan1.3 -S " + stage_ext +
                             " -D" + define_macro + " \"" + glsl_path + "\" -o \"" + tmp_spv + "\" >/dev/null 2>&1";
     if (std::system(cmd.c_str()) != 0) {
+#endif
         fs::remove(tmp_spv, ec);
         return false;
     }
@@ -462,12 +527,60 @@ void SetCustomVulkanDispatchForTest(const FVulkanDispatchTable* table) {
     }
 }
 
-const char* GetVulkanShaderSourcePath() {
-#ifdef OOOVIO_SOURCE_DIR
-    return OOOVIO_SOURCE_DIR "/src/rhi/vulkan/shaders/ooovio_vulkan.glsl";
+static std::filesystem::path GetCurrentExeDirVk() {
+    std::error_code ec;
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    if (len > 0 && len < sizeof(buf) / sizeof(buf[0])) {
+        return std::filesystem::path(buf).parent_path();
+    }
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            return std::filesystem::canonical(std::filesystem::path(buf.c_str()), ec).parent_path();
+        }
+    }
 #else
-    return "src/rhi/vulkan/shaders/ooovio_vulkan.glsl";
+    char buf[4096]{};
+    ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) {
+        buf[len] = '\0';
+        return std::filesystem::path(buf).parent_path();
+    }
 #endif
+    return {};
+}
+
+const char* GetVulkanShaderSourcePath() {
+    namespace fs = std::filesystem;
+    static std::string s_path;
+    std::error_code ec;
+    if (const char* env_dir = std::getenv("OOOVIO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
+        fs::path cand = fs::path(env_dir) / "ooovio_vulkan.glsl";
+        if (fs::is_regular_file(cand, ec)) {
+            s_path = cand.string();
+            return s_path.c_str();
+        }
+    }
+    const fs::path exe_dir = GetCurrentExeDirVk();
+    if (!exe_dir.empty()) {
+        fs::path c1 = exe_dir.parent_path() / "Shaders" / "ooovio_vulkan.glsl";
+        if (fs::is_regular_file(c1, ec)) { s_path = c1.string(); return s_path.c_str(); }
+        fs::path c2 = exe_dir / "Shaders" / "ooovio_vulkan.glsl";
+        if (fs::is_regular_file(c2, ec)) { s_path = c2.string(); return s_path.c_str(); }
+    }
+#ifdef OOOVIO_SOURCE_DIR
+    {
+        fs::path c3 = fs::path(OOOVIO_SOURCE_DIR) / "src" / "rhi" / "vulkan" / "shaders" / "ooovio_vulkan.glsl";
+        if (fs::is_regular_file(c3, ec)) { s_path = c3.string(); return s_path.c_str(); }
+    }
+#endif
+    s_path = "src/rhi/vulkan/shaders/ooovio_vulkan.glsl";
+    return s_path.c_str();
 }
 
 VulkanDeviceInfo QueryVulkanDeviceInfo() {
@@ -478,8 +591,8 @@ VulkanDeviceInfo QueryVulkanDeviceInfo() {
 
     VioVkApplicationInfo app{};
     app.sType = 0;
-    app.pApplicationName = "ooovio-engine";
-    app.pEngineName = "ooovio-engine";
+    app.pApplicationName = "ooo-engine";
+    app.pEngineName = "ooo-engine";
     app.apiVersion = kVkApiVersion13;
 
     VioVkInstanceCreateInfo ci{};
@@ -1186,7 +1299,7 @@ public:
                     if (vk_.fn.vkCmdBindPipeline && compute_pipeline_ != VIO_VK_NULL_HANDLE) {
                         vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointCompute, compute_pipeline_);
                     }
-                    if (vk_.fn.vkCmdDispatch) {
+                    if (vk_.fn.vkCmdDispatch && (compute_pipeline_ != VIO_VK_NULL_HANDLE || vk_.from_custom_test)) {
                         const uint32_t gx = std::max(1u, (static_cast<uint32_t>(draws.size()) + 63u) / 64u);
                         vk_.fn.vkCmdDispatch(cmd_buf_, gx, 1u, 1u);
                     }
@@ -2414,26 +2527,28 @@ public:
                     if (vk_.fn.vkCmdBindPipeline && graphics_pipeline_ != VIO_VK_NULL_HANDLE) {
                         vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointGraphics, graphics_pipeline_);
                     }
-                    uint32_t cmd_idx = 0u;
-                    for (const RenderDrawItem* d : visible_draws) {
-                        auto mit = meshes_.find(d->mesh_id);
-                        if (mit != meshes_.end() && mit->second.vb.buffer != VIO_VK_NULL_HANDLE) {
-                            VioVkDeviceSize zero_off = 0;
-                            if (vk_.fn.vkCmdBindVertexBuffers) {
-                                vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zero_off);
+                    if (graphics_pipeline_ != VIO_VK_NULL_HANDLE || vk_.from_custom_test) {
+                        uint32_t cmd_idx = 0u;
+                        for (const RenderDrawItem* d : visible_draws) {
+                            auto mit = meshes_.find(d->mesh_id);
+                            if (mit != meshes_.end() && mit->second.vb.buffer != VIO_VK_NULL_HANDLE) {
+                                VioVkDeviceSize zero_off = 0;
+                                if (vk_.fn.vkCmdBindVertexBuffers) {
+                                    vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zero_off);
+                                }
+                                if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer) {
+                                    vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                                }
                             }
-                            if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer) {
-                                vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                            if (vk_.fn.vkCmdDrawIndexedIndirect && indirect_buf_.buffer != VIO_VK_NULL_HANDLE) {
+                                vk_.fn.vkCmdDrawIndexedIndirect(cmd_buf_, indirect_buf_.buffer,
+                                                                static_cast<VioVkDeviceSize>(cmd_idx) * sizeof(VioVkDrawIndexedIndirectCommand),
+                                                                1u, sizeof(VioVkDrawIndexedIndirectCommand));
+                            } else if (vk_.fn.vkCmdDrawIndexed) {
+                                vk_.fn.vkCmdDrawIndexed(cmd_buf_, d->index_count > 0 ? d->index_count : d->vertex_count, 1u, 0u, 0, 0u);
                             }
+                            ++cmd_idx;
                         }
-                        if (vk_.fn.vkCmdDrawIndexedIndirect && indirect_buf_.buffer != VIO_VK_NULL_HANDLE) {
-                            vk_.fn.vkCmdDrawIndexedIndirect(cmd_buf_, indirect_buf_.buffer,
-                                                            static_cast<VioVkDeviceSize>(cmd_idx) * sizeof(VioVkDrawIndexedIndirectCommand),
-                                                            1u, sizeof(VioVkDrawIndexedIndirectCommand));
-                        } else if (vk_.fn.vkCmdDrawIndexed) {
-                            vk_.fn.vkCmdDrawIndexed(cmd_buf_, d->index_count > 0 ? d->index_count : d->vertex_count, 1u, 0u, 0, 0u);
-                        }
-                        ++cmd_idx;
                     }
                     if (vk_.fn.vkCmdEndRendering) vk_.fn.vkCmdEndRendering(cmd_buf_);
                 }
@@ -2463,7 +2578,7 @@ public:
                         last_visbuf_stats_.sw_tris_rasterized = vsc[0];
                         last_visbuf_stats_.visbuf_pixels_shaded = vsc[1];
                         last_visbuf_stats_.tiles_classified = vsc[2];
-                        last_visbuf_stats_.material_buckets_active = static_cast<uint32_t>(__builtin_popcount(vsc[3]));
+                        last_visbuf_stats_.material_buckets_active = static_cast<uint32_t>(std::popcount(vsc[3]));
                     }
                 }
 
@@ -3745,14 +3860,29 @@ private:
         }
 
         VioVkApplicationInfo app{};
-        app.pApplicationName = "ooovio-engine";
-        app.pEngineName = "ooovio-engine";
+        app.pApplicationName = "ooo-engine";
+        app.pEngineName = "ooo-engine";
         app.apiVersion = kVkApiVersion13;
         VioVkInstanceCreateInfo ici{};
         ici.pApplicationInfo = &app;
         std::vector<const char*> inst_exts;
         VioVkResult ires = -1;
         if (!vk_.from_custom_test) {
+#ifdef _WIN32
+            if (!headless_ && native_layer_) {
+                inst_exts.push_back("VK_KHR_surface");
+                inst_exts.push_back("VK_KHR_win32_surface");
+            }
+            ici.flags = 0u;
+            ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
+            ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+            ires = fn.vkCreateInstance(&ici, nullptr, &instance_);
+            if ((ires != VIO_VK_SUCCESS || !instance_) && !inst_exts.empty()) {
+                ici.enabledExtensionCount = 0u;
+                ici.ppEnabledExtensionNames = nullptr;
+                ires = fn.vkCreateInstance(&ici, nullptr, &instance_);
+            }
+#else
             inst_exts.push_back("VK_KHR_portability_enumeration");
             if (!headless_ && native_layer_) {
                 inst_exts.push_back("VK_KHR_surface");
@@ -3766,12 +3896,31 @@ private:
                 ici.enabledExtensionCount = 1u;
                 ires = fn.vkCreateInstance(&ici, nullptr, &instance_);
             }
+#endif
         }
         if (ires != VIO_VK_SUCCESS || !instance_) {
             ici.flags = 0u;
             ici.enabledExtensionCount = 0u;
             ici.ppEnabledExtensionNames = nullptr;
             if (fn.vkCreateInstance(&ici, nullptr, &instance_) != VIO_VK_SUCCESS || !instance_) return false;
+        }
+        if (!vk_.from_custom_test && fn.vkGetInstanceProcAddr) {
+            if (!vk_.fn.vkCreateWin32SurfaceKHR) {
+                vk_.fn.vkCreateWin32SurfaceKHR = reinterpret_cast<decltype(vk_.fn.vkCreateWin32SurfaceKHR)>(
+                    fn.vkGetInstanceProcAddr(instance_, "vkCreateWin32SurfaceKHR"));
+            }
+            if (!vk_.fn.vkDestroySurfaceKHR) {
+                vk_.fn.vkDestroySurfaceKHR = reinterpret_cast<decltype(vk_.fn.vkDestroySurfaceKHR)>(
+                    fn.vkGetInstanceProcAddr(instance_, "vkDestroySurfaceKHR"));
+            }
+            if (!vk_.fn.vkGetPhysicalDeviceSurfaceSupportKHR) {
+                vk_.fn.vkGetPhysicalDeviceSurfaceSupportKHR = reinterpret_cast<decltype(vk_.fn.vkGetPhysicalDeviceSurfaceSupportKHR)>(
+                    fn.vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceSurfaceSupportKHR"));
+            }
+            if (!vk_.fn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) {
+                vk_.fn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR = reinterpret_cast<decltype(vk_.fn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR)>(
+                    fn.vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+            }
         }
 
         uint32_t dev_count = 0;
@@ -4514,6 +4663,7 @@ private:
                                     VioVkPipelineDepthStencilStateCreateInfo ps_ds{};
                                     ps_ds.depthTestEnable = 1u; ps_ds.depthWriteEnable = 1u; ps_ds.depthCompareOp = 3u;
                                     VioVkPipelineColorBlendStateCreateInfo empty_cb{};
+                                    empty_cb.attachmentCount = 0u;
                                     VioVkPipelineShaderStageCreateInfo st[2]{};
                                     st[0].stage = kVkStageVertexBit; st[0].module = point_shadow_vs_module_; st[0].pName = "main";
                                     st[1].stage = kVkStageFragmentBit; st[1].module = point_shadow_fs_module_; st[1].pName = "main";
@@ -4736,26 +4886,59 @@ private:
             }
         }
 
-        // Optional windowed swapchain creation via VK_EXT_metal_surface + VK_KHR_swapchain
+        // Optional windowed swapchain creation via VK_EXT_metal_surface (macOS) or VK_KHR_win32_surface (Windows) + VK_KHR_swapchain
         if (!headless_ && native_layer_ && !vk_.from_custom_test &&
-            fn.vkCreateMetalSurfaceEXT && fn.vkCreateSwapchainKHR && fn.vkGetSwapchainImagesKHR) {
-            VioVkMetalSurfaceCreateInfoEXT msci{};
-            msci.pLayer = native_layer_;
-            if (fn.vkCreateMetalSurfaceEXT(instance_, &msci, nullptr, &surface_) == VIO_VK_SUCCESS && surface_ != VIO_VK_NULL_HANDLE) {
-                VioVkSwapchainCreateInfoKHR swci{};
-                swci.surface = surface_;
-                swci.imageFormat = 44u; // VK_FORMAT_B8G8R8A8_UNORM (native CAMetalLayer format)
-                swci.imageExtent = {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_)};
-                VioVkResult swres = fn.vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
-                if (swres != VIO_VK_SUCCESS || swapchain_ == VIO_VK_NULL_HANDLE) {
-                    swci.imageFormat = kVkFormatR8G8B8A8Unorm;
-                    swres = fn.vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
+            fn.vkCreateSwapchainKHR && fn.vkGetSwapchainImagesKHR) {
+            VioVkResult surf_res = -1;
+#ifdef _WIN32
+            if (fn.vkCreateWin32SurfaceKHR) {
+                VioVkWin32SurfaceCreateInfoKHR wsci{};
+                wsci.hinstance = static_cast<void*>(GetModuleHandleW(nullptr));
+                wsci.hwnd = native_layer_;
+                surf_res = fn.vkCreateWin32SurfaceKHR(instance_, &wsci, nullptr, &surface_);
+            }
+#else
+            if (fn.vkCreateMetalSurfaceEXT) {
+                VioVkMetalSurfaceCreateInfoEXT msci{};
+                msci.pLayer = native_layer_;
+                surf_res = fn.vkCreateMetalSurfaceEXT(instance_, &msci, nullptr, &surface_);
+            }
+#endif
+            if (surf_res == VIO_VK_SUCCESS && surface_ != VIO_VK_NULL_HANDLE) {
+                VioVkBool32 supported = 1u;
+                if (fn.vkGetPhysicalDeviceSurfaceSupportKHR) {
+                    fn.vkGetPhysicalDeviceSurfaceSupportKHR(phys_device_, queue_family_, surface_, &supported);
                 }
-                if (swres == VIO_VK_SUCCESS && swapchain_ != VIO_VK_NULL_HANDLE) {
-                    uint32_t icnt = 0u;
-                    if (fn.vkGetSwapchainImagesKHR(device_, swapchain_, &icnt, nullptr) == VIO_VK_SUCCESS && icnt > 0u) {
-                        swapchain_images_.resize(icnt, VIO_VK_NULL_HANDLE);
-                        fn.vkGetSwapchainImagesKHR(device_, swapchain_, &icnt, swapchain_images_.data());
+                if (supported) {
+                    VioVkSwapchainCreateInfoKHR swci{};
+                    swci.surface = surface_;
+                    swci.imageFormat = 44u; // VK_FORMAT_B8G8R8A8_UNORM
+                    swci.imageExtent = {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_)};
+                    if (fn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) {
+                        VioVkSurfaceCapabilitiesKHR caps{};
+                        if (fn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_device_, surface_, &caps) == VIO_VK_SUCCESS) {
+                            swci.minImageCount = std::max(2u, caps.minImageCount);
+                            if (caps.maxImageCount > 0u) swci.minImageCount = std::min(swci.minImageCount, caps.maxImageCount);
+                            if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0u && caps.currentExtent.height > 0u) {
+                                swci.imageExtent = caps.currentExtent;
+                            }
+                            swci.preTransform = caps.currentTransform ? caps.currentTransform : 1u;
+                            if (caps.supportedUsageFlags) {
+                                swci.imageUsage = (0x12u & caps.supportedUsageFlags) ? (0x12u & caps.supportedUsageFlags) : 0x10u;
+                            }
+                        }
+                    }
+                    VioVkResult swres = fn.vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
+                    if (swres != VIO_VK_SUCCESS || swapchain_ == VIO_VK_NULL_HANDLE) {
+                        swci.imageFormat = kVkFormatR8G8B8A8Unorm;
+                        swres = fn.vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
+                    }
+                    if (swres == VIO_VK_SUCCESS && swapchain_ != VIO_VK_NULL_HANDLE) {
+                        uint32_t icnt = 0u;
+                        if (fn.vkGetSwapchainImagesKHR(device_, swapchain_, &icnt, nullptr) == VIO_VK_SUCCESS && icnt > 0u) {
+                            swapchain_images_.resize(icnt, VIO_VK_NULL_HANDLE);
+                            fn.vkGetSwapchainImagesKHR(device_, swapchain_, &icnt, swapchain_images_.data());
+                        }
                     }
                 }
             }
@@ -5817,6 +6000,295 @@ VulkanRuntimeStats GetVulkanRuntimeStats(const IRHIDevice* dev) {
         return vk->RuntimeStats();
     }
     return {};
+}
+
+bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) {
+    if (out_max_err) *out_max_err = 999.0f;
+#if !defined(_WIN32) || !defined(OOOVIO_ENABLE_CUDA)
+    (void)vertex_count;
+    return false;
+#else
+    if (!QueryCudaDeviceInfo().available || vertex_count == 0u) return false;
+
+    LoadedVulkanLib lib;
+    if (!LoadVulkanDispatch(lib)) return false;
+    const auto& fn = lib.fn;
+    if (!fn.vkCreateInstance || !fn.vkDestroyInstance || !fn.vkEnumeratePhysicalDevices ||
+        !fn.vkCreateDevice || !fn.vkDestroyDevice || !fn.vkGetDeviceProcAddr ||
+        !fn.vkGetDeviceQueue || !fn.vkCreateCommandPool || !fn.vkDestroyCommandPool ||
+        !fn.vkAllocateCommandBuffers || !fn.vkBeginCommandBuffer || !fn.vkEndCommandBuffer ||
+        !fn.vkQueueSubmit || !fn.vkCreateFence || !fn.vkDestroyFence || !fn.vkWaitForFences ||
+        !fn.vkCreateBuffer || !fn.vkDestroyBuffer || !fn.vkGetBufferMemoryRequirements ||
+        !fn.vkAllocateMemory || !fn.vkFreeMemory || !fn.vkBindBufferMemory ||
+        !fn.vkMapMemory || !fn.vkUnmapMemory || !fn.vkCmdCopyBuffer) {
+        lib.Close();
+        return false;
+    }
+
+    // Verified Vulkan 1.3 spec sTypes & external handle flags
+    constexpr VioVkStructureType kSTypeExtMemBufCI       = 1000072000u;
+    constexpr VioVkStructureType kSTypeExportMemAI       = 1000072002u;
+    constexpr VioVkStructureType kSTypeMemGetWin32Info   = 1000073003u;
+    constexpr VioVkStructureType kSTypeExportSemCI       = 1000077000u;
+    constexpr VioVkStructureType kSTypeSemGetWin32Info   = 1000078003u;
+    constexpr VioVkStructureType kSTypeMemDedicatedAI    = 1000127001u;
+    constexpr VioVkStructureType kSTypeTimelineSemFeat   = 1000207000u;
+    constexpr VioVkStructureType kSTypeSemTypeCI         = 1000207002u;
+    constexpr VioVkStructureType kSTypeSemWaitInfo       = 1000207004u;
+    constexpr VioVkStructureType kSTypeSemSignalInfo     = 1000207005u;
+    constexpr VioVkFlags kOpaqueWin32Bit                 = 0x00000002u;
+
+    struct ExtMemBufCI { VioVkStructureType sType; const void* pNext; VioVkFlags handleTypes; };
+    struct ExportMemAI { VioVkStructureType sType; const void* pNext; VioVkFlags handleTypes; };
+    struct MemDedicatedAI { VioVkStructureType sType; const void* pNext; VioVkImage image; VioVkBuffer buffer; };
+    struct MemGetWin32Info { VioVkStructureType sType; const void* pNext; VioVkDeviceMemory memory; VioVkFlags handleType; };
+    struct TimelineSemFeat { VioVkStructureType sType; void* pNext; VioVkBool32 timelineSemaphore; };
+    struct ExportSemCI { VioVkStructureType sType; const void* pNext; VioVkFlags handleTypes; };
+    struct SemTypeCI { VioVkStructureType sType; const void* pNext; uint32_t semaphoreType; uint64_t initialValue; };
+    struct SemCI { VioVkStructureType sType; const void* pNext; VioVkFlags flags; };
+    struct SemGetWin32Info { VioVkStructureType sType; const void* pNext; uint64_t semaphore; VioVkFlags handleType; };
+    struct SemSignalInfo { VioVkStructureType sType; const void* pNext; uint64_t semaphore; uint64_t value; };
+    struct SemWaitInfo { VioVkStructureType sType; const void* pNext; VioVkFlags flags; uint32_t semaphoreCount; const uint64_t* pSemaphores; const uint64_t* pValues; };
+
+    VioVkApplicationInfo app{};
+    app.pApplicationName = "ooo-engine-vk-cuda";
+    app.pEngineName = "ooo-engine";
+    app.apiVersion = kVkApiVersion13;
+    VioVkInstanceCreateInfo ici{};
+    ici.pApplicationInfo = &app;
+    VioVkInstance inst = nullptr;
+    if (fn.vkCreateInstance(&ici, nullptr, &inst) != VIO_VK_SUCCESS || !inst) {
+        lib.Close();
+        return false;
+    }
+
+    uint32_t pd_cnt = 0u;
+    VioVkPhysicalDevice phys = nullptr;
+    if (fn.vkEnumeratePhysicalDevices(inst, &pd_cnt, nullptr) == VIO_VK_SUCCESS && pd_cnt > 0u) {
+        std::vector<VioVkPhysicalDevice> pds(pd_cnt, nullptr);
+        if (fn.vkEnumeratePhysicalDevices(inst, &pd_cnt, pds.data()) == VIO_VK_SUCCESS) {
+            for (auto* p : pds) {
+                VioVkPhysicalDeviceProperties props{};
+                if (fn.vkGetPhysicalDeviceProperties) fn.vkGetPhysicalDeviceProperties(p, &props);
+                if (props.vendorID == 0x10DEu) { phys = p; break; }
+            }
+            if (!phys) phys = pds[0];
+        }
+    }
+    if (!phys) {
+        fn.vkDestroyInstance(inst, nullptr);
+        lib.Close();
+        return false;
+    }
+
+    VioVkPhysicalDeviceMemoryProperties mem_props{};
+    if (fn.vkGetPhysicalDeviceMemoryProperties) fn.vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
+
+    uint32_t qfam = 0u;
+    if (fn.vkGetPhysicalDeviceQueueFamilyProperties) {
+        uint32_t qc = 0u;
+        fn.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qc, nullptr);
+        if (qc > 0u) {
+            std::vector<VioVkQueueFamilyProperties> qps(qc);
+            fn.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qc, qps.data());
+            for (uint32_t i = 0; i < qc; ++i) {
+                if (qps[i].queueFlags & kVkQueueGraphicsBit) { qfam = i; break; }
+            }
+        }
+    }
+
+    const char* dev_exts[] = {
+        "VK_KHR_external_memory",
+        "VK_KHR_external_memory_win32",
+        "VK_KHR_external_semaphore",
+        "VK_KHR_external_semaphore_win32"
+    };
+    float prio = 1.0f;
+    VioVkDeviceQueueCreateInfo qci{};
+    qci.queueFamilyIndex = qfam;
+    qci.queueCount = 1u;
+    qci.pQueuePriorities = &prio;
+    TimelineSemFeat tl_feat{kSTypeTimelineSemFeat, nullptr, 1u};
+    VioVkDeviceCreateInfo dci{};
+    dci.pNext = &tl_feat;
+    dci.queueCreateInfoCount = 1u;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 4u;
+    dci.ppEnabledExtensionNames = dev_exts;
+
+    VioVkDevice dev = nullptr;
+    if (fn.vkCreateDevice(phys, &dci, nullptr, &dev) != VIO_VK_SUCCESS || !dev) {
+        fn.vkDestroyInstance(inst, nullptr);
+        lib.Close();
+        return false;
+    }
+
+    using GetMemWin32Fn = VioVkResult(*)(VioVkDevice, const MemGetWin32Info*, HANDLE*);
+    using CreateSemFn   = VioVkResult(*)(VioVkDevice, const SemCI*, const void*, uint64_t*);
+    using DestroySemFn  = void(*)(VioVkDevice, uint64_t, const void*);
+    using GetSemWin32Fn = VioVkResult(*)(VioVkDevice, const SemGetWin32Info*, HANDLE*);
+    using SignalSemFn   = VioVkResult(*)(VioVkDevice, const SemSignalInfo*);
+    using WaitSemsFn    = VioVkResult(*)(VioVkDevice, const SemWaitInfo*, uint64_t);
+
+    auto pGetMemWin32 = reinterpret_cast<GetMemWin32Fn>(fn.vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandleKHR"));
+    auto pCreateSem   = reinterpret_cast<CreateSemFn>(fn.vkGetDeviceProcAddr(dev, "vkCreateSemaphore"));
+    auto pDestroySem  = reinterpret_cast<DestroySemFn>(fn.vkGetDeviceProcAddr(dev, "vkDestroySemaphore"));
+    auto pGetSemWin32 = reinterpret_cast<GetSemWin32Fn>(fn.vkGetDeviceProcAddr(dev, "vkGetSemaphoreWin32HandleKHR"));
+    auto pSignalSem   = reinterpret_cast<SignalSemFn>(fn.vkGetDeviceProcAddr(dev, "vkSignalSemaphore"));
+    auto pWaitSems    = reinterpret_cast<WaitSemsFn>(fn.vkGetDeviceProcAddr(dev, "vkWaitSemaphores"));
+    if (!pGetMemWin32 || !pCreateSem || !pDestroySem || !pGetSemWin32 || !pSignalSem || !pWaitSems) {
+        fn.vkDestroyDevice(dev, nullptr);
+        fn.vkDestroyInstance(inst, nullptr);
+        lib.Close();
+        return false;
+    }
+
+    bool ok = false;
+    const VioVkDeviceSize raw_bytes = static_cast<VioVkDeviceSize>(vertex_count) * sizeof(GpuVertex);
+    VioVkBuffer shared_buf = VIO_VK_NULL_HANDLE, rb_buf = VIO_VK_NULL_HANDLE;
+    VioVkDeviceMemory shared_mem = VIO_VK_NULL_HANDLE, rb_mem = VIO_VK_NULL_HANDLE;
+    uint64_t tl_sem = VIO_VK_NULL_HANDLE;
+    VioVkCommandPool pool = VIO_VK_NULL_HANDLE;
+    VioVkCommandBuffer cmd = nullptr;
+    VioVkFence fence = VIO_VK_NULL_HANDLE;
+    FVioCudaExternalMemory ext_mem{};
+    FVioCudaExternalSemaphore ext_sem{};
+    HANDLE mem_h = nullptr, sem_h = nullptr;
+
+    do {
+        ExtMemBufCI ext_buf_ci{kSTypeExtMemBufCI, nullptr, kOpaqueWin32Bit};
+        VioVkBufferCreateInfo bci{};
+        bci.pNext = &ext_buf_ci;
+        bci.size = raw_bytes;
+        bci.usage = kVkBufferUsageStorage | kVkBufferUsageTransferSrc | kVkBufferUsageTransferDst;
+        if (fn.vkCreateBuffer(dev, &bci, nullptr, &shared_buf) != VIO_VK_SUCCESS || !shared_buf) break;
+
+        VioVkMemoryRequirements mreq{};
+        fn.vkGetBufferMemoryRequirements(dev, shared_buf, &mreq);
+        MemDedicatedAI ded_ai{kSTypeMemDedicatedAI, nullptr, VIO_VK_NULL_HANDLE, shared_buf};
+        ExportMemAI exp_mem_ai{kSTypeExportMemAI, &ded_ai, kOpaqueWin32Bit};
+        VioVkMemoryAllocateInfo mai{};
+        mai.pNext = &exp_mem_ai;
+        mai.allocationSize = mreq.size;
+        mai.memoryTypeIndex = FindMemoryTypeIndex(mem_props, mreq.memoryTypeBits, kVkMemoryPropDeviceLocalBit);
+        if (fn.vkAllocateMemory(dev, &mai, nullptr, &shared_mem) != VIO_VK_SUCCESS || !shared_mem) break;
+        if (fn.vkBindBufferMemory(dev, shared_buf, shared_mem, 0u) != VIO_VK_SUCCESS) break;
+
+        VioVkBufferCreateInfo rci{};
+        rci.size = raw_bytes;
+        rci.usage = kVkBufferUsageTransferDst;
+        if (fn.vkCreateBuffer(dev, &rci, nullptr, &rb_buf) != VIO_VK_SUCCESS || !rb_buf) break;
+        VioVkMemoryRequirements rreq{};
+        fn.vkGetBufferMemoryRequirements(dev, rb_buf, &rreq);
+        VioVkMemoryAllocateInfo rmai{};
+        rmai.allocationSize = rreq.size;
+        rmai.memoryTypeIndex = FindMemoryTypeIndex(mem_props, rreq.memoryTypeBits,
+                                                   kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit);
+        if (fn.vkAllocateMemory(dev, &rmai, nullptr, &rb_mem) != VIO_VK_SUCCESS || !rb_mem) break;
+        if (fn.vkBindBufferMemory(dev, rb_buf, rb_mem, 0u) != VIO_VK_SUCCESS) break;
+
+        ExportSemCI exp_sem_ci{kSTypeExportSemCI, nullptr, kOpaqueWin32Bit};
+        SemTypeCI sem_type_ci{kSTypeSemTypeCI, &exp_sem_ci, 1u, 0u}; // VK_SEMAPHORE_TYPE_TIMELINE
+        SemCI sci{9u, &sem_type_ci, 0u};
+        if (pCreateSem(dev, &sci, nullptr, &tl_sem) != VIO_VK_SUCCESS || !tl_sem) break;
+
+        MemGetWin32Info mgi{kSTypeMemGetWin32Info, nullptr, shared_mem, kOpaqueWin32Bit};
+        SemGetWin32Info sgi{kSTypeSemGetWin32Info, nullptr, tl_sem, kOpaqueWin32Bit};
+        if (pGetMemWin32(dev, &mgi, &mem_h) != VIO_VK_SUCCESS || !mem_h) break;
+        if (pGetSemWin32(dev, &sgi, &sem_h) != VIO_VK_SUCCESS || !sem_h) break;
+
+        const bool imp_ok =
+            CudaImportExternalMemory(ECudaExternalHandleType::Win32NT,
+                                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mem_h)),
+                                     static_cast<uint64_t>(mreq.size), ext_mem) &&
+            CudaImportExternalSemaphore(ECudaExternalHandleType::VulkanSemaphore,
+                                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sem_h)),
+                                        ext_sem);
+        CloseHandle(mem_h); mem_h = nullptr;
+        CloseHandle(sem_h); sem_h = nullptr;
+        if (!imp_ok) break;
+
+        std::vector<GpuSkinVertex> in_verts(vertex_count);
+        for (uint32_t i = 0; i < vertex_count; ++i) {
+            in_verts[i].pos[0] = static_cast<float>(i) * 0.5f;
+            in_verts[i].pos[1] = static_cast<float>(i % 7) * 1.25f;
+            in_verts[i].pos[2] = 2.0f;
+            in_verts[i].source_vertex_id = i;
+            in_verts[i].normal[0] = 0; in_verts[i].normal[1] = 0; in_verts[i].normal[2] = 32767;
+            in_verts[i].bone_indices[0] = 0;
+            in_verts[i].bone_weights[0] = 255;
+        }
+        GpuMat4 bone{};
+        bone.m[0] = 1.f; bone.m[5] = 1.f; bone.m[10] = 1.f; bone.m[15] = 1.f;
+        bone.m[12] = 10.f; bone.m[13] = -4.f; bone.m[14] = 7.5f;
+        std::vector<GpuVertex> ref_out(vertex_count);
+        CpuReferenceSkinAndMorph(in_verts.data(), vertex_count, &bone, 1u, nullptr, 0u, ref_out.data());
+
+        // Signal 1 from Vulkan -> CUDA waits on 1, skins directly into Vulkan VRAM buffer, signals 2 -> Vulkan waits on 2
+        SemSignalInfo sig1{kSTypeSemSignalInfo, nullptr, tl_sem, 1u};
+        if (pSignalSem(dev, &sig1) != VIO_VK_SUCCESS) break;
+        ext_sem.timeline_value = 1u;
+        if (!CudaDispatchInteropSkinAndSignal(in_verts.data(), vertex_count, &bone, 1u, nullptr, 0u,
+                                              ext_mem, ext_sem, 1u, 2u)) break;
+        const uint64_t wait_val = 2u;
+        SemWaitInfo wi{kSTypeSemWaitInfo, nullptr, 0u, 1u, &tl_sem, &wait_val};
+        if (pWaitSems(dev, &wi, 5000000000ULL) != VIO_VK_SUCCESS) break;
+
+        VioVkQueue q = nullptr;
+        fn.vkGetDeviceQueue(dev, qfam, 0u, &q);
+        VioVkCommandPoolCreateInfo cpci{};
+        cpci.queueFamilyIndex = qfam;
+        if (fn.vkCreateCommandPool(dev, &cpci, nullptr, &pool) != VIO_VK_SUCCESS || !pool) break;
+        VioVkCommandBufferAllocateInfo cbai{};
+        cbai.commandPool = pool;
+        cbai.commandBufferCount = 1u;
+        if (fn.vkAllocateCommandBuffers(dev, &cbai, &cmd) != VIO_VK_SUCCESS || !cmd) break;
+        VioVkFenceCreateInfo fci{};
+        if (fn.vkCreateFence(dev, &fci, nullptr, &fence) != VIO_VK_SUCCESS || !fence) break;
+
+        VioVkCommandBufferBeginInfo cbbi{};
+        cbbi.flags = 1u; // ONE_TIME_SUBMIT
+        fn.vkBeginCommandBuffer(cmd, &cbbi);
+        VioVkBufferCopy bc{0u, 0u, raw_bytes};
+        fn.vkCmdCopyBuffer(cmd, shared_buf, rb_buf, 1u, &bc);
+        fn.vkEndCommandBuffer(cmd);
+
+        VioVkSubmitInfo si{};
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &cmd;
+        if (fn.vkQueueSubmit(q, 1u, &si, fence) != VIO_VK_SUCCESS) break;
+        if (fn.vkWaitForFences(dev, 1u, &fence, 1u, 5000000000ULL) != VIO_VK_SUCCESS) break;
+
+        void* mapped = nullptr;
+        if (fn.vkMapMemory(dev, rb_mem, 0u, raw_bytes, 0u, &mapped) != VIO_VK_SUCCESS || !mapped) break;
+        const auto* got = static_cast<const GpuVertex*>(mapped);
+        float max_err = 0.0f;
+        for (uint32_t i = 0; i < vertex_count; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                max_err = std::max(max_err, std::fabs(got[i].pos[k] - ref_out[i].pos[k]));
+            }
+        }
+        fn.vkUnmapMemory(dev, rb_mem);
+        if (out_max_err) *out_max_err = max_err;
+        ok = (max_err < 1e-4f);
+    } while (false);
+
+    if (mem_h) CloseHandle(mem_h);
+    if (sem_h) CloseHandle(sem_h);
+    CudaReleaseExternalMemory(ext_mem);
+    CudaReleaseExternalSemaphore(ext_sem);
+    if (fence) fn.vkDestroyFence(dev, fence, nullptr);
+    if (pool) fn.vkDestroyCommandPool(dev, pool, nullptr);
+    if (tl_sem) pDestroySem(dev, tl_sem, nullptr);
+    if (rb_buf) fn.vkDestroyBuffer(dev, rb_buf, nullptr);
+    if (rb_mem) fn.vkFreeMemory(dev, rb_mem, nullptr);
+    if (shared_buf) fn.vkDestroyBuffer(dev, shared_buf, nullptr);
+    if (shared_mem) fn.vkFreeMemory(dev, shared_mem, nullptr);
+    fn.vkDestroyDevice(dev, nullptr);
+    fn.vkDestroyInstance(inst, nullptr);
+    lib.Close();
+    return ok;
+#endif
 }
 
 } // namespace ooovio

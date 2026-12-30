@@ -1,4 +1,4 @@
-// ooovio-engine Vulkan 1.3 / GLSL 4.60 Full Feature-Parity Shader Suite
+// ooo-engine Vulkan 1.3 / GLSL 4.60 Full Feature-Parity Shader Suite
 // Bit-identical GPU struct layouts matching include/ooovio/rhi.h, ooovio_metal.metal, and ooovio_dx12.hlsl:
 //   GpuVertex (32B), GpuSkinVertex (64B), GpuMorphDelta (32B), GpuDrawUniforms (128B),
 //   GpuFrameConstants (2240B), GpuParticleState (64B), GpuParticleSimParams (80B), GpuRtInstanceMeta (32B)

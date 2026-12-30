@@ -19,7 +19,20 @@
 #include <thread>
 #include <unordered_set>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <sys/file.h>
+#include <unistd.h>
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -149,6 +162,109 @@ static fs::path ResolveEngineRootDir(const std::string& engine_root) {
 #endif
 }
 
+static fs::path GetCurrentExecutableDir() {
+    std::error_code ec;
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    if (len > 0 && len < sizeof(buf) / sizeof(buf[0])) {
+        return fs::path(buf).parent_path();
+    }
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            return fs::canonical(fs::path(buf.c_str()), ec).parent_path();
+        }
+    }
+#else
+    char buf[4096]{};
+    ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) {
+        buf[len] = '\0';
+        return fs::path(buf).parent_path();
+    }
+#endif
+    return {};
+}
+
+static fs::path ResolveEngineLibDir(const fs::path& engine_dir) {
+#if defined(_WIN32)
+    const char* lib_name = "ooovio.lib";
+#elif defined(__APPLE__)
+    const char* lib_name = "libooovio.dylib";
+#else
+    const char* lib_name = "libooovio.so";
+#endif
+    std::error_code ec;
+    auto hasLib = [&](const fs::path& dir) -> bool {
+        return !dir.empty() && fs::is_regular_file(dir / lib_name, ec);
+    };
+    if (const char* env = std::getenv("OOOVIO_LIB_DIR"); env && env[0] != '\0') {
+        fs::path p(env);
+        if (hasLib(p)) return p;
+    }
+    const fs::path exe_dir = GetCurrentExecutableDir();
+    if (hasLib(exe_dir)) return exe_dir;
+    if (!exe_dir.empty() && hasLib(exe_dir.parent_path())) return exe_dir.parent_path();
+
+    const char* build_dirs[] = {"build", "build_cmake", "build_dx12", "build_dx12_cuda"};
+    const char* configs[] = {"", "Release", "RelWithDebInfo", "Debug"};
+    for (const char* bd : build_dirs) {
+        for (const char* cfg : configs) {
+            fs::path cand = cfg[0] ? (engine_dir / bd / cfg) : (engine_dir / bd);
+            if (hasLib(cand)) return cand;
+        }
+    }
+    return engine_dir / "build";
+}
+
+#ifdef _WIN32
+static std::string FindVsDevVars64Bat() {
+    std::error_code ec;
+    const char* vswhere_cands[] = {
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe",
+        "C:\\Program Files\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+    };
+    for (const char* vw : vswhere_cands) {
+        if (!fs::is_regular_file(vw, ec)) continue;
+        std::string cmd = std::string("\"") + vw +
+            "\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath";
+        FILE* pipe = _popen(cmd.c_str(), "r");
+        if (!pipe) continue;
+        char line[1024]{};
+        std::string inst;
+        if (std::fgets(line, sizeof(line), pipe)) {
+            inst = line;
+            while (!inst.empty() && (inst.back() == '\r' || inst.back() == '\n' || inst.back() == ' ')) inst.pop_back();
+        }
+        _pclose(pipe);
+        if (!inst.empty()) {
+            fs::path bat = fs::path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat";
+            if (fs::is_regular_file(bat, ec)) return bat.string();
+        }
+    }
+    const char* fallback_bats[] = {
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    };
+    for (const char* b : fallback_bats) {
+        if (fs::is_regular_file(b, ec)) return b;
+    }
+    return {};
+}
+
+static std::string WrapWithVsEnv(const std::string& inner_cmd, const std::string& vcvars_bat) {
+    if (vcvars_bat.empty()) return inner_cmd;
+    // cmd.exe requires outer quotes when both call target and inner command contain quotes.
+    return "cmd.exe /d /s /c \"call \"" + vcvars_bat + "\" >NUL 2>&1 && " + inner_cmd + "\"";
+}
+#endif
+
 std::string ComputeEngineAbiSignature(const std::string& engine_root) {
     fs::path eng = ResolveEngineRootDir(engine_root);
     static std::mutex s_mu;
@@ -211,7 +327,7 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
     fs::path proj_dir = uproj.parent_path();
 
     FString json_text;
-    if (!FFileHelper::LoadFileToString(json_text, uproj.c_str())) {
+    if (!FFileHelper::LoadFileToString(json_text, uproj.string().c_str())) {
         if (out_error) *out_error = "Cannot read uproject: " + uproj.string();
         return {};
     }
@@ -303,7 +419,27 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
 
     // Serialize concurrent multi-process module builds targeting the same project cache directory
     fs::create_directories(cache_root, ec);
-#ifndef _WIN32
+#ifdef _WIN32
+    struct ScopedCacheFileLock {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        explicit ScopedCacheFileLock(const fs::path& lock_path) {
+            h = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                OVERLAPPED ov{};
+                LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov);
+            }
+        }
+        ~ScopedCacheFileLock() {
+            if (h != INVALID_HANDLE_VALUE) {
+                OVERLAPPED ov{};
+                UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+                CloseHandle(h);
+            }
+        }
+    } cache_lock(cache_root / ".build.lock");
+#else
     struct ScopedCacheFileLock {
         int fd = -1;
         explicit ScopedCacheFileLock(const fs::path& lock_path) {
@@ -363,7 +499,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
         : fs::absolute(opts.engine_root).lexically_normal();
 
     FString json_text;
-    if (!FFileHelper::LoadFileToString(json_text, uproj.c_str())) {
+    if (!FFileHelper::LoadFileToString(json_text, uproj.string().c_str())) {
         res.error = "Could not read uproject: " + uproj.string();
         return res;
     }
@@ -389,7 +525,12 @@ BuildResult BuildProject(const BuildOptions& opts) {
     const std::string shlib_ext = ".dylib";
     const std::string obj_ext = ".o";
 #elif defined(_WIN32)
-    const bool has_msvc = (std::system("where cl.exe >NUL 2>&1") == 0);
+    bool has_msvc = (std::system("where cl.exe >NUL 2>&1") == 0);
+    std::string vcvars_bat;
+    if (!has_msvc) {
+        vcvars_bat = FindVsDevVars64Bat();
+        if (!vcvars_bat.empty()) has_msvc = true;
+    }
     const bool has_clang_cl = !has_msvc && (std::system("where clang-cl.exe >NUL 2>&1") == 0);
     const EToolchainKind toolchain = has_msvc ? EToolchainKind::MsvcWindows
         : (has_clang_cl ? EToolchainKind::ClangClWindows : EToolchainKind::ClangLinux);
@@ -558,7 +699,12 @@ BuildResult BuildProject(const BuildOptions& opts) {
                 cspec.include_dirs = include_dirs;
                 cspec.src_path = u.src.string();
                 cspec.obj_path = u.obj.string();
-                const std::string cmd_str = FormatModuleCompileCommand(cspec);
+                std::string cmd_str = FormatModuleCompileCommand(cspec);
+#ifdef _WIN32
+                if (toolchain == EToolchainKind::MsvcWindows && !vcvars_bat.empty()) {
+                    cmd_str = WrapWithVsEnv(cmd_str, vcvars_bat);
+                }
+#endif
 
                 if (opts.verbose) {
                     std::lock_guard<std::mutex> lk(err_mu);
@@ -594,9 +740,14 @@ BuildResult BuildProject(const BuildOptions& opts) {
         lspec.sdk_path = sdk;
         lspec.module_name = mod_name;
         for (const auto& u : units) lspec.obj_paths.push_back(u.obj.string());
-        lspec.engine_lib_dir = (engine_dir / "build").string();
+        lspec.engine_lib_dir = ResolveEngineLibDir(engine_dir).string();
         lspec.out_lib_path = out_lib.string();
-        const std::string lcmd_str = FormatModuleLinkCommand(lspec);
+        std::string lcmd_str = FormatModuleLinkCommand(lspec);
+#ifdef _WIN32
+        if (toolchain == EToolchainKind::MsvcWindows && !vcvars_bat.empty()) {
+            lcmd_str = WrapWithVsEnv(lcmd_str, vcvars_bat);
+        }
+#endif
 
         int lrc = std::system(lcmd_str.c_str());
         if (lrc != 0) {
@@ -715,9 +866,22 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
             }
         }
     }
-    copyAndRecord(engine_dir / "build" / "ooovio", bin_out / "ooovio");
-    copyAndRecord(engine_dir / "build" / "libooovio.dylib", bin_out / "libooovio.dylib");
-    copyAndRecord(engine_dir / "build" / "libooovio.so", bin_out / "libooovio.so");
+    const fs::path eng_lib_dir = ResolveEngineLibDir(engine_dir);
+    copyAndRecord(eng_lib_dir / "ooovio", bin_out / "ooovio");
+    copyAndRecord(eng_lib_dir / "libooovio.dylib", bin_out / "libooovio.dylib");
+    copyAndRecord(eng_lib_dir / "libooovio.so", bin_out / "libooovio.so");
+    copyAndRecord(eng_lib_dir / "ooovio.exe", bin_out / "ooovio.exe");
+    copyAndRecord(eng_lib_dir / "ooovio.dll", bin_out / "ooovio.dll");
+    copyAndRecord(eng_lib_dir / "ooovio.lib", bin_out / "ooovio.lib");
+#ifdef _WIN32
+    if (fs::is_directory(eng_lib_dir, ec)) {
+        for (const auto& ent : fs::directory_iterator(eng_lib_dir, ec)) {
+            if (ent.is_regular_file(ec) && ent.path().extension() == ".dll") {
+                copyAndRecord(ent.path(), bin_out / ent.path().filename());
+            }
+        }
+    }
+#endif
 
     // 2. Bundle Metal / DX12 / Vulkan / CUDA shaders
     copyAndRecord(engine_dir / "src/rhi/metal/shaders/ooovio_metal.metal", shader_out / "ooovio_metal.metal");
@@ -795,6 +959,26 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
             res.packaged_files++;
             res.launcher_path = run_sh.string();
         }
+#ifdef _WIN32
+        fs::path run_bat = out_root / "run.bat";
+        {
+            std::ofstream bf(run_bat);
+            bf << "@echo off\r\n"
+               << "setlocal\r\n"
+               << "set \"DIR=%~dp0\"\r\n"
+               << "set \"PATH=%DIR%Binaries;%PATH%\"\r\n"
+               << "set \"OOOVIO_SHADER_DIR=%DIR%Shaders\"\r\n"
+               << "\"%DIR%Binaries\\ooovio.exe\" run \"%DIR%" << uproj.filename().string()
+               << "\" --module-dir \"%DIR%Binaries\" %*\r\n";
+        }
+        if (fs::is_regular_file(run_bat, ec)) {
+            uint64_t sz = fs::file_size(run_bat, ec);
+            manifest_entries.push_back({"run.bat", sz, FileBlake3HexPkg(run_bat)});
+            res.total_output_bytes += sz;
+            res.packaged_files++;
+            res.launcher_path = run_bat.string();
+        }
+#endif
     }
 
     if (opts.create_app_bundle) {

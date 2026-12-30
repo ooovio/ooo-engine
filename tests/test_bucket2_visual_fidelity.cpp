@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/material_compiler.h"
 #include "ooovio/renderer.h"
 #include "ooovio/rhi_cuda.h"
@@ -111,7 +112,11 @@ OOOVIO_TEST(Bucket2_NativeMetalFXTemporalUpscaler) {
     if (renderer.Device()->SupportsTemporalUpscaler()) {
         bool found_mfx = false;
         for (const auto& pt : renderer.Device()->LastPassTimings()) {
+#ifdef __APPLE__
             if (pt.name == "MetalFX_Upscale") found_mfx = true;
+#else
+            if (pt.name == "TemporalUpscale" || pt.name == "MetalFX_Upscale") found_mfx = true;
+#endif
         }
         CHECK(found_mfx);
         auto diff = ooovio::ComputeImageVisualDiff(native_rgba.data(), mfx_rgba.data(), nw, nh);
@@ -190,7 +195,13 @@ OOOVIO_TEST(Bucket2_AdvancedMaterialCompilerShadingModelsAndMPC) {
         auto msl = ooovio::CompileMaterialGraphFullPbrMsl(g);
         CHECK(msl.ok);
         CHECK(msl.source.find(expected_token) != std::string::npos);
+#ifdef _WIN32
+        auto plat_sh = ooovio::CompileMaterialGraphFullPbrHlsl(g);
+        CHECK(plat_sh.ok);
+        return plat_sh.source;
+#else
         return msl.source;
+#endif
     };
 
     std::string cc_msl = buildAndVerify(ooovio::EMaterialShadingModel::ClearCoat, "Clear-Coat");
@@ -199,7 +210,8 @@ OOOVIO_TEST(Bucket2_AdvancedMaterialCompilerShadingModelsAndMPC) {
     std::string unlit_msl = buildAndVerify(ooovio::EMaterialShadingModel::Unlit, "color = albedo + mo.emissive;");
 
     // Live-compile all 4 shading models on real Metal 3 GPU!
-    auto dev = ooovio::CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_ShadingModelsCompile");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(128, 128, true, nullptr));
     CHECK(dev->CompileCustomMaterialShader(ooovio::Uuid7::New(), cc_msl, false));
     CHECK(dev->CompileCustomMaterialShader(ooovio::Uuid7::New(), aniso_msl, false));

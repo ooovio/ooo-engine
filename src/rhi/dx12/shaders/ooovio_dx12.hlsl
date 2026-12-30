@@ -1,4 +1,4 @@
-// ooovio-engine DirectX 12 HLSL Shader Suite (Shader Model 5.1 / 6.x / D3D12)
+// ooo-engine DirectX 12 HLSL Shader Suite (Shader Model 5.1 / 6.x / D3D12)
 // Bit-identical compact POD layouts & Hybrid AAA pipeline parity with ooovio_metal.metal!
 
 #pragma pack_matrix(column_major)
@@ -144,7 +144,7 @@ static uint PackTangentIntoNormal(float3 N, float3 T, float sign_v) {
 // ============================================================================
 // Compute Shader: GPU Skeletal Skinning (up to 8 bones) + O(1) Morph Blending
 // ============================================================================
-cbuffer SkinParams : register(b0) {
+cbuffer SkinParams : register(b15) {
     uint g_vertex_count;
     uint g_bone_count;
     uint g_morph_delta_count;
@@ -294,8 +294,9 @@ Texture2D<float4>          g_hud_img_tex       : register(t36);
 RWTexture2D<float2>        g_brdf_lut_uav      : register(u16);
 RWTexture2DArray<float4>   g_sky_ibl_dst_uav   : register(u17);
 
-SamplerState g_linear_samp  : register(s0);
-SamplerState g_nearest_samp : register(s1);
+SamplerState g_linear_samp       : register(s0);
+SamplerState g_nearest_samp      : register(s1);
+SamplerState g_clamp_linear_samp : register(s2);
 
 static float3 ACESFilm(float3 x) {
     float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
@@ -613,24 +614,43 @@ PbrMRTOut sky_atmosphere_mrt_ps(SkyVSOut input) {
 }
 
 float4 sky_atmosphere_ps(SkyVSOut input) : SV_Target {
-    float4 far_p = mul(g_frame.inv_view_proj, float4(input.ndc, 1.0, 1.0));
+    float4 far_p = mul(g_frame.inv_view_proj, float4(input.ndc, 0.999, 1.0));
     float3 world_far = far_p.xyz / max(abs(far_p.w), 1e-5);
     float3 dir = normalize(world_far - g_frame.camera_pos.xyz);
 
-    float elev = clamp(dir.z, -0.2, 1.0);
-    float3 zenith  = float3(0.16, 0.42, 0.82);
-    float3 horizon = float3(0.68, 0.82, 0.94);
-    float3 ground  = float3(0.24, 0.27, 0.24);
-    float3 sky = lerp(horizon, zenith, pow(saturate(elev), 0.55));
-    if (elev < 0.0) sky = lerp(horizon, ground, saturate(-elev * 5.0));
-
+    // Physical Single-Scattering Rayleigh + Henyey-Greenstein Mie SkyAtmosphere (parity with Vulkan 1.3 & Metal 3)
     float3 sun_dir = normalize(g_frame.sun_dir.xyz);
-    float sun_cos = max(dot(dir, sun_dir), 0.0);
-    float mie = pow(sun_cos, 12.0) * 0.35 + pow(sun_cos, 256.0) * 3.0;
-    sky += g_frame.sun_color.rgb * mie * 0.45;
+    float sun_elev = clamp(sun_dir.z, -0.15, 1.0);
+    float view_elev = max(dir.z, 0.0);
+    const float3 beta_R = float3(5.8e-3, 13.5e-3, 33.1e-3);
+    const float beta_M = 21.0e-3;
+    float opt_view = 1.0 / (view_elev + 0.085);
+    float opt_sun  = 1.0 / (max(sun_elev, 0.03) + 0.14);
+    float cos_theta = dot(dir, sun_dir);
+    float rayleigh_phase = 0.75 * (1.0 + cos_theta * cos_theta);
+    const float g = 0.78;
+    float g2 = g * g;
+    float mie_phase = (1.0 - g2) / max(4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-3), 1.5), 1e-4);
+    float3 tau_sun = exp(-(beta_R * 22.0 + float3(beta_M * 6.0, beta_M * 6.0, beta_M * 6.0)) * opt_sun);
+    float3 tau_view = exp(-(beta_R * 18.0 + float3(beta_M * 4.5, beta_M * 4.5, beta_M * 4.5)) * opt_view);
+    float3 scatter_R = beta_R * 26.0 * rayleigh_phase * (float3(1.0, 1.0, 1.0) - tau_view);
+    float3 scatter_M = float3(beta_M * 2.4, beta_M * 2.4, beta_M * 2.4) * (0.35 + mie_phase * 2.2) * (1.0 - exp(-beta_M * 6.5 * opt_view));
+    float3 sun_rad = g_frame.sun_color.rgb * lerp(float3(1.15, 0.65, 0.35), float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.35, sun_elev));
+    float3 sky = (scatter_R + scatter_M) * tau_sun * sun_rad * 1.15;
+    float horizon_haze = pow(1.0 - view_elev, 4.5);
+    sky += g_frame.sky_color.rgb * (0.14 + 0.28 * horizon_haze) * max(sun_elev + 0.22, 0.12);
+    float sun_cos = max(cos_theta, 0.0);
+    float aureole = pow(sun_cos, 16.0) * 0.18 + pow(sun_cos, 512.0) * 3.8;
+    sky += sun_rad * tau_sun * aureole * smoothstep(-0.04, 0.04, dir.z);
+    if (dir.z < 0.0) {
+        float3 warm_g = float3(0.26, 0.26, 0.22) + sun_rad * (max(sun_elev, 0.0) * 0.16);
+        float3 deep_g = float3(0.11, 0.13, 0.12);
+        float3 gcol = lerp(warm_g, deep_g, clamp(-dir.z * 2.5, 0.0, 1.0));
+        sky = lerp(sky, gcol, smoothstep(0.0, -0.14, dir.z));
+    }
 
-    float exposure = exp2(clamp(g_frame.sky_color.w, -1.0, 1.0) * 0.25);
-    float3 col = ACESFilm(sky * exposure) * g_frame.scene_tint.rgb;
+    float exposure = exp2(clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.65);
+    float3 col = ACESFilm(max(sky, float3(0.0, 0.0, 0.0)) * exposure) * g_frame.scene_tint.rgb;
     float vig_strength = clamp(g_frame.post_params.x, 0.0, 0.65);
     if (vig_strength > 1e-3) {
         float r2 = dot(input.ndc, input.ndc);
@@ -1131,16 +1151,18 @@ DecalVSOut decal_vs(ShadowVSIn input) {
 }
 
 float4 decal_ps(SkyVSOut input) : SV_Target {
-    float d = g_depth_tex.Sample(g_linear_samp, input.uv);
+    float d = g_depth_tex.Sample(g_nearest_samp, input.uv);
     if (d >= 0.9999) discard;
     float3 wp = ReconstructWorldPos(input.uv, d);
     float3 lp = mul(g_decal.inv_model, float4(wp, 1.0)).xyz;
     if (abs(lp.x) > 1.0 || abs(lp.y) > 1.0 || abs(lp.z) > 1.0) discard;
     float2 duv = lp.xy * 0.5 + 0.5;
     float4 tc = (g_decal.params.z > 0.5) ? g_albedo_tex.Sample(g_linear_samp, duv) : float4(1.0, 1.0, 1.0, 1.0);
-    float edge_fade = smoothstep(0.0, 0.15, saturate(1.0 - max(abs(lp.x), max(abs(lp.y), abs(lp.z)))));
-    float3 col = pow(saturate(tc.rgb), float3(2.2, 2.2, 2.2)) * g_decal.color_tint.rgb;
-    return float4(col * 0.65, saturate(tc.a * g_decal.color_tint.a * edge_fade));
+    float edge_fade = saturate(1.0 - abs(lp.z) * 0.35);
+    float alpha = saturate(tc.a * g_decal.color_tint.a * edge_fade);
+    if (alpha < 0.01) discard;
+    float3 col = ACESFilm(pow(saturate(tc.rgb), float3(2.2, 2.2, 2.2)) * g_decal.color_tint.rgb * exp2(clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.65));
+    return float4(pow(saturate(col), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2)), alpha);
 }
 
 float gtao_ps(SkyVSOut input) : SV_Target {
@@ -1830,7 +1852,6 @@ RWTexture2D<float4>                 g_svgf_out_radiance_uav : register(u13);
 RWTexture2D<float4>                 g_svgf_out_moments_uav  : register(u14);
 RWStructuredBuffer<GpuParticleState> g_particles_uav        : register(u15);
 
-SamplerState g_clamp_linear_samp : register(s2);
 
 // ----------------------------------------------------------------------------
 // 1. WorldPositionOffset Vertex Shader (Procedural Wind / Wave Displacement)
@@ -2530,15 +2551,15 @@ void rt_svgf_atrous_cs(uint3 gid : SV_DispatchThreadID) {
 // ----------------------------------------------------------------------------
 // 8. GPU Compute Particle Simulation (Bit-Identical to CUDA & CPU Reference)
 // ----------------------------------------------------------------------------
-static float3 EvalCurlTurbulence3D(float3 pos, float freq, float time_s, float seed) {
+static float3 EvalCurlTurbulence3D(float3 pos, float freq, float time_s, float /*seed*/) {
     float3 p = pos * freq;
-    float t = time_s + seed * 0.37;
-    float dpsi_z_dy = -sin(p.x - 0.9 * t) * sin(p.y + 0.8 * t);
-    float dpsi_y_dz =  cos(p.z + 1.1 * t) * cos(p.x + 0.5 * t);
-    float dpsi_x_dz = -sin(p.y + t)       * sin(p.z - 0.7 * t);
-    float dpsi_z_dx =  cos(p.x - 0.9 * t) * cos(p.y + 0.8 * t);
-    float dpsi_y_dx = -sin(p.z + 1.1 * t) * sin(p.x + 0.5 * t);
-    float dpsi_x_dy =  cos(p.y + t)       * cos(p.z - 0.7 * t);
+    float t = time_s * 1.7;
+    float dpsi_z_dy = -sin(p.y - t);
+    float dpsi_y_dz =  cos(p.z + t);
+    float dpsi_x_dz = -sin(p.z - t);
+    float dpsi_z_dx =  cos(p.x + t);
+    float dpsi_y_dx = -sin(p.x - t);
+    float dpsi_x_dy =  cos(p.y + t);
     return float3(dpsi_z_dy - dpsi_y_dz, dpsi_x_dz - dpsi_z_dx, dpsi_y_dx - dpsi_x_dy);
 }
 
@@ -2635,4 +2656,958 @@ float4 particle_billboard_ps(ParticleVSOut input) : SV_Target {
     float3 rgb = input.color.rgb * (0.85 + core);
     float alpha = saturate(input.color.a * falloff);
     return float4(rgb, alpha);
+}
+
+
+// ============================================================================
+// Wave 5/6/7/8 DirectX 12 SM 6.5 Extensions:
+//   - Semantic Actor Pick + RG16F Per-Object Velocity MRT
+//   - GPU Indirect Frustum Cull
+//   - Pure-GPU 3D Navier-Stokes Fluid Compute + Raymarch Composite
+//   - Stockham Radix-2 FFT Ocean Compute & Procedural Wave Compute
+//   - Volumetric Clouds 3D Raymarch
+//   - Spatial-Hashed Sparse Brick SDF GI + 5x5 A-Trous Bilateral Denoiser
+//   - Uber-Material VioVisBuf (Clear, 128-tri SW Raster, 16x16 Classify, Shade)
+//   - Live GPU XPBD Cloth & Groom Hair Solvers
+//   - 2x2 Diagnostic G-Buffer Contact Sheet
+// ============================================================================
+
+// --- 1. Semantic Actor Pick + RG16F Velocity MRT ---
+cbuffer PickVelCB : register(b16) {
+    float4x4 g_pv_prev_model;
+    uint4    g_pv_pick_info; // x = actor_pick_id
+};
+
+struct PickVelMRTOut {
+    float4 hdr_color    : SV_Target0;
+    float4 normal_rough : SV_Target1;
+    float2 velocity_rg  : SV_Target2;
+    uint   actor_pick   : SV_Target3;
+};
+
+PickVelMRTOut pick_vel_mrt_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
+    PbrMRTOut base = pbr_mrt_ps(input, is_front);
+    float2 cur_ndc = input.cur_clip.xy / max(abs(input.cur_clip.w), 1e-4);
+    float4 prev_clip = mul(g_frame.prev_view_proj, float4(input.world_pos, 1.0));
+    float2 prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 1e-4);
+    PickVelMRTOut o;
+    o.hdr_color = base.hdr_color;
+    o.normal_rough = base.normal_rough;
+    o.velocity_rg = (prev_ndc - cur_ndc) * float2(0.5, -0.5);
+    o.actor_pick = g_pv_pick_info.x;
+    return o;
+}
+
+// --- 2. GPU Indirect Frustum Cull ---
+struct GpuIndirectRecordHlsl {
+    float4x4 model;
+    float4   bound_center_radius;
+    uint4    cmd_info; // first_index, index_count, base_vertex, mesh_slot
+};
+
+cbuffer IndirectCullCB : register(b17) {
+    float4 g_ic_planes[6];
+    uint4  g_ic_counts; // x = record_count
+};
+
+StructuredBuffer<GpuIndirectRecordHlsl> g_ic_records_srv : register(t37);
+RWStructuredBuffer<uint>                g_ic_vis_flags   : register(u18);
+RWStructuredBuffer<uint>                g_ic_vis_count   : register(u19);
+
+[numthreads(64, 1, 1)]
+void indirect_cull_cs(uint3 gid : SV_DispatchThreadID) {
+    uint idx = gid.x;
+    if (idx >= g_ic_counts.x) return;
+    GpuIndirectRecordHlsl r = g_ic_records_srv[idx];
+    float3 lc = r.bound_center_radius.xyz;
+    float3 wc = mul(r.model, float4(lc, 1.0)).xyz;
+    float sx = length(float3(r.model[0][0], r.model[1][0], r.model[2][0]));
+    float sy = length(float3(r.model[0][1], r.model[1][1], r.model[2][1]));
+    float sz = length(float3(r.model[0][2], r.model[1][2], r.model[2][2]));
+    float wr = r.bound_center_radius.w * max(max(sx, sy), max(sz, 1e-4));
+    bool vis = true;
+    [unroll]
+    for (int p = 0; p < 6; ++p) {
+        if (dot(g_ic_planes[p].xyz, wc) + g_ic_planes[p].w < -wr) {
+            vis = false;
+            break;
+        }
+    }
+    g_ic_vis_flags[idx] = vis ? 1u : 0u;
+    if (vis) InterlockedAdd(g_ic_vis_count[0], 1u);
+}
+
+// --- 3. Pure-GPU 3D Navier-Stokes Fluid Compute + Raymarch Composite ---
+cbuffer FluidSimCB : register(b18) {
+    uint4  g_fs_dims;      // x=nx, y=ny, z=nz, w=jacobi_iters
+    float4 g_fs_params;    // x=dt, y=buoyancy, z=vorticity, w=dissipation
+    float4 g_fs_inj_pos_r; // xyz=uvw center, w=radius
+    float4 g_fs_inj_val;   // x=density, y=temp, z=vel_x, w=vel_z
+};
+
+cbuffer FluidVolCB : register(b19) {
+    float4 g_fv_bounds_min; // xyz=min, w=enabled
+    float4 g_fv_bounds_max; // xyz=max, w=density_scale
+    float4 g_fv_params;     // x=fire_intensity, y=buoyancy, z=vorticity, w=grid_dim
+};
+
+Texture3D<float4>   g_fluid_dens_src : register(t38);
+Texture3D<float4>   g_fluid_vel_src  : register(t39);
+Texture3D<float>    g_fluid_div_src  : register(t40);
+Texture3D<float>    g_fluid_pres_src : register(t41);
+RWTexture3D<float4> g_fluid_dens_dst : register(u20);
+RWTexture3D<float4> g_fluid_vel_dst  : register(u21);
+RWTexture3D<float>  g_fluid_div_dst  : register(u22);
+RWTexture3D<float>  g_fluid_pres_dst : register(u23);
+
+[numthreads(4, 4, 4)]
+void fluid3d_inject_cs(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= g_fs_dims.x || gid.y >= g_fs_dims.y || gid.z >= g_fs_dims.z) return;
+    float3 uvw = (float3(gid) + 0.5) / float3(g_fs_dims.xyz);
+    float d = length(uvw - g_fs_inj_pos_r.xyz);
+    float r = max(g_fs_inj_pos_r.w, 0.02);
+    float falloff = saturate(1.0 - d / r);
+    falloff = falloff * falloff;
+    float4 dens = g_fluid_dens_src.Load(int4(gid, 0));
+    float4 vel = g_fluid_vel_src.Load(int4(gid, 0));
+    if (falloff > 0.001) {
+        dens.x += g_fs_inj_val.x * falloff * g_fs_params.x * 8.0;
+        dens.y = max(dens.y, g_fs_inj_val.y * falloff);
+        vel.x += g_fs_inj_val.z * falloff;
+        vel.z += g_fs_inj_val.w * falloff;
+    }
+    g_fluid_dens_dst[gid] = dens;
+    g_fluid_vel_dst[gid] = vel;
+}
+
+[numthreads(4, 4, 4)]
+void fluid3d_advect_cs(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= g_fs_dims.x || gid.y >= g_fs_dims.y || gid.z >= g_fs_dims.z) return;
+    float3 dim = float3(g_fs_dims.xyz);
+    float3 uvw = (float3(gid) + 0.5) / dim;
+    float4 vel = g_fluid_vel_src.Load(int4(gid, 0));
+    float dt = max(g_fs_params.x, 1e-4);
+    float3 prev_uvw = saturate(uvw - vel.xyz * (dt * 0.08));
+    float4 adv_dens = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, prev_uvw, 0.0) * g_fs_params.w;
+    float4 adv_vel = g_fluid_vel_src.SampleLevel(g_clamp_linear_samp, prev_uvw, 0.0) * 0.992;
+    adv_vel.z += adv_dens.y * g_fs_params.y * dt * 0.25;
+    adv_dens.y = max(0.0, adv_dens.y - dt * 0.45);
+    g_fluid_dens_dst[gid] = adv_dens;
+    g_fluid_vel_dst[gid] = adv_vel;
+}
+
+[numthreads(4, 4, 4)]
+void fluid3d_divergence_cs(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= g_fs_dims.x || gid.y >= g_fs_dims.y || gid.z >= g_fs_dims.z) return;
+    int3 mx = int3(g_fs_dims.xyz) - 1;
+    int3 p = int3(gid);
+    float vx1 = g_fluid_vel_src.Load(int4(min(p + int3(1,0,0), mx), 0)).x;
+    float vx0 = g_fluid_vel_src.Load(int4(max(p - int3(1,0,0), 0), 0)).x;
+    float vy1 = g_fluid_vel_src.Load(int4(min(p + int3(0,1,0), mx), 0)).y;
+    float vy0 = g_fluid_vel_src.Load(int4(max(p - int3(0,1,0), 0), 0)).y;
+    float vz1 = g_fluid_vel_src.Load(int4(min(p + int3(0,0,1), mx), 0)).z;
+    float vz0 = g_fluid_vel_src.Load(int4(max(p - int3(0,0,1), 0), 0)).z;
+    g_fluid_div_dst[gid] = 0.5 * ((vx1 - vx0) + (vy1 - vy0) + (vz1 - vz0));
+}
+
+[numthreads(4, 4, 4)]
+void fluid3d_jacobi_cs(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= g_fs_dims.x || gid.y >= g_fs_dims.y || gid.z >= g_fs_dims.z) return;
+    int3 mx = int3(g_fs_dims.xyz) - 1;
+    int3 p = int3(gid);
+    float pL = g_fluid_pres_src.Load(int4(max(p - int3(1,0,0), 0), 0));
+    float pR = g_fluid_pres_src.Load(int4(min(p + int3(1,0,0), mx), 0));
+    float pD = g_fluid_pres_src.Load(int4(max(p - int3(0,1,0), 0), 0));
+    float pU = g_fluid_pres_src.Load(int4(min(p + int3(0,1,0), mx), 0));
+    float pB = g_fluid_pres_src.Load(int4(max(p - int3(0,0,1), 0), 0));
+    float pF = g_fluid_pres_src.Load(int4(min(p + int3(0,0,1), mx), 0));
+    float div = g_fluid_div_src.Load(int4(p, 0));
+    g_fluid_pres_dst[gid] = (pL + pR + pD + pU + pB + pF - div) * (1.0 / 6.0);
+}
+
+[numthreads(4, 4, 4)]
+void fluid3d_project_cs(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= g_fs_dims.x || gid.y >= g_fs_dims.y || gid.z >= g_fs_dims.z) return;
+    int3 mx = int3(g_fs_dims.xyz) - 1;
+    int3 p = int3(gid);
+    float pL = g_fluid_pres_src.Load(int4(max(p - int3(1,0,0), 0), 0));
+    float pR = g_fluid_pres_src.Load(int4(min(p + int3(1,0,0), mx), 0));
+    float pD = g_fluid_pres_src.Load(int4(max(p - int3(0,1,0), 0), 0));
+    float pU = g_fluid_pres_src.Load(int4(min(p + int3(0,1,0), mx), 0));
+    float pB = g_fluid_pres_src.Load(int4(max(p - int3(0,0,1), 0), 0));
+    float pF = g_fluid_pres_src.Load(int4(min(p + int3(0,0,1), mx), 0));
+    float4 vel = g_fluid_vel_src.Load(int4(p, 0));
+    vel.xyz -= 0.5 * float3(pR - pL, pU - pD, pF - pB);
+    g_fluid_vel_dst[gid] = vel;
+}
+
+float4 fluid3d_composite_ps(SkyVSOut input) : SV_Target {
+    if (g_fv_bounds_min.w < 0.5) return float4(0, 0, 0, 0);
+    float3 ro = g_frame.camera_pos.xyz;
+    float3 far_p = ReconstructWorldPos(input.uv, 0.999);
+    float3 rd = normalize(far_p - ro);
+    float3 inv_rd = 1.0 / (rd + sign(rd + 1e-6) * 1e-6);
+    float3 t0 = (g_fv_bounds_min.xyz - ro) * inv_rd;
+    float3 t1 = (g_fv_bounds_max.xyz - ro) * inv_rd;
+    float3 tmin = min(t0, t1);
+    float3 tmax = max(t0, t1);
+    float t_enter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+    float t_exit = min(min(tmax.x, tmax.y), tmax.z);
+    if (t_exit <= t_enter) return float4(0, 0, 0, 0);
+    float3 ext = max(g_fv_bounds_max.xyz - g_fv_bounds_min.xyz, float3(1, 1, 1));
+    float dt = (t_exit - t_enter) / 24.0;
+    float trans = 1.0;
+    float3 scatter = float3(0, 0, 0);
+    for (int i = 0; i < 24; ++i) {
+        float t = t_enter + (float(i) + 0.5) * dt;
+        float3 uvw = (ro + rd * t - g_fv_bounds_min.xyz) / ext;
+        float4 fv = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(uvw), 0.0);
+        float dens = max(fv.x, 0.0) * g_fv_bounds_max.w;
+        float fire = max(fv.y, 0.0) * g_fv_params.x;
+        float step_alpha = 1.0 - exp(-dens * dt * 0.008);
+        float3 fire_col = lerp(float3(1.0, 0.25, 0.04), float3(1.0, 0.85, 0.45), saturate(fire * 0.5));
+        float3 smoke_col = g_frame.sun_color.rgb * 0.55 + g_frame.sky_color.rgb * 0.25;
+        scatter += trans * (smoke_col * step_alpha + fire_col * fire * dt * 0.004);
+        trans *= (1.0 - step_alpha);
+        if (trans < 0.02) break;
+    }
+    return float4(scatter, saturate(1.0 - trans));
+}
+
+// --- 4. Stockham Radix-2 FFT Ocean & Wave Compute ---
+cbuffer OceanParamsCB : register(b20) {
+    uint   g_oc_grid_size;
+    float  g_oc_patch_size_cm;
+    float  g_oc_wind_speed_mps;
+    float  g_oc_time_s;
+    float2 g_oc_wind_dir;
+    float  g_oc_choppiness;
+    float  g_oc_foam_threshold;
+};
+
+cbuffer OceanFftPassCB : register(b25) {
+    uint g_fft_grid_size;
+    uint g_fft_stage;
+    uint g_fft_direction; // 0 = horizontal, 1 = vertical
+    uint g_fft_pad;
+};
+
+RWStructuredBuffer<float4> g_ocean_out_uav   : register(u24);
+StructuredBuffer<float2>   g_fft_in_srv      : register(t42);
+RWStructuredBuffer<float2> g_fft_out_uav     : register(u25);
+StructuredBuffer<float2>   g_fft_disp_x_srv  : register(t43);
+StructuredBuffer<float2>   g_fft_disp_z_srv  : register(t44);
+
+static float2 CplxMul(float2 a, float2 b) {
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+[numthreads(8, 8, 1)]
+void ocean_wave_cs(uint3 gid : SV_DispatchThreadID) {
+    uint N = max(g_oc_grid_size, 1u);
+    if (gid.x >= N || gid.y >= N) return;
+    float2 uv = (float2(gid.xy) + 0.5) / float(N);
+    float2 pos_m = uv * (g_oc_patch_size_cm * 0.01);
+    float2 wdir = normalize(g_oc_wind_dir + float2(1e-5, 0.0));
+
+    float h_m = 0.0;
+    float2 disp_m = float2(0.0, 0.0);
+    float j_xx = 1.0, j_yy = 1.0, j_xy = 0.0;
+    [unroll]
+    for (int k = 0; k < 8; ++k) {
+        float fk = float(k);
+        float ang = (fk - 3.5) * 0.34;
+        float ca = cos(ang), sa = sin(ang);
+        float2 d = normalize(float2(wdir.x * ca - wdir.y * sa, wdir.x * sa + wdir.y * ca));
+        float wl = max(3.5, 36.0 / pow(1.45, fk));
+        float k_num = 6.2831853 / wl;
+        float w_freq = sqrt(9.81 * k_num);
+        float amp = (0.28 * (g_oc_wind_speed_mps / 14.0)) / pow(1.42, fk);
+        float phase = dot(d, pos_m) * k_num - w_freq * g_oc_time_s + fk * 1.71;
+        float sp = sin(phase), cp = cos(phase);
+        h_m += amp * sp;
+        disp_m += d * (amp * g_oc_choppiness * cp);
+        float qk = amp * g_oc_choppiness * k_num * sp;
+        j_xx -= d.x * d.x * qk;
+        j_yy -= d.y * d.y * qk;
+        j_xy -= d.x * d.y * qk;
+    }
+    float J = j_xx * j_yy - j_xy * j_xy;
+    float foam = clamp((1.0 - J) * 1.25 - g_oc_foam_threshold, 0.0, 1.0);
+    g_ocean_out_uav[gid.y * N + gid.x] = float4(h_m * 100.0, disp_m.x * 100.0, disp_m.y * 100.0, foam);
+}
+
+[numthreads(8, 8, 1)]
+void ocean_fft_spectrum_cs(uint3 gid : SV_DispatchThreadID) {
+    uint N = max(g_oc_grid_size, 2u);
+    if (gid.x >= N || gid.y >= N) return;
+    float kx = (float(gid.x) - float(N) * 0.5) * (6.2831853 / max(g_oc_patch_size_cm * 0.01, 1.0));
+    float ky = (float(gid.y) - float(N) * 0.5) * (6.2831853 / max(g_oc_patch_size_cm * 0.01, 1.0));
+    float klen = max(length(float2(kx, ky)), 1e-4);
+    float2 kdir = float2(kx, ky) / klen;
+    float2 wdir = normalize(g_oc_wind_dir + float2(1e-5, 0.0));
+    float L = max((g_oc_wind_speed_mps * g_oc_wind_speed_mps) / 9.81, 1.0);
+    float kL = klen * L;
+    float kw = dot(kdir, wdir);
+    float phillips = (exp(-1.0 / max(kL * kL, 1e-4)) / max(klen * klen * klen * klen, 1e-6)) * (kw * kw) * 0.02;
+    float amp = sqrt(max(phillips, 0.0));
+    float omega = sqrt(9.81 * klen);
+    float phase = omega * g_oc_time_s + float(gid.x * 13u + gid.y * 29u) * 0.17;
+    g_fft_out_uav[gid.y * N + gid.x] = float2(cos(phase) * amp, sin(phase) * amp);
+}
+
+[numthreads(8, 8, 1)]
+void ocean_fft_pass_cs(uint3 gid : SV_DispatchThreadID) {
+    uint N = max(g_fft_grid_size, 2u);
+    if (gid.x >= N || gid.y >= N) return;
+    uint half_step = 1u << g_fft_stage;
+    uint span = half_step << 1u;
+    uint coord = (g_fft_direction == 0u) ? gid.x : gid.y;
+    uint base_idx = (coord / span) * span;
+    uint k = coord % half_step;
+    uint idx0 = base_idx + k;
+    uint idx1 = idx0 + half_step;
+    uint2 p0 = (g_fft_direction == 0u) ? uint2(idx0, gid.y) : uint2(gid.x, idx0);
+    uint2 p1 = (g_fft_direction == 0u) ? uint2(idx1, gid.y) : uint2(gid.x, idx1);
+    float ang = 6.2831853 * float(k) / float(span);
+    float2 tw = float2(cos(ang), sin(ang));
+    float2 a = g_fft_in_srv[p0.y * N + p0.x];
+    float2 b = CplxMul(tw, g_fft_in_srv[p1.y * N + p1.x]);
+    bool is_top = ((coord % span) < half_step);
+    g_fft_out_uav[gid.y * N + gid.x] = is_top ? (a + b) : (a - b);
+}
+
+[numthreads(8, 8, 1)]
+void ocean_fft_final_cs(uint3 gid : SV_DispatchThreadID) {
+    uint N = max(g_oc_grid_size, 2u);
+    if (gid.x >= N || gid.y >= N) return;
+    uint idx = gid.y * N + gid.x;
+    float sgn = (((gid.x + gid.y) & 1u) != 0u) ? -1.0 : 1.0;
+    float h = g_fft_in_srv[idx].x * sgn * 80.0;
+    float dx = g_fft_disp_x_srv[idx].x * sgn * g_oc_choppiness * 40.0;
+    float dz = g_fft_disp_z_srv[idx].x * sgn * g_oc_choppiness * 40.0;
+    float foam = saturate(abs(h) * 0.03 - g_oc_foam_threshold);
+    g_ocean_out_uav[idx] = float4(h, dx, dz, foam);
+}
+
+// --- 5. Volumetric Clouds 3D Raymarch ---
+cbuffer CloudsCB : register(b21) {
+    float4 g_cl_alt_cov;  // x=base_alt, y=top_alt, z=coverage, w=enabled
+    float4 g_cl_scat_wnd; // x=g_fwd, y=g_back, z=wind_offset, w=shadow_strength
+};
+
+static float CloudHash3(float3 p) {
+    p = frac(p * 0.3183099 + 0.1);
+    p *= 17.0;
+    return frac(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+float4 clouds_3d_ps(SkyVSOut input) : SV_Target {
+    if (g_cl_alt_cov.w < 0.5) return float4(0, 0, 0, 0);
+    float3 ro = g_frame.camera_pos.xyz;
+    float3 rd = normalize(ReconstructWorldPos(input.uv, 0.999) - ro);
+    if (rd.z <= 0.02) return float4(0, 0, 0, 0);
+    float t0 = max((g_cl_alt_cov.x - ro.z) / rd.z, 0.0);
+    float t1 = max((g_cl_alt_cov.y - ro.z) / rd.z, t0 + 1.0);
+    float dt = min((t1 - t0) / 12.0, 25000.0);
+    float trans = 1.0;
+    float3 col = float3(0, 0, 0);
+    float3 sun_dir = normalize(g_frame.sun_dir.xyz);
+    float hg = lerp(0.65, 1.35, pow(saturate(dot(rd, sun_dir)), 4.0));
+    for (int i = 0; i < 12; ++i) {
+        float3 p = ro + rd * (t0 + (float(i) + 0.5) * dt);
+        float n = CloudHash3(floor((p + float3(g_cl_scat_wnd.z, 0, 0)) * 0.000018));
+        float d = saturate((n - (1.0 - g_cl_alt_cov.z)) * 2.5);
+        float a = 1.0 - exp(-d * 0.45);
+        col += trans * g_frame.sun_color.rgb * hg * a * 0.85;
+        trans *= (1.0 - a);
+        if (trans < 0.05) break;
+    }
+    return float4(col, saturate(1.0 - trans));
+}
+
+// --- 6. Spatial-Hashed Sparse Brick SDF GI + 5x5 A-Trous Bilateral Denoiser ---
+struct GpuRadianceProbeHlsl {
+    float4 pos_conf;
+    float4 normal_oct;
+    float4 sh_l0;
+    float4 sh_l1_dir;
+};
+
+struct GpuProbeHashCellHlsl {
+    uint start;
+    uint count;
+};
+
+cbuffer SparseSdfCB : register(b22) {
+    float4 g_ss_grid_min_voxel;
+    int4   g_ss_brick_min_cnt;
+    uint4  g_ss_brick_grid_dims;
+    float4 g_ss_probe_params; // x=cell_size, y=probe_count, z=table_mask, w=enabled
+};
+
+cbuffer SparseAtrousCB : register(b26) {
+    uint4 g_sa_params; // x=width, y=height, z=step_size, w=pad
+};
+
+StructuredBuffer<uint>                 g_ss_brick_table : register(t45);
+StructuredBuffer<float>                g_ss_brick_pool  : register(t46);
+StructuredBuffer<GpuRadianceProbeHlsl> g_ss_probes      : register(t47);
+StructuredBuffer<GpuProbeHashCellHlsl> g_ss_hash_table  : register(t48);
+StructuredBuffer<uint>                 g_ss_probe_idxs  : register(t49);
+RWTexture2D<float4>                    g_ss_gi_out_uav  : register(u26);
+Texture2D<float4>                      g_sa_gi_in_tex   : register(t50);
+
+static uint SparseHashCell(int3 c, uint mask) {
+    uint h = (uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u) ^ (uint(c.z) * 83492791u);
+    return h & mask;
+}
+
+static float SampleSparseBrickSdf(float3 wp) {
+    float vsz = max(g_ss_grid_min_voxel.w, 1.0);
+    float3 gv = (wp - g_ss_grid_min_voxel.xyz) / vsz;
+    int3 bi = int3(floor(gv * 0.125));
+    if (any(bi < 0) || uint(bi.x) >= g_ss_brick_grid_dims.x ||
+        uint(bi.y) >= g_ss_brick_grid_dims.y || uint(bi.z) >= g_ss_brick_grid_dims.z) {
+        return vsz * 8.0;
+    }
+    uint fb = (uint(bi.z) * g_ss_brick_grid_dims.y + uint(bi.y)) * g_ss_brick_grid_dims.x + uint(bi.x);
+    uint slot = g_ss_brick_table[fb];
+    if (slot == 0xFFFFFFFFu) return vsz * 8.0;
+    float3 lf = clamp(gv - float3(bi) * 8.0, 0.0, 6.999);
+    uint3 l0 = uint3(lf);
+    uint3 l1 = min(l0 + 1u, 7u);
+    float3 f = frac(lf);
+    uint base = slot * 512u;
+    float c00 = lerp(g_ss_brick_pool[base + l0.z*64u + l0.y*8u + l0.x], g_ss_brick_pool[base + l0.z*64u + l0.y*8u + l1.x], f.x);
+    float c10 = lerp(g_ss_brick_pool[base + l0.z*64u + l1.y*8u + l0.x], g_ss_brick_pool[base + l0.z*64u + l1.y*8u + l1.x], f.x);
+    float c01 = lerp(g_ss_brick_pool[base + l1.z*64u + l0.y*8u + l0.x], g_ss_brick_pool[base + l1.z*64u + l0.y*8u + l1.x], f.x);
+    float c11 = lerp(g_ss_brick_pool[base + l1.z*64u + l1.y*8u + l0.x], g_ss_brick_pool[base + l1.z*64u + l1.y*8u + l1.x], f.x);
+    return lerp(lerp(c00, c10, f.y), lerp(c01, c11, f.y), f.z);
+}
+
+static float TraceSparseSdfPenumbra(float3 p0, float3 p1) {
+    if (g_ss_brick_grid_dims.w == 0u) return 1.0;
+    float3 delta = p1 - p0;
+    float dist = length(delta);
+    float vsz = max(g_ss_grid_min_voxel.w, 1.0);
+    if (dist <= vsz * 0.75) return 1.0;
+    float3 dir = delta / dist;
+    float t = vsz * 0.55;
+    float t_end = dist - vsz * 0.45;
+    float vis = 1.0;
+    for (int s = 0; s < 16; ++s) {
+        if (t >= t_end) break;
+        float d = SampleSparseBrickSdf(p0 + dir * t);
+        if (d < -vsz * 0.25) return 0.0;
+        float pen = saturate((d + vsz * 0.25) / max(t * 0.22 + vsz * 0.65, 1e-3));
+        vis = min(vis, pen * pen * (3.0 - 2.0 * pen));
+        if (vis <= 0.01) return 0.0;
+        t += max(d * 0.85, vsz * 0.55);
+    }
+    return vis;
+}
+
+[numthreads(8, 8, 1)]
+void sparse_sdf_gi_cs(uint3 gid : SV_DispatchThreadID) {
+    uint w = 0u, h = 0u;
+    g_ss_gi_out_uav.GetDimensions(w, h);
+    if (gid.x >= w || gid.y >= h) return;
+    if (g_ss_probe_params.w < 0.5) {
+        g_ss_gi_out_uav[gid.xy] = float4(0, 0, 0, 0);
+        return;
+    }
+    float2 uv = (float2(gid.xy) + 0.5) / float2(w, h);
+    float d = g_depth_tex.SampleLevel(g_nearest_samp, uv, 0.0);
+    float4 nr = g_normal_rough.SampleLevel(g_nearest_samp, uv, 0.0);
+    if (d >= 0.9998 || nr.a <= 0.001) {
+        g_ss_gi_out_uav[gid.xy] = float4(0, 0, 0, 0);
+        return;
+    }
+    float3 wp = ReconstructWorldPos(uv, d);
+    float3 wn = normalize(nr.xyz * 2.0 - 1.0);
+    float cell = max(g_ss_probe_params.x, 10.0);
+    uint mask = max(uint(g_ss_probe_params.z), 1u);
+    int3 c0 = int3(floor(wp / cell));
+    float max_r = cell * 3.0;
+    float max_r2 = max_r * max_r;
+    float wsum = 0.0;
+    float3 rsum = float3(0, 0, 0);
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                uint bucket = SparseHashCell(c0 + int3(dx, dy, dz), mask);
+                GpuProbeHashCellHlsl hc = g_ss_hash_table[bucket];
+                uint lim = min(hc.count, 16u);
+                for (uint k = 0u; k < lim; ++k) {
+                    GpuRadianceProbeHlsl pr = g_ss_probes[g_ss_probe_idxs[hc.start + k]];
+                    float3 diff = wp - pr.pos_conf.xyz;
+                    float d2 = dot(diff, diff);
+                    if (d2 >= max_r2) continue;
+                    float u = saturate(1.0 - sqrt(d2) / max_r);
+                    float c1 = u * u * (3.0 - 2.0 * u); // C1 cubic falloff
+                    float nw = smoothstep(0.05, 0.45, dot(wn, pr.normal_oct.xyz));
+                    if (nw <= 1e-4) continue;
+                    float vis = TraceSparseSdfPenumbra(wp + wn * 6.0, pr.pos_conf.xyz + pr.normal_oct.xyz * 6.0);
+                    float wt = c1 * nw * vis * max(pr.pos_conf.w, 0.1);
+                    rsum += max(pr.sh_l0.rgb, 0.0) * wt;
+                    wsum += wt;
+                }
+            }
+        }
+    }
+    float3 rad = (wsum > 1e-5) ? (rsum / max(wsum, 0.05)) : float3(0, 0, 0);
+    g_ss_gi_out_uav[gid.xy] = float4(rad, (wsum > 1e-5) ? 1.0 : 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void sparse_gi_atrous_cs(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= g_sa_params.x || gid.y >= g_sa_params.y) return;
+    int2 c = int2(gid.xy);
+    float4 c_gi = g_sa_gi_in_tex.Load(int3(c, 0));
+    float c_d = g_depth_tex.Load(int3(c, 0));
+    float4 c_nr = g_normal_rough.Load(int3(c, 0));
+    if (c_d >= 0.9998 || c_nr.a <= 0.001) {
+        g_ss_gi_out_uav[gid.xy] = c_gi;
+        return;
+    }
+    float3 c_n = normalize(c_nr.xyz * 2.0 - 1.0);
+    int step_sz = max(int(g_sa_params.z), 1);
+    static const float kAtrous[5] = { 0.0625, 0.25, 0.375, 0.25, 0.0625 };
+    float3 sum = float3(0, 0, 0);
+    float wsum = 0.0;
+    for (int ky = -2; ky <= 2; ++ky) {
+        for (int kx = -2; kx <= 2; ++kx) {
+            int2 p = clamp(c + int2(kx, ky) * step_sz, int2(0, 0), int2(g_sa_params.x - 1u, g_sa_params.y - 1u));
+            float4 s_gi = g_sa_gi_in_tex.Load(int3(p, 0));
+            float s_d = g_depth_tex.Load(int3(p, 0));
+            float4 s_nr = g_normal_rough.Load(int3(p, 0));
+            float3 s_n = normalize(s_nr.xyz * 2.0 - 1.0 + float3(0, 0, 1e-5));
+            float w_k = kAtrous[kx + 2] * kAtrous[ky + 2];
+            float w_n = pow(saturate(dot(c_n, s_n)), 12.0);
+            float w_d = exp(-abs(s_d - c_d) * 400.0);
+            float w = w_k * w_n * w_d;
+            sum += s_gi.rgb * w;
+            wsum += w;
+        }
+    }
+    g_ss_gi_out_uav[gid.xy] = (wsum > 1e-5) ? float4(sum / wsum, c_gi.a) : c_gi;
+}
+
+// --- 7. Wave 7/8 Uber-Material VioVisBuf (Clear, SW Raster, 16x16 Classify, Shade) ---
+struct VisBufDrawDescHlsl {
+    float4x4 model;
+    float4   base_color;
+    float4   mat_params;   // x=metallic, y=roughness, z=wet, w=flags
+    uint4    mesh_offsets; // x=vert_off, y=meshlet_off, z=mvert_off, w=mtri_off
+    uint4    tex_indices;  // x=albedo_slot, y=normal_slot, z=mra_slot, w=material_class_id
+};
+
+struct VisBufSwTaskHlsl {
+    uint draw_idx;
+    uint local_meshlet_idx;
+    uint global_meshlet_idx;
+    uint pad;
+};
+
+struct VisBufVertexHlsl {
+    float4 pos_u;
+    float4 norm_v;
+    float4 color;
+};
+
+cbuffer VisBufCB : register(b23) {
+    uint4    g_vb_dims_counts; // x=w, y=h, z=sw_task_count, w=draw_count
+    uint4    g_vb_tile_flags;  // x=tiles_x, y=tiles_y, z=cluster_light_cnt, w=flags
+    float4   g_vb_cam_pos;     // xyz=cam_pos, w=sun_intensity
+    float4   g_vb_sun_dir;     // xyz=sun_dir, w=sky_intensity
+    float4   g_vb_sun_col;
+    float4   g_vb_sky_col;
+    float4x4 g_vb_view_proj;
+};
+
+StructuredBuffer<VisBufDrawDescHlsl> g_vb_draws    : register(t51);
+StructuredBuffer<VisBufSwTaskHlsl>   g_vb_tasks    : register(t52);
+StructuredBuffer<GpuMeshlet>         g_vb_meshlets : register(t53);
+StructuredBuffer<uint>               g_vb_mverts   : register(t54);
+StructuredBuffer<uint>               g_vb_mtris    : register(t55);
+StructuredBuffer<VisBufVertexHlsl>   g_vb_verts    : register(t56);
+RWStructuredBuffer<uint>             g_vb_sw_depth : register(u27);
+RWStructuredBuffer<uint>             g_vb_sw_vis   : register(u28);
+RWStructuredBuffer<uint>             g_vb_tiles    : register(u29);
+RWStructuredBuffer<uint>             g_vb_stats    : register(u30); // [0]=sw_tris, [1]=shaded_px, [2]=tiles, [3]=mat_mask
+RWTexture2D<float4>                  g_vb_hdr_out  : register(u31);
+
+static float VisEdgeFn(float2 a, float2 b, float2 c) {
+    return (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
+}
+
+[numthreads(16, 16, 1)]
+void visbuf_clear_cs(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= g_vb_dims_counts.x || gid.y >= g_vb_dims_counts.y) return;
+    uint pix = gid.y * g_vb_dims_counts.x + gid.x;
+    g_vb_sw_depth[pix] = 0xFFFFFFFFu;
+    g_vb_sw_vis[pix] = 0u;
+}
+
+[numthreads(64, 1, 1)]
+void visbuf_sw_raster_cs(uint3 wg : SV_GroupID, uint tid : SV_GroupIndex) {
+    uint tg_id = wg.x;
+    if (tg_id >= g_vb_dims_counts.z) return;
+    VisBufSwTaskHlsl task = g_vb_tasks[tg_id];
+    VisBufDrawDescHlsl d = g_vb_draws[task.draw_idx];
+    GpuMeshlet m = g_vb_meshlets[task.global_meshlet_idx];
+    float2 dim = float2(g_vb_dims_counts.x, g_vb_dims_counts.y);
+
+    for (uint tri = tid; tri < m.triangle_count; tri += 64u) {
+        uint tb = d.mesh_offsets.w + m.triangle_offset + tri * 3u;
+        uint i0 = g_vb_mtris[tb + 0u];
+        uint i1 = g_vb_mtris[tb + 1u];
+        uint i2 = g_vb_mtris[tb + 2u];
+        uint v0 = d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + i0];
+        uint v1 = d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + i1];
+        uint v2 = d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + i2];
+        float3 wp0 = mul(d.model, float4(g_vb_verts[v0].pos_u.xyz, 1.0)).xyz;
+        float3 wp1 = mul(d.model, float4(g_vb_verts[v1].pos_u.xyz, 1.0)).xyz;
+        float3 wp2 = mul(d.model, float4(g_vb_verts[v2].pos_u.xyz, 1.0)).xyz;
+        float3 fn = cross(wp1 - wp0, wp2 - wp0);
+        if (dot(fn, g_vb_cam_pos.xyz - wp0) <= 0.0) continue;
+
+        float4 c0 = mul(g_vb_view_proj, float4(wp0, 1.0));
+        float4 c1 = mul(g_vb_view_proj, float4(wp1, 1.0));
+        float4 c2 = mul(g_vb_view_proj, float4(wp2, 1.0));
+        if (c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4) continue;
+        float3 ndc0 = c0.xyz / c0.w;
+        float3 ndc1 = c1.xyz / c1.w;
+        float3 ndc2 = c2.xyz / c2.w;
+        float2 s0 = float2((ndc0.x * 0.5 + 0.5) * dim.x, (0.5 - ndc0.y * 0.5) * dim.y);
+        float2 s1 = float2((ndc1.x * 0.5 + 0.5) * dim.x, (0.5 - ndc1.y * 0.5) * dim.y);
+        float2 s2 = float2((ndc2.x * 0.5 + 0.5) * dim.x, (0.5 - ndc2.y * 0.5) * dim.y);
+        float area = VisEdgeFn(s0, s1, s2);
+        if (abs(area) < 1e-5) continue;
+        float inv_a = 1.0 / area;
+
+        int min_x = max(0, int(floor(min(s0.x, min(s1.x, s2.x)))));
+        int max_x = min(int(g_vb_dims_counts.x) - 1, int(ceil(max(s0.x, max(s1.x, s2.x)))));
+        int min_y = max(0, int(floor(min(s0.y, min(s1.y, s2.y)))));
+        int max_y = min(int(g_vb_dims_counts.y) - 1, int(ceil(max(s0.y, max(s1.y, s2.y)))));
+        if (min_x > max_x || min_y > max_y) continue;
+        max_x = min(max_x, min_x + 127);
+        max_y = min(max_y, min_y + 127);
+
+        uint vis_id = ((task.draw_idx + 1u) << 18u) | ((task.local_meshlet_idx & 0x7FFu) << 7u) | (tri & 0x7Fu);
+        bool wrote = false;
+        for (int py = min_y; py <= max_y; ++py) {
+            for (int px = min_x; px <= max_x; ++px) {
+                float2 p = float2(float(px) + 0.5, float(py) + 0.5);
+                float w0 = VisEdgeFn(s1, s2, p) * inv_a;
+                float w1 = VisEdgeFn(s2, s0, p) * inv_a;
+                float w2 = VisEdgeFn(s0, s1, p) * inv_a;
+                if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
+                    float z = w0 * ndc0.z + w1 * ndc1.z + w2 * ndc2.z;
+                    if (z >= 0.0 && z <= 1.0) {
+                        uint dz = uint(z * 16777215.0);
+                        uint pix = uint(py) * g_vb_dims_counts.x + uint(px);
+                        uint prev = 0xFFFFFFFFu;
+                        InterlockedMin(g_vb_sw_depth[pix], dz, prev);
+                        if (dz < prev) {
+                            g_vb_sw_vis[pix] = vis_id;
+                            wrote = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (wrote) InterlockedAdd(g_vb_stats[0], 1u);
+    }
+}
+
+groupshared uint s_vb_tile_mask;
+
+[numthreads(16, 16, 1)]
+void visbuf_classify_cs(uint3 gid : SV_DispatchThreadID, uint3 wg : SV_GroupID, uint tid : SV_GroupIndex) {
+    if (tid == 0u) s_vb_tile_mask = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (gid.x < g_vb_dims_counts.x && gid.y < g_vb_dims_counts.y) {
+        uint vis_id = g_vb_sw_vis[gid.y * g_vb_dims_counts.x + gid.x];
+        if (vis_id != 0u) {
+            uint draw_idx = (vis_id >> 18u) - 1u;
+            if (draw_idx < g_vb_dims_counts.w) {
+                uint mclass = g_vb_draws[draw_idx].tex_indices.w & 31u;
+                InterlockedOr(s_vb_tile_mask, (1u << mclass));
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0u && wg.x < g_vb_tile_flags.x && wg.y < g_vb_tile_flags.y) {
+        g_vb_tiles[wg.y * g_vb_tile_flags.x + wg.x] = s_vb_tile_mask;
+        if (s_vb_tile_mask != 0u) {
+            InterlockedAdd(g_vb_stats[2], 1u);
+            InterlockedOr(g_vb_stats[3], s_vb_tile_mask);
+        }
+    }
+}
+
+[numthreads(16, 16, 1)]
+void visbuf_shade_cs(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= g_vb_dims_counts.x || gid.y >= g_vb_dims_counts.y) return;
+    uint pix = gid.y * g_vb_dims_counts.x + gid.x;
+    uint vis_id = g_vb_sw_vis[pix];
+    if (vis_id == 0u) return;
+
+    uint draw_idx = (vis_id >> 18u) - 1u;
+    uint local_mid = (vis_id >> 7u) & 0x7FFu;
+    uint tri_idx = vis_id & 0x7Fu;
+    if (draw_idx >= g_vb_dims_counts.w) return;
+
+    VisBufDrawDescHlsl d = g_vb_draws[draw_idx];
+    GpuMeshlet m = g_vb_meshlets[d.mesh_offsets.y + local_mid];
+    if (tri_idx >= m.triangle_count) return;
+
+    uint tb = d.mesh_offsets.w + m.triangle_offset + tri_idx * 3u;
+    VisBufVertexHlsl gv0 = g_vb_verts[d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + g_vb_mtris[tb + 0u]]];
+    VisBufVertexHlsl gv1 = g_vb_verts[d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + g_vb_mtris[tb + 1u]]];
+    VisBufVertexHlsl gv2 = g_vb_verts[d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + g_vb_mtris[tb + 2u]]];
+
+    float3 wp0 = mul(d.model, float4(gv0.pos_u.xyz, 1.0)).xyz;
+    float3 wp1 = mul(d.model, float4(gv1.pos_u.xyz, 1.0)).xyz;
+    float3 wp2 = mul(d.model, float4(gv2.pos_u.xyz, 1.0)).xyz;
+    float4 c0 = mul(g_vb_view_proj, float4(wp0, 1.0));
+    float4 c1 = mul(g_vb_view_proj, float4(wp1, 1.0));
+    float4 c2 = mul(g_vb_view_proj, float4(wp2, 1.0));
+    float2 dim = float2(g_vb_dims_counts.x, g_vb_dims_counts.y);
+    float2 s0 = float2((c0.x / max(c0.w, 1e-4) * 0.5 + 0.5) * dim.x, (0.5 - c0.y / max(c0.w, 1e-4) * 0.5) * dim.y);
+    float2 s1 = float2((c1.x / max(c1.w, 1e-4) * 0.5 + 0.5) * dim.x, (0.5 - c1.y / max(c1.w, 1e-4) * 0.5) * dim.y);
+    float2 s2 = float2((c2.x / max(c2.w, 1e-4) * 0.5 + 0.5) * dim.x, (0.5 - c2.y / max(c2.w, 1e-4) * 0.5) * dim.y);
+    float2 p = float2(gid.xy) + 0.5;
+    float area = VisEdgeFn(s0, s1, s2);
+    float3 bary = float3(0.3333, 0.3333, 0.3333);
+    if (abs(area) > 1e-5) {
+        float inv_a = 1.0 / area;
+        float iw0 = saturate(VisEdgeFn(s1, s2, p) * inv_a) / max(c0.w, 1e-4);
+        float iw1 = saturate(VisEdgeFn(s2, s0, p) * inv_a) / max(c1.w, 1e-4);
+        float iw2 = saturate(VisEdgeFn(s0, s1, p) * inv_a) / max(c2.w, 1e-4);
+        bary = float3(iw0, iw1, iw2) / max(iw0 + iw1 + iw2, 1e-6);
+    }
+
+    float3 wp = wp0 * bary.x + wp1 * bary.y + wp2 * bary.z;
+    float3 ln = normalize(gv0.norm_v.xyz * bary.x + gv1.norm_v.xyz * bary.y + gv2.norm_v.xyz * bary.z + float3(0, 0, 1e-5));
+    float3 wn = normalize(mul((float3x3)d.model, ln) + float3(0, 0, 1e-5));
+    float3 vc = pow(saturate(gv0.color.rgb * bary.x + gv1.color.rgb * bary.y + gv2.color.rgb * bary.z), 2.2);
+    float3 albedo = d.base_color.rgb * vc;
+    float metallic = saturate(d.mat_params.x);
+    float rough = clamp(d.mat_params.y, 0.05, 1.0);
+    float3 V = normalize(g_vb_cam_pos.xyz - wp);
+    float3 L = normalize(g_vb_sun_dir.xyz);
+    float3 H = normalize(V + L);
+    float ndl = max(dot(wn, L), 0.0);
+    float ndv = max(dot(wn, V), 1e-4);
+    float ndh = max(dot(wn, H), 0.0);
+    float vdh = max(dot(V, H), 0.0);
+    float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+    float D = D_GGX(ndh, rough);
+    float G = G_Smith(ndv, ndl, rough);
+    float3 spec = (D * G * F) / max(4.0 * ndv * ndl, 1e-4);
+    float3 kD = (1.0 - F) * (1.0 - metallic);
+    float3 direct = (kD * albedo / 3.14159265 + spec) * g_vb_sun_col.rgb * g_vb_cam_pos.w * ndl;
+    float3 ambient = albedo * g_vb_sky_col.rgb * (g_vb_sun_dir.w * 0.25);
+    g_vb_hdr_out[gid.xy] = float4(direct + ambient, 1.0);
+    InterlockedAdd(g_vb_stats[1], 1u);
+}
+
+// --- 8. Wave 7/8 Live GPU XPBD Cloth & Groom Hair Compute Solvers ---
+struct ClothParticleHlsl {
+    float4 pos_invmass;
+    float4 prev_pos_pad;
+};
+
+struct ClothConstraintHlsl {
+    uint  i0;
+    uint  i1;
+    float rest_len;
+    float compliance;
+};
+
+struct HairPointHlsl {
+    float4 pos_invmass;
+    float4 prev_pos_restlen;
+};
+
+cbuffer ClothHairCB : register(b24) {
+    float4 g_ch_gravity_dt; // xyz=gravity, w=dt
+    float4 g_ch_wind_param; // xyz=wind, w=time_s (cloth) or rest_stiff (hair)
+    float4 g_ch_sphere_col; // xyz=center, w=radius
+    uint4  g_ch_counts;     // cloth: (pts, constrs, iters, flags) / hair: (strands, pps, iters, time_ms)
+};
+
+RWStructuredBuffer<ClothParticleHlsl>   g_cloth_particles : register(u32);
+StructuredBuffer<ClothConstraintHlsl>   g_cloth_constrs   : register(t57);
+RWStructuredBuffer<int>                 g_cloth_corr      : register(u33);
+StructuredBuffer<HairPointHlsl>         g_hair_rest       : register(t58);
+RWStructuredBuffer<HairPointHlsl>       g_hair_pts        : register(u34);
+
+[numthreads(64, 1, 1)]
+void cloth_predict_cs(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= g_ch_counts.x) return;
+    g_cloth_corr[i * 4u + 0u] = 0;
+    g_cloth_corr[i * 4u + 1u] = 0;
+    g_cloth_corr[i * 4u + 2u] = 0;
+    g_cloth_corr[i * 4u + 3u] = 0;
+    ClothParticleHlsl p = g_cloth_particles[i];
+    if (p.pos_invmass.w <= 0.0) return;
+    float dt = max(g_ch_gravity_dt.w, 1e-4);
+    float3 pos = p.pos_invmass.xyz;
+    float3 prev = p.prev_pos_pad.xyz;
+    float damp = clamp(1.0 - max(p.prev_pos_pad.w, 0.005), 0.90, 0.999);
+    float3 vel = (pos - prev) * damp;
+    float gust = 0.75 + 0.35 * sin(g_ch_wind_param.w * 3.1 + pos.x * 0.04 + pos.z * 0.03);
+    p.prev_pos_pad.xyz = pos;
+    p.pos_invmass.xyz = pos + vel + (g_ch_gravity_dt.xyz + g_ch_wind_param.xyz * gust) * (dt * dt);
+    g_cloth_particles[i] = p;
+}
+
+[numthreads(64, 1, 1)]
+void cloth_solve_cs(uint3 gid : SV_DispatchThreadID) {
+    uint ci = gid.x;
+    if (ci >= g_ch_counts.y) return;
+    ClothConstraintHlsl c = g_cloth_constrs[ci];
+    if (c.i0 >= g_ch_counts.x || c.i1 >= g_ch_counts.x) return;
+    float4 p0 = g_cloth_particles[c.i0].pos_invmass;
+    float4 p1 = g_cloth_particles[c.i1].pos_invmass;
+    float w0 = p0.w, w1 = p1.w, wsum = w0 + w1;
+    if (wsum <= 1e-8) return;
+    float3 diff = p0.xyz - p1.xyz;
+    float len = length(diff);
+    if (len <= 1e-6) return;
+    float dt = max(g_ch_gravity_dt.w, 1e-4);
+    float alpha = c.compliance / (dt * dt);
+    float dlambda = -(len - c.rest_len) / (wsum + alpha);
+    float3 dir = diff / len;
+    float3 dp0 = dir * (dlambda * w0);
+    float3 dp1 = -dir * (dlambda * w1);
+    const float kFix = 1024.0;
+    if (w0 > 0.0) {
+        InterlockedAdd(g_cloth_corr[c.i0 * 4u + 0u], int(round(dp0.x * kFix)));
+        InterlockedAdd(g_cloth_corr[c.i0 * 4u + 1u], int(round(dp0.y * kFix)));
+        InterlockedAdd(g_cloth_corr[c.i0 * 4u + 2u], int(round(dp0.z * kFix)));
+        InterlockedAdd(g_cloth_corr[c.i0 * 4u + 3u], 1);
+    }
+    if (w1 > 0.0) {
+        InterlockedAdd(g_cloth_corr[c.i1 * 4u + 0u], int(round(dp1.x * kFix)));
+        InterlockedAdd(g_cloth_corr[c.i1 * 4u + 1u], int(round(dp1.y * kFix)));
+        InterlockedAdd(g_cloth_corr[c.i1 * 4u + 2u], int(round(dp1.z * kFix)));
+        InterlockedAdd(g_cloth_corr[c.i1 * 4u + 3u], 1);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void cloth_apply_cs(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= g_ch_counts.x) return;
+    int cx = g_cloth_corr[i * 4u + 0u];
+    int cy = g_cloth_corr[i * 4u + 1u];
+    int cz = g_cloth_corr[i * 4u + 2u];
+    int cnt = g_cloth_corr[i * 4u + 3u];
+    g_cloth_corr[i * 4u + 0u] = 0;
+    g_cloth_corr[i * 4u + 1u] = 0;
+    g_cloth_corr[i * 4u + 2u] = 0;
+    g_cloth_corr[i * 4u + 3u] = 0;
+    ClothParticleHlsl p = g_cloth_particles[i];
+    if (p.pos_invmass.w <= 0.0) return;
+    float3 pos = p.pos_invmass.xyz;
+    if (cnt > 0) pos += float3(cx, cy, cz) / (1024.0 * float(cnt));
+    if (g_ch_sphere_col.w > 0.0) {
+        float3 to_p = pos - g_ch_sphere_col.xyz;
+        float dist = length(to_p);
+        float min_r = g_ch_sphere_col.w + 0.25;
+        if (dist < min_r) {
+            float3 n = (dist > 1e-5) ? (to_p / dist) : float3(0, 0, 1);
+            pos = g_ch_sphere_col.xyz + n * min_r;
+        }
+    }
+    if ((g_ch_counts.w & 1u) != 0u && pos.z < 0.0) pos.z = 0.0;
+    p.pos_invmass.xyz = pos;
+    g_cloth_particles[i] = p;
+}
+
+[numthreads(64, 1, 1)]
+void hair_sim_cs(uint3 gid : SV_DispatchThreadID) {
+    uint sid = gid.x;
+    if (sid >= g_ch_counts.x) return;
+    uint pps = g_ch_counts.y;
+    if (pps < 2u) return;
+    uint base = sid * pps;
+    float dt = max(g_ch_gravity_dt.w, 1e-4);
+    float t = float(g_ch_counts.w) * 0.001;
+    float rest_stiff = clamp(g_ch_wind_param.w, 0.0, 0.85);
+    g_hair_pts[base].pos_invmass.xyz = g_hair_rest[base].pos_invmass.xyz;
+    g_hair_pts[base].prev_pos_restlen.xyz = g_hair_rest[base].pos_invmass.xyz;
+    for (uint j = 1u; j < pps; ++j) {
+        HairPointHlsl p = g_hair_pts[base + j];
+        if (p.pos_invmass.w <= 0.0) continue;
+        float3 pos = p.pos_invmass.xyz;
+        float3 prev = p.prev_pos_restlen.xyz;
+        float3 rest = g_hair_rest[base + j].pos_invmass.xyz;
+        float3 vel = (pos - prev) * 0.96;
+        float phase = t * 4.0 + float(sid) * 0.37 + float(j) * 0.5;
+        float3 wf = g_ch_wind_param.xyz * (0.75 + 0.35 * sin(phase));
+        float3 next_p = lerp(pos + vel + (g_ch_gravity_dt.xyz + wf) * (dt * dt), rest, rest_stiff * 0.12);
+        p.prev_pos_restlen.xyz = pos;
+        p.pos_invmass.xyz = next_p;
+        g_hair_pts[base + j] = p;
+    }
+    uint iters = clamp(g_ch_counts.z, 1u, 16u);
+    for (uint it = 0u; it < iters; ++it) {
+        for (uint j = 1u; j < pps; ++j) {
+            float3 p_prev = g_hair_pts[base + j - 1u].pos_invmass.xyz;
+            float3 p_cur = g_hair_pts[base + j].pos_invmass.xyz;
+            float rlen = max(g_hair_pts[base + j].prev_pos_restlen.w, 0.25);
+            float3 d = p_cur - p_prev;
+            float len = length(d);
+            p_cur = (len > 1e-5) ? (p_prev + d * (rlen / len)) : (p_prev + float3(0, 0, -rlen));
+            if (g_ch_sphere_col.w > 0.0) {
+                float3 to_p = p_cur - g_ch_sphere_col.xyz;
+                float dist = length(to_p);
+                float min_r = g_ch_sphere_col.w + 0.2;
+                if (dist < min_r) {
+                    float3 n = (dist > 1e-5) ? (to_p / dist) : float3(0, 0, 1);
+                    p_cur = g_ch_sphere_col.xyz + n * min_r;
+                }
+            }
+            g_hair_pts[base + j].pos_invmass.xyz = p_cur;
+        }
+    }
+}
+
+// --- 9. 2x2 Diagnostic G-Buffer Contact Sheet ---
+Texture2D<float4>   g_cs_color_tex  : register(t59);
+RWTexture2D<float4> g_cs_sheet_uav  : register(u35);
+
+[numthreads(8, 8, 1)]
+void gbuffer_contact_sheet_cs(uint3 gid : SV_DispatchThreadID) {
+    uint w = 0u, h = 0u;
+    g_cs_sheet_uav.GetDimensions(w, h);
+    if (gid.x >= w || gid.y >= h) return;
+    uint hw = max(w / 2u, 1u);
+    uint hh = max(h / 2u, 1u);
+    bool right = (gid.x >= hw);
+    bool bot = (gid.y >= hh);
+    uint2 local_px = uint2(right ? (gid.x - hw) : gid.x, bot ? (gid.y - hh) : gid.y);
+    float2 uv = (float2(local_px) + 0.5) / float2(hw, hh);
+    float4 out_col = float4(0, 0, 0, 1);
+    if (!right && !bot) {
+        out_col = g_cs_color_tex.SampleLevel(g_clamp_linear_samp, uv, 0.0);
+    } else if (right && !bot) {
+        out_col = float4(g_normal_rough.SampleLevel(g_nearest_samp, uv, 0.0).rgb, 1.0);
+    } else if (!right && bot) {
+        float d = g_depth_tex.SampleLevel(g_nearest_samp, uv, 0.0);
+        float vis_d = saturate(pow(1.0 - d, 0.35));
+        out_col = float4(vis_d, vis_d, vis_d, 1.0);
+    } else {
+        float2 vel = g_motion_tex.SampleLevel(g_nearest_samp, uv, 0.0);
+        out_col = float4(saturate(abs(vel.x) * 20.0), saturate(abs(vel.y) * 20.0), 0.15, 1.0);
+    }
+    g_cs_sheet_uav[gid.xy] = out_col;
 }

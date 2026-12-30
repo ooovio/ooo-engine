@@ -1,4 +1,4 @@
-# ooovio-engine Makefile — zero-dependency fast parallel build
+# ooo-engine Makefile — zero-dependency fast parallel build
 # Uses explicit Xcode toolchain + macOS SDK paths so sandboxed builds succeed cleanly.
 
 UNAME_S := $(shell uname -s)
@@ -132,7 +132,7 @@ endif
 	fi
 
 check-hygiene:
-	@! grep -rnE "Nanite|Lumen|Chaos|MetaHuman|WorldPartition|World Partition|Unreal Engine|Epic Games" include/ooovio/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md HANDOFF.md CMakeLists.txt Dockerfile.linux
+	@! grep -rnE "Nanite|Lumen|Chaos|MetaHuman|WorldPartition|World Partition|Unreal Engine|Epic Games|VoxZoo|voxzoo" include/ooovio/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md HANDOFF.md CMakeLists.txt Dockerfile.linux
 	@! grep -rnE "/Users/|/home/|antigravity-cli" include/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md HANDOFF.md CMakeLists.txt Dockerfile.linux
 	@echo "Hygiene check passed: 0 trademark matches, 0 hardcoded user paths."
 

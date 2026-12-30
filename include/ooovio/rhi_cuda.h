@@ -193,6 +193,8 @@ bool CudaStepXpbdCloth(std::vector<float>& io_pos_inv_mass,
                        float dt,
                        int solver_iterations);
 
+bool CudaVerifyGraphCapture(uint32_t particle_count, float* out_max_err = nullptr);
+
 // Path to the CUDA compute kernel suite (src/rhi/cuda/kernels/meshlet_cull.cu)
 const char* GetCudaKernelSourcePath();
 
@@ -352,6 +354,20 @@ int ooovio_cuda_gi_probe_trace(const BVHNode* d_nodes, uint32_t node_count,
                                const float sky_zenith[3], const float sky_horizon[3],
                                float* d_out_irradiance, float* d_out_sky_visibility,
                                void* cuda_stream);
+
+int ooovio_cuda_bvh_refit(BVHNode* d_nodes,
+                          uint32_t node_count,
+                          const BVHTriangle* d_tris,
+                          const uint32_t* d_tri_indices,
+                          void* cuda_stream);
+
+int ooovio_cuda_xpbd_cloth_step(float* d_pos_inv_mass,
+                                float* d_vel,
+                                uint32_t particle_count,
+                                const float gravity[3],
+                                const float wind[3],
+                                float dt,
+                                void* cuda_stream);
 }
 #endif
 

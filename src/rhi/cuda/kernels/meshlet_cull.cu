@@ -545,6 +545,123 @@ __device__ inline float sample_sdf_3d_dev(const float* __restrict__ voxels, int 
     return voxels[(iz * ry + iy) * rx + ix];
 }
 
+struct GpuPtLightCuda {
+    float pos_radius[4];
+    float color_inten[4];
+};
+
+__global__ void sdf_gi_probe_trace_cuda_kernel_ex(
+    const float* __restrict__ sdf_voxels, int rx, int ry, int rz,
+    float bmin_x, float bmin_y, float bmin_z,
+    float bmax_x, float bmax_y, float bmax_z,
+    int nx, int ny, int nz,
+    float sun_x, float sun_y, float sun_z,
+    float sc_r, float sc_g, float sc_b,
+    float sky_r, float sky_g, float sky_b,
+    const GpuPtLightCuda* __restrict__ point_lights, uint32_t pl_cnt,
+    float* __restrict__ out_sh4x4)
+{
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = (uint32_t)(nx * ny * nz);
+    if (gid >= total) return;
+    int iz = (int)(gid / (uint32_t)(nx * ny));
+    int rem = (int)(gid - (uint32_t)(iz * nx * ny));
+    int iy = rem / nx;
+    int ix = rem - iy * nx;
+    float bmin[3] = {bmin_x, bmin_y, bmin_z};
+    float bmax[3] = {bmax_x, bmax_y, bmax_z};
+    float fx = (nx > 1) ? ((float)ix / (float)(nx - 1)) : 0.5f;
+    float fy = (ny > 1) ? ((float)iy / (float)(ny - 1)) : 0.5f;
+    float fz = (nz > 1) ? ((float)iz / (float)(nz - 1)) : 0.5f;
+    float px = bmin_x + (bmax_x - bmin_x) * fx;
+    float py = bmin_y + (bmax_y - bmin_y) * fy;
+    float pz = bmin_z + (bmax_z - bmin_z) * fz;
+
+    float sh0[3] = {0, 0, 0}, shx[3] = {0, 0, 0}, shy[3] = {0, 0, 0}, shz[3] = {0, 0, 0};
+    float sky_hits = 0.0f;
+    for (int r = 0; r < 24; ++r) {
+        float dz = 1.0f - 2.0f * ((float)r + 0.5f) / 24.0f;
+        float rad = sqrtf(fmaxf(1.0f - dz * dz, 0.0f));
+        float phi = 2.39996323f * (float)r;
+        float dx = cosf(phi) * rad, dy = sinf(phi) * rad;
+        float t = 18.0f;
+        bool hit = false;
+        float hx = px, hy = py, hz = pz;
+        for (int s = 0; s < 16; ++s) {
+            hx = px + dx * t; hy = py + dy * t; hz = pz + dz * t;
+            float d = sample_sdf_3d_dev(sdf_voxels, rx, ry, rz, bmin, bmax, hx, hy, hz);
+            if (d < 8.0f) { hit = true; break; }
+            t += fmaxf(d, 16.0f);
+            if (t > 1800.0f) break;
+        }
+        if (!hit && dz >= 0.0f) sky_hits += 1.0f;
+        float L[3];
+        if (hit) {
+            L[0] = 0.32f * (sc_r * 0.45f + sky_r * 0.40f);
+            L[1] = 0.33f * (sc_g * 0.45f + sky_g * 0.40f);
+            L[2] = 0.35f * (sc_b * 0.45f + sky_b * 0.40f);
+            const float eps = 12.0f;
+            float d1 = sample_sdf_3d_dev(sdf_voxels, rx, ry, rz, bmin, bmax, hx + eps, hy - eps, hz - eps);
+            float d2 = sample_sdf_3d_dev(sdf_voxels, rx, ry, rz, bmin, bmax, hx - eps, hy - eps, hz + eps);
+            float d3 = sample_sdf_3d_dev(sdf_voxels, rx, ry, rz, bmin, bmax, hx - eps, hy + eps, hz - eps);
+            float d4 = sample_sdf_3d_dev(sdf_voxels, rx, ry, rz, bmin, bmax, hx + eps, hy + eps, hz + eps);
+            float nxv = d1 - d2 - d3 + d4;
+            float nyv = -d1 - d2 + d3 + d4;
+            float nzv = -d1 + d2 - d3 + d4 + 1e-4f;
+            float ninv = rsqrtf(fmaxf(nxv * nxv + nyv * nyv + nzv * nzv, 1e-8f));
+            nxv *= ninv; nyv *= ninv; nzv *= ninv;
+            for (uint32_t li = 0; li < pl_cnt; ++li) {
+                float lx = point_lights[li].pos_radius[0] - hx;
+                float ly = point_lights[li].pos_radius[1] - hy;
+                float lz = point_lights[li].pos_radius[2] - hz;
+                float lrad = fmaxf(point_lights[li].pos_radius[3], 1.0f);
+                float ldist = sqrtf(lx * lx + ly * ly + lz * lz);
+                if (ldist < lrad && ldist > 1.0f) {
+                    float att = fminf(fmaxf(1.0f - ldist / lrad, 0.0f), 1.0f);
+                    float lndl = fmaxf((nxv * lx + nyv * ly + nzv * lz) / ldist, 0.0f);
+                    float k = point_lights[li].color_inten[3] * 0.0004f * att * att * lndl;
+                    L[0] += 0.32f * point_lights[li].color_inten[0] * k;
+                    L[1] += 0.33f * point_lights[li].color_inten[1] * k;
+                    L[2] += 0.35f * point_lights[li].color_inten[2] * k;
+                }
+            }
+        } else if (dz >= 0.0f) {
+            L[0] = sky_r; L[1] = sky_g; L[2] = sky_b;
+        } else {
+            float gs = fmaxf(sun_z, 0.1f) * 0.55f;
+            L[0] = 0.33f * (sc_r * gs + sky_r * 0.25f);
+            L[1] = 0.33f * (sc_g * gs + sky_g * 0.25f);
+            L[2] = 0.33f * (sc_b * gs + sky_b * 0.25f);
+        }
+        float w = 1.0f / 24.0f;
+        for (int c = 0; c < 3; ++c) {
+            sh0[c] += L[c] * w;
+            shx[c] += L[c] * dx * w * 1.5f;
+            shy[c] += L[c] * dy * w * 1.5f;
+            shz[c] += L[c] * dz * w * 1.5f;
+        }
+    }
+    for (uint32_t li = 0; li < pl_cnt; ++li) {
+        float lx = point_lights[li].pos_radius[0] - px;
+        float ly = point_lights[li].pos_radius[1] - py;
+        float lz = point_lights[li].pos_radius[2] - pz;
+        float lrad = fmaxf(point_lights[li].pos_radius[3], 1.0f);
+        float ldist = sqrtf(lx * lx + ly * ly + lz * lz);
+        if (ldist < lrad && ldist > 1.0f) {
+            float att = fminf(fmaxf(1.0f - ldist / lrad, 0.0f), 1.0f);
+            float k = point_lights[li].color_inten[3] * 0.00018f * att * att;
+            sh0[0] += point_lights[li].color_inten[0] * k;
+            sh0[1] += point_lights[li].color_inten[1] * k;
+            sh0[2] += point_lights[li].color_inten[2] * k;
+        }
+    }
+    float* dst = out_sh4x4 + gid * 16u;
+    dst[0] = sh0[0]; dst[1] = sh0[1]; dst[2] = sh0[2]; dst[3] = fminf(fmaxf(sky_hits * (1.0f / 12.0f), 0.0f), 1.0f);
+    dst[4] = shx[0]; dst[5] = shx[1]; dst[6] = shx[2]; dst[7] = 0.0f;
+    dst[8] = shy[0]; dst[9] = shy[1]; dst[10] = shy[2]; dst[11] = 0.0f;
+    dst[12] = shz[0]; dst[13] = shz[1]; dst[14] = shz[2]; dst[15] = 0.0f;
+}
+
 __global__ void sdf_gi_probe_trace_cuda_kernel(
     const float* __restrict__ sdf_voxels, int rx, int ry, int rz,
     float bmin_x, float bmin_y, float bmin_z,
@@ -711,6 +828,28 @@ __global__ void auto_exposure_histogram_cuda_kernel(
 }
 
 } // namespace
+
+extern "C" int ooovio_cuda_sdf_gi_probe_trace_ex(
+    const float* d_sdf_voxels, int rx, int ry, int rz,
+    const float bounds_min[3], const float bounds_max[3],
+    int nx, int ny, int nz,
+    const float sun_dir[3], const float sun_color[3], const float sky_color[3],
+    const float* d_point_lights_8f, uint32_t pl_cnt,
+    float* d_out_sh4x4, void* cuda_stream)
+{
+    uint32_t total = (uint32_t)(nx * ny * nz);
+    if (total == 0) return 0;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    sdf_gi_probe_trace_cuda_kernel_ex<<<(total + 63u) / 64u, 64u, 0, stream>>>(
+        d_sdf_voxels, rx, ry, rz,
+        bounds_min[0], bounds_min[1], bounds_min[2],
+        bounds_max[0], bounds_max[1], bounds_max[2],
+        nx, ny, nz, sun_dir[0], sun_dir[1], sun_dir[2],
+        sun_color[0], sun_color[1], sun_color[2],
+        sky_color[0], sky_color[1], sky_color[2],
+        reinterpret_cast<const GpuPtLightCuda*>(d_point_lights_8f), pl_cnt, d_out_sh4x4);
+    return static_cast<int>(cudaGetLastError());
+}
 
 extern "C" int ooovio_cuda_sdf_gi_probe_trace(
     const float* d_sdf_voxels, int rx, int ry, int rz,

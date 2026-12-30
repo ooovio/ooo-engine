@@ -140,7 +140,11 @@ constexpr typename std::remove_reference<T>::type&& MoveTemp(T&& Obj) noexcept {
 }
 
 #ifndef DLLEXPORT
+#ifdef _WIN32
+#define DLLEXPORT __declspec(dllexport)
+#else
 #define DLLEXPORT __attribute__((visibility("default")))
+#endif
 #endif
 #ifndef DLLIMPORT
 #define DLLIMPORT

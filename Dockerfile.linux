@@ -1,4 +1,4 @@
-# ooovio-engine Linux x64 / ARM64 CI & Verification Container (Ubuntu 24.04 + Clang + CMake + Ninja)
+# ooo-engine Linux x64 / ARM64 CI & Verification Container (Ubuntu 24.04 + Clang + CMake + Ninja)
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /src/ooovio-engine
+WORKDIR /src/ooo-engine
 COPY . .
 
 RUN cmake -B build_linux -G Ninja \

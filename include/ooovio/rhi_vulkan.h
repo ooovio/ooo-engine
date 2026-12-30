@@ -497,6 +497,27 @@ struct VioVkMetalSurfaceCreateInfoEXT {
     const void* pLayer = nullptr;
 };
 
+struct VioVkWin32SurfaceCreateInfoKHR {
+    VioVkStructureType sType = 1000009000;
+    const void* pNext = nullptr;
+    VioVkFlags flags = 0;
+    void* hinstance = nullptr;
+    void* hwnd = nullptr;
+};
+
+struct VioVkSurfaceCapabilitiesKHR {
+    uint32_t minImageCount = 2;
+    uint32_t maxImageCount = 0;
+    VioVkExtent2D currentExtent{};
+    VioVkExtent2D minImageExtent{};
+    VioVkExtent2D maxImageExtent{};
+    uint32_t maxImageArrayLayers = 1;
+    VioVkFlags supportedTransforms = 1;
+    uint32_t currentTransform = 1;
+    VioVkFlags supportedCompositeAlpha = 1;
+    VioVkFlags supportedUsageFlags = 0x12;
+};
+
 struct VioVkSwapchainCreateInfoKHR {
     VioVkStructureType sType = 1000001000;
     const void* pNext = nullptr;
@@ -683,7 +704,7 @@ struct VioVkPipelineColorBlendStateCreateInfo {
     VioVkFlags flags = 0;
     VioVkBool32 logicOpEnable = 0;
     uint32_t logicOp = 0;
-    uint32_t attachmentCount = 1;
+    uint32_t attachmentCount = 0;
     const VioVkPipelineColorBlendAttachmentState* pAttachments = nullptr;
     float blendConstants[4]{};
 };
@@ -781,8 +802,12 @@ struct FVulkanDispatchTable {
     void        (*vkDestroyAccelerationStructureKHR)(VioVkDevice, VioVkAccelerationStructureKHR, const void*) = nullptr;
     void        (*vkCmdBuildAccelerationStructuresKHR)(VioVkCommandBuffer, uint32_t, const VioVkAccelerationStructureBuildGeometryInfoKHR*, const VioVkAccelerationStructureBuildRangeInfoKHR* const*) = nullptr;
 
-    // Optional VK_EXT_metal_surface / VK_KHR_swapchain windowed presentation
+    // Optional VK_EXT_metal_surface / VK_KHR_win32_surface / VK_KHR_swapchain windowed presentation
+    void*       (*vkGetInstanceProcAddr)(VioVkInstance, const char*) = nullptr;
     VioVkResult (*vkCreateMetalSurfaceEXT)(VioVkInstance, const VioVkMetalSurfaceCreateInfoEXT*, const void*, VioVkSurfaceKHR*) = nullptr;
+    VioVkResult (*vkCreateWin32SurfaceKHR)(VioVkInstance, const VioVkWin32SurfaceCreateInfoKHR*, const void*, VioVkSurfaceKHR*) = nullptr;
+    VioVkResult (*vkGetPhysicalDeviceSurfaceSupportKHR)(VioVkPhysicalDevice, uint32_t, VioVkSurfaceKHR, VioVkBool32*) = nullptr;
+    VioVkResult (*vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(VioVkPhysicalDevice, VioVkSurfaceKHR, VioVkSurfaceCapabilitiesKHR*) = nullptr;
     void        (*vkDestroySurfaceKHR)(VioVkInstance, VioVkSurfaceKHR, const void*) = nullptr;
     VioVkResult (*vkCreateSwapchainKHR)(VioVkDevice, const VioVkSwapchainCreateInfoKHR*, const void*, VioVkSwapchainKHR*) = nullptr;
     void        (*vkDestroySwapchainKHR)(VioVkDevice, VioVkSwapchainKHR, const void*) = nullptr;
@@ -859,5 +884,8 @@ const char* GetVulkanShaderSourcePath();
 
 // Cross-platform structural & layout parity validator for ooovio_vulkan.glsl
 bool ValidateVulkanShaderParity(std::string* out_report = nullptr);
+
+// End-to-end zero-copy Vulkan 1.3 <-> CUDA external memory + timeline semaphore interop check
+bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count = 64u, float* out_max_err = nullptr);
 
 } // namespace ooovio

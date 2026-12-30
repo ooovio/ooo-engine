@@ -1,34 +1,34 @@
-# ooovio-engine Architecture
+# ooo-engine Architecture
 
-This document summarizes the module structure, design invariants, and rendering/simulation pipelines of `ooovio-engine`.
+This document summarizes the module structure, design invariants, and rendering/simulation pipelines of `ooo-engine`.
 
 ## Directory Layout
 
 ```text
-ooovio-engine/
+ooo-engine/
 ├── include/
 │   ├── ooovio/           # Native engine public headers (75 headers, clean-room C11/C++20)
 │   └── ue/               # Drop-in source compatibility header surface (179 headers)
 ├── src/
 │   ├── core/             # UUIDv7, BLAKE3, GC, JobSystem (VioJobs), Telemetry, CoreRuntime
 │   ├── assets/           # .uasset/.umap/OFPA/Zen IoStore/v11 .pak, VioLZ, ACL, glTF/OBJ, OpenUSD
-│   ├── audio/            # 48 kHz CoreAudio backend, Hadamard FDN Reverb, EQ, Compressor, Submixes
+│   ├── audio/            # 48 kHz CoreAudio / WASAPI backend, Hadamard FDN Reverb, EQ, Compressor, Submixes
 │   ├── ui/               # TrueType SDF font rasterizer (VioFont) & retained VioUI widgets
 │   ├── ai/               # BVH NavMesh, BehaviorTree, EQS, Perception, StateTree, SmartObjects, RVO, Mass ECS
 │   ├── net/              # Bit-packed replication, rollback netcode, spatial interest, lag-comp, .vioreplay
 │   ├── physics/          # 32B SAH BVH, GJK+EPA, CCD, joints, Featherstone ABA, XPBD cloth/tet, Voronoi, Pacejka
-│   ├── engine/           # World, Actor, Character, Animation, ControlRig, Groom, PCG, DynamicMesh, VioScript + ARM64 NEON JIT
+│   ├── engine/           # World, Actor, Character, Animation, ControlRig, Groom, PCG, DynamicMesh, VioScript + ARM64 NEON & x86-64 SSE4.1 JIT
 │   ├── rhi/
 │   │   ├── metal/        # Apple Silicon Metal 3 backend + ooovio_metal.metal + macOS Cocoa window
 │   │   ├── vulkan/       # Cross-platform Vulkan 1.3 backend + 46-stage ooovio_vulkan.glsl
-│   │   ├── dx12/         # Windows Direct3D 12 backend + SM 6.5 ooovio_dx12.hlsl + Win32 window
-│   │   ├── cuda/         # NVIDIA CUDA compute RHI + .cu kernels (skinning, meshlet cull, BVH, normals)
+│   │   ├── dx12/         # Windows Direct3D 12 backend + SM 6.5 ooovio_dx12.hlsl (74 entries) + Win32 window
+│   │   ├── cuda/         # NVIDIA CUDA compute RHI + 15 .cu kernels (skinning, cull, GI, VSM, SVGF, cloth, BVH, particles)
 │   │   └── *.cpp         # Renderer, RenderGraph (RDG), MaterialCompiler, VioGpuScene SoA, Meshlets, SDF GI, VSM, RVT, Fluid/Ocean
 │   └── tools/            # CLI (ooovio), Native 120-tool MCP Server, Agent API, UHT, Module Builder, Hot Reload
-├── tests/                # 69 test files (305 unit, integration, RHI, shader, MCP, and determinism tests)
+├── tests/                # 69+ test files (305+ unit, integration, RHI, shader, MCP, and determinism tests)
 ├── scripts/              # Cross-platform build & local Vulkan setup scripts
 ├── docs/                 # Architecture and developer documentation
-└── .github/workflows/    # Multi-OS GitHub Actions CI (macOS, Linux, Windows)
+└── .github/              # Multi-OS CI, release packaging, and GitHub issue templates
 ```
 
 ## Core Engineering Invariants
@@ -50,11 +50,16 @@ ooovio-engine/
 
 | Capability | Metal 3 | Vulkan 1.3 | Direct3D 12 | CUDA |
 | :--- | :---: | :---: | :---: | :---: |
-| Compute Skinning & Morphs | Live | Live | SM 6.5 HLSL | `.cu` Kernel |
-| PBR Hybrid MRT + CSM + Clustered Lights | Live | Live (46 stages) | SM 6.5 HLSL | — |
-| Omnidirectional Cubemap Point Shadows | Live | Live | SM 6.5 HLSL | — |
-| Uber-Material `VioVisBuf` (SW+HW) | Live | Live | Parity API | — |
-| Spatial-Hashed Sparse Brick SDF GI | Live | Live | SM 6.5 HLSL | Probe Trace |
-| Pure-GPU 3D Fluid & FFT Ocean | Live | Live | Parity API | — |
-| GPU XPBD Cloth & Groom Hair | Live | Parity API | Parity API | — |
-| Hardware Ray Tracing / BVH Queries | Metal 3 RT | Ray Query GLSL | DXR / SM 6.5 | BVH Kernel |
+| Compute Skinning & Morphs | Live | Live | Live (SM 6.5) | Live (`.cu`) |
+| PBR Hybrid MRT + CSM + Clustered Lights | Live | Live (46 stages) | Live (SM 6.5, 74 entries) | Cluster Cull (`.cu`) |
+| Omnidirectional Cubemap Point Shadows | Live | Live | Live (SM 6.5) | — |
+| Uber-Material `VioVisBuf` (SW+HW) | Live | Live | Live (SM 6.5) | — |
+| Spatial-Hashed Sparse Brick SDF GI & Surface Cache | Live | Live | Live (SM 6.5) | Probe Trace + Bake (`.cu`) |
+| Meshlet / Hi-Z Cull, VSM, Particles & SVGF Denoise | Live | Live | Live (SM 6.5) | Live (`.cu` + Graphs) |
+| Pure-GPU 3D Fluid & FFT Ocean | Live | Live | Live (SM 6.5) | — |
+| GPU XPBD Cloth & Groom Hair | Live | Live | Live (SM 6.5) | XPBD Cloth (`.cu`) |
+| Hardware Ray Tracing / BVH Queries & Refit | Metal 3 RT | Ray Query GLSL | DXR 1.1 / SM 6.5 | BVH Raycast + Refit (`.cu`) |
+| Zero-Copy Graphics ↔ CUDA Interop | — | ExtMem + Timeline Sem | SharedHandle + Fence | Live (DX12 & Vulkan 1.3) |
+
+> **Why are rasterization rows `—` in the CUDA column?**  
+> CUDA is a general-purpose GPU compute and simulation companion RHI (`15` `.cu` kernels across `skinning_morph.cu`, `mesh_normals.cu`, `bvh_query.cu`, and `meshlet_cull.cu`), not a fixed-function rasterization or swapchain presentation API. It intentionally pairs zero-copy with Direct3D 12 (`SharedHandle` + `ID3D12Fence`) or Vulkan 1.3 (`VK_KHR_external_memory_*` + timeline semaphores) rather than re-implementing a software rasterizer.

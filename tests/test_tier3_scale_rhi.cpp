@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/pak_vfs.h"
 #include "ooovio/renderer.h"
 #include "ooovio/rhi_cuda.h"
@@ -19,7 +20,8 @@
 namespace fs = std::filesystem;
 
 OOOVIO_TEST(Tier3_DynamicGpuSdfGiProbeTracing) {
-    auto dev = ooovio::CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Tier3_DynamicGpuSdfGiProbeTracing");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     if (!dev || !dev->Initialize(256, 144, true, nullptr)) return;
 
     // Build a real 3D Global SDF containing a solid wall box
@@ -129,7 +131,7 @@ OOOVIO_TEST(Tier3_Metal3HardwareMeshShadersAndHiZPyramid) {
 }
 
 OOOVIO_TEST(Tier3_FullIoStoreMultiBlockRoundTrip) {
-    const std::string base = "/tmp/ooovio_test_iostore_" + ooovio::Uuid7::New().ToString();
+    const std::string base = ooovio_test::TempFilePath("ooovio_test_iostore_" + ooovio::Uuid7::New().ToString());
     const std::string utoc_zlib = base + "_zlib.utoc";
     const std::string ucas_zlib = base + "_zlib.ucas";
     const std::string utoc_vlz  = base + "_vlz.utoc";

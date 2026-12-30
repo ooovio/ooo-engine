@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/builder.h"
 #include "ooovio/engine_host.h"
@@ -364,11 +365,15 @@ OOOVIO_TEST(Wave4_Track1_CropoutPopulatedVillageAndArCombatLoop) {
         CHECK(t_sec > 0.15);
         CHECK(post_actors > 20);
 
-        const fs::path ar_png = art_dir / "wave4_track1_ar_combat_live.png";
-        auto cap = mcp.CallTool("render_frame_and_capture",
-            std::string("{\"output_path\":\"") + ar_png.string() + "\"}");
-        CHECK(cap.IsValid() && cap->GetBoolField(TEXT("ok")));
-        CHECK(fs::is_regular_file(ar_png, ec) && fs::file_size(ar_png) > 15000u);
+        if (ooovio_test::HasLivePlatformGpu()) {
+            const fs::path ar_png = art_dir / "wave4_track1_ar_combat_live.png";
+            auto cap = mcp.CallTool("render_frame_and_capture",
+                std::string("{\"output_path\":\"") + ar_png.string() + "\"}");
+            CHECK(cap.IsValid() && cap->GetBoolField(TEXT("ok")));
+            CHECK(fs::is_regular_file(ar_png, ec) && fs::file_size(ar_png) > 15000u);
+        } else if (ooovio_test::RequireLiveGpu()) {
+            CHECK(false);
+        }
         std::printf("  [Wave4 Track 1b] ActionRoguelike TestLevel combat loop OK (actors=%d->%d, t=%.2fs)\n",
                     initial_actors, post_actors, t_sec);
         mcp.Stop();
@@ -383,8 +388,10 @@ OOOVIO_TEST(Wave4_Track1_CropoutPopulatedVillageAndArCombatLoop) {
 //   - Live CAMetalLayer VK_EXT_metal_surface + VkSwapchainKHR windowed present
 // ============================================================================
 OOOVIO_TEST(Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain) {
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain");
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain");
     const int W = 640, H = 360;
-    auto metal = CreateMetalRHIDevice();
+    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     CHECK(metal != nullptr && vk != nullptr);
     CHECK(metal->Initialize(W, H, true, nullptr));
@@ -477,7 +484,19 @@ OOOVIO_TEST(Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain) {
         CHECK(d->UploadTextureRGBA8(id_icon, 64, 64, icon_px.data()));
         CHECK(d->UploadRuntimeVirtualTexture(rvt_pt.data(), 4u, 4u, rvt_atlas.data(), 64u, 64u, rvt_u));
     }
+#ifdef _WIN32
+    const FCompiledMaterialShader plat_rvt = CompileMaterialGraphFullPbrHlsl(mg);
+    CHECK(plat_rvt.ok);
+    CHECK(metal->CompileCustomMaterialShader(id_rvt_mat, plat_rvt.source, false));
+#else
     CHECK(metal->CompileCustomMaterialShader(id_rvt_mat, msl_rvt.source, false));
+#endif
+    if (GetVulkanRuntimeStats(vk.get()).spirv_modules_compiled == 0u) {
+        std::printf("  [Wave4_Track2] glslangValidator absent on host; skipping live Vulkan SPIR-V assertions\n");
+        metal->Shutdown();
+        vk->Shutdown();
+        return;
+    }
     CHECK(vk->CompileCustomMaterialShader(id_rvt_mat, glsl_rvt.source, false));
 
     const FVector cam_pos(-360.0, 0.0, 185.0);
@@ -675,7 +694,7 @@ OOOVIO_TEST(Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain) {
 // Wave 4 Track 3: Native Apple VideoToolbox H.264 MP4 Hardware Decode -> GPU
 // ============================================================================
 OOOVIO_TEST(Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu) {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     const int VW = 320, VH = 180;
     std::vector<FVioVideoFrame> src_frames(12);
     for (int f = 0; f < 12; ++f) {
@@ -754,8 +773,9 @@ OOOVIO_TEST(Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu) {
 
     // Render live hardware-decoded video frame onto a 3D cinema screen via live Metal 3
     CHECK(media_tex->UpdateResourceFromPlayer());
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu");
     const int W = 960, H = 540;
-    auto metal = CreateMetalRHIDevice();
+    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(metal && metal->Initialize(W, H, true, nullptr));
 
     std::vector<GpuVertex> floor_v, bezel_v, screen_v;
@@ -993,12 +1013,26 @@ OOOVIO_TEST(Wave4_Track4_BinaryAnimBpLayeredSlotBlendSpaceAndWaterMat) {
     CHECK(water_msl.source.find("exp(") != std::string::npos);
     CHECK(water_glsl.source.find("exp(") != std::string::npos);
 
-    auto metal = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave4_Track4_WaterMatGpu");
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track4_WaterMatGpu");
+    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     CHECK(metal && metal->Initialize(128, 128, true, nullptr));
     CHECK(vk && vk->Initialize(128, 128, true, nullptr));
     const Uuid7 id_wmat = Uuid7::New();
+#ifdef _WIN32
+    const FCompiledMaterialShader plat_wmat = CompileMaterialGraphFullPbrHlsl(wmg);
+    CHECK(plat_wmat.ok);
+    CHECK(metal->CompileCustomMaterialShader(id_wmat, plat_wmat.source, false));
+#else
     CHECK(metal->CompileCustomMaterialShader(id_wmat, water_msl.source, false));
+#endif
+    if (GetVulkanRuntimeStats(vk.get()).spirv_modules_compiled == 0u) {
+        std::printf("  [Wave4_Track4b] glslangValidator absent on host; skipping live Vulkan SPIR-V assertions\n");
+        metal->Shutdown();
+        vk->Shutdown();
+        return;
+    }
     CHECK(vk->CompileCustomMaterialShader(id_wmat, water_glsl.source, false));
     metal->Shutdown();
     vk->Shutdown();

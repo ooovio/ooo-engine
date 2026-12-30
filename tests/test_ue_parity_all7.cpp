@@ -35,7 +35,22 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#undef RegisterClass
+#undef CreateDirectory
+#undef GetObject
+#undef PlaySound
+static inline void* TestDlOpen7(const char* path) { return reinterpret_cast<void*>(LoadLibraryA(path)); }
+static inline void TestDlClose7(void* dl) { if (dl) FreeLibrary(reinterpret_cast<HMODULE>(dl)); }
+#else
 #include <dlfcn.h>
+static inline void* TestDlOpen7(const char* path) { return dlopen(path, RTLD_NOW | RTLD_GLOBAL); }
+static inline void TestDlClose7(void* dl) { if (dl) dlclose(dl); }
+#endif
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -722,7 +737,7 @@ OOOVIO_TEST(Parity7_VioArena4thProjectGameFeatureGasCookedZenShowcase) {
     BuildResult br = BuildProject(bo);
     CHECK(br.ok);
     CHECK(fs::is_regular_file(br.output_dylib));
-    void* dl = dlopen(br.output_dylib.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    void* dl = TestDlOpen7(br.output_dylib.c_str());
     CHECK(dl != nullptr);
     UClass* hero_cls = ClassRegistry::Get().FindClassByName("AVioArenaHero");
     if (!hero_cls) hero_cls = ClassRegistry::Get().FindClassByName("VioArenaHero");
@@ -845,6 +860,9 @@ OOOVIO_TEST(Parity7_VioArena4thProjectGameFeatureGasCookedZenShowcase) {
 
     hud_w->RemoveFromParent();
     ClearUIViewport();
-    fs::remove_all(src_dir);
-    fs::remove_all(out_dir);
+    world.reset();
+    (void)dl;
+    std::error_code ec;
+    fs::remove_all(src_dir, ec);
+    fs::remove_all(out_dir, ec);
 }

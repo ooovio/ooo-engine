@@ -1,4 +1,4 @@
-# ooovio-engine
+# ooo-engine
 
 A clean-room, high-performance **C11 / C++20** 3D game engine (**420+ files, ~209K LOC**) engineered for **Apple Silicon Metal 3**, **Vulkan 1.3**, **Direct3D 12**, **NVIDIA CUDA**, and **AI-agent workflows**. It delivers drop-in `.uproject` / `.uasset` / `UObject` C++ source and binary compatibility, full interactive desktop playability, and a native **Model Context Protocol (MCP) server (`ooovio mcp`)** exposing **120 live engine tools** that replace a legacy GUI editor with full programmatic control and autonomous QA playtesting.
 
@@ -59,7 +59,7 @@ pwsh ./scripts/build_dx12_win64.ps1
 ./scripts/build_cuda_linux.sh
 
 # Linux container CI verification
-docker build -f Dockerfile.linux -t ooovio-engine-ci .
+docker build -f Dockerfile.linux -t ooo-engine-ci .
 ```
 
 ### Native MCP Server (`ooovio mcp`)
@@ -67,8 +67,8 @@ docker build -f Dockerfile.linux -t ooovio-engine-ci .
 ```json
 {
   "mcpServers": {
-    "ooovio-engine": {
-      "command": "/path/to/ooovio-engine/build/ooovio",
+    "ooo-engine": {
+      "command": "/path/to/ooo-engine/build/ooovio",
       "args": ["mcp", "--headless", "--width", "1280", "--height", "720"]
     }
   }
@@ -98,7 +98,7 @@ All 305 unit tests are self-contained and pass cleanly on CI without external sa
 | :--- | :--- | :--- |
 | `OOOVIO_TEST_ARTIFACT_DIR` | Directory where visual test PNGs are written | `<temp_dir>/ooovio-test-artifacts` |
 | `OOOVIO_ACTIONROGUELIKE_DIR` | Optional ActionRoguelike sample root | `$HOME/ActionRoguelike` (skipped if absent) |
-| `OOOVIO_VOXZOO_UPROJECT` | Optional VoxZoo `.uproject` path | `$HOME/voxzoo-unreal/Unreal/VoxZoo.uproject` (skipped if absent) |
+| `OOOVIO_SAMPLE_UPROJECT` | Optional sample `.uproject` path | Skipped if unset |
 | `OOOVIO_CROPOUT_DIR` | Optional Cropout sample root | `$HOME/CropoutSampleProject53` or `/tmp/CropoutSampleProject53` (skipped if absent) |
 
 ---
@@ -120,3 +120,9 @@ All 305 unit tests are self-contained and pass cleanly on CI without external sa
 - **Unit Test Suite**: **305 / 305 passed, 0 failed**.
 - **Live MCP Server**: `./build/ooovio mcp --headless` — exit `0`, **120 live tools** registered.
 - **Hygiene**: `0` trademarked names, `0` hardcoded machine/user paths, `0` secrets.
+
+---
+
+## License
+
+`ooo-engine` is released under the [MIT License](LICENSE).

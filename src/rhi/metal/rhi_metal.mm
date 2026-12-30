@@ -387,6 +387,20 @@ public:
                 Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Error, "MTLCreateSystemDefaultDevice() returned nil");
                 return false;
             }
+            NSString* devName = [device_ name];
+            const bool is_paravirtual = (devName && [devName rangeOfString:@"Paravirtual" options:NSCaseInsensitiveSearch].location != NSNotFound);
+            bool supports_metal3 = false;
+            if (@available(macOS 13.0, *)) {
+                supports_metal3 = [device_ supportsFamily:MTLGPUFamilyMetal3];
+            }
+            const char* allow_pv = std::getenv("OOOVIO_ALLOW_PARAVIRTUAL_METAL");
+            if (is_paravirtual && !(allow_pv && allow_pv[0] == '1')) {
+                Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Warning,
+                    "Metal 3 hardware unavailable (Apple Paravirtual VM GPU detected: " +
+                    DeviceName() + "); set OOOVIO_ALLOW_PARAVIRTUAL_METAL=1 to force init");
+                device_ = nil;
+                return false;
+            }
             queue_ = [device_ newCommandQueue];
             if (!queue_) return false;
 
@@ -400,22 +414,24 @@ public:
 
             // Initialize persistent disk MTLBinaryArchive PSO cache
             if (shader_cache_path_.empty()) shader_cache_path_ = DefaultShaderCachePath();
-            if (@available(macOS 11.0, *)) {
-                MTLBinaryArchiveDescriptor* bad = [[MTLBinaryArchiveDescriptor alloc] init];
-                std::error_code ec;
-                if (fs::is_regular_file(shader_cache_path_, ec)) {
-                    bad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:shader_cache_path_.c_str()]];
-                    NSError* baErr = nil;
-                    binary_archive_ = [device_ newBinaryArchiveWithDescriptor:bad error:&baErr];
-                    if (binary_archive_) {
-                        last_shader_cache_hit_ = true;
+            if (!is_paravirtual && supports_metal3) {
+                if (@available(macOS 11.0, *)) {
+                    MTLBinaryArchiveDescriptor* bad = [[MTLBinaryArchiveDescriptor alloc] init];
+                    std::error_code ec;
+                    if (fs::is_regular_file(shader_cache_path_, ec)) {
+                        bad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:shader_cache_path_.c_str()]];
+                        NSError* baErr = nil;
+                        binary_archive_ = [device_ newBinaryArchiveWithDescriptor:bad error:&baErr];
+                        if (binary_archive_) {
+                            last_shader_cache_hit_ = true;
+                        } else {
+                            bad.url = nil;
+                            binary_archive_ = [device_ newBinaryArchiveWithDescriptor:bad error:&baErr];
+                        }
                     } else {
-                        bad.url = nil;
+                        NSError* baErr = nil;
                         binary_archive_ = [device_ newBinaryArchiveWithDescriptor:bad error:&baErr];
                     }
-                } else {
-                    NSError* baErr = nil;
-                    binary_archive_ = [device_ newBinaryArchiveWithDescriptor:bad error:&baErr];
                 }
             }
 
@@ -439,18 +455,20 @@ public:
 
             // GPU-Driven Indirect Command Buffer (up to 16384 GPU-culled indirect draws)
             {
-                MTLIndirectCommandBufferDescriptor* icbd = [[MTLIndirectCommandBufferDescriptor alloc] init];
-                icbd.commandTypes = MTLIndirectCommandTypeDrawIndexed;
-                icbd.inheritBuffers = NO;
-                icbd.inheritPipelineState = YES;
-                icbd.maxVertexBufferBindCount = 4;
-                icbd.maxFragmentBufferBindCount = 4;
-                indirect_cmd_buf_ = [device_ newIndirectCommandBufferWithDescriptor:icbd
-                                                                    maxCommandCount:16384
-                                                                            options:MTLResourceStorageModePrivate];
-                indirect_cmd_buf_phase2_ = [device_ newIndirectCommandBufferWithDescriptor:icbd
-                                                                           maxCommandCount:16384
-                                                                                   options:MTLResourceStorageModePrivate];
+                if (!is_paravirtual && supports_metal3) {
+                    MTLIndirectCommandBufferDescriptor* icbd = [[MTLIndirectCommandBufferDescriptor alloc] init];
+                    icbd.commandTypes = MTLIndirectCommandTypeDrawIndexed;
+                    icbd.inheritBuffers = NO;
+                    icbd.inheritPipelineState = YES;
+                    icbd.maxVertexBufferBindCount = 4;
+                    icbd.maxFragmentBufferBindCount = 4;
+                    indirect_cmd_buf_ = [device_ newIndirectCommandBufferWithDescriptor:icbd
+                                                                        maxCommandCount:16384
+                                                                                options:MTLResourceStorageModePrivate];
+                    indirect_cmd_buf_phase2_ = [device_ newIndirectCommandBufferWithDescriptor:icbd
+                                                                               maxCommandCount:16384
+                                                                                       options:MTLResourceStorageModePrivate];
+                }
                 indirect_vis_cnt_buf_ = [device_ newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
                 indirect_occluded_buf_ = [device_ newBufferWithLength:16384u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
                 indirect_occluded_cnt_buf_ = [device_ newBufferWithLength:sizeof(uint32_t) * 4u options:MTLResourceStorageModeShared];
@@ -2595,7 +2613,7 @@ public:
                         [ienc dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                         brdf_lut_baked_ = true;
                     }
-                    if (refresh_sky) {
+                    if (refresh_sky && sky_ibl_cubemap_) {
                         id<MTLTexture> mip0_view = [sky_ibl_cubemap_ newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                        textureType:MTLTextureType2DArray
                                                                                             levels:NSMakeRange(0, 1)
@@ -4311,6 +4329,10 @@ public:
                                                                        textureType:MTLTextureType2D
                                                                             levels:NSMakeRange(0, 1)
                                                                             slices:NSMakeRange(0, 1)];
+                if (!mip0_view) {
+                    [cenc endEncoding];
+                    return;
+                }
                 [cenc setComputePipelineState:hiz_mip0_pso_];
                 [cenc setTexture:depth_tex_ atIndex:0];
                 [cenc setTexture:mip0_view atIndex:1];
@@ -4328,6 +4350,7 @@ public:
                                                                           textureType:MTLTextureType2D
                                                                                levels:NSMakeRange(mip, 1)
                                                                                slices:NSMakeRange(0, 1)];
+                    if (!dst_view) break;
                     [cenc setTexture:prev_view atIndex:0];
                     [cenc setTexture:dst_view atIndex:1];
                     MTLSize tg = MTLSizeMake(std::min<NSUInteger>(16, mw), std::min<NSUInteger>(16, mh), 1);

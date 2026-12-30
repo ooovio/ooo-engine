@@ -49,9 +49,16 @@ public:
     int Width() const;
     int Height() const;
 
+#ifdef _WIN32
+    struct Impl;
+    static intptr_t DispatchWin32Message(void* hwnd, uint32_t msg, uintptr_t wparam, intptr_t lparam);
+private:
+    Impl* impl_ = nullptr;
+#else
 private:
     struct Impl;
     Impl* impl_ = nullptr;
+#endif
 };
 
 // Headless-safe offscreen CAMetalLayer helper (macOS) for testing native swapchain presentation.

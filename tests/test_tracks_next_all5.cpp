@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/audio.h"
 #include "ooovio/blueprint_runtime.h"
@@ -336,7 +337,7 @@ OOOVIO_TEST(TracksAll5_Track2_VsmCullingAndComplexMaterialCompiler) {
     CHECK(!hlsl.source.empty());
 
     // 3. Live Metal 3 GPU-driven indirect draw & Hi-Z/frustum culling telemetry verification
-    if (auto mdev = CreateMetalRHIDevice(); mdev && mdev->Initialize(128, 72, true, nullptr)) {
+    if (auto mdev = ooovio_test::CreatePlatformTestRHIDevice(); mdev && mdev->Initialize(128, 72, true, nullptr)) {
         IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.GpuDriven.IndirectDraw"), 1);
         std::vector<GpuVertex> verts(3);
         verts[0].pos[0] = -20.f; verts[0].pos[1] = -20.f; verts[0].pos[2] = 0.f;
@@ -641,7 +642,7 @@ OOOVIO_TEST(TracksAll5_Track4_AnimGraphMontageAimOffsetFootIKAndAudioWav) {
         sine440[static_cast<size_t>(i)] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / static_cast<float>(sr));
     }
     AudioEngine::Get().PlayPCM2D(sine440, sr, 1, 0.8f, 1.0f, false);
-    const std::string wav_path = "/tmp/ooovio_test_track4_" + Uuid7::New().ToString() + ".wav";
+    const std::string wav_path = ooovio_test::TempFilePath("ooovio_test_track4_" + Uuid7::New().ToString() + ".wav");
     AudioCaptureMetrics am{};
     CHECK(AudioEngine::Get().CaptureAndAnalyze(200, wav_path, am));
     CHECK(am.rms_l > 0.1f);

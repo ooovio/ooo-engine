@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "ooovio/telemetry.h"
 #include "ooovio/mcp_server.h"
 #include "ue/Dom/JsonObject.h"
 #include "ue/Serialization/JsonSerializer.h"
@@ -81,7 +82,7 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
         CHECK_EQ(srv.RunStdioLoop(in1, out1), 0);
         std::string s1 = out1.str();
         CHECK(s1.find("Content-Length:") != std::string::npos);
-        CHECK(s1.find("ooovio-engine") != std::string::npos);
+        CHECK(s1.find("ooo-engine") != std::string::npos);
         CHECK(s1.find("\"id\":2") != std::string::npos);
 
         // Newline-delimited JSON-RPC
@@ -193,10 +194,10 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     CHECK(cam_res.IsValid());
 
     if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
-        std::string out_png = "/tmp/ooovio_mcp_unit_test.png";
+        std::string out_png = ooovio_test::TempFilePath("ooovio_mcp_unit_test.png");
         bool has_img = false;
         auto ren = CallToolAndParseText(srv, 19, "render_frame_and_capture",
-            "{\"output_path\":\"" + out_png + "\",\"return_base64\":true}", &has_img);
+            "{\"output_path\":\"" + ooovio::Telemetry::EscapeJson(out_png) + "\",\"return_base64\":true}", &has_img);
         CHECK(ren.IsValid());
         CHECK(has_img);
         CHECK(fs::exists(out_png) && fs::file_size(out_png) > 1000);
@@ -380,11 +381,13 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
         "{\"label\":\"NightProps\",\"actor_id\":\"" + box_id.Std() + "\",\"state\":\"unloaded\"}");
     CHECK(dl.IsValid());
 
+    const std::string sg_dir = ooovio_test::TempFilePath("ooovio_mcp_test_saves");
+    const std::string sg_dir_j = ooovio::Telemetry::EscapeJson(sg_dir);
     auto sg_save = CallToolAndParseText(srv, 56, "savegame_slot",
-        "{\"action\":\"save\",\"directory\":\"/tmp/ooovio_mcp_test_saves\",\"slot\":\"mcp_slot\",\"value\":\"VioVerified\",\"score\":999}");
+        "{\"action\":\"save\",\"directory\":\"" + sg_dir_j + "\",\"slot\":\"mcp_slot\",\"value\":\"VioVerified\",\"score\":999}");
     CHECK(sg_save.IsValid());
     auto sg_load = CallToolAndParseText(srv, 57, "savegame_slot",
-        "{\"action\":\"load\",\"directory\":\"/tmp/ooovio_mcp_test_saves\",\"slot\":\"mcp_slot\"}");
+        "{\"action\":\"load\",\"directory\":\"" + sg_dir_j + "\",\"slot\":\"mcp_slot\"}");
     CHECK(sg_load.IsValid());
     FString sg_val;
     CHECK(sg_load->TryGetStringField(TEXT("value"), sg_val) && sg_val == TEXT("VioVerified"));
@@ -426,6 +429,6 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     CHECK(del.IsValid());
 
     std::error_code ec_clean;
-    fs::remove_all("/tmp/ooovio_mcp_test_saves", ec_clean);
+    fs::remove_all(sg_dir, ec_clean);
     srv.Shutdown();
 }

@@ -21,9 +21,16 @@
 
 namespace fs = std::filesystem;
 
+#if defined(_WIN32) && defined(OOOVIO_D3D12_AGILITY_SDK_VERSION)
+extern "C" {
+__declspec(dllexport) extern const unsigned int D3D12SDKVersion = OOOVIO_D3D12_AGILITY_SDK_VERSION;
+__declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
+}
+#endif
+
 static void PrintUsage() {
     std::printf(
-        "ooovio-engine CLI (High-Performance C11/C++20 3D Engine — Metal 3, DirectX 12 & CUDA, AI-Agent Optimized)\n"
+        "ooo-engine CLI (High-Performance C11/C++20 3D Engine — Metal 3, DirectX 12 & CUDA, AI-Agent Optimized)\n"
         "Usage:\n"
         "  ooovio build <project.uproject> [--out-dir <dir>] [--clean] [--verbose]\n"
         "  ooovio run <project.uproject> [--map <path>] [--module-dir <dir>] [--headless] [--rhi auto|metal|vulkan|dx12|cuda] [--dedicated-server] [--port <P>] [--connect <host:port>] [--net-key <64-hex>] [--json-log] [--json-log-file <path>]\n"
@@ -427,7 +434,7 @@ int main(int argc, char** argv) {
             if (!save_frames_dir.empty() || !golden_dir.empty()) {
                 saved_frame = !save_frames_dir.empty()
                     ? (fs::path(save_frames_dir) / (stem + ".png")).string()
-                    : ("/tmp/ooovio_bench_" + stem + ".png");
+                    : (fs::temp_directory_path() / ("ooovio_bench_" + stem + ".png")).string();
                 (void)callMcpTool(srv, 3, "render_frame_and_capture",
                     "{\"output_path\":\"" + ooovio::Telemetry::EscapeJson(saved_frame) + "\"}");
                 if (!golden_dir.empty()) {

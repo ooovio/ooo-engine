@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-platform Linux x86_64 / aarch64 CUDA compute build & test script for ooovio-engine.
+# Cross-platform Linux x86_64 / aarch64 CUDA compute build & test script for ooo-engine.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,7 +8,7 @@ BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 CUDA_ARCHS="${CMAKE_CUDA_ARCHITECTURES:-75;80;86;89;90}"
 
-echo "=== ooovio-engine Linux CUDA Build ==="
+echo "=== ooo-engine Linux CUDA Build ==="
 echo "Repo Root  : ${REPO_ROOT}"
 echo "Build Dir  : ${BUILD_DIR}"
 echo "Build Type : ${BUILD_TYPE}"

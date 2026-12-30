@@ -3822,7 +3822,7 @@ bool Renderer::CompileMaterialGraph(UMaterialInterface* mat) {
     const auto* sw_ptr = static_switch_overrides.empty() ? nullptr : &static_switch_overrides;
     FCompiledMaterialShader compiled;
     if (device_->BackendType() == RHIBackendType::DirectX12) {
-        compiled = ::ooovio::CompileMaterialGraph(*root_graph, EShaderTargetLang::DirectX12HLSL, sw_ptr);
+        compiled = ::ooovio::CompileMaterialGraphFullPbrHlsl(*root_graph, nullptr, nullptr, sw_ptr);
     } else if (device_->BackendType() == RHIBackendType::Vulkan) {
         compiled = ::ooovio::CompileMaterialGraphFullPbrGlsl(*root_graph, nullptr, nullptr, sw_ptr);
     } else {
@@ -3925,7 +3925,7 @@ uint32_t Renderer::PrewarmWorldMaterials(UWorld* world, bool allow_async_req) {
             }
             const auto* sw_ptr = sw_map.empty() ? nullptr : &sw_map;
             FCompiledMaterialShader compiled = is_dx12
-                ? ::ooovio::CompileMaterialGraph(*root_m->ExpressionGraph, EShaderTargetLang::DirectX12HLSL, sw_ptr)
+                ? ::ooovio::CompileMaterialGraphFullPbrHlsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr)
                 : (is_vk ? ::ooovio::CompileMaterialGraphFullPbrGlsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr)
                          : ::ooovio::CompileMaterialGraphFullPbrMsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr));
             if (compiled.ok) {

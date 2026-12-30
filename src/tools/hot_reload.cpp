@@ -20,6 +20,14 @@
 #include <sys/event.h>
 #include <sys/time.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -99,6 +107,13 @@ void FVioHotReloader::CloseKernelDescriptors() {
         ::close(kqueue_fd_);
         kqueue_fd_ = -1;
     }
+#elif defined(_WIN32)
+    for (auto& [p, hv] : vnode_fds_) {
+        HANDLE h = reinterpret_cast<HANDLE>(static_cast<intptr_t>(hv));
+        if (h && h != INVALID_HANDLE_VALUE) FindCloseChangeNotification(h);
+    }
+    vnode_fds_.clear();
+    kqueue_fd_ = -1;
 #else
     vnode_fds_.clear();
     kqueue_fd_ = -1;
@@ -119,6 +134,20 @@ void FVioHotReloader::RegisterKernelPath(const std::string& path) {
     } else {
         ::close(fd);
     }
+#elif defined(_WIN32)
+    if (!kernel_watcher_enabled_ || path.empty()) return;
+    std::error_code ec;
+    fs::path dir = fs::is_directory(path, ec) ? fs::path(path) : fs::path(path).parent_path();
+    if (dir.empty()) return;
+    std::string dir_key = dir.string();
+    if (vnode_fds_.find(dir_key) != vnode_fds_.end()) return;
+    if (vnode_fds_.size() >= MAXIMUM_WAIT_OBJECTS) return;
+    HANDLE h = FindFirstChangeNotificationW(
+        dir.c_str(), TRUE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    if (h != INVALID_HANDLE_VALUE) {
+        vnode_fds_[dir_key] = static_cast<int>(reinterpret_cast<intptr_t>(h));
+    }
 #else
     (void)path;
 #endif
@@ -136,6 +165,12 @@ bool FVioHotReloader::EnableKernelWatcher(bool enable) {
         if (kqueue_fd_ < 0) return false;
     }
     kernel_watcher_enabled_ = true;
+    for (const auto& wd : watched_dirs_) RegisterKernelPath(wd.path);
+    for (const auto& [p, st] : tracked_) RegisterKernelPath(p);
+    return true;
+#elif defined(_WIN32)
+    kernel_watcher_enabled_ = true;
+    kqueue_fd_ = 1;
     for (const auto& wd : watched_dirs_) RegisterKernelPath(wd.path);
     for (const auto& [p, st] : tracked_) RegisterKernelPath(p);
     return true;
@@ -170,6 +205,23 @@ FVioHotReloadPollResult FVioHotReloader::WaitForEvents(int timeout_ms, IRHIDevic
                     }
                     if (!reopen_path.empty()) RegisterKernelPath(reopen_path);
                 }
+            }
+        }
+    }
+#elif defined(_WIN32)
+    if (kernel_watcher_enabled_ && !vnode_fds_.empty()) {
+        std::vector<HANDLE> handles;
+        handles.reserve(vnode_fds_.size());
+        for (const auto& [p, hv] : vnode_fds_) {
+            HANDLE h = reinterpret_cast<HANDLE>(static_cast<intptr_t>(hv));
+            if (h && h != INVALID_HANDLE_VALUE) handles.push_back(h);
+        }
+        if (!handles.empty()) {
+            DWORD rc = WaitForMultipleObjects(
+                static_cast<DWORD>(handles.size()), handles.data(), FALSE,
+                static_cast<DWORD>(std::max(0, timeout_ms)));
+            if (rc >= WAIT_OBJECT_0 && rc < WAIT_OBJECT_0 + handles.size()) {
+                FindNextChangeNotification(handles[rc - WAIT_OBJECT_0]);
             }
         }
     }

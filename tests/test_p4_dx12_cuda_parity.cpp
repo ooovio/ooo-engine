@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/rhi_dx12.h"
 #include "ooovio/rhi_cuda.h"
 #include "ooovio/rhi_metal.h"
@@ -139,7 +140,7 @@ OOOVIO_TEST(P4_CudaCpuReferenceParityForVsmSvgfAndParticleSim) {
     CpuReferenceParticleSim(sp, cpu_p);
     CHECK_NEAR(cpu_p[0].vel_life[3], 0.0f, 1e-6f); // expired!
 
-    auto rhi = CreateMetalRHIDevice();
+    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
     if (rhi && rhi->Initialize(128, 128, true, nullptr)) {
         CHECK(rhi->SimulateGpuParticles(sp, gpu_p));
         for (uint32_t i = 0; i < sp.count; ++i) {

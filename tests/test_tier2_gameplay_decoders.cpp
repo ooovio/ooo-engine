@@ -82,7 +82,7 @@ OOOVIO_TEST(Tier2_LiveBlueprintVMRuntimeExecution) {
 
 OOOVIO_TEST(Tier2_AudioImaAdpcmAndOggDecode) {
     // Build a valid 4-bit IMA-ADPCM WAV (format tag 0x0011) on disk and decode it
-    const std::string wav_path = "/tmp/ooovio_test_ima_adpcm_" + ooovio::Uuid7::New().ToString() + ".wav";
+    const std::string wav_path = ooovio_test::TempFilePath("ooovio_test_ima_adpcm_" + ooovio::Uuid7::New().ToString() + ".wav");
     {
         std::vector<uint8_t> block(64, 0);
         // Header: 16-bit initial predictor = 1000, step_idx = 10, reserved = 0

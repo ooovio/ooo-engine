@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/mcp_server.h"
 #include "ooovio/renderer.h"
@@ -8,6 +9,7 @@
 #include "ooovio/vio_control_rig.h"
 #include "ooovio/vio_net_advanced.h"
 #include "ooovio/vio_script_arm64_jit.h"
+#include "ooovio/vio_script_x64_jit.h"
 #include "ooovio/vio_script_jit.h"
 
 #include "ue/Dom/JsonObject.h"
@@ -255,7 +257,8 @@ TSharedPtr<FJsonObject> CallMcpW7(McpServer& srv, int id, const std::string& nam
 // 9. Wave 7 Track 5: GPU Compute XPBD Cloth & Groom Hair Solver + 1280x720 Render
 // ============================================================================
 OOOVIO_TEST(Wave7_Track5_GpuXpbdClothAndGroomHair) {
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track5_GpuXpbdClothAndGroomHair");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(1280, 720, true, nullptr));
 
@@ -509,9 +512,15 @@ OOOVIO_TEST(Wave7_Track6_Arm64NeonSimdBatchAndMathIntrinsics) {
 
     for (EVioNeonVecOp op : all_ops) {
         std::string err;
+#if defined(__x86_64__) || defined(_M_X64)
+        auto kernel = FVioX64JitCompiler::CompileVectorBatchOp(op, &err);
+        CHECK(kernel != nullptr && kernel->code_ptr != nullptr && kernel->is_simd_batch);
+        CHECK(FVioX64JitCompiler::ExecuteVectorBatch(*kernel, op, a.data(), b.data(), out_v.data(), out_s.data(), kN, param));
+#else
         FVioArm64NeonBatchKernel kernel = FVioArm64NeonBatchKernel::Compile(op, &err);
         CHECK(kernel.IsValid());
         CHECK(kernel.Execute(a.data(), b.data(), out_v.data(), out_s.data(), kN, param));
+#endif
 
         float max_err = 0.0f;
         for (size_t i = 0; i < kN; ++i) {
@@ -574,15 +583,20 @@ OOOVIO_TEST(Wave7_Track6_Arm64NeonSimdBatchAndMathIntrinsics) {
     CHECK(FVioScriptOptimizer::Execute(prog, {}, &interp_res));
     CHECK(std::fabs(interp_res.AsDouble() - 4.0) < 1e-9);
 
+#if defined(__x86_64__) || defined(_M_X64)
+    using HostJit7 = FVioX64JitCompiler;
+#else
+    using HostJit7 = FVioArm64JitCompiler;
+#endif
     std::string jit_err;
-    auto blk = FVioArm64JitCompiler::Compile(prog, &jit_err);
+    auto blk = HostJit7::Compile(prog, &jit_err);
     CHECK(blk != nullptr && blk->code_ptr != nullptr);
     CHECK(blk->is_double_mode);
     std::vector<double> regs(std::max<size_t>(16u, prog.num_regs), 0.0);
     double jit_val = 0.0;
     int64_t jit_status = -1;
-    CHECK(FVioArm64JitCompiler::ExecuteDouble(*blk, regs.data(), regs.size(), 100000, jit_val, jit_status));
-    CHECK_EQ(jit_status, FVioArm64JitCompiler::kStatusOk);
+    CHECK(HostJit7::ExecuteDouble(*blk, regs.data(), regs.size(), 100000, jit_val, jit_status));
+    CHECK_EQ(jit_status, HostJit7::kStatusOk);
     CHECK(std::fabs(jit_val - interp_res.AsDouble()) < 1e-9);
 }
 
@@ -703,7 +717,8 @@ OOOVIO_TEST(Wave7_Track7_PredictiveFootLockAndFullBodyIK) {
     CHECK(res.max_position_error_cm < 1.0);
 
     // 3. Render 1280x720 3D visualization of sloped ramp + FBIK articulated rig + effector target spheres
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track7_PredictiveFootLockAndFullBodyIK");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(1280, 720, true, nullptr));
 
@@ -904,11 +919,15 @@ OOOVIO_TEST(Wave7_Track8_NewMcpToolsAnd114Count) {
     CHECK(nt->TryGetNumberField(TEXT("delta_compression_ratio"), d_ratio) && d_ratio >= 2.5);
 
     // 4. render_capture_gbuffer_views
-    auto gb = CallMcpW7(srv, 5, "render_capture_gbuffer_views", R"({"render_first":true,"include_base64":false})");
-    CHECK(gb.IsValid());
-    double gw = 0, gh = 0;
-    CHECK(gb->TryGetNumberField(TEXT("width"), gw) && gw == 480.0);
-    CHECK(gb->TryGetNumberField(TEXT("height"), gh) && gh == 270.0);
+    if (ooovio_test::HasLivePlatformGpu()) {
+        auto gb = CallMcpW7(srv, 5, "render_capture_gbuffer_views", R"({"render_first":true,"include_base64":false})");
+        CHECK(gb.IsValid());
+        double gw = 0, gh = 0;
+        CHECK(gb->TryGetNumberField(TEXT("width"), gw) && gw == 480.0);
+        CHECK(gb->TryGetNumberField(TEXT("height"), gh) && gh == 270.0);
+    } else if (ooovio_test::RequireLiveGpu()) {
+        CHECK(false);
+    }
 
     srv.Shutdown();
 }
@@ -917,6 +936,7 @@ OOOVIO_TEST(Wave7_Track8_NewMcpToolsAnd114Count) {
 // 16. Wave 7 Track 8d: 2x2 Diagnostic G-Buffer Contact Sheet (1280x720 PNG)
 // ============================================================================
 OOOVIO_TEST(Wave7_Track8_GBufferContactSheetCapture) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track8_GBufferContactSheetCapture");
     McpServer srv;
     McpServerConfig cfg;
     cfg.headless = true;

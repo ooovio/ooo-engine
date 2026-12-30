@@ -2,6 +2,7 @@
 #include "ooovio/rhi_cuda.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -86,7 +87,7 @@ struct MsbBitWriter {
     void WriteLength(uint32_t val) {
         // Matches BitReader::ReadLength / ReadLengthB in src/assets/vio_lz.cpp
         const uint32_t x = val + 64u;
-        const int topBit = 31 - __builtin_clz(x);
+        const int topBit = 31 - std::countl_zero(x);
         const int n = topBit - 6;
         if (n > 0) WriteBits(0u, n);
         WriteBits(x, n + 7);
@@ -243,7 +244,7 @@ bool EncodeVioLzSubchunkMode1(const uint8_t* block_base,
             if (best_recent_idx == 3) {
                 const uint32_t dist = static_cast<uint32_t>(-best_off);
                 const uint32_t offs = dist + 8u;
-                const int nbits = (31 - __builtin_clz(offs)) - 3;
+                const int nbits = (31 - std::countl_zero(offs)) - 3;
                 const uint32_t top3 = (offs >> nbits) - 8u;
                 const uint32_t extra = (nbits > 0) ? (offs & ((1u << nbits) - 1u)) : 0u;
                 packed_offs.push_back(static_cast<uint8_t>((nbits << 3) | top3));
@@ -289,7 +290,7 @@ bool EncodeVioLzSubchunkMode1(const uint8_t* block_base,
     // bits_b starts with u32_len_count encoded as n zero bits + (n+1)-bit value (count + 1)
     {
         const uint32_t y = static_cast<uint32_t>(u32_lens.size()) + 1u;
-        const int n = 31 - __builtin_clz(y);
+        const int n = 31 - std::countl_zero(y);
         if (n > 0) bits_b.WriteBits(0u, n);
         bits_b.WriteBits(y, n + 1);
     }

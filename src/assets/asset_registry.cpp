@@ -2247,7 +2247,7 @@ UObject* LoadAssetObject(UClass* ExpectedClass, UObject*, const TCHAR* Name) {
                 }
             }
             if (found_in_pak) {
-                std::string tmp_path = "/tmp/ooovio_pak_" + Uuid7::New().ToString() + ".uasset";
+                std::string tmp_path = (fs::temp_directory_path(ec) / ("ooovio_pak_" + Uuid7::New().ToString() + ".uasset")).string();
                 {
                     std::ofstream tf(tmp_path, std::ios::binary);
                     if (tf) tf.write(reinterpret_cast<const char*>(pak_bytes.data()), static_cast<std::streamsize>(pak_bytes.size()));

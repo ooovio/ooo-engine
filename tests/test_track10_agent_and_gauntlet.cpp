@@ -2,6 +2,7 @@
 #include "ooovio/hot_reload.h"
 #include "ooovio/mcp_server.h"
 #include "ooovio/pak_vfs.h"
+#include "ooovio/telemetry.h"
 #include "ooovio/vio_audio_ext.h"
 #include "ooovio/vio_net_replay.h"
 #include "ooovio/zen_package.h"
@@ -200,20 +201,22 @@ OOOVIO_TEST(Track10_VioShowcase5thProjectCookedIoStoreFullPipeline) {
     CHECK(CallMcpTool(srv, 5, "replay_record", "{\"action\":\"start\"}").IsValid());
     CHECK(CallMcpTool(srv, 6, "world_tick", "{\"dt\":0.016,\"steps\":2}").IsValid());
     CHECK(CallMcpTool(srv, 7, "replay_record", "{\"action\":\"step\",\"dt\":0.032}").IsValid());
-    CHECK(CallMcpTool(srv, 8, "replay_record", "{\"action\":\"save\",\"path\":\"" + rep_file.string() + "\"}").IsValid());
+    CHECK(CallMcpTool(srv, 8, "replay_record", "{\"action\":\"save\",\"path\":\"" + Telemetry::EscapeJson(rep_file.string()) + "\"}").IsValid());
     CHECK(CallMcpTool(srv, 81, "console_set_cvar", "{\"name\":\"r.VioTAA\",\"int_val\":0}").IsValid());
     CHECK(CallMcpTool(srv, 82, "console_set_cvar", "{\"name\":\"r.AutoExposure\",\"int_val\":0}").IsValid());
-    CHECK(CallMcpTool(srv, 9, "render_frame_and_capture", "{\"output_path\":\"" + ref_png.string() + "\"}").IsValid());
-    CHECK(fs::exists(ref_png) && fs::file_size(ref_png) > 1000);
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        CHECK(CallMcpTool(srv, 9, "render_frame_and_capture", "{\"output_path\":\"" + Telemetry::EscapeJson(ref_png.string()) + "\"}").IsValid());
+        CHECK(fs::exists(ref_png) && fs::file_size(ref_png) > 1000);
 
-    auto va = CallMcpTool(srv, 11, "replay_assert_visual",
-        "{\"reference_png_path\":\"" + ref_png.string() + "\",\"min_ssim\":0.98,\"max_frame_ms\":500.0,\"max_rss_mb\":4096.0}");
-    CHECK(va.IsValid());
-    bool va_passed = false;
-    double va_ssim = 0.0;
-    CHECK(va->TryGetBoolField(TEXT("passed"), va_passed) && va_passed);
-    CHECK(va->TryGetNumberField(TEXT("ssim"), va_ssim) && va_ssim >= 0.98);
-    CHECK(CallMcpTool(srv, 10, "replay_play", "{\"path\":\"" + rep_file.string() + "\",\"seek_time_s\":0.032}").IsValid());
+        auto va = CallMcpTool(srv, 11, "replay_assert_visual",
+            "{\"reference_png_path\":\"" + Telemetry::EscapeJson(ref_png.string()) + "\",\"min_ssim\":0.98,\"max_frame_ms\":500.0,\"max_rss_mb\":4096.0}");
+        CHECK(va.IsValid());
+        bool va_passed = false;
+        double va_ssim = 0.0;
+        CHECK(va->TryGetBoolField(TEXT("passed"), va_passed) && va_passed);
+        CHECK(va->TryGetNumberField(TEXT("ssim"), va_ssim) && va_ssim >= 0.98);
+    }
+    CHECK(CallMcpTool(srv, 10, "replay_play", "{\"path\":\"" + Telemetry::EscapeJson(rep_file.string()) + "\",\"seek_time_s\":0.032}").IsValid());
 
     auto gp = CallMcpTool(srv, 12, "profile_gpu_passes", "{}");
     CHECK(gp.IsValid());

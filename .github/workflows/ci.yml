@@ -1,10 +1,12 @@
-name: ooovio-engine CI
+name: ooo-engine CI
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   macos-apple-silicon:
@@ -36,6 +38,40 @@ jobs:
           print("MCP tools:", len(tools))
           assert len(tools) == 120
           '
+      - name: Package & Smoke-Test Release Archive (macOS ARM64)
+        run: |
+          PKG=ooo-engine-macos-arm64
+          STAGE="dist/$PKG"
+          rm -rf dist /tmp/pkg-smoke-macos
+          mkdir -p "$STAGE/bin" "$STAGE/Shaders" "$STAGE/docs"
+          cp build_cmake/ooovio "$STAGE/bin/"
+          cp build_cmake/libooovio.dylib "$STAGE/bin/"
+          cp src/rhi/metal/shaders/ooovio_metal.metal "$STAGE/Shaders/"
+          cp src/rhi/vulkan/shaders/ooovio_vulkan.glsl "$STAGE/Shaders/"
+          cp src/rhi/dx12/shaders/ooovio_dx12.hlsl "$STAGE/Shaders/"
+          cp -R include "$STAGE/"
+          cp LICENSE README.md HANDOFF.md "$STAGE/"
+          cp docs/ARCHITECTURE.md "$STAGE/docs/"
+          tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
+          mkdir -p /tmp/pkg-smoke-macos
+          tar -C /tmp/pkg-smoke-macos -xzf "dist/$PKG.tar.gz"
+          python3 -c '
+          import json, subprocess
+          exe = "/tmp/pkg-smoke-macos/ooo-engine-macos-arm64/bin/ooovio"
+          reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]
+          p = subprocess.run([exe, "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, cwd="/tmp/pkg-smoke-macos")
+          assert p.returncode == 0, p.stderr
+          tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]
+          print("Packaged macOS MCP tools:", len(tools))
+          assert len(tools) == 120
+          '
+          rm -rf /tmp/pkg-smoke-macos
+      - name: Upload macOS ARM64 Release Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ooo-engine-macos-arm64
+          path: dist/ooo-engine-macos-arm64.tar.gz
+          if-no-files-found: error
 
   linux-x64:
     runs-on: ubuntu-24.04
@@ -68,10 +104,52 @@ jobs:
         run: |
           cmake -B build_cmake -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
           cmake --build build_cmake
-      - name: Run Unit Tests & MCP Smoke Test
+      - name: Run Unit Tests & MCP Smoke Test (120 Tools)
         run: |
           ./build_cmake/ooovio-tests
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-linux","version":"1"}}}\n' | ./build_cmake/ooovio mcp --headless
+          python3 -c '
+          import json, subprocess
+          reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]
+          p = subprocess.run(["./build_cmake/ooovio", "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True)
+          assert p.returncode == 0, p.stderr
+          tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]
+          print("MCP tools:", len(tools))
+          assert len(tools) == 120
+          '
+      - name: Package & Smoke-Test Release Archive (Linux x64)
+        run: |
+          PKG=ooo-engine-linux-x64
+          STAGE="dist/$PKG"
+          rm -rf dist /tmp/pkg-smoke-linux
+          mkdir -p "$STAGE/bin" "$STAGE/Shaders" "$STAGE/docs"
+          cp build_cmake/ooovio "$STAGE/bin/"
+          cp build_cmake/libooovio.so "$STAGE/bin/"
+          cp src/rhi/metal/shaders/ooovio_metal.metal "$STAGE/Shaders/"
+          cp src/rhi/vulkan/shaders/ooovio_vulkan.glsl "$STAGE/Shaders/"
+          cp src/rhi/dx12/shaders/ooovio_dx12.hlsl "$STAGE/Shaders/"
+          cp -R include "$STAGE/"
+          cp LICENSE README.md HANDOFF.md "$STAGE/"
+          cp docs/ARCHITECTURE.md "$STAGE/docs/"
+          tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
+          mkdir -p /tmp/pkg-smoke-linux
+          tar -C /tmp/pkg-smoke-linux -xzf "dist/$PKG.tar.gz"
+          python3 -c '
+          import json, subprocess
+          exe = "/tmp/pkg-smoke-linux/ooo-engine-linux-x64/bin/ooovio"
+          reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]
+          p = subprocess.run([exe, "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, cwd="/tmp/pkg-smoke-linux")
+          assert p.returncode == 0, p.stderr
+          tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]
+          print("Packaged Linux MCP tools:", len(tools))
+          assert len(tools) == 120
+          '
+          rm -rf /tmp/pkg-smoke-linux
+      - name: Upload Linux x64 Release Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ooo-engine-linux-x64
+          path: dist/ooo-engine-linux-x64.tar.gz
+          if-no-files-found: error
 
   windows-dx12:
     runs-on: windows-2022
@@ -81,16 +159,100 @@ jobs:
         shell: pwsh
         run: |
           vcpkg install sqlite3:x64-windows zlib:x64-windows
-      - name: Configure & Build (CMake + MSVC + DX12)
+      - name: Configure, Build & Validate DX12 HLSL SM 6.5 (74 Entry Points)
         shell: pwsh
         run: |
-          cmake -B build_cmake -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DCMAKE_BUILD_TYPE=Release
-          cmake --build build_cmake --config Release --parallel
-      - name: Validate DX12 HLSL SM 6.5 & Run Unit Tests + MCP Smoke Test
-        shell: pwsh
-        run: |
-          if (Get-Command dxc -ErrorAction SilentlyContinue) {
+          ./scripts/build_dx12_win64.ps1 -BuildDir build_cmake -Config Release -SkipTests
+          if (Select-String -Path build_cmake\CMakeCache.txt -Pattern 'OOOVIO_DXC_EXECUTABLE:FILEPATH=.+' -Quiet) {
             cmake --build build_cmake --config Release --target validate_hlsl_shaders
           }
+      - name: Run Unit Tests & MCP Smoke Test (120 Tools)
+        shell: pwsh
+        run: |
           .\build_cmake\Release\ooovio-tests.exe
-          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-win","version":"1"}}}' | .\build_cmake\Release\ooovio.exe mcp --headless
+          $reqs = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-win","version":"1"}}}'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+          ) -join "`n"
+          $out = $reqs | .\build_cmake\Release\ooovio.exe mcp --headless
+          if ($LASTEXITCODE -ne 0) { throw "MCP server exited with $LASTEXITCODE" }
+          $toolsLine = $out | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.id -eq 2 } | Select-Object -First 1
+          $count = $toolsLine.result.tools.Count
+          Write-Host "MCP tools: $count"
+          if ($count -ne 120) { throw "Expected 120 MCP tools, got $count" }
+      - name: Package & Smoke-Test Release Archive (Windows x64)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $pkg = "ooo-engine-windows-x64"
+          $stage = Join-Path "dist" $pkg
+          $zipPath = Join-Path "dist" "$pkg.zip"
+          $smoke = Join-Path $env:RUNNER_TEMP "pkg-smoke-win"
+          if (Test-Path "dist") { Remove-Item "dist" -Recurse -Force }
+          if (Test-Path $smoke) { Remove-Item $smoke -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\Shaders", "$stage\docs" | Out-Null
+          Copy-Item "build_cmake\Release\ooovio.exe" "$stage\bin\"
+          Copy-Item "build_cmake\Release\ooovio.lib" "$stage\bin\"
+          Get-ChildItem "build_cmake\Release" -Filter "*.dll" | Copy-Item -Destination "$stage\bin\"
+          if (Test-Path "build_cmake\Release\D3D12") {
+            Copy-Item "build_cmake\Release\D3D12" "$stage\bin\D3D12" -Recurse
+          }
+          Copy-Item "src\rhi\metal\shaders\ooovio_metal.metal" "$stage\Shaders\"
+          Copy-Item "src\rhi\vulkan\shaders\ooovio_vulkan.glsl" "$stage\Shaders\"
+          Copy-Item "src\rhi\dx12\shaders\ooovio_dx12.hlsl" "$stage\Shaders\"
+          Copy-Item "include" "$stage\include" -Recurse
+          Copy-Item "LICENSE", "README.md", "HANDOFF.md" "$stage\"
+          Copy-Item "docs\ARCHITECTURE.md" "$stage\docs\"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          Expand-Archive -Path $zipPath -DestinationPath $smoke -Force
+          $exe = Join-Path $smoke "$pkg\bin\ooovio.exe"
+          $reqs = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-win-pkg","version":"1"}}}'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+          ) -join "`n"
+          Push-Location $smoke
+          try {
+            $out = $reqs | & $exe mcp --headless
+            if ($LASTEXITCODE -ne 0) { throw "Packaged MCP server exited with $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+          $toolsLine = $out | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.id -eq 2 } | Select-Object -First 1
+          $count = $toolsLine.result.tools.Count
+          Write-Host "Packaged Windows MCP tools: $count"
+          if ($count -ne 120) { throw "Expected 120 packaged MCP tools, got $count" }
+          Remove-Item $smoke -Recurse -Force
+      - name: Upload Windows x64 Release Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ooo-engine-windows-x64
+          path: dist/ooo-engine-windows-x64.zip
+          if-no-files-found: error
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ macos-apple-silicon, linux-x64, windows-dx12 ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate Checksums & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum ooo-engine-* > SHA256SUMS.txt
+          ls -lh
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber *
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes --title "ooo-engine $GITHUB_REF_NAME" *
+          fi

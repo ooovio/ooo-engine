@@ -1,6 +1,7 @@
 #include "ooovio/vio_vsm.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -288,7 +289,7 @@ void FVioVirtualShadowMap::ProcessPageRequests(const std::vector<uint32_t>& requ
         for (uint32_t word_idx = 0; word_idx < requested_masks.size(); ++word_idx) {
             uint32_t word = requested_masks[word_idx];
             while (word != 0u) {
-                uint32_t bit = static_cast<uint32_t>(__builtin_ctz(word));
+                uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
                 handleRequestedPage(word_idx * 32u + bit);
                 word &= (word - 1u);
             }

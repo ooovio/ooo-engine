@@ -1,5 +1,6 @@
 #include "ooovio/vio_pcg.h"
 #include "ooovio/vio_script_arm64_jit.h"
+#include "ooovio/vio_script_x64_jit.h"
 
 #include <algorithm>
 #include <array>
@@ -710,6 +711,74 @@ const std::shared_ptr<ooovio::FVioArm64JitBlock>& GetCachedPcgFilterTransformKer
     return kKernel;
 }
 
+const std::shared_ptr<ooovio::FVioX64JitBlock>& GetCachedX64PcgNoiseKernel() {
+    static const std::shared_ptr<ooovio::FVioX64JitBlock> kKernel =
+        ooovio::FVioX64JitCompiler::CompilePcgKernel(ooovio::EVioPcgJitKernelOp::PcgHashNoiseBatch);
+    return kKernel;
+}
+
+const std::shared_ptr<ooovio::FVioX64JitBlock>& GetCachedX64PcgFilterTransformKernel() {
+    static const std::shared_ptr<ooovio::FVioX64JitBlock> kKernel =
+        ooovio::FVioX64JitCompiler::CompilePcgKernel(
+            ooovio::EVioPcgJitKernelOp::PcgDensityFilterAndTransformBatch);
+    return kKernel;
+}
+
+std::vector<FVioPCGPoint> EvalDensityNoiseX64Jit(const FVioPCGNode& node,
+                                                 const std::vector<FVioPCGPoint>& inPts,
+                                                 const ooovio::FVioX64JitBlock& kernel) {
+    std::vector<FVioPCGPoint> out = inPts;
+    const size_t n = out.size();
+    std::vector<ooovio::FVioSimdVec4> positions(n);
+    std::vector<float> densities(n);
+    for (size_t i = 0; i < n; ++i) {
+        const FVector& p = out[i].Transform.Translation;
+        positions[i] = {static_cast<float>(p.X), static_cast<float>(p.Y), static_cast<float>(p.Z), 0.f};
+        densities[i] = out[i].Density;
+    }
+    ooovio::FVioPcgJitParams params{};
+    params.scale = static_cast<float>((node.NoiseScale > 0.0) ? node.NoiseScale : 0.005);
+    params.persistence = FMath::Clamp(node.Persistence, 0.01f, 1.f);
+    params.seed = node.Seed;
+    params.octaves = static_cast<uint32_t>(std::max<int32>(1, node.Octaves));
+    params.multiply_existing = node.bMultiplyExistingDensity ? 1u : 0u;
+    if (!ooovio::FVioX64JitCompiler::ExecutePcgHashNoiseBatch(
+            kernel, positions.data(), densities.data(), n, &params)) {
+        return EvalDensityNoise(node, inPts);
+    }
+    for (size_t i = 0; i < n; ++i) out[i].Density = densities[i];
+    return out;
+}
+
+std::vector<FVioPCGPoint> EvalDensityFilterX64Jit(const FVioPCGNode& node,
+                                                  const std::vector<FVioPCGPoint>& inPts,
+                                                  const ooovio::FVioX64JitBlock& kernel) {
+    const size_t n = inPts.size();
+    std::vector<ooovio::FVioSimdVec4> inPos(n), outPos(n);
+    std::vector<float> inDens(n);
+    std::vector<uint8_t> outKeep(n, 0u);
+    for (size_t i = 0; i < n; ++i) {
+        const FVector& p = inPts[i].Transform.Translation;
+        inPos[i] = {static_cast<float>(p.X), static_cast<float>(p.Y), static_cast<float>(p.Z), 0.f};
+        inDens[i] = inPts[i].Density;
+    }
+    ooovio::FVioPcgJitParams params{};
+    params.min_density = std::min(node.MinDensity, node.MaxDensity);
+    params.max_density = std::max(node.MinDensity, node.MaxDensity);
+    params.invert_filter = node.bInvertFilter ? 1u : 0u;
+    size_t keptCount = 0u;
+    if (!ooovio::FVioX64JitCompiler::ExecutePcgTransformFilterBatch(
+            kernel, inPos.data(), inDens.data(), outPos.data(), outKeep.data(), n, &params, &keptCount)) {
+        return EvalDensityFilter(node, inPts);
+    }
+    std::vector<FVioPCGPoint> out;
+    out.reserve(keptCount);
+    for (size_t i = 0; i < n; ++i) {
+        if (outKeep[i] != 0u) out.push_back(inPts[i]);
+    }
+    return out;
+}
+
 } // namespace
 
 // ============================================================================
@@ -749,7 +818,9 @@ bool UVioPCGGraph::BenchmarkJitVsScalar(size_t point_count,
     out_jit_ms = 0.0;
     out_scalar_ms = 0.0;
     out_compile_ms = 0.0;
-    if (point_count == 0u || !ooovio::FVioArm64JitCompiler::IsSupportedOnHost()) {
+    const bool useArm64 = ooovio::FVioArm64JitCompiler::IsSupportedOnHost();
+    const bool useX64 = !useArm64 && ooovio::FVioX64JitCompiler::IsSupportedOnHost();
+    if (point_count == 0u || (!useArm64 && !useX64)) {
         return false;
     }
 
@@ -766,18 +837,6 @@ bool UVioPCGGraph::BenchmarkJitVsScalar(size_t point_count,
         scalarPts[i].Density = 1.0f;
         scalarPts[i].Seed = HashCoords32(static_cast<int32_t>(i & 0xFFFFu),
                                          static_cast<int32_t>(i >> 16), 1337u);
-    }
-
-    // Time native ARM64 NEON kernel compilation
-    const auto tComp0 = std::chrono::steady_clock::now();
-    auto noiseBlk = ooovio::FVioArm64JitCompiler::CompilePcgKernel(
-        ooovio::EVioPcgJitKernelOp::PcgHashNoiseBatch);
-    auto filterBlk = ooovio::FVioArm64JitCompiler::CompilePcgKernel(
-        ooovio::EVioPcgJitKernelOp::PcgDensityFilterAndTransformBatch);
-    out_compile_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - tComp0).count();
-    if (!noiseBlk || !filterBlk) {
-        return false;
     }
 
     ooovio::FVioPcgJitParams params{};
@@ -801,26 +860,50 @@ bool UVioPCGGraph::BenchmarkJitVsScalar(size_t point_count,
     std::vector<ooovio::FVioSimdVec4> jitOutPos(point_count);
     std::vector<uint8_t> jitKeep(point_count, 0u);
     size_t jitKept = 0u;
-
-    // Benchmark native ARM64 NEON JIT path
-    const auto tJit0 = std::chrono::steady_clock::now();
-    if (!ooovio::FVioArm64JitCompiler::ExecutePcgHashNoiseBatch(
-            *noiseBlk, jitPos.data(), jitDens.data(), point_count, &params)) {
-        return false;
-    }
-    if (!ooovio::FVioArm64JitCompiler::ExecutePcgTransformFilterBatch(
-            *filterBlk, jitPos.data(), jitDens.data(), jitOutPos.data(),
-            jitKeep.data(), point_count, &params, &jitKept)) {
-        return false;
-    }
-    out_jit_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - tJit0).count();
-
-    // Verify deterministic [0, 1] output on a second independent pass
     std::vector<float> jitDensVerify(point_count, 1.0f);
-    if (!ooovio::FVioArm64JitCompiler::ExecutePcgHashNoiseBatch(
-            *noiseBlk, jitPos.data(), jitDensVerify.data(), point_count, &params)) {
-        return false;
+
+    if (useArm64) {
+        const auto tComp0 = std::chrono::steady_clock::now();
+        auto noiseBlk = ooovio::FVioArm64JitCompiler::CompilePcgKernel(
+            ooovio::EVioPcgJitKernelOp::PcgHashNoiseBatch);
+        auto filterBlk = ooovio::FVioArm64JitCompiler::CompilePcgKernel(
+            ooovio::EVioPcgJitKernelOp::PcgDensityFilterAndTransformBatch);
+        out_compile_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tComp0).count();
+        if (!noiseBlk || !filterBlk) return false;
+
+        const auto tJit0 = std::chrono::steady_clock::now();
+        if (!ooovio::FVioArm64JitCompiler::ExecutePcgHashNoiseBatch(
+                *noiseBlk, jitPos.data(), jitDens.data(), point_count, &params)) return false;
+        if (!ooovio::FVioArm64JitCompiler::ExecutePcgTransformFilterBatch(
+                *filterBlk, jitPos.data(), jitDens.data(), jitOutPos.data(),
+                jitKeep.data(), point_count, &params, &jitKept)) return false;
+        out_jit_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tJit0).count();
+
+        if (!ooovio::FVioArm64JitCompiler::ExecutePcgHashNoiseBatch(
+                *noiseBlk, jitPos.data(), jitDensVerify.data(), point_count, &params)) return false;
+    } else {
+        const auto tComp0 = std::chrono::steady_clock::now();
+        auto noiseBlk = ooovio::FVioX64JitCompiler::CompilePcgKernel(
+            ooovio::EVioPcgJitKernelOp::PcgHashNoiseBatch);
+        auto filterBlk = ooovio::FVioX64JitCompiler::CompilePcgKernel(
+            ooovio::EVioPcgJitKernelOp::PcgDensityFilterAndTransformBatch);
+        out_compile_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tComp0).count();
+        if (!noiseBlk || !filterBlk) return false;
+
+        const auto tJit0 = std::chrono::steady_clock::now();
+        if (!ooovio::FVioX64JitCompiler::ExecutePcgHashNoiseBatch(
+                *noiseBlk, jitPos.data(), jitDens.data(), point_count, &params)) return false;
+        if (!ooovio::FVioX64JitCompiler::ExecutePcgTransformFilterBatch(
+                *filterBlk, jitPos.data(), jitDens.data(), jitOutPos.data(),
+                jitKeep.data(), point_count, &params, &jitKept)) return false;
+        out_jit_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tJit0).count();
+
+        if (!ooovio::FVioX64JitCompiler::ExecutePcgHashNoiseBatch(
+                *noiseBlk, jitPos.data(), jitDensVerify.data(), point_count, &params)) return false;
     }
     for (size_t i = 0; i < point_count; ++i) {
         if (!std::isfinite(jitDens[i]) || jitDens[i] < 0.0f || jitDens[i] > 1.0f) {
@@ -988,6 +1071,7 @@ bool UVioPCGGraph::Execute(UWorld* World,
     }
 
     const bool useJit = bUseArm64Jit && ooovio::FVioArm64JitCompiler::IsSupportedOnHost();
+    const bool useX64Jit = bUseArm64Jit && !useJit && ooovio::FVioX64JitCompiler::IsSupportedOnHost();
 
     std::unordered_map<ooovio::Uuid7, std::vector<FVioPCGPoint>> nodeOutputs;
     nodeOutputs.reserve(Nodes_.size());
@@ -1023,6 +1107,13 @@ bool UVioPCGGraph::Execute(UWorld* World,
                         LastJitPointsProcessed += pin0.size();
                         break;
                     }
+                } else if (useX64Jit && pin0.size() >= 64u) {
+                    const auto& kernel = GetCachedX64PcgNoiseKernel();
+                    if (kernel && kernel->code_ptr != nullptr) {
+                        result = EvalDensityNoiseX64Jit(node, pin0, *kernel);
+                        LastJitPointsProcessed += pin0.size();
+                        break;
+                    }
                 }
                 result = EvalDensityNoise(node, pin0);
                 break;
@@ -1031,6 +1122,13 @@ bool UVioPCGGraph::Execute(UWorld* World,
                     const auto& kernel = GetCachedPcgFilterTransformKernel();
                     if (kernel && kernel->code_ptr != nullptr) {
                         result = EvalDensityFilterJit(node, pin0, *kernel);
+                        LastJitPointsProcessed += pin0.size();
+                        break;
+                    }
+                } else if (useX64Jit && pin0.size() >= 64u) {
+                    const auto& kernel = GetCachedX64PcgFilterTransformKernel();
+                    if (kernel && kernel->code_ptr != nullptr) {
+                        result = EvalDensityFilterX64Jit(node, pin0, *kernel);
                         LastJitPointsProcessed += pin0.size();
                         break;
                     }

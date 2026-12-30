@@ -11,6 +11,21 @@
 
 #if defined(__APPLE__)
 #include <AudioToolbox/AudioQueue.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <wrl/client.h>
+#include <thread>
+#ifdef PlaySound
+#undef PlaySound
+#endif
 #endif
 
 namespace {
@@ -1237,6 +1252,122 @@ void AudioEngine::ApplyAcousticTraceResult(const Uuid7& voice_id,
     }
 }
 
+#if defined(_WIN32)
+namespace {
+struct WasapiOutputState {
+    std::atomic<bool> stop_requested{false};
+    std::atomic<bool> init_done{false};
+    std::atomic<bool> init_ok{false};
+    HANDLE wake_event = nullptr;
+    HANDLE stop_event = nullptr;
+    std::thread render_thread;
+};
+
+static void WasapiRenderThreadProc(AudioEngine* engine, WasapiOutputState* st) {
+    HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool com_uninit = (com_hr == S_OK || com_hr == S_FALSE);
+
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    Microsoft::WRL::ComPtr<IMMDevice> device;
+    Microsoft::WRL::ComPtr<IAudioClient> client;
+    Microsoft::WRL::ComPtr<IAudioRenderClient> render;
+
+    WAVEFORMATEX* mix_fmt = nullptr;
+    UINT32 buffer_frames = 0;
+
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                  IID_PPV_ARGS(&enumerator));
+    if (SUCCEEDED(hr)) {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                              reinterpret_cast<void**>(client.GetAddressOf()));
+    }
+    if (SUCCEEDED(hr)) {
+        hr = client->GetMixFormat(&mix_fmt);
+    }
+
+    WAVEFORMATEX desired{};
+    desired.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    desired.nChannels = static_cast<WORD>(AudioEngine::kOutputChannels);
+    desired.nSamplesPerSec = static_cast<DWORD>(AudioEngine::kSampleRate);
+    desired.wBitsPerSample = 32;
+    desired.nBlockAlign = desired.nChannels * (desired.wBitsPerSample / 8);
+    desired.nAvgBytesPerSec = desired.nSamplesPerSec * desired.nBlockAlign;
+    desired.cbSize = 0;
+
+    if (SUCCEEDED(hr)) {
+        // 30 ms shared-mode event-driven buffer with automatic PCM conversion to device mix rate
+        const REFERENCE_TIME buf_dur = 300000; // 30 ms in 100-ns units
+        const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_dur, 0, &desired, nullptr);
+        if (FAILED(hr) && mix_fmt) {
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    buf_dur, 0, mix_fmt, nullptr);
+        }
+    }
+    if (mix_fmt) {
+        CoTaskMemFree(mix_fmt);
+        mix_fmt = nullptr;
+    }
+
+    if (SUCCEEDED(hr)) {
+        hr = client->SetEventHandle(st->wake_event);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = client->GetBufferSize(&buffer_frames);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = client->GetService(IID_PPV_ARGS(&render));
+    }
+    if (SUCCEEDED(hr)) {
+        // Prime buffer with silence before starting
+        BYTE* p_data = nullptr;
+        if (SUCCEEDED(render->GetBuffer(buffer_frames, &p_data)) && p_data) {
+            std::memset(p_data, 0, static_cast<size_t>(buffer_frames) * AudioEngine::kOutputChannels * sizeof(float));
+            render->ReleaseBuffer(buffer_frames, 0);
+        }
+        hr = client->Start();
+    }
+
+    if (FAILED(hr)) {
+        st->init_ok.store(false, std::memory_order_release);
+        st->init_done.store(true, std::memory_order_release);
+        if (com_uninit) CoUninitialize();
+        return;
+    }
+
+    st->init_ok.store(true, std::memory_order_release);
+    st->init_done.store(true, std::memory_order_release);
+
+    HANDLE waits[2] = {st->stop_event, st->wake_event};
+    while (!st->stop_requested.load(std::memory_order_acquire)) {
+        DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 200);
+        if (wr == WAIT_OBJECT_0) break;
+        if (wr != WAIT_OBJECT_0 + 1) continue;
+
+        UINT32 padding = 0;
+        if (FAILED(client->GetCurrentPadding(&padding))) break;
+        if (buffer_frames <= padding) continue;
+        UINT32 avail = buffer_frames - padding;
+        BYTE* p_data = nullptr;
+        if (SUCCEEDED(render->GetBuffer(avail, &p_data)) && p_data) {
+            FVector lpos, lright;
+            engine->GetListenerTransform(lpos, lright);
+            engine->MixBlock(reinterpret_cast<float*>(p_data), static_cast<int>(avail), lpos, lright);
+            render->ReleaseBuffer(avail, 0);
+        }
+    }
+
+    client->Stop();
+    if (com_uninit) CoUninitialize();
+}
+} // namespace
+#endif
+
 bool AudioEngine::StartOutputDevice() {
 #if defined(__APPLE__)
     std::lock_guard<std::mutex> lk(mutex_);
@@ -1277,6 +1408,33 @@ bool AudioEngine::StartOutputDevice() {
     platform_audio_queue_ = static_cast<void*>(queue);
     output_running_ = true;
     return true;
+#elif defined(_WIN32)
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (output_running_) return true;
+    auto* st = new WasapiOutputState();
+    st->wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    st->stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!st->wake_event || !st->stop_event) {
+        if (st->wake_event) CloseHandle(st->wake_event);
+        if (st->stop_event) CloseHandle(st->stop_event);
+        delete st;
+        return false;
+    }
+    st->render_thread = std::thread(WasapiRenderThreadProc, this, st);
+    while (!st->init_done.load(std::memory_order_acquire)) {
+        Sleep(1);
+    }
+    if (!st->init_ok.load(std::memory_order_acquire)) {
+        if (st->render_thread.joinable()) st->render_thread.join();
+        CloseHandle(st->wake_event);
+        CloseHandle(st->stop_event);
+        delete st;
+        return false;
+    }
+    platform_audio_queue_ = static_cast<void*>(st);
+    active_backend_ = EVioAudioBackend::WASAPI;
+    output_running_ = true;
+    return true;
 #else
     return false;
 #endif
@@ -1294,6 +1452,21 @@ void AudioEngine::StopOutputDevice() {
     }
     AudioQueueStop(queue, true);
     AudioQueueDispose(queue, true);
+#elif defined(_WIN32)
+    WasapiOutputState* st = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (!output_running_ || !platform_audio_queue_) return;
+        st = static_cast<WasapiOutputState*>(platform_audio_queue_);
+        platform_audio_queue_ = nullptr;
+        output_running_ = false;
+    }
+    st->stop_requested.store(true, std::memory_order_release);
+    if (st->stop_event) SetEvent(st->stop_event);
+    if (st->render_thread.joinable()) st->render_thread.join();
+    if (st->wake_event) CloseHandle(st->wake_event);
+    if (st->stop_event) CloseHandle(st->stop_event);
+    delete st;
 #else
     output_running_ = false;
 #endif

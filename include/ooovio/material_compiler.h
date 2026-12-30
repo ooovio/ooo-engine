@@ -287,4 +287,12 @@ FCompiledMaterialShader CompileMaterialGraphFullPbrGlsl(
     const std::unordered_map<std::string, std::array<float, 4>>* vector_overrides = nullptr,
     const std::unordered_map<std::string, bool>* static_switch_overrides = nullptr);
 
+// Compiles a UMaterialGraph into a full standalone DirectX 12 HLSL SM 6.5 PBR pixel shader (`custom_pbr_ps`)
+// matching ooovio_dx12.hlsl's PbrVSOut semantics and gfx_root_sig_ (b0, b1, t0..t3, s0..s2).
+FCompiledMaterialShader CompileMaterialGraphFullPbrHlsl(
+    const UMaterialGraph& graph,
+    const std::unordered_map<std::string, float>* scalar_overrides = nullptr,
+    const std::unordered_map<std::string, std::array<float, 4>>* vector_overrides = nullptr,
+    const std::unordered_map<std::string, bool>* static_switch_overrides = nullptr);
+
 } // namespace ooovio

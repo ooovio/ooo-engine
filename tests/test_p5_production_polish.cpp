@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/vio_audio_codec.h"
 #include "ooovio/vio_vsm.h"
 #include "ooovio/vio_particles.h"
@@ -167,7 +168,7 @@ OOOVIO_TEST(P5_Metal3SvgfMultiBounceRtgiAnd16kVsmAndBinaryVfx) {
     world->FirstPlayerController = pc;
 
     Renderer renderer;
-    if (renderer.Initialize(256, 144, true, nullptr, RHIBackendPreference::Metal3)) {
+    if (renderer.Initialize(256, 144, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
         IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual"))->Set(1);
         IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing"))->Set(1);
         IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.MultiBounce"))->Set(1);

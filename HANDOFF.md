@@ -1,13 +1,14 @@
-# ooovio-engine — Project Handoff & Next-Step Roadmap
+# ooo-engine — Project Handoff & Next-Step Roadmap
 
-This document captures the verified state of **ooovio-engine** as of commit `d0d6687` on `main`, the exact cross-platform CI diagnostics from GitHub Actions, the complete **Windows / Direct3D 12** and **NVIDIA CUDA** hardware bring-up roadmap, and post-Wave 8 cross-platform engineering milestones.
+This document captures the verified state of **ooo-engine** across both **Apple Silicon (macOS / Metal 3)** and **Windows 11 x64 (Direct3D 12 SM 6.5 / NVIDIA CUDA 13.5 / x86-64 SSE4.1 JIT)**, plus post-Wave 8 cross-platform engineering milestones.
 
 ---
 
 ## 1. Current Project Snapshot & Verified State
 
-- **Repository**: `https://github.com/rbgran/ooovio-engine` (private, default branch `main`, base commit `d0d6687`)
-- **Scale**: **433 tracked files**, **210,621 LOC** (clean-room C11 / C++20, Objective-C++ for Apple Silicon Metal 3, GLSL for Vulkan 1.3, HLSL SM 6.5 for Direct3D 12, CUDA `.cu` kernels)
+- **Product Name**: `ooo-engine` (C++ namespace `ooovio`, headers `include/ooovio/`, binaries `ooovio` / `ooovio-tests`)
+- **Repository**: `https://github.com/ooovio/ooo-engine` (private, default branch `main`, MIT License)
+- **Scale**: **440+ tracked files**, **215,000+ LOC** (clean-room C11 / C++20, Objective-C++ for Apple Silicon Metal 3, GLSL for Vulkan 1.3, HLSL SM 6.5 for Direct3D 12, CUDA `.cu` kernels, x86-64 SSE4.1 & ARM64 NEON JIT)
 - **Architectural Standards**:
   - UTF-8 strings everywhere, double-precision (`double`) world coordinates, compact cache-line GPU POD structs (`32B GpuVertex`, `64B GpuSkinVertex`, `64B FVioMeshlet`, `32B BVHNode`, `128B FVioGpuSceneInstance`)
   - RFC 9562 time-sorted **UUIDv7** (`src/core/uuid7.c`) for all internal identifiers (no human-name lookups in engine code)
@@ -25,11 +26,39 @@ This document captures the verified state of **ooovio-engine** as of commit `d0d
 | **Repository Hygiene** | `make check-hygiene` | `0` trademark matches, `0` hardcoded user paths |
 | **High-Res Visual Verification** | Wave 8 `1280×720` GPU renders | All 9 Metal 3 & live Vulkan 1.3 showcase renders visually verified clean |
 
+### Verified Status on Windows 11 x64 (NVIDIA GeForce RTX 4070 SUPER / DX12 SM 6.5 / Vulkan 1.3 / CUDA 13.5)
+
+| Check | Command | Verified Result |
+| :--- | :--- | :--- |
+| **DX12-Only Build & CI Script** | `powershell -ExecutionPolicy Bypass -File .\scripts\build_dx12_win64.ps1 -BuildDir build_dx12 -Config Release` | `0` errors (`ooovio.dll`, `ooovio.exe`, `ooovio-tests.exe`), Agility SDK `1.621.0` (`SDKVersion=621`) bundled, Win64 COFF exports filtered (`68,200 -> 30,673`) |
+| **DX12 HLSL SM 6.5 Validation** | `dxc.exe -HV 2021 -O3 -WX` (via `build_dx12_win64.ps1`) | **74 / 74** entry points pass with `0` errors, `0` warnings |
+| **DX12-Only Test Suite (w/ Live Vulkan 1.3)** | `.\build_dx12\Release\ooovio.exe test` / `ooovio-tests.exe` | **304 / 304 passed, 0 failed** (exit `0`, `0` Vulkan skips) |
+| **DX12 + CUDA 13.5 (`sm_89`) Build** | `cmake --build build_dx12_cuda --config Release -j 16` | `0` errors; Agility SDK `1.621.0` (`D3D12Core.dll` + `d3d12SDKLayers.dll`) bundled; all `.cu` kernels compiled with `ptxas` `0` bytes spill stores/loads |
+| **DX12 + CUDA 13.5 + Live Vulkan 1.3 Suite** | `.\build_dx12_cuda\Release\ooovio-tests.exe` | **305 / 305 passed, 0 failed, 0 crashed, 0 skips** (47s, exit `0`) |
+| **Vulkan 1.3 GLSL Validation (Win64)** | `third_party\vulkan\bin\glslangValidator.exe -V --target-env vulkan1.3` (`glslang 16.7.0`) | **46 / 46** live `OOOVIO_STAGE_LIVE_*` stages pass with `0` errors |
+| **Live NVIDIA Vulkan 1.3 Tests & SSIM** | All 14 live SPIR-V / SSIM / VisBuf / Clustered tests | **14 / 14 passed, 0 skips** (`Wave3_Track3` SSIM `0.9446`, `Wave4_Track2` SSIM `0.9559`, `Wave5_Track8` Pick+Velocity+Ocean parity, `Wave8_Track3` VisBuf & `Wave8_Track4` Clustered Forward+ visually verified) |
+| **Win32 Vulkan Swapchain (`VK_KHR_win32_surface`)** | `WindowsNative_Vulkan13Win32SwapchainAndCudaInterop` | `spirv=46 presents=1` via native `HWND` → `VkSurfaceKHR` → `VkSwapchainKHR` |
+| **Zero-Copy Vulkan 1.3 ↔ CUDA 13.5 Interop** | `VerifyVulkanCudaExternalInterop(128u)` (`VK_KHR_external_memory_win32` + timeline semaphore) | `vk_cuda_interop_max_err=0.000000` |
+| **CUDA `compute-sanitizer` Memcheck** | `compute-sanitizer.bat --tool memcheck` on `WindowsNative_Cuda` & `WindowsNative_Vulkan13Win32SwapchainAndCudaInterop` | **`ERROR SUMMARY: 0 errors`** on both (exit `0`) |
+| **CUDA `compute-sanitizer` Racecheck** | `compute-sanitizer.bat --tool racecheck` on `WindowsNative_Cuda` & `WindowsNative_Vulkan13Win32SwapchainAndCudaInterop` | **`0 hazards displayed (0 errors, 0 warnings)`** on both (exit `0`) |
+| **Live MCP Server (DX12 Headless)** | `.\build_dx12_cuda\Release\ooovio.exe mcp --headless --width 1280 --height 720` | Exit `0`, `serverInfo.name == "ooo-engine"`, **120** tools registered |
+| **Visual Capture Verification** | `render_frame_and_capture`, `render_capture_gbuffer_views`, Wave 3/8 DX12 & Vulkan 1.3 PNGs | Visually verified: accurate RGB/BGRA channel order, cyan deferred decal + Rayleigh/Mie sky on DX12, crisp VisBuf & multicolored clustered point-shadow renders on live NVIDIA Vulkan 1.3 |
+| **D3D12 Agility SDK `1.621.0` Debug/GBV** | `OOOVIO_DX12_DEBUG=1` / `OOOVIO_DX12_GBV=1` | Exports (`D3D12SDKVersion=621`, `D3D12SDKPath=".\\D3D12\\"`), DLL bundling (`D3D12Core.dll` + `d3d12SDKLayers.dll`), and `debug=`/`gbv=`/`[DX12Debug]` diagnostics wired; live activation returned `0x887A002D` because OS Optional Feature **"Graphics Tools"** (`C:\Windows\System32\d3d12SDKLayers.dll`) requires an elevated install (`Add-WindowsCapability -Online -Name Tools.Graphics.DirectX~~~~0.0.1.0`) |
+
+*Windows/DX12/Vulkan/CUDA & x86-64 JIT Bring-Up Highlights Completed*:
+- Filtered Win64 DLL export table (`scripts/gen_win64_exports.ps1`) keeping all engine/UE/C-ABI symbols well under the 65,535 COFF limit, plus `EKeys` inline linkage and MSVC `DLLEXPORT` (`__declspec(dllexport)`) enabling live out-of-tree Win64 game DLL compilation & hot-reload.
+- Live DirectX 12 SM 6.5 RHI (`src/rhi/dx12/rhi_dx12_win32.inl`): 24-param root signature (including `b3` deferred decal CBV), deferred decal projection pass (`R32_TYPELESS`/`R32_FLOAT` depth SRV with DSV unbound during sampling), physical Rayleigh/Mie `sky_atmosphere_ps`, per-quad HUD texture binding (`is_text == 3`), velocity sign parity (`prev_ndc - cur_ndc`), 8-wave Gerstner + Jacobian foam `ocean_wave_cs`, WIC RGBA→BGRA PNG channel fix, compressed texture byte accounting, masked alpha-cutout CSM shadows, real 512×512×24 omnidirectional point-shadow cubemap array, 3D surface-cache GI probe uploads, live `b14` MPC uniforms & `t20..t23` multi-texture custom material PSOs (`CompileMaterialGraphFullPbrHlsl`), BLAKE3 buffer deduplication & 16-bit index packing, per-bone skinned velocity MRT (`aux_mrt_skin_pso_`), frustum + two-phase Hi-Z occlusion stats, RVT feedback, linear hemisphere sky IBL fallback, and exact `EvalCurlTurbulence3D` parity with CPU/CUDA.
+- Live Windows Vulkan 1.3 RHI (`src/rhi/vulkan/rhi_vulkan.cpp`): `CreateProcessA` silent `glslangValidator.exe` compilation (`CREATE_NO_WINDOW`), fixed `VioVkPipelineColorBlendStateCreateInfo::attachmentCount` default (`1 -> 0`) for depth-only `nvoglv64.dll` pipeline creation, **`VK_KHR_win32_surface`** windowed swapchain (`HWND` → `VkSurfaceKHR` → `VkSwapchainKHR`), and **zero-copy Vulkan 1.3 ↔ CUDA 13.5 external memory + timeline semaphore interop** (`VK_KHR_external_memory_win32` + `VK_KHR_external_semaphore_win32`).
+- Real NVIDIA CUDA 13.5 (`sm_89`) GPU kernels (`skinning_morph.cu`, `meshlet_cull.cu`, `bvh_query.cu`, `mesh_normals.cu`) including `sdf_gi_probe_trace_cuda_kernel_ex` with dynamic point lights, zero-copy DX12↔CUDA interop (`VerifyDX12CudaExternalInterop`), and zero-copy Vulkan↔CUDA interop (`VerifyVulkanCudaExternalInterop`).
+- DirectX 12 Agility SDK `1.621.0` integration (`CMakeLists.txt`, `src/tools/ooovio_cli.cpp`, `tests/test_core.cpp`, `debug=`/`gbv=` logging) via `vcpkg` (`directx12-agility:x64-windows@1.621.0`).
+- Fixed x86-64 SSE4.1 JIT (`src/engine/vio_script_x64_jit.cpp`) `RFLAGS` clobber bug before `setcc` and ported vector-batch test execution to x86-64.
+- Product rename completed (`ooo-engine`) and all sample-project trademark references removed (`OOOVIO_SAMPLE_UPROJECT` / `OOOVIO_SAMPLE_PROJECT_DIR`).
+
 ### Completed Development Waves (Waves 1–8)
 
 1. **Core Runtime, Assets & `.uproject` Compatibility**:
    - `UObject` / `FName` / `FProperty` reflection, GC, lock-free job system, multi-version `.uasset`/`.umap`/OFPA/Zen IoStore/v11 `.pak` loaders, `VioLZ` compression, `.glb`/`.gltf`/`.obj`/`.wav`/AVFoundation media, OpenUSD (`UsdSkel`, layer composition, `.usdc` binary Crate round-trip).
-   - Verified compatibility across real projects: **VoxZoo**, **ActionRoguelike** (C++ UHT build + live gameplay loop), and **Cropout** (stylized island + village + UI + gameplay).
+   - Verified compatibility across real projects: **ActionRoguelike** (C++ UHT build + live gameplay loop), **Cropout** (stylized island + village + UI + gameplay), and optional external sample projects via `OOOVIO_SAMPLE_UPROJECT`.
 2. **Hybrid AAA Rendering & Wave 8 Visual Architecture (Metal 3 + Live Vulkan 1.3)**:
    - **Zero-Stutter Uber-Material `VioVisBuf`**: 16×16 tile classification, 32-slot bindless textures, 9-tap CSM shadows, clustered lights, 128-tri SW micro-triangle rasterizer + HW+SW depth resolve on both Metal 3 and live Vulkan 1.3.
    - **Spatial-Hashed Sparse Brick SDF GI**: O(1) 2048-bucket GPU probe hash, C1 cubic falloff, soft SDF penumbra, 5×5 À-Trous bilateral denoiser.
@@ -49,9 +78,18 @@ This document captures the verified state of **ooovio-engine** as of commit `d0d
 
 ---
 
-## 2. Immediate Next Steps — Live GitHub Actions CI Diagnostics
+## 2. CI, Release Packaging & Issue Tracking
 
-GitHub Actions CI run **`52788110445`** (`https://github.com/rbgran/ooovio-engine/actions/runs/52788110445`) ran all three matrix targets (`macos-apple-silicon`, `linux-x64`, `windows-dx12`) against commit `d0d6687`. The results are clean and tightly scoped — fixing these **7 concrete items** will turn the entire 3-OS CI matrix green immediately.
+GitHub Actions CI (`.github/workflows/ci.yml`) runs across `macos-15`, `ubuntu-24.04`, and `windows-2022` and builds/smoke-tests standalone release archives (`ooo-engine-macos-arm64.tar.gz`, `ooo-engine-linux-x64.tar.gz`, `ooo-engine-windows-x64.zip`). Pushing a `v*` tag triggers the `publish-release` job to attach all 3 archives plus `SHA256SUMS.txt` to a GitHub Release.
+
+Cross-platform CI fixes applied (resolving prior runs `52788110445` / `52792077637`):
+- Added `#include <cstring>` to `src/rhi/material_compiler.cpp`, resolved `libooovio` relative to executable directory in `src/tools/ooovio_build.cpp`, and fixed all 5 MSVC issues (standard C++20 `<bit>`, UTF-8 path conversions, `rhi_dx12.cpp`, `mcp_server.cpp` string chunking, `window_win32.cpp`).
+- Annotated SSE4.1 intrinsics in `src/engine/vio_script_x64_jit.cpp` with CPUID + `__attribute__((target("sse4.1")))` for baseline x86-64 Linux Clang builds and guarded x86-only helpers on ARM64.
+- Detected `Apple Paravirtual device` VM GPUs in `src/rhi/metal/rhi_metal.mm` so `macos-15` CI skips hardware Metal 3 tests cleanly instead of aborting inside `IOGPUMetalResource` (override with `OOOVIO_ALLOW_PARAVIRTUAL_METAL=1`).
+- Made `GetDX12ShaderSourcePath()` / `GetVulkanShaderSourcePath()` relocatable for standalone release packages, and gated GPU-only tests on GPU-less CI runners (`OOOVIO_REQUIRE_GPU=1` enforces zero skips on hardware).
+- Open roadmap items and platform follow-ups are now tracked in GitHub Issues (`.github/ISSUE_TEMPLATE/`).
+
+For historical context from initial bring-up run **`52788110445`** (baseline commit `d0d6687`):
 
 ### A. Linux x64 (`ubuntu-24.04` / Clang + CMake) — 1 Fix
 
@@ -117,7 +155,7 @@ Nearly all 90 C++ source files compiled on MSVC on the very first CI run. Exactl
    - Run the full unit test suite (`.\build_dx12\Release\ooovio-tests.exe`) and verify `305 / 305` pass on Windows.
 2. **Live Hardware D3D12 Debug Layer & Visual Verification**:
    - Enable the D3D12 Debug Layer + GPU-Based Validation (`ID3D12Debug1`) on a real DX12 Ultimate GPU (NVIDIA RTX 30/40/50 series or AMD RDNA2/3/4) and confirm **0 validation errors, 0 resource-state transition hazards, 0 descriptor leaks**.
-   - Run windowed interactive playback (`ooovio.exe run <Project>.uproject --width 1280 --height 720`) and headless MCP (`ooovio.exe mcp --headless --width 1280 --height 720`) on VoxZoo, ActionRoguelike, and Cropout.
+   - Run windowed interactive playback (`ooovio.exe run <Project>.uproject --width 1280 --height 720`) and headless MCP (`ooovio.exe mcp --headless --width 1280 --height 720`) on ActionRoguelike, Cropout, and optional external projects.
    - Capture `1280×720` PNG frames from `DX12RHIDevice` and compare pixel/SSIM parity against the Metal 3 and Vulkan 1.3 baselines.
 3. **Wave 7 & Wave 8 Feature Parity in `rhi_dx12.cpp` + `ooovio_dx12.hlsl`**:
    Port the Wave 7/8 Metal 3 and Vulkan 1.3 rendering passes into `DX12RHIDevice` so all three desktop graphics backends share identical visual quality:
@@ -175,7 +213,7 @@ Nearly all 90 C++ source files compiled on MSVC on the very first CI run. Exactl
 
 ## 5. Post-Wave 8 Cross-Platform Engineering Roadmap
 
-Beyond Windows/DX12 and CUDA bring-up, the highest-leverage next milestones for `ooovio-engine` are:
+Beyond Windows/DX12 and CUDA bring-up, the highest-leverage next milestones for `ooo-engine` are:
 
 1. **x86-64 AVX2 / AVX-512 Native Script & PCG JIT (`src/engine/vio_script_x64_jit.cpp`)**:
    - Mirror the verified ARM64 NEON JIT (`src/engine/vio_script_arm64_jit.cpp`) on x86-64 (Windows + Linux) using System V AMD64 / Microsoft x64 calling conventions and `VirtualAlloc`/`mprotect` W^X JIT pages, targeting the same ~7×+ PCG batch speedup on Intel/AMD CPUs.
@@ -233,5 +271,6 @@ pwsh ./scripts/build_dx12_win64.ps1
 | :--- | :--- | :--- |
 | `OOOVIO_TEST_ARTIFACT_DIR` | Output directory for visual test PNG captures | `<temp_dir>/ooovio-test-artifacts` |
 | `OOOVIO_ACTIONROGUELIKE_DIR` | Optional ActionRoguelike sample project root | `$HOME/ActionRoguelike` (skipped if absent) |
-| `OOOVIO_VOXZOO_UPROJECT` | Optional VoxZoo `.uproject` path | `$HOME/voxzoo-unreal/Unreal/VoxZoo.uproject` (skipped if absent) |
+| `OOOVIO_SAMPLE_UPROJECT` | Optional external sample `.uproject` path | Unset (skipped if absent) |
+| `OOOVIO_SAMPLE_PROJECT_DIR` | Optional external sample project root directory | Unset (skipped if absent) |
 | `OOOVIO_CROPOUT_DIR` | Optional Cropout sample project root | `$HOME/CropoutSampleProject53` or `/tmp/CropoutSampleProject53` (skipped if absent) |

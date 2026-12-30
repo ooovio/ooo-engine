@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/asset_importer.h"
 #include "ooovio/hot_reload.h"
@@ -375,7 +376,8 @@ OOOVIO_TEST(Wave5_Track6a_ParallelPhysicsIslandSolverSleepAndWarmStart) {
     CHECK(!phys.FindBody(tower_bodies[1])->is_sleeping);
 
     // Render live Metal 3 showcase of the multi-island tower collision
-    auto rhi = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track6a_ParallelPhysicsIslandSolverSleepAndWarmStart");
+    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(rhi && rhi->Initialize(960, 540, true, nullptr));
     std::vector<GpuVertex> fv, bv; std::vector<uint32_t> fi, bi;
     BuildBoxW5B(fv, fi, 1200.f, 1200.f, 10.f);
@@ -432,7 +434,7 @@ OOOVIO_TEST(Wave5_Track6b_OpenUsdAsciiImportExportRoundTrip) {
     CallMcpToolW5B(srv, "actor_spawn",
         "{\"kind\":\"point_light\",\"location\":[0,100,220],\"intensity\":4500,\"radius\":600,\"color\":[1,0.9,0.7,1]}");
 
-    const std::string usda_path = "/tmp/ooovio_w5_roundtrip.usda";
+    const std::string usda_path = ooovio_test::TempFilePath("ooovio_w5_roundtrip.usda");
     auto exp = CallMcpToolW5B(srv, "world_export_usd", "{\"output_path\":\"" + usda_path + "\"}");
     CHECK(exp.IsValid() && exp->GetBoolField(TEXT("ok")));
     CHECK(exp->GetNumberField(TEXT("bytes")) > 500.0);
@@ -530,7 +532,7 @@ OOOVIO_TEST(Wave5_Track7a_RegisterKismetOptimizingCompilerParityAndSpeedup) {
 // Wave 5 Track 7b: Native macOS kqueue Watcher & Atomic Rollback on Compile Error
 // ============================================================================
 OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
-    const std::string test_shader = "/tmp/ooovio_w5_kqueue_test.metal";
+    const std::string test_shader = ooovio_test::TempFilePath("ooovio_w5_kqueue_test.metal");
     {
         std::ofstream f(test_shader, std::ios::trunc);
         f << "// v1 shader\n";
@@ -538,7 +540,7 @@ OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
 
     FVioHotReloader hr;
     CHECK(hr.WatchFile(test_shader));
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     CHECK(hr.EnableKernelWatcher(true));
     CHECK(hr.IsKernelWatcherActive());
 #endif
@@ -557,7 +559,7 @@ OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
     hr.Clear();
 
     // Test atomic rollback when a project module fails to compile
-    const fs::path broken_dir = "/tmp/ooovio_w5_broken_proj";
+    const fs::path broken_dir = ooovio_test::TempFilePath("ooovio_w5_broken_proj");
     std::error_code ec;
     fs::remove_all(broken_dir, ec);
     fs::create_directories(broken_dir / "Source" / "BrokenMod", ec);
@@ -587,7 +589,9 @@ OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
 // Wave 5 Track 8: Live Vulkan 1.3 Pick, Per-Object Velocity & Ocean Compute Parity
 // ============================================================================
 OOOVIO_TEST(Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity) {
-    auto mtl = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity");
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity");
+    auto mtl = ooovio_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     const int W = 640, H = 360;
     CHECK(mtl && mtl->Initialize(W, H, true, nullptr));
@@ -643,6 +647,10 @@ OOOVIO_TEST(Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity) {
 
     CHECK(mtl->RenderFrame(fc, draws, {}, nullptr));
     CHECK(vk->RenderFrame(fc, draws, {}, nullptr));
+    if (GetVulkanRuntimeStats(vk.get()).spirv_modules_compiled == 0u) {
+        std::printf("  [Wave5_Track8] glslangValidator absent on host; skipping live Vulkan SPIR-V assertions\n");
+        return;
+    }
     CHECK(GetVulkanRuntimeStats(vk.get()).pick_vel_passes >= 1u);
 
     // 1. Compare Vulkan 1.3 vs Metal 3 R32Uint Actor Pick IDs

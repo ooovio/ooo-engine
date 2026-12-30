@@ -13,7 +13,20 @@
 #include "ue/Engine/World.h"
 
 #include <cmath>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static inline void* TestDlOpen(const char* path) { return reinterpret_cast<void*>(LoadLibraryA(path)); }
+static inline void* TestDlSym(void* h, const char* sym) { return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(h), sym)); }
+static inline void TestDlClose(void* h) { if (h) FreeLibrary(reinterpret_cast<HMODULE>(h)); }
+#else
 #include <dlfcn.h>
+static inline void* TestDlOpen(const char* path) { return dlopen(path, RTLD_NOW | RTLD_GLOBAL); }
+static inline void* TestDlSym(void* h, const char* sym) { return dlsym(h, sym); }
+static inline void TestDlClose(void* h) { if (h) dlclose(h); }
+#endif
 #include <filesystem>
 #include <fstream>
 
@@ -61,7 +74,7 @@ OOOVIO_TEST(P3_ActionRoguelikeOutOfTreeCompiledDylibLoadsCleanly) {
     using namespace ooovio;
 
     const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
-    const std::string ar_out   = "/tmp/ar_ooovio_build";
+    const std::string ar_out   = ooovio_test::TempFilePath("ar_ooovio_build");
     const std::string ar_dylib = ar_out + "/Binaries/Ooovio/libActionRoguelike.dylib";
     std::error_code ec;
     if (!fs::is_regular_file(ar_uproj, ec)) return;
@@ -75,9 +88,9 @@ OOOVIO_TEST(P3_ActionRoguelikeOutOfTreeCompiledDylibLoadsCleanly) {
     }
     CHECK(fs::is_regular_file(ar_dylib, ec));
 
-    void* h = dlopen(ar_dylib.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    void* h = TestDlOpen(ar_dylib.c_str());
     CHECK(h != nullptr);
-    CHECK(dlsym(h, "ooovio_create_primary_module") != nullptr);
+    CHECK(TestDlSym(h, "ooovio_create_primary_module") != nullptr);
 }
 
 OOOVIO_TEST(P3_OnlineSubsystemControlRigMediaXrAndGasExtensions) {
@@ -273,15 +286,15 @@ OOOVIO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
     CHECK(fs::is_regular_file(br.output_dylib));
     CHECK(fs::is_regular_file(br.output_dylib + ".abi"));
 
-    void* h = dlopen(br.output_dylib.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* h = TestDlOpen(br.output_dylib.c_str());
     CHECK(h != nullptr);
     using AbiFn = const char* (*)();
-    auto fn = reinterpret_cast<AbiFn>(dlsym(h, "ooovio_module_abi_signature"));
+    auto fn = reinterpret_cast<AbiFn>(TestDlSym(h, "ooovio_module_abi_signature"));
     CHECK(fn != nullptr);
     if (fn) {
         CHECK_EQ(std::string(fn()), sig1);
     }
-    dlclose(h);
+    TestDlClose(h);
 
     // 3. Corrupt sidecar .abi in explicit dir -> ResolveOrBuildProjectModules auto-rebuilds out-of-tree into cache
     {
@@ -294,7 +307,14 @@ OOOVIO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
     CHECK(rerr.empty());
     CHECK(rebuilt);
     CHECK(!resolved.empty());
-    CHECK(fs::is_regular_file(fs::path(resolved) / "libAbiMod.dylib"));
+#ifdef _WIN32
+    const char* abi_lib_name = "AbiMod.dll";
+#elif defined(__APPLE__)
+    const char* abi_lib_name = "libAbiMod.dylib";
+#else
+    const char* abi_lib_name = "libAbiMod.so";
+#endif
+    CHECK(fs::is_regular_file(fs::path(resolved) / abi_lib_name));
     CHECK(!fs::exists(src_dir / "Binaries")); // source project remains untouched!
 
     // Second call hits cache with rebuilt == false!
@@ -315,7 +335,7 @@ OOOVIO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
     CHECK(fs::is_regular_file(pr.launcher_path));
     CHECK(fs::is_regular_file(fs::path(pr.app_bundle_path) / "Contents" / "Info.plist"));
     CHECK(fs::is_regular_file(fs::path(pr.app_bundle_path) / "Contents" / "MacOS" / "AbiSample"));
-    CHECK(fs::is_regular_file(pkg_dir / "Binaries" / "libAbiMod.dylib"));
+    CHECK(fs::is_regular_file(pkg_dir / "Binaries" / abi_lib_name));
 
     std::error_code ec;
     fs::remove_all(src_dir, ec);

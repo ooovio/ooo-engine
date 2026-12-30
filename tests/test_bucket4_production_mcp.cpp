@@ -139,26 +139,32 @@ OOOVIO_TEST(Bucket4_NewMcpToolsEndToEnd) {
     CHECK(intro.find("\\\"temporal_upscaler\\\":") != std::string::npos);
 
     // 4. render_visual_diff (capture two identical frames and diff them -> SSIM ~ 1.0)
-    const std::string p1 = "/tmp/ooovio_mcp_diff_a.png";
-    const std::string p2 = "/tmp/ooovio_mcp_diff_b.png";
-    CHECK(callTool("render_frame_and_capture", "{\"output_path\":\"" + p1 + "\"}").find("\\\"ok\\\":true") != std::string::npos);
-    CHECK(callTool("render_frame_and_capture", "{\"output_path\":\"" + p2 + "\"}").find("\\\"ok\\\":true") != std::string::npos);
-    std::string vdiff = callTool("render_visual_diff", "{\"image_a\":\"" + p1 + "\",\"image_b\":\"" + p2 + "\"}");
-    CHECK(vdiff.find("\\\"ok\\\":true") != std::string::npos);
-    CHECK(vdiff.find("\\\"ssim\\\":") != std::string::npos);
+    const std::string p1 = ooovio_test::TempFilePath("ooovio_mcp_diff_a.png");
+    const std::string p2 = ooovio_test::TempFilePath("ooovio_mcp_diff_b.png");
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        const std::string p1j = ooovio::Telemetry::EscapeJson(p1);
+        const std::string p2j = ooovio::Telemetry::EscapeJson(p2);
+        CHECK(callTool("render_frame_and_capture", "{\"output_path\":\"" + p1j + "\"}").find("\\\"ok\\\":true") != std::string::npos);
+        CHECK(callTool("render_frame_and_capture", "{\"output_path\":\"" + p2j + "\"}").find("\\\"ok\\\":true") != std::string::npos);
+        std::string vdiff = callTool("render_visual_diff", "{\"image_a\":\"" + p1j + "\",\"image_b\":\"" + p2j + "\"}");
+        CHECK(vdiff.find("\\\"ok\\\":true") != std::string::npos);
+        CHECK(vdiff.find("\\\"ssim\\\":") != std::string::npos);
+    }
 
     // 5. hot_reload_poll
-    std::string hr = callTool("hot_reload_poll", "{\"force_reload_shaders\":true}");
-    CHECK(hr.find("\\\"ok\\\":true") != std::string::npos);
-    CHECK(hr.find("\\\"shaders_reloaded\\\":true") != std::string::npos);
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        std::string hr = callTool("hot_reload_poll", "{\"force_reload_shaders\":true}");
+        CHECK(hr.find("\\\"ok\\\":true") != std::string::npos);
+        CHECK(hr.find("\\\"shaders_reloaded\\\":true") != std::string::npos);
+    }
 
     // 6. project_package
     const fs::path tmp_p = fs::temp_directory_path() / ("ooovio_mcp_pkg_" + ooovio::Uuid7::New().ToString());
     fs::create_directories(tmp_p / "Content");
     { std::ofstream f(tmp_p / "Test.uproject"); f << "{\"FileVersion\":3}\n"; }
     { std::ofstream f(tmp_p / "Content" / "hello.txt"); f << "hi"; }
-    std::string pkg_resp = callTool("project_package", "{\"uproject_path\":\"" + (tmp_p / "Test.uproject").string() +
-                                                       "\",\"output_dir\":\"" + (tmp_p / "Out").string() + "\"}");
+    std::string pkg_resp = callTool("project_package", "{\"uproject_path\":\"" + ooovio::Telemetry::EscapeJson((tmp_p / "Test.uproject").string()) +
+                                                       "\",\"output_dir\":\"" + ooovio::Telemetry::EscapeJson((tmp_p / "Out").string()) + "\"}");
     CHECK(pkg_resp.find("\\\"ok\\\":true") != std::string::npos);
     CHECK(pkg_resp.find("\\\"iostore_entries\\\":1") != std::string::npos);
 

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
@@ -389,8 +390,9 @@ uint64_t Fnv1a64(const std::string& s) {
 class CompilerContext {
 public:
     CompilerContext(const UMaterialGraph& g, EShaderTargetLang t,
-                    const std::unordered_map<std::string, bool>* sw_overrides = nullptr)
-        : graph_(g), target_(t) {
+                    const std::unordered_map<std::string, bool>* sw_overrides = nullptr,
+                    bool full_pbr_hlsl = false)
+        : graph_(g), target_(t), full_pbr_hlsl_(full_pbr_hlsl) {
         for (const auto& n : graph_.nodes) {
             node_map_[n.node_id] = &n;
         }
@@ -633,8 +635,9 @@ public:
                 ss << "                                          FMaterialParams params,\n";
                 ss << "                                          constant GpuMpcUniforms& mpc) {\n";
                 ss << "    (void)params; (void)mpc;\n";
-            } else if (target_ == EShaderTargetLang::VulkanGLSL) {
-                ss << "vec3 EvaluateWorldPositionOffset(FMaterialInput in_mat, FMaterialParams params) {\n";
+            } else if (target_ == EShaderTargetLang::VulkanGLSL || full_pbr_hlsl_) {
+                ss << (target_ == EShaderTargetLang::VulkanGLSL ? "vec3" : "float3")
+                   << " EvaluateWorldPositionOffset(FMaterialInput in_mat, FMaterialParams params) {\n";
             } else {
                 ss << "float3 EvaluateWorldPositionOffset(FMaterialInput in_mat) {\n";
             }
@@ -725,7 +728,7 @@ private:
 
         const bool is_msl = (target_ == EShaderTargetLang::MetalMSL);
         const bool is_glsl = (target_ == EShaderTargetLang::VulkanGLSL);
-        const bool uses_param_struct = is_msl || is_glsl;
+        const bool uses_param_struct = is_msl || is_glsl || full_pbr_hlsl_;
 
         switch (n.kind) {
             case EMaterialExprKind::Constant: {
@@ -810,6 +813,16 @@ private:
                         expr = "texture(" + gl_tex + ", " + uv_expr + ")";
                     } else {
                         expr = "VioSrgbToLinear4(texture(" + gl_tex + ", " + uv_expr + "))";
+                    }
+                } else if (full_pbr_hlsl_) {
+                    std::string hlsl_tex = "albedo_tex";
+                    if (tslot >= 1u && tslot <= 4u) {
+                        hlsl_tex = "mat_tex_" + std::to_string(tslot);
+                    }
+                    if (n.is_linear_texture) {
+                        expr = hlsl_tex + ".Sample(mat_sampler, " + uv_expr + ")";
+                    } else {
+                        expr = "VioSrgbToLinear4(" + hlsl_tex + ".Sample(mat_sampler, " + uv_expr + "))";
                     }
                 } else {
                     expr = tname + ".Sample(mat_sampler, " + uv_expr + ")";
@@ -1633,7 +1646,7 @@ private:
                     } else if (is_glsl) {
                         expr = "(u_rvt.dims_enabled.w != 0u ? SampleRvtVirtual(in_mat.world_pos.xy, texture(u_albedo_tex, " + uv_e + ").rgb) : texture(u_albedo_tex, " + uv_e + ").rgb)";
                     } else if (target_ == EShaderTargetLang::DirectX12HLSL) {
-                        expr = tvar + ".Sample(linear_samp, " + uv_e + ").rgb";
+                        expr = (full_pbr_hlsl_ ? std::string("albedo_tex") : tvar) + ".Sample(mat_sampler, " + uv_e + ").rgb";
                     } else {
                         expr = "texture(" + tvar + ", " + uv_e + ").rgb";
                     }
@@ -1978,7 +1991,14 @@ private:
         ss << "    float  per_instance_random;\n";
         ss << "    float  view_depth;\n";
         ss << "};\n\n";
-        ss << "cbuffer FMaterialParams : register(b1) {\n";
+        if (full_pbr_hlsl_) {
+            ss << "static float4 VioSrgbToLinear4(float4 s) {\n";
+            ss << "    return float4(pow(saturate(s.rgb), float3(2.2, 2.2, 2.2)), s.a);\n";
+            ss << "}\n\n";
+            ss << "struct FMaterialParams {\n";
+        } else {
+            ss << "cbuffer FMaterialParams : register(b1) {\n";
+        }
         if (params_.empty()) {
             ss << "    float _pad0;\n";
         } else {
@@ -1994,12 +2014,25 @@ private:
             }
         }
         ss << "};\n\n";
-        ss << "cbuffer MpcConstants : register(b4) {\n";
-        ss << "    float4 mpc_slots[64];\n";
-        ss << "};\n\n";
-        ss << "Texture2D<float4> albedo_tex : register(t0);\n";
-        for (size_t s = 1; s < tex_slots_.size(); ++s) {
-            ss << "Texture2D<float4> mat_tex_" << s << " : register(t" << (9 + s) << ");\n";
+        if (full_pbr_hlsl_) {
+            ss << "cbuffer MpcConstants : register(b14) {\n";
+            ss << "    float4 mpc_slots[64];\n";
+            ss << "};\n\n";
+            ss << "Texture2D<float4> albedo_tex : register(t0);\n";
+            ss << "Texture2D<float4> g_normal_tex : register(t2);\n";
+            ss << "Texture2D<float4> g_rough_tex : register(t3);\n";
+            ss << "Texture2D<float4> mat_tex_1 : register(t20);\n";
+            ss << "Texture2D<float4> mat_tex_2 : register(t21);\n";
+            ss << "Texture2D<float4> mat_tex_3 : register(t22);\n";
+            ss << "Texture2D<float4> mat_tex_4 : register(t23);\n";
+        } else {
+            ss << "cbuffer MpcConstants : register(b4) {\n";
+            ss << "    float4 mpc_slots[64];\n";
+            ss << "};\n\n";
+            ss << "Texture2D<float4> albedo_tex : register(t0);\n";
+            for (size_t s = 1; s < tex_slots_.size(); ++s) {
+                ss << "Texture2D<float4> mat_tex_" << s << " : register(t" << (9 + s) << ");\n";
+            }
         }
         ss << "SamplerState mat_sampler : register(s0);\n\n";
         ss << "struct FMaterialOutput {\n";
@@ -2023,7 +2056,11 @@ private:
         ss << "    float  second_layer_weight;\n";
         ss << "};\n\n";
         for (const auto& h : custom_helpers_) ss << h << "\n";
-        ss << "FMaterialOutput EvaluateMaterial(FMaterialInput in_mat) {\n";
+        if (full_pbr_hlsl_) {
+            ss << "FMaterialOutput EvaluateMaterial(FMaterialInput in_mat, FMaterialParams params) {\n";
+        } else {
+            ss << "FMaterialOutput EvaluateMaterial(FMaterialInput in_mat) {\n";
+        }
     }
 
     void EmitGlslHeader(std::ostringstream& ss) const {
@@ -2118,6 +2155,7 @@ private:
 
     const UMaterialGraph& graph_;
     EShaderTargetLang target_;
+    bool full_pbr_hlsl_ = false;
     std::unordered_map<std::string, bool> static_switch_overrides_;
     std::unordered_map<Uuid7, const FMaterialExprNode*> node_map_;
     std::unordered_map<Uuid7, CompiledValue> evaluated_;
@@ -3313,6 +3351,179 @@ void main() {
         ss << "    color = albedo + mo.emissive;\n";
     }
     ss << "    o_color = vec4(color, clamp(mo.opacity * u_push.g_draw.base_color.a, 0.0, 1.0));\n";
+    ss << "}\n";
+
+    core.source = ss.str();
+    core.hash = Fnv1a64(core.source);
+    return core;
+}
+
+FCompiledMaterialShader CompileMaterialGraphFullPbrHlsl(
+    const UMaterialGraph& graph,
+    const std::unordered_map<std::string, float>* scalar_overrides,
+    const std::unordered_map<std::string, std::array<float, 4>>* vector_overrides,
+    const std::unordered_map<std::string, bool>* static_switch_overrides) {
+    CompilerContext ctx(graph, EShaderTargetLang::DirectX12HLSL, static_switch_overrides, true);
+    FCompiledMaterialShader core = ctx.Compile();
+    if (!core.ok) return core;
+
+    std::ostringstream ss;
+    ss << "#pragma pack_matrix(column_major)\n";
+    ss << core.source << "\n";
+    ss << "FMaterialParams BuildDefaultMatParams() {\n";
+    ss << "    FMaterialParams mp = (FMaterialParams)0;\n";
+    const auto& plist = ctx.Params();
+    core.param_slots.clear();
+    for (size_t i = 0; i < plist.size(); ++i) {
+        const auto& p = plist[i];
+        FCompiledMaterialParamSlot ps{};
+        ps.original_name = p.original_name;
+        ps.slot_index = static_cast<uint32_t>(i);
+        ps.is_vector = (p.type != EValueType::Float1);
+        if (p.type == EValueType::Float1) {
+            float v = p.default_vals[0];
+            if (scalar_overrides) {
+                auto it = scalar_overrides->find(p.original_name);
+                if (it != scalar_overrides->end()) v = it->second;
+            }
+            ps.default_vals[0] = v;
+            ss << "    mp." << p.ident << " = " << FormatFloat(v) << ";\n";
+        } else {
+            float r = p.default_vals[0], g = p.default_vals[1], b = p.default_vals[2], a = 1.0f;
+            if (vector_overrides) {
+                auto it = vector_overrides->find(p.original_name);
+                if (it != vector_overrides->end()) {
+                    r = it->second[0]; g = it->second[1]; b = it->second[2]; a = it->second[3];
+                }
+            }
+            ps.default_vals[0] = r; ps.default_vals[1] = g; ps.default_vals[2] = b; ps.default_vals[3] = a;
+            ss << "    mp." << p.ident << " = float4(" << FormatFloat(r) << ", " << FormatFloat(g)
+               << ", " << FormatFloat(b) << ", " << FormatFloat(a) << ");\n";
+        }
+        if (i < 31u) core.param_slots.push_back(std::move(ps));
+    }
+    ss << "    return mp;\n";
+    ss << "}\n\n";
+
+    ss << R"(
+struct HlslMatPointLight {
+    float4 pos_radius;
+    float4 color_inten;
+};
+struct HlslMatFrameConstants {
+    float4x4 view_proj;
+    float4x4 inv_view_proj;
+    float4x4 prev_view_proj;
+    float4x4 cascade_view_proj[3];
+    float4 cascade_splits;
+    float4 camera_pos;
+    float4 sun_dir;
+    float4 sun_color;
+    float4 sky_color;
+    float4 post_params;
+    float4 scene_tint;
+    float4 shadow_params;
+    float4 jitter_params;
+    HlslMatPointLight point_lights[16];
+};
+struct HlslMatDrawUniforms {
+    float4x4 model;
+    float4 base_color;
+    float4 material_params;
+    float4 material_flags;
+    float4 extra_params;
+};
+ConstantBuffer<HlslMatFrameConstants> g_frame : register(b0);
+ConstantBuffer<HlslMatDrawUniforms>   g_draw  : register(b1);
+Texture2DArray<float> g_shadow_arr : register(t1);
+SamplerState g_nearest_samp : register(s1);
+
+struct PbrVSOut {
+    float4 position      : SV_Position;
+    float3 world_pos     : TEXCOORD0;
+    float3 world_normal  : TEXCOORD1;
+    float4 world_tangent : TANGENT0;
+    float2 uv            : TEXCOORD2;
+    float4 color         : COLOR0;
+    float4 cur_clip      : TEXCOORD3;
+    float4 prev_clip     : TEXCOORD4;
+};
+
+static float HlslMatD_GGX(float ndh, float rough) {
+    float a = rough * rough;
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1e-5);
+}
+static float HlslMatG_Smith(float ndv, float ndl, float rough) {
+    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    float gv = ndv / (ndv * (1.0 - k) + k);
+    float gl = ndl / (ndl * (1.0 - k) + k);
+    return gv * gl;
+}
+
+float4 custom_pbr_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) : SV_Target {
+    float3 to_cam = g_frame.camera_pos.xyz - input.world_pos;
+    float dist_cm = length(to_cam);
+    float3 V = to_cam / max(dist_cm, 1e-4);
+    float3 N = normalize(input.world_normal + float3(0.0, 0.0, 1e-5));
+    if (!is_front && dot(N, V) < 0.0) N = -N;
+
+    FMaterialInput min_in = (FMaterialInput)0;
+    min_in.uv = input.uv;
+    min_in.vertex_color = input.color;
+    min_in.world_normal = N;
+    min_in.view_dir = V;
+    min_in.world_pos = input.world_pos;
+    min_in.object_pos = float3(g_draw.model[0][3], g_draw.model[1][3], g_draw.model[2][3]);
+    min_in.camera_pos = g_frame.camera_pos.xyz;
+    min_in.time = g_frame.post_params.z;
+
+    FMaterialParams mp = BuildDefaultMatParams();
+    FMaterialOutput mo = EvaluateMaterial(min_in, mp);
+
+    if (g_draw.extra_params.x > 0.001 && mo.opacity < g_draw.extra_params.x) discard;
+
+    float3 albedo = clamp(mo.base_color * g_draw.base_color.rgb, 0.0, 4.0);
+    float rough = clamp(mo.roughness, 0.05, 0.98);
+    float metallic = clamp(mo.metallic, 0.0, 1.0);
+    float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+
+    float3 L = normalize(g_frame.sun_dir.xyz + float3(0.0, 0.0, 1e-5));
+    float3 H = normalize(V + L);
+    float ndv = max(dot(N, V), 0.001);
+    float ndl = max(dot(N, L), 0.0);
+    float ndh = max(dot(N, H), 0.0);
+    float vdh = max(dot(V, H), 0.0);
+
+    float3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+    float3 spec = (HlslMatD_GGX(ndh, rough) * HlslMatG_Smith(ndv, ndl, rough) * F) / max(4.0 * ndv * ndl, 0.001);
+    float3 kD = (1.0 - F) * (1.0 - metallic);
+    float3 sun_rad = g_frame.sun_color.rgb * max(g_frame.sun_dir.w, 0.1) * 1.25;
+    float3 color = (kD * albedo / 3.14159265 + spec) * sun_rad * ndl;
+
+    uint pl_cnt = min((uint)max(g_frame.post_params.w, 0.0), 16u);
+    for (uint i = 0u; i < pl_cnt; ++i) {
+        float3 to_l = g_frame.point_lights[i].pos_radius.xyz - input.world_pos;
+        float d = length(to_l);
+        float rad = max(g_frame.point_lights[i].pos_radius.w, 1.0);
+        if (d < rad) {
+            float3 pl = to_l / max(d, 1e-4);
+            float att = saturate(1.0 - d / rad);
+            att *= att;
+            float p_ndl = max(dot(N, pl), 0.0);
+            float3 prad = g_frame.point_lights[i].color_inten.rgb * (g_frame.point_lights[i].color_inten.w * 0.0005 * att);
+            color += (albedo / 3.14159265) * prad * p_ndl;
+        }
+    }
+    color += albedo * g_frame.sky_color.rgb * 0.35 + mo.emissive;
+)";
+    if (graph.shading_model == EMaterialShadingModel::Unlit) {
+        ss << "    color = albedo + mo.emissive;\n";
+    }
+    ss << "    color = color / (color + float3(1.0, 1.0, 1.0));\n";
+    ss << "    color = pow(saturate(color), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));\n";
+    ss << "    return float4(color, saturate(mo.opacity * g_draw.base_color.a));\n";
     ss << "}\n";
 
     core.source = ss.str();

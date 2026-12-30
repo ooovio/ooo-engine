@@ -137,7 +137,7 @@ extern "C" int ooovio_cuda_bvh_raycast_batch(
     uint32_t grid = (ray_count + kBlock - 1) / kBlock;
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     bvh_raycast_batch_kernel<<<grid, kBlock, 0, stream>>>(
-        d_nodes, d_tris, d_tri_indices, ray_origins, ray_dirs, ray_max_t,
+        d_nodes, d_tris, d_tri_indices, d_ray_origins, d_ray_dirs, d_ray_max_t,
         ray_count, d_out_t, d_out_normals, d_out_tri_idx);
     return static_cast<int>(cudaGetLastError());
 }

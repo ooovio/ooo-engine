@@ -147,7 +147,7 @@ OOOVIO_TEST(delegates_timers_subsystems_datatables_savegame) {
     TSoftObjectPtr<UStaticMesh> softSphere(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
     CHECK(softSphere.LoadSynchronous() != nullptr);
 
-    FPaths::SetProjectDir(TEXT("/tmp/ooovio_save_test"));
+    FPaths::SetProjectDir(FString(ooovio_test::TempFilePath("ooovio_save_test")));
     auto* sg = NewObject<USaveGame>();
     sg->StringFields.Add(TEXT("Player"), TEXT("Agent01"));
     sg->IntFields.Add(TEXT("Score"), 9001);
@@ -161,8 +161,8 @@ OOOVIO_TEST(delegates_timers_subsystems_datatables_savegame) {
 
 OOOVIO_TEST(pak_vfs_and_umap_level_loader) {
     // Write a compressed ooovio-style .pak archive, mount it, and read via FFileHelper!
-    const std::string pak_path = "/tmp/ooovio_test_archive.pak";
-    std::string payload = "Hello from ooovio-engine compressed ooovio PakVFS! ";
+    const std::string pak_path = ooovio_test::TempFilePath("ooovio_test_archive.pak");
+    std::string payload = "Hello from ooo-engine compressed ooovio PakVFS! ";
     for (int i = 0; i < 8; ++i) payload += payload; // compressible
     std::vector<uint8_t> raw(payload.begin(), payload.end());
     std::string err;
@@ -176,7 +176,7 @@ OOOVIO_TEST(pak_vfs_and_umap_level_loader) {
     ooovio::PakVFS::Get().UnmountAll();
 
     // Load a level descriptor via umap_loader
-    const std::string lvl_path = "/tmp/ooovio_test_level.json";
+    const std::string lvl_path = ooovio_test::TempFilePath("ooovio_test_level.json");
     FString lvl_json = TEXT(
         "{\"actors\":["
         "{\"type\":\"CameraActor\",\"location\":[0,0,200],\"rotation\":[-10,0,0]},"

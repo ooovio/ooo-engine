@@ -168,7 +168,8 @@ std::string ResolveMapDiskPath(const std::string& map_spec) {
         for (const auto& vp : candidates) {
             if (PakVFS::Get().ReadFile(vp, pak_bytes) && !pak_bytes.empty()) {
                 const bool is_json = vp.size() >= 5u && vp.compare(vp.size() - 5u, 5u, ".json") == 0;
-                std::string tmp_path = "/tmp/ooovio_pak_map_" + Uuid7::New().ToString() + (is_json ? ".viomap.json" : ".umap");
+                std::error_code tmp_ec;
+                std::string tmp_path = (fs::temp_directory_path(tmp_ec) / ("ooovio_pak_map_" + Uuid7::New().ToString() + (is_json ? ".viomap.json" : ".umap"))).string();
                 std::ofstream tf(tmp_path, std::ios::binary | std::ios::trunc);
                 if (tf) {
                     tf.write(reinterpret_cast<const char*>(pak_bytes.data()), static_cast<std::streamsize>(pak_bytes.size()));
@@ -187,7 +188,7 @@ std::string InspectUProjectJson(const std::string& uproject_path) {
     fs::path uproj = fs::absolute(uproject_path).lexically_normal();
     fs::path proj_dir = uproj.parent_path();
     FString txt;
-    if (!FFileHelper::LoadFileToString(txt, uproj.c_str())) {
+    if (!FFileHelper::LoadFileToString(txt, uproj.string().c_str())) {
         return "{\"error\":\"failed to read uproject\"}";
     }
     TSharedPtr<FJsonObject> root;
@@ -227,7 +228,7 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
     fs::path proj_dir = uproj.parent_path();
 
     FString txt;
-    if (!FFileHelper::LoadFileToString(txt, uproj.c_str())) {
+    if (!FFileHelper::LoadFileToString(txt, uproj.string().c_str())) {
         out.error = "Cannot open " + uproj.string();
         return false;
     }
@@ -933,15 +934,29 @@ HotReloadResult ReloadGameModule(UWorld* world,
     const std::string expected_abi = ComputeEngineAbiSignature();
 
 #ifdef _WIN32
-    HMODULE h = LoadLibraryA(copy_path.string().c_str());
+    // Copy sibling PDB if present so incremental rebuilds never lock the original PDB
+    {
+        fs::path src_pdb = src_lib;
+        src_pdb.replace_extension(".pdb");
+        if (fs::is_regular_file(src_pdb, ec)) {
+            fs::path dst_pdb = copy_path;
+            dst_pdb.replace_extension(".pdb");
+            fs::copy_file(src_pdb, dst_pdb, fs::copy_options::overwrite_existing, ec);
+        }
+    }
+    const std::string copy_utf8 = copy_path.string();
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, copy_utf8.c_str(), -1, nullptr, 0);
+    std::wstring copy_w(wlen > 0 ? static_cast<size_t>(wlen - 1) : 0, L'\0');
+    if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, copy_utf8.c_str(), -1, copy_w.data(), wlen);
+    HMODULE h = LoadLibraryW(copy_w.c_str());
     if (!h) {
-        res.error = "LoadLibraryA failed on " + copy_path.string() + " (Win32 error " + std::to_string(GetLastError()) + ")";
+        res.error = "LoadLibraryW failed on " + copy_utf8 + " (Win32 error " + std::to_string(GetLastError()) + ")";
         return res;
     }
     if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooovio_module_abi_signature"))) {
         const char* got = abi_fn();
         if (!got || expected_abi != got) {
-            res.error = "ABI signature mismatch during hot-reload of " + copy_path.string();
+            res.error = "ABI signature mismatch during hot-reload of " + copy_utf8;
             return res;
         }
     }

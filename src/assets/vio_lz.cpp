@@ -9,8 +9,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace ooovio {
 namespace {
@@ -61,9 +65,16 @@ inline uint32_t RotL32(uint32_t v, unsigned n) {
     n &= 31u;
     return n ? ((v << n) | (v >> (32u - n))) : v;
 }
-inline int Clz32(uint32_t v) { return v ? __builtin_clz(v) : 32; }
-inline int Ctz32(uint32_t v) { return v ? __builtin_ctz(v) : 32; }
-inline int Ilog2(int v) { return v > 0 ? (31 - __builtin_clz(static_cast<uint32_t>(v))) : 0; }
+inline int Clz32(uint32_t v) { return std::countl_zero(v); }
+inline int Ctz32(uint32_t v) { return std::countr_zero(v); }
+inline int Ilog2(int v) { return v > 0 ? (31 - std::countl_zero(static_cast<uint32_t>(v))) : 0; }
+inline uint64_t Bswap64(uint64_t v) {
+#ifdef _MSC_VER
+    return _byteswap_uint64(v);
+#else
+    return __builtin_bswap64(v);
+#endif
+}
 
 struct BitReader {
     const uint8_t* p = nullptr;
@@ -514,7 +525,7 @@ static bool DecodeGolombRiceBits(uint8_t* dst, size_t dst_len, size_t bitcount, 
         } else {
             return false;
         }
-        uint64_t swapped = __builtin_bswap64(bits);
+        uint64_t swapped = Bswap64(bits);
         uint64_t cur = 0;
         size_t len = std::min<size_t>(dst_len, 8);
         std::memcpy(&cur, dst, len);

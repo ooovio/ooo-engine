@@ -526,7 +526,7 @@ OOOVIO_TEST(localization_culture_fallback_and_formatting) {
 OOOVIO_TEST(savegame_compressed_roundtrip_and_blake3_tamper_rejection) {
     UTestCustomSaveGame::RegisterReflectedProps();
 
-    const std::string TempDir = "/tmp/ooovio_save_test_" + ooovio::Uuid7::New().ToString();
+    const std::string TempDir = ooovio_test::TempFilePath("ooovio_save_test_" + ooovio::Uuid7::New().ToString());
     const std::string SlotA = "slot_hero_01";
     const std::string SlotB = "slot_hero_02";
 

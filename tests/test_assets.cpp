@@ -36,23 +36,15 @@ static bool ExtractFirstTrailerPayload(const TArray<uint8>& file_bytes, const ui
 }
 
 static fs::path DiscoverSampleProjectDir() {
-    std::error_code ec;
-    fs::path parent = fs::current_path(ec).parent_path();
-    if (!fs::is_directory(parent, ec)) return {};
-    for (const auto& e : fs::directory_iterator(parent, ec)) {
-        if (!e.is_directory(ec)) continue;
-        std::string name = e.path().filename().string();
-        if (name.rfind("voxzoo", 0) != 0) continue;
-        for (const auto& sub : fs::directory_iterator(e.path(), ec)) {
-            if (sub.is_directory(ec) && fs::is_directory(sub.path() / "Content" / "Generated", ec)) {
-                return sub.path();
-            }
-        }
+    if (const char* env = std::getenv("OOOVIO_SAMPLE_PROJECT_DIR"); env && env[0] != '\0') {
+        std::error_code ec;
+        fs::path p(env);
+        if (fs::is_directory(p / "Content" / "Generated", ec)) return p;
     }
     return {};
 }
 
-OOOVIO_TEST(vio_lz_blake3_verified_voxzoo_assets) {
+OOOVIO_TEST(vio_lz_blake3_verified_sample_assets) {
     fs::path proj_dir = DiscoverSampleProjectDir();
     if (proj_dir.empty()) return;
     fs::path gen_dir = proj_dir / "Content" / "Generated";
@@ -88,7 +80,7 @@ OOOVIO_TEST(vio_lz_blake3_verified_voxzoo_assets) {
         for (auto it = fs::recursive_directory_iterator(gen_dir, ec); it != fs::recursive_directory_iterator() && extra < 25; ++it) {
             if (!it->is_regular_file() || it->path().extension() != ".uasset") continue;
             TArray<uint8> raw_file;
-            if (!FFileHelper::LoadFileToArray(raw_file, it->path().c_str())) continue;
+            if (!FFileHelper::LoadFileToArray(raw_file, it->path().string().c_str())) continue;
             const uint8* pay = nullptr;
             size_t pay_sz = 0;
             if (!ExtractFirstTrailerPayload(raw_file, pay, pay_sz)) continue;
@@ -97,7 +89,7 @@ OOOVIO_TEST(vio_lz_blake3_verified_voxzoo_assets) {
             std::string err;
             bool ok = ooovio::DecompressCompressedBuffer(pay, pay_sz, decomp, nullptr, true, &err);
             if (!ok) {
-                std::fprintf(stderr, "  VioLZ sweep error on %s: %s\n", it->path().c_str(), err.c_str());
+                std::fprintf(stderr, "  VioLZ sweep error on %s: %s\n", it->path().string().c_str(), err.c_str());
             }
             CHECK(ok);
             extra++;
@@ -108,7 +100,7 @@ OOOVIO_TEST(vio_lz_blake3_verified_voxzoo_assets) {
     std::printf("  [vio_lz] verified %d real v1018 VioLZ payloads via BLAKE3\n", tested);
 }
 
-OOOVIO_TEST(uasset_reader_real_voxzoo_assets) {
+OOOVIO_TEST(uasset_reader_real_sample_assets) {
     fs::path proj_dir = DiscoverSampleProjectDir();
     if (proj_dir.empty()) return;
     const std::string base = (proj_dir / "Content" / "Generated").string();

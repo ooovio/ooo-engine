@@ -176,7 +176,7 @@ UClass* ClassRegistry::RegisterClass(const char* ScriptPath, const char* ClassNa
     if (ClassName && *ClassName) {
         std::string cn(ClassName);
         S.ByName[cn] = Raw;
-        // Also strip UE A/U prefix for script path lookups like /Script/VoxZoo.ParkMode -> AParkMode
+        // Also strip UE A/U prefix for script path lookups like /Script/SampleGame.ParkMode -> AParkMode
         if (cn.size() > 1 && (cn[0] == 'A' || cn[0] == 'U')) {
             std::string stripped = cn.substr(1);
             S.ByName[stripped] = Raw;
@@ -855,78 +855,7 @@ void FSQLitePreparedStatement::Reset() { if (Stmt) sqlite3_reset(Stmt); }
 void FSQLitePreparedStatement::ClearBindings() { if (Stmt) sqlite3_clear_bindings(Stmt); }
 
 // ============================================================================
-// EKeys Definitions
-// ============================================================================
-const FKey EKeys::Invalid(NAME_None);
-const FKey EKeys::LeftMouseButton("LeftMouseButton");
-const FKey EKeys::RightMouseButton("RightMouseButton");
-const FKey EKeys::MiddleMouseButton("MiddleMouseButton");
-const FKey EKeys::MouseScrollUp("MouseScrollUp");
-const FKey EKeys::MouseScrollDown("MouseScrollDown");
-
-const FKey EKeys::BackSpace("BackSpace");
-const FKey EKeys::Tab("Tab");
-const FKey EKeys::Enter("Enter");
-const FKey EKeys::Escape("Escape");
-const FKey EKeys::SpaceBar("SpaceBar");
-const FKey EKeys::PageUp("PageUp");
-const FKey EKeys::PageDown("PageDown");
-const FKey EKeys::End("End");
-const FKey EKeys::Home("Home");
-const FKey EKeys::Left("Left");
-const FKey EKeys::Up("Up");
-const FKey EKeys::Right("Right");
-const FKey EKeys::Down("Down");
-const FKey EKeys::Delete("Delete");
-
-const FKey EKeys::Zero("Zero");
-const FKey EKeys::One("One");
-const FKey EKeys::Two("Two");
-const FKey EKeys::Three("Three");
-const FKey EKeys::Four("Four");
-const FKey EKeys::Five("Five");
-const FKey EKeys::Six("Six");
-const FKey EKeys::Seven("Seven");
-const FKey EKeys::Eight("Eight");
-const FKey EKeys::Nine("Nine");
-
-const FKey EKeys::A("A"), EKeys::B("B"), EKeys::C("C"), EKeys::D("D"), EKeys::E("E");
-const FKey EKeys::F("F"), EKeys::G("G"), EKeys::H("H"), EKeys::I("I"), EKeys::J("J");
-const FKey EKeys::K("K"), EKeys::L("L"), EKeys::M("M"), EKeys::N("N"), EKeys::O("O");
-const FKey EKeys::P("P"), EKeys::Q("Q"), EKeys::R("R"), EKeys::S("S"), EKeys::T("T");
-const FKey EKeys::U("U"), EKeys::V("V"), EKeys::W("W"), EKeys::X("X"), EKeys::Y("Y");
-const FKey EKeys::Z("Z");
-
-const FKey EKeys::LeftShift("LeftShift");
-const FKey EKeys::RightShift("RightShift");
-const FKey EKeys::LeftControl("LeftControl");
-const FKey EKeys::RightControl("RightControl");
-const FKey EKeys::LeftAlt("LeftAlt");
-const FKey EKeys::RightAlt("RightAlt");
-const FKey EKeys::Hyphen("Hyphen");
-const FKey EKeys::Equals("Equals");
-
-const FKey EKeys::Gamepad_LeftX("Gamepad_LeftX");
-const FKey EKeys::Gamepad_LeftY("Gamepad_LeftY");
-const FKey EKeys::Gamepad_RightX("Gamepad_RightX");
-const FKey EKeys::Gamepad_RightY("Gamepad_RightY");
-const FKey EKeys::Gamepad_LeftTriggerAxis("Gamepad_LeftTriggerAxis");
-const FKey EKeys::Gamepad_RightTriggerAxis("Gamepad_RightTriggerAxis");
-const FKey EKeys::Gamepad_LeftTrigger("Gamepad_LeftTrigger");
-const FKey EKeys::Gamepad_RightTrigger("Gamepad_RightTrigger");
-const FKey EKeys::Gamepad_FaceButton_Bottom("Gamepad_FaceButton_Bottom");
-const FKey EKeys::Gamepad_FaceButton_Right("Gamepad_FaceButton_Right");
-const FKey EKeys::Gamepad_FaceButton_Left("Gamepad_FaceButton_Left");
-const FKey EKeys::Gamepad_FaceButton_Top("Gamepad_FaceButton_Top");
-const FKey EKeys::Gamepad_LeftShoulder("Gamepad_LeftShoulder");
-const FKey EKeys::Gamepad_RightShoulder("Gamepad_RightShoulder");
-const FKey EKeys::Gamepad_DPad_Up("Gamepad_DPad_Up");
-const FKey EKeys::Gamepad_DPad_Down("Gamepad_DPad_Down");
-const FKey EKeys::Gamepad_DPad_Left("Gamepad_DPad_Left");
-const FKey EKeys::Gamepad_DPad_Right("Gamepad_DPad_Right");
-const FKey EKeys::Gamepad_Special_Right("Gamepad_Special_Right");
-const FKey EKeys::Gamepad_Special_Left("Gamepad_Special_Left");
-
+// EKeys Definitions moved inline into InputCoreTypes.h for cross-DLL safety.
 // ============================================================================
 // Reflected UPROPERTY Asset Resolvers & Bulk Property Apply / Read
 // ============================================================================

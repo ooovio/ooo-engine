@@ -29,12 +29,22 @@ std::unique_ptr<IRHIDevice> CreateDX12RHIDevice();
 // Path to the HLSL Shader Model 6.x shader suite (src/rhi/dx12/shaders/ooovio_dx12.hlsl)
 const char* GetDX12ShaderSourcePath();
 
-// Cross-platform verification that ooovio_dx12.hlsl contains full 29-stage SM 6.x AAA parity
+// Cross-platform verification that ooovio_dx12.hlsl contains full SM 6.x AAA parity
 // entry points (physical sky, 16-tap Poisson CSM, MRA, 3-ring VioGI, SDF GI, Hi-Z pyramid,
 // Auto-Exposure, SM 6.5 Amplification/Mesh shaders, Clustered Lights, Volumetric Fog, WPO,
 // Layered Substrate/Hair/Refraction, Virtual Texturing, 16K VSM, DXR Multi-Bounce GI,
-// SVGF Temporal/A-Trous denoising, and GPU Compute Particle Simulation + Billboards),
+// SVGF Temporal/A-Trous denoising, GPU Compute Particle Simulation + Billboards,
+// Wave 5/6/7/8 VisBuf, Sparse Brick SDF GI, 3D Fluid, FFT Ocean, GPU Cloth/Groom),
 // plus structural syntax checks (balanced delimiters, b0 FrameConstants fields, zero MSL leakage).
 bool ValidateDX12ShaderParity(std::string* out_report = nullptr);
+
+// Count of D3D12 Debug Layer validation errors recorded during the most recent session
+// (0 when OOOVIO_DX12_DEBUG=1 reports no errors or when debug layer is unavailable).
+uint32_t GetLastDX12ValidationErrorCount();
+
+// End-to-end zero-copy DX12 <-> CUDA External Memory (D3D12Resource) & Semaphore (D3D12Fence)
+// interop verification: exports shared NT handles from DX12, skins directly into the GPU buffer
+// via CUDA, waits on the shared D3D12 fence, and validates bit-accurate vertex output.
+bool VerifyDX12CudaExternalInterop(uint32_t vertex_count, float* out_max_err = nullptr);
 
 } // namespace ooovio

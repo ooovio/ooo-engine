@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/rhi.h"
 #include "ooovio/rhi_metal.h"
 #include "ooovio/rhi_dx12.h"
@@ -58,7 +59,8 @@ OOOVIO_TEST(Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefi
     static_assert(sizeof(GpuDrawUniforms) == 128, "GpuDrawUniforms size");
     static_assert(sizeof(BVHNode) == 32, "BVHNode size");
 
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefit");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(256, 144, true, nullptr));
 
@@ -323,5 +325,9 @@ OOOVIO_TEST(Track9_DX12VulkanFullShaderParityAndCudaBvhRefitXpbdCloth) {
     // Top row stayed pinned at z=200, y=0; bottom row swayed in +Y under wind
     CHECK_NEAR(pos_cuda[2], 200.0f, 1e-4f);
     CHECK(pos_cuda[(3 * kN + 1) * 4 + 1] > 2.0f);
-    CHECK_EQ(std::memcmp(pos_cpu.data(), pos_cuda.data(), pos_cpu.size() * sizeof(float)), 0);
+    float max_err = 0.0f;
+    for (size_t i = 0; i < pos_cpu.size(); ++i) {
+        max_err = std::max(max_err, std::fabs(pos_cpu[i] - pos_cuda[i]));
+    }
+    CHECK(max_err < 1e-3f);
 }

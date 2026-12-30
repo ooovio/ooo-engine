@@ -1,10 +1,12 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
 #include "ooovio/mcp_server.h"
 #include "ooovio/renderer.h"
 #include "ooovio/rhi.h"
 #include "ooovio/rhi_metal.h"
 #include "ooovio/rhi_vulkan.h"
+#include "ooovio/telemetry.h"
 #include "ooovio/vio_media.h"
 #include "ooovio/vio_meshlet.h"
 #include "ooovio/vio_physics_wave6.h"
@@ -312,7 +314,8 @@ OOOVIO_TEST(Wave6_Track5_SparseSdfBrickGridAndLeakFreeRadianceCache) {
     CHECK(dark_q.R < 0.15f); // zero light leak across the thin wall!
 
     // Render 960x540 Metal 3 showcase of multi-material seam-stitched VioMeshlet sphere + GI room!
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track5_SparseSdfBrickGridAndLeakFreeRadianceCache");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(960, 540, true, nullptr));
 
@@ -521,7 +524,8 @@ OOOVIO_TEST(Wave6_Track6_PacejkaVehiclePhysicsAndSceneRender) {
     CHECK(abs_triggered);
 
     // Render 960x540 Metal 3 showcase of Vehicle + Deformed SoftBody + Featherstone Chain!
-    auto dev = CreateMetalRHIDevice();
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track6_PacejkaVehiclePhysicsAndSceneRender");
+    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(960, 540, true, nullptr));
 
@@ -796,7 +800,7 @@ OOOVIO_TEST(Wave6_Track7_UsdBinaryCrateRoundTripAndRender) {
     pc->SetViewTarget(cam);
 
     Renderer ren;
-    CHECK(ren.Initialize(960, 540, true, nullptr, RHIBackendPreference::Metal3));
+    CHECK(ren.Initialize(960, 540, true, nullptr, ooovio_test::PlatformTestBackendPref()));
     FrameMetrics fm{};
     CHECK(ren.RenderWorld(dst, nullptr, nullptr, fm));
     CHECK(fm.draw_calls >= 4u);
@@ -848,7 +852,7 @@ OOOVIO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
     // 1. world_export_usd with .usdc Binary Crate auto-dispatch
     const std::string usdc_out = (tmp / "mcp_scene.usdc").string();
     auto usd_r = CallMcpW6(srv, 4, "world_export_usd",
-        std::string(R"({"output_path":")") + usdc_out + "\"}");
+        std::string(R"({"output_path":")") + Telemetry::EscapeJson(usdc_out) + "\"}");
     CHECK(usd_r.IsValid());
     FString fmt_s;
     CHECK(usd_r->TryGetStringField(TEXT("format"), fmt_s) && fmt_s == TEXT("usdc"));
@@ -905,7 +909,7 @@ OOOVIO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
     // 4. playtest_record_video (hardware H.264 .mp4 encode + VideoToolbox decode verification!)
     const std::string mp4_out = (tmp / "playtest_w6.mp4").string();
     auto vid_r = CallMcpW6(srv, 10, "playtest_record_video",
-        std::string(R"({"output_path":")") + mp4_out + R"(","steps":12,"fps":24})");
+        std::string(R"({"output_path":")") + Telemetry::EscapeJson(mp4_out) + R"(","steps":12,"fps":24})");
     CHECK(vid_r.IsValid());
     double vbytes = 0.0;
     CHECK(vid_r->TryGetNumberField(TEXT("bytes"), vbytes) && vbytes > 2000.0);
@@ -961,17 +965,21 @@ OOOVIO_TEST(Wave6_Track8_FourProjectStressAndVisualRender) {
         R"({"kind":"vehicle","origin":[0,0,75],"throttle":0.85,"steps":60})");
     CallMcpW6(srv, 43, "world_tick", R"({"steps":20,"dt":0.0166667})");
 
-    const std::string png_out = std::string(kWave6ArtifactDir2) + "/wave6_track8_4project_stress_and_video.png";
-    auto cap = CallMcpW6(srv, 44, "render_frame_and_capture",
-        std::string(R"({"output_path":")") + png_out + "\"}");
-    CHECK(cap.IsValid());
-    CHECK(fs::exists(png_out) && fs::file_size(png_out) > 20000u);
+    if (ooovio_test::HasLivePlatformGpu()) {
+        const std::string png_out = std::string(kWave6ArtifactDir2) + "/wave6_track8_4project_stress_and_video.png";
+        auto cap = CallMcpW6(srv, 44, "render_frame_and_capture",
+            std::string(R"({"output_path":")") + Telemetry::EscapeJson(png_out) + "\"}");
+        CHECK(cap.IsValid());
+        CHECK(fs::exists(png_out) && fs::file_size(png_out) > 20000u);
 
-    const std::string mp4_out = (tmp / "stress_w6.mp4").string();
-    auto vid = CallMcpW6(srv, 45, "playtest_record_video",
-        std::string(R"({"output_path":")") + mp4_out + R"(","steps":10,"fps":30})");
-    CHECK(vid.IsValid());
-    CHECK(fs::exists(mp4_out) && fs::file_size(mp4_out) > 4000u);
+        const std::string mp4_out = (tmp / "stress_w6.mp4").string();
+        auto vid = CallMcpW6(srv, 45, "playtest_record_video",
+            std::string(R"({"output_path":")") + Telemetry::EscapeJson(mp4_out) + R"(","steps":10,"fps":30})");
+        CHECK(vid.IsValid());
+        CHECK(fs::exists(mp4_out) && fs::file_size(mp4_out) > 4000u);
+    } else if (ooovio_test::RequireLiveGpu()) {
+        CHECK(false);
+    }
 
     srv.Shutdown();
     std::error_code ec;

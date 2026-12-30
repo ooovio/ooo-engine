@@ -1,0 +1,29 @@
+# ooovio-engine Linux x64 / ARM64 CI & Verification Container (Ubuntu 24.04 + Clang + CMake + Ninja)
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang \
+        cmake \
+        ninja-build \
+        libsqlite3-dev \
+        zlib1g-dev \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src/ooovio-engine
+COPY . .
+
+RUN cmake -B build_linux -G Ninja \
+        -DCMAKE_C_COMPILER=clang \
+        -DCMAKE_CXX_COMPILER=clang++ \
+        -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build_linux --parallel
+
+RUN ./build_linux/ooovio-tests \
+    && printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"docker-linux","version":"1"}}}\n' \
+       | ./build_linux/ooovio mcp --headless
+
+ENTRYPOINT ["./build_linux/ooovio"]
+CMD ["test"]

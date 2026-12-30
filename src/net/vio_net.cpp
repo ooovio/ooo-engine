@@ -1,0 +1,2229 @@
+#include "ooovio/vio_net.h"
+#include "ooovio/vio_net_advanced.h"
+#include "Components/StaticMeshComponent.h"
+#include "Materials/MaterialInstanceDynamic.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using vio_socklen_t = int;
+using vio_ssize_t = int;
+static inline void VioCloseSocket(int fd) { ::closesocket(static_cast<SOCKET>(fd)); }
+static inline bool VioSetNonBlocking(int fd) {
+    u_long mode = 1;
+    return ::ioctlsocket(static_cast<SOCKET>(fd), FIONBIO, &mode) == 0;
+}
+static inline void VioEnsureSocketsInit() {
+    static bool s_inited = []() { WSADATA d{}; return ::WSAStartup(MAKEWORD(2, 2), &d) == 0; }();
+    (void)s_inited;
+}
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using vio_socklen_t = socklen_t;
+using vio_ssize_t = ssize_t;
+static inline void VioCloseSocket(int fd) { ::close(fd); }
+static inline bool VioSetNonBlocking(int fd) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0;
+}
+static inline void VioEnsureSocketsInit() {}
+#endif
+
+namespace {
+
+constexpr uint16_t kPacketMagic = 0x564Eu;    // 'VN' plaintext wire frame
+constexpr uint16_t kEncryptedMagic = 0x5645u; // 'VE' authenticated encrypted wire frame
+constexpr uint8_t kPacketTypeAckOnly = 0u;
+constexpr uint8_t kPacketTypeRpc = 1u;
+constexpr uint8_t kPacketTypeActorDelta = 2u;
+constexpr uint8_t kPacketTypeActorSpawn = 3u;
+constexpr uint8_t kPacketTypeActorDestroy = 4u;
+constexpr uint32_t kMaxStringBytes = 16u * 1024u * 1024u;
+constexpr uint32_t kMaxPayloadBytes = 16u * 1024u * 1024u;
+constexpr double kRetransmitIntervalSeconds = 0.05; // 50 ms reliable retransmit cadence
+
+bool ResolveIpv4Host(const std::string& host, uint32_t& out_ipv4_nbo) {
+    if (host.empty()) return false;
+    in_addr parsed{};
+    if (::inet_pton(AF_INET, host.c_str(), &parsed) == 1) {
+        out_ipv4_nbo = parsed.s_addr;
+        return true;
+    }
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) {
+        return false;
+    }
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
+    out_ipv4_nbo = sin->sin_addr.s_addr;
+    ::freeaddrinfo(res);
+    return true;
+}
+
+void RecordReceivedSequence(uint32_t seq, uint32_t& remote_ack, uint64_t& remote_ack_bits) {
+    if (seq == 0u) return;
+    if (seq > remote_ack) {
+        const uint32_t shift = seq - remote_ack;
+        if (shift >= 64u) {
+            remote_ack_bits = 1ULL;
+        } else {
+            remote_ack_bits = (remote_ack_bits << shift) | 1ULL;
+        }
+        remote_ack = seq;
+    } else {
+        const uint32_t diff = remote_ack - seq;
+        if (diff < 64u) {
+            remote_ack_bits |= (1ULL << diff);
+        }
+    }
+}
+
+bool IsSequenceAcked(uint32_t seq, uint32_t ack, uint64_t ack_bits) {
+    if (ack == 0u || seq == 0u || seq > ack) return false;
+    if (ack_bits == 0ULL) {
+        return true; // Backwards-compatible fallback when ack_bits is unset
+    }
+    const uint32_t diff = ack - seq;
+    if (diff < 64u) {
+        return ((ack_bits >> diff) & 1ULL) != 0ULL;
+    }
+    return false;
+}
+
+inline uint64_t ZigZagEncode64(int64_t v) {
+    return (static_cast<uint64_t>(v) << 1) ^ static_cast<uint64_t>(v >> 63);
+}
+
+inline int64_t ZigZagDecode64(uint64_t u) {
+    return static_cast<int64_t>((u >> 1) ^ (~(u & 1ull) + 1ull));
+}
+
+inline uint32_t RequiredBits64(uint64_t v) {
+    uint32_t bits = 0;
+    while (v != 0) {
+        v >>= 1;
+        ++bits;
+    }
+    return bits;
+}
+
+inline void WriteBits64(FNetBitWriter& w, uint64_t value, uint32_t num_bits) {
+    if (num_bits == 0) return;
+    if (num_bits <= 32) {
+        w.WriteBits(static_cast<uint32_t>(value), num_bits);
+    } else {
+        w.WriteBits(static_cast<uint32_t>(value & 0xFFFFFFFFull), 32);
+        w.WriteBits(static_cast<uint32_t>(value >> 32), num_bits - 32);
+    }
+}
+
+inline uint64_t ReadBits64(FNetBitReader& r, uint32_t num_bits) {
+    if (num_bits == 0) return 0;
+    if (num_bits <= 32) {
+        return static_cast<uint64_t>(r.ReadBits(num_bits));
+    }
+    const uint64_t lo = static_cast<uint64_t>(r.ReadBits(32));
+    const uint64_t hi = static_cast<uint64_t>(r.ReadBits(num_bits - 32));
+    return lo | (hi << 32);
+}
+
+// Collect all reflected properties along the UClass hierarchy from base to derived.
+std::vector<const FProperty*> CollectReflectedProperties(const UClass* cls) {
+    std::vector<const UClass*> chain;
+    for (const UClass* c = cls; c != nullptr; c = c->SuperClass) {
+        chain.push_back(c);
+    }
+    std::vector<const FProperty*> out;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        const UClass* c = *it;
+        for (int32 i = 0; i < c->Properties.Num(); ++i) {
+            out.push_back(&c->Properties[i]);
+        }
+    }
+    return out;
+}
+
+bool IsPropertyReplicable(const FProperty& prop) {
+    // UHT lambda-reflected properties replicate only when explicitly marked UPROPERTY(Replicated)
+    if (prop.Getter && prop.Setter) {
+        return prop.bReplicated;
+    }
+    switch (prop.Type) {
+        case EPropertyType::Bool:
+        case EPropertyType::Int32:
+        case EPropertyType::Int64:
+        case EPropertyType::Float:
+        case EPropertyType::Double:
+        case EPropertyType::FString:
+        case EPropertyType::FName:
+        case EPropertyType::FVector:
+        case EPropertyType::FRotator:
+        case EPropertyType::FQuat:
+        case EPropertyType::FTransform:
+        case EPropertyType::ObjectPtr:
+            return true;
+        case EPropertyType::Struct:
+            return prop.ElementSize > 0;
+        case EPropertyType::Unknown:
+        case EPropertyType::Array:
+        default:
+            return false;
+    }
+}
+
+void WritePropertyValue(const void* container, const FProperty& prop,
+                        FNetBitWriter& w, double vector_precision) {
+    using ooovio::EReflectedValueKind;
+    using ooovio::FReflectedPropValue;
+    if (prop.Getter && prop.Setter) {
+        FReflectedPropValue val;
+        if (!prop.Getter(static_cast<const UObject*>(container), val)) {
+            w.WriteBits(0u, 8);
+            return;
+        }
+        w.WriteBits(static_cast<uint32_t>(val.kind), 8);
+        switch (val.kind) {
+            case EReflectedValueKind::Bool:
+                w.WriteBool(val.bool_val);
+                break;
+            case EReflectedValueKind::Int:
+                w.WriteInt64(val.int_val);
+                break;
+            case EReflectedValueKind::Float:
+                w.WriteFloat(static_cast<float>(val.double_val));
+                break;
+            case EReflectedValueKind::Double:
+                w.WriteDouble(val.double_val);
+                break;
+            case EReflectedValueKind::Name:
+            case EReflectedValueKind::String:
+            case EReflectedValueKind::GameplayTag:
+            case EReflectedValueKind::ObjectPath:
+            case EReflectedValueKind::ClassPath:
+                w.WriteString(val.str_val);
+                break;
+            case EReflectedValueKind::Vector:
+                w.WriteVector(val.vec_val, vector_precision);
+                break;
+            case EReflectedValueKind::Rotator:
+                w.WriteRotator(val.rot_val);
+                break;
+            case EReflectedValueKind::Color:
+                w.WriteFloat(val.color_val.R);
+                w.WriteFloat(val.color_val.G);
+                w.WriteFloat(val.color_val.B);
+                w.WriteFloat(val.color_val.A);
+                break;
+            case EReflectedValueKind::ObjectPtr:
+                w.WriteUuid(val.obj_val ? val.obj_val->ObjectId : ooovio::Uuid7::Nil());
+                break;
+            default:
+                break;
+        }
+        return;
+    }
+    const void* ptr = prop.ContainerPtrToValuePtr(container);
+    switch (prop.Type) {
+        case EPropertyType::Bool:
+            w.WriteBool(*static_cast<const bool*>(ptr));
+            break;
+        case EPropertyType::Int32:
+            w.WriteInt32(*static_cast<const int32*>(ptr));
+            break;
+        case EPropertyType::Int64:
+            w.WriteInt64(*static_cast<const int64*>(ptr));
+            break;
+        case EPropertyType::Float:
+            w.WriteFloat(*static_cast<const float*>(ptr));
+            break;
+        case EPropertyType::Double:
+            w.WriteDouble(*static_cast<const double*>(ptr));
+            break;
+        case EPropertyType::FString:
+            w.WriteString(static_cast<const FString*>(ptr)->Std());
+            break;
+        case EPropertyType::FName:
+            w.WriteString(static_cast<const FName*>(ptr)->ToString().Std());
+            break;
+        case EPropertyType::FVector:
+            w.WriteVector(*static_cast<const FVector*>(ptr), vector_precision);
+            break;
+        case EPropertyType::FRotator:
+            w.WriteRotator(*static_cast<const FRotator*>(ptr));
+            break;
+        case EPropertyType::FQuat:
+            w.WriteQuat(*static_cast<const FQuat*>(ptr));
+            break;
+        case EPropertyType::FTransform: {
+            const auto& xf = *static_cast<const FTransform*>(ptr);
+            w.WriteVector(xf.Translation, vector_precision);
+            w.WriteQuat(xf.Rotation);
+            w.WriteVector(xf.Scale3D, vector_precision);
+            break;
+        }
+        case EPropertyType::ObjectPtr: {
+            const UObject* obj = *static_cast<UObject* const*>(ptr);
+            w.WriteUuid(obj ? obj->ObjectId : ooovio::Uuid7::Nil());
+            break;
+        }
+        case EPropertyType::Struct: {
+            w.WriteUInt32(static_cast<uint32_t>(prop.ElementSize));
+            if (prop.ElementSize > 0) {
+                w.WriteBytes(static_cast<const uint8_t*>(ptr), prop.ElementSize);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void ReadPropertyValue(void* container, const FProperty& prop,
+                       FNetBitReader& r, double vector_precision,
+                       const std::unordered_map<ooovio::Uuid7, ooovio::Uuid7>* remote_to_local = nullptr) {
+    auto resolveObjId = [&](const ooovio::Uuid7& id) -> UObject* {
+        if (id.IsNil()) return nullptr;
+        ooovio::Uuid7 lookup = id;
+        if (remote_to_local) {
+            if (auto it = remote_to_local->find(id); it != remote_to_local->end()) {
+                lookup = it->second;
+            }
+        }
+        return ooovio::ObjectRegistry::Get().FindObjectById(lookup);
+    };
+    using ooovio::EReflectedValueKind;
+    using ooovio::FReflectedPropValue;
+    if (prop.Getter && prop.Setter) {
+        const auto kind = static_cast<EReflectedValueKind>(r.ReadBits(8));
+        if (r.HasError() || kind == EReflectedValueKind::None) return;
+        FReflectedPropValue val;
+        val.kind = kind;
+        switch (kind) {
+            case EReflectedValueKind::Bool:
+                val = FReflectedPropValue::MakeBool(r.ReadBool());
+                break;
+            case EReflectedValueKind::Int:
+                val = FReflectedPropValue::MakeInt(r.ReadInt64());
+                break;
+            case EReflectedValueKind::Float:
+                val = FReflectedPropValue::MakeFloat(r.ReadFloat());
+                break;
+            case EReflectedValueKind::Double:
+                val = FReflectedPropValue::MakeDouble(r.ReadDouble());
+                break;
+            case EReflectedValueKind::Name:
+                val = FReflectedPropValue::MakeName(r.ReadString());
+                break;
+            case EReflectedValueKind::String:
+                val = FReflectedPropValue::MakeString(r.ReadString());
+                break;
+            case EReflectedValueKind::GameplayTag:
+                val = FReflectedPropValue::MakeGameplayTag(r.ReadString());
+                break;
+            case EReflectedValueKind::ObjectPath:
+                val = FReflectedPropValue::MakeObjectPath(r.ReadString());
+                break;
+            case EReflectedValueKind::ClassPath:
+                val = FReflectedPropValue::MakeClassPath(r.ReadString());
+                break;
+            case EReflectedValueKind::Vector:
+                val = FReflectedPropValue::MakeVector(r.ReadVector(vector_precision));
+                break;
+            case EReflectedValueKind::Rotator:
+                val = FReflectedPropValue::MakeRotator(r.ReadRotator());
+                break;
+            case EReflectedValueKind::Color: {
+                float cr = r.ReadFloat(), cg = r.ReadFloat(), cb = r.ReadFloat(), ca = r.ReadFloat();
+                val = FReflectedPropValue::MakeColor(FLinearColor(cr, cg, cb, ca));
+                break;
+            }
+            case EReflectedValueKind::ObjectPtr: {
+                const ooovio::Uuid7 id = r.ReadUuid();
+                if (id.IsNil()) {
+                    val = FReflectedPropValue::MakeObjectPtr(nullptr);
+                } else {
+                    UObject* obj = resolveObjId(id);
+                    if (!obj) {
+                        // Remote non-nil subobject/actor UUIDv7 unmapped in this process:
+                        // preserve existing local object reference instead of clobbering with nullptr.
+                        return;
+                    }
+                    val = FReflectedPropValue::MakeObjectPtr(obj);
+                }
+                break;
+            }
+            default:
+                return;
+        }
+        if (!r.HasError()) {
+            prop.Setter(static_cast<UObject*>(container), val);
+        }
+        return;
+    }
+    void* ptr = prop.ContainerPtrToValuePtr(container);
+    switch (prop.Type) {
+        case EPropertyType::Bool: {
+            const bool v = r.ReadBool();
+            if (!r.HasError()) *static_cast<bool*>(ptr) = v;
+            break;
+        }
+        case EPropertyType::Int32: {
+            const int32 v = r.ReadInt32();
+            if (!r.HasError()) *static_cast<int32*>(ptr) = v;
+            break;
+        }
+        case EPropertyType::Int64: {
+            const int64 v = r.ReadInt64();
+            if (!r.HasError()) *static_cast<int64*>(ptr) = v;
+            break;
+        }
+        case EPropertyType::Float: {
+            const float v = r.ReadFloat();
+            if (!r.HasError()) *static_cast<float*>(ptr) = v;
+            break;
+        }
+        case EPropertyType::Double: {
+            const double v = r.ReadDouble();
+            if (!r.HasError()) *static_cast<double*>(ptr) = v;
+            break;
+        }
+        case EPropertyType::FString: {
+            std::string s = r.ReadString();
+            if (!r.HasError()) *static_cast<FString*>(ptr) = FString(std::move(s));
+            break;
+        }
+        case EPropertyType::FName: {
+            std::string s = r.ReadString();
+            if (!r.HasError()) *static_cast<FName*>(ptr) = FName(s.c_str());
+            break;
+        }
+        case EPropertyType::FVector: {
+            const FVector v = r.ReadVector(vector_precision);
+            if (!r.HasError()) *static_cast<FVector*>(ptr) = v;
+            break;
+        }
+        case EPropertyType::FRotator: {
+            const FRotator rot = r.ReadRotator();
+            if (!r.HasError()) *static_cast<FRotator*>(ptr) = rot;
+            break;
+        }
+        case EPropertyType::FQuat: {
+            const FQuat q = r.ReadQuat();
+            if (!r.HasError()) *static_cast<FQuat*>(ptr) = q;
+            break;
+        }
+        case EPropertyType::FTransform: {
+            const FVector loc = r.ReadVector(vector_precision);
+            const FQuat rot = r.ReadQuat();
+            const FVector scl = r.ReadVector(vector_precision);
+            if (!r.HasError()) {
+                *static_cast<FTransform*>(ptr) = FTransform(rot, loc, scl);
+            }
+            break;
+        }
+        case EPropertyType::ObjectPtr: {
+            const ooovio::Uuid7 id = r.ReadUuid();
+            if (!r.HasError()) {
+                if (id.IsNil()) {
+                    *static_cast<UObject**>(ptr) = nullptr;
+                } else if (UObject* obj = resolveObjId(id)) {
+                    *static_cast<UObject**>(ptr) = obj;
+                }
+            }
+            break;
+        }
+        case EPropertyType::Struct: {
+            const uint32_t sz = r.ReadUInt32();
+            if (!r.HasError() && sz == prop.ElementSize && sz > 0) {
+                r.ReadBytes(static_cast<uint8_t*>(ptr), sz);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+bool RotatorsDiffer(const FRotator& a, const FRotator& b, double tol_deg = 0.01) {
+    return std::fabs(FMath::FindDeltaAngleDegrees(a.Pitch, b.Pitch)) > tol_deg ||
+           std::fabs(FMath::FindDeltaAngleDegrees(a.Yaw, b.Yaw)) > tol_deg ||
+           std::fabs(FMath::FindDeltaAngleDegrees(a.Roll, b.Roll)) > tol_deg;
+}
+
+} // namespace
+
+// ============================================================================
+// FNetBitWriter
+// ============================================================================
+
+void FNetBitWriter::Reset() {
+    Buffer_.clear();
+    NumBits_ = 0;
+}
+
+void FNetBitWriter::WriteBit(bool value) {
+    const size_t byte_idx = NumBits_ >> 3;
+    const uint32_t bit_idx = static_cast<uint32_t>(NumBits_ & 7u);
+    if (byte_idx >= Buffer_.size()) {
+        Buffer_.push_back(0u);
+    }
+    if (value) {
+        Buffer_[byte_idx] |= static_cast<uint8_t>(1u << bit_idx);
+    }
+    ++NumBits_;
+}
+
+void FNetBitWriter::WriteBits(uint32_t value, uint32_t num_bits) {
+    if (num_bits == 0) return;
+    if (num_bits > 32) num_bits = 32;
+    for (uint32_t i = 0; i < num_bits; ++i) {
+        WriteBit(((value >> i) & 1u) != 0u);
+    }
+}
+
+void FNetBitWriter::WriteUInt64(uint64_t value) {
+    WriteBits(static_cast<uint32_t>(value & 0xFFFFFFFFull), 32);
+    WriteBits(static_cast<uint32_t>(value >> 32), 32);
+}
+
+void FNetBitWriter::WriteInt32(int32_t value) {
+    uint32_t u = 0;
+    std::memcpy(&u, &value, sizeof(u));
+    WriteBits(u, 32);
+}
+
+void FNetBitWriter::WriteInt64(int64_t value) {
+    uint64_t u = 0;
+    std::memcpy(&u, &value, sizeof(u));
+    WriteUInt64(u);
+}
+
+void FNetBitWriter::WriteFloat(float value) {
+    uint32_t u = 0;
+    std::memcpy(&u, &value, sizeof(u));
+    WriteBits(u, 32);
+}
+
+void FNetBitWriter::WriteDouble(double value) {
+    uint64_t u = 0;
+    std::memcpy(&u, &value, sizeof(u));
+    WriteUInt64(u);
+}
+
+void FNetBitWriter::WriteBytes(const uint8_t* data, size_t count) {
+    if (!data || count == 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        WriteBits(static_cast<uint32_t>(data[i]), 8);
+    }
+}
+
+void FNetBitWriter::WriteVector(const FVector& v, double precision) {
+    if (precision <= 0.0 || !std::isfinite(precision)) {
+        WriteDouble(v.X);
+        WriteDouble(v.Y);
+        WriteDouble(v.Z);
+        return;
+    }
+
+    const int64_t qx = static_cast<int64_t>(std::llround(v.X / precision));
+    const int64_t qy = static_cast<int64_t>(std::llround(v.Y / precision));
+    const int64_t qz = static_cast<int64_t>(std::llround(v.Z / precision));
+
+    const uint64_t ux = ZigZagEncode64(qx);
+    const uint64_t uy = ZigZagEncode64(qy);
+    const uint64_t uz = ZigZagEncode64(qz);
+
+    const uint64_t max_u = std::max(ux, std::max(uy, uz));
+    const uint32_t bit_width = RequiredBits64(max_u); // 0..64
+
+    WriteBits(bit_width, 7);
+    if (bit_width > 0) {
+        WriteBits64(*this, ux, bit_width);
+        WriteBits64(*this, uy, bit_width);
+        WriteBits64(*this, uz, bit_width);
+    }
+}
+
+void FNetBitWriter::WriteRotator(const FRotator& r, uint32_t bits_per_axis) {
+    if (bits_per_axis == 0) {
+        WriteDouble(r.Pitch);
+        WriteDouble(r.Yaw);
+        WriteDouble(r.Roll);
+        return;
+    }
+    if (bits_per_axis > 24) bits_per_axis = 24;
+
+    const double scale = static_cast<double>(1u << bits_per_axis) / 360.0;
+    const uint32_t mask = (1u << bits_per_axis) - 1u;
+
+    auto pack_axis = [scale, mask](double deg) -> uint32_t {
+        const double m = deg - std::floor(deg / 360.0) * 360.0;
+        const long long q = std::llround(m * scale);
+        return static_cast<uint32_t>(q) & mask;
+    };
+
+    WriteBits(pack_axis(r.Pitch), bits_per_axis);
+    WriteBits(pack_axis(r.Yaw), bits_per_axis);
+    WriteBits(pack_axis(r.Roll), bits_per_axis);
+}
+
+void FNetBitWriter::WriteQuat(const FQuat& q) {
+    WriteDouble(q.X);
+    WriteDouble(q.Y);
+    WriteDouble(q.Z);
+    WriteDouble(q.W);
+}
+
+void FNetBitWriter::WriteString(const std::string& s) {
+    const uint32_t len = static_cast<uint32_t>(std::min<size_t>(s.size(), kMaxStringBytes));
+    WriteUInt32(len);
+    if (len > 0) {
+        WriteBytes(reinterpret_cast<const uint8_t*>(s.data()), len);
+    }
+}
+
+void FNetBitWriter::WriteUuid(const ooovio::Uuid7& id) {
+    WriteBytes(id.raw.bytes, 16);
+}
+
+std::vector<uint8_t> FNetBitWriter::TakeBuffer() {
+    NumBits_ = 0;
+    return std::move(Buffer_);
+}
+
+// ============================================================================
+// FNetBitReader
+// ============================================================================
+
+FNetBitReader::FNetBitReader(const uint8_t* data, size_t num_bytes, size_t num_bits)
+    : Data_(data),
+      TotalBits_(num_bits > 0 ? std::min(num_bits, num_bytes * 8u) : num_bytes * 8u),
+      BitPos_(0),
+      bError_(false) {}
+
+FNetBitReader::FNetBitReader(const std::vector<uint8_t>& buffer, size_t num_bits)
+    : FNetBitReader(buffer.data(), buffer.size(), num_bits) {}
+
+bool FNetBitReader::ReadBit() {
+    if (!Data_ || BitPos_ >= TotalBits_) {
+        bError_ = true;
+        return false;
+    }
+    const size_t byte_idx = BitPos_ >> 3;
+    const uint32_t bit_idx = static_cast<uint32_t>(BitPos_ & 7u);
+    ++BitPos_;
+    return ((Data_[byte_idx] >> bit_idx) & 1u) != 0u;
+}
+
+uint32_t FNetBitReader::ReadBits(uint32_t num_bits) {
+    if (num_bits == 0) return 0u;
+    if (num_bits > 32) num_bits = 32;
+    if (GetBitsLeft() < num_bits) {
+        bError_ = true;
+        return 0u;
+    }
+    uint32_t out = 0u;
+    for (uint32_t i = 0; i < num_bits; ++i) {
+        if (ReadBit()) {
+            out |= (1u << i);
+        }
+    }
+    return out;
+}
+
+uint64_t FNetBitReader::ReadUInt64() {
+    const uint64_t lo = static_cast<uint64_t>(ReadBits(32));
+    const uint64_t hi = static_cast<uint64_t>(ReadBits(32));
+    return lo | (hi << 32);
+}
+
+int32_t FNetBitReader::ReadInt32() {
+    const uint32_t u = ReadBits(32);
+    int32_t out = 0;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+int64_t FNetBitReader::ReadInt64() {
+    const uint64_t u = ReadUInt64();
+    int64_t out = 0;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+float FNetBitReader::ReadFloat() {
+    const uint32_t u = ReadBits(32);
+    float out = 0.0f;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+double FNetBitReader::ReadDouble() {
+    const uint64_t u = ReadUInt64();
+    double out = 0.0;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+void FNetBitReader::ReadBytes(uint8_t* out_data, size_t count) {
+    if (count == 0) return;
+    if (!out_data || GetBitsLeft() < count * 8u) {
+        bError_ = true;
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        out_data[i] = static_cast<uint8_t>(ReadBits(8));
+    }
+}
+
+FVector FNetBitReader::ReadVector(double precision) {
+    if (precision <= 0.0 || !std::isfinite(precision)) {
+        const double x = ReadDouble();
+        const double y = ReadDouble();
+        const double z = ReadDouble();
+        return FVector(x, y, z);
+    }
+
+    const uint32_t bit_width = ReadBits(7);
+    if (bError_ || bit_width > 64) {
+        bError_ = true;
+        return FVector::ZeroVector;
+    }
+    if (bit_width == 0) {
+        return FVector::ZeroVector;
+    }
+
+    const uint64_t ux = ReadBits64(*this, bit_width);
+    const uint64_t uy = ReadBits64(*this, bit_width);
+    const uint64_t uz = ReadBits64(*this, bit_width);
+    if (bError_) return FVector::ZeroVector;
+
+    const double x = static_cast<double>(ZigZagDecode64(ux)) * precision;
+    const double y = static_cast<double>(ZigZagDecode64(uy)) * precision;
+    const double z = static_cast<double>(ZigZagDecode64(uz)) * precision;
+    return FVector(x, y, z);
+}
+
+FRotator FNetBitReader::ReadRotator(uint32_t bits_per_axis) {
+    if (bits_per_axis == 0) {
+        const double p = ReadDouble();
+        const double y = ReadDouble();
+        const double r = ReadDouble();
+        return FRotator(p, y, r);
+    }
+    if (bits_per_axis > 24) bits_per_axis = 24;
+
+    const double inv_scale = 360.0 / static_cast<double>(1u << bits_per_axis);
+    const uint32_t qp = ReadBits(bits_per_axis);
+    const uint32_t qy = ReadBits(bits_per_axis);
+    const uint32_t qr = ReadBits(bits_per_axis);
+    if (bError_) return FRotator::ZeroRotator;
+
+    return FRotator(
+        FMath::UnwindDegrees(static_cast<double>(qp) * inv_scale),
+        FMath::UnwindDegrees(static_cast<double>(qy) * inv_scale),
+        FMath::UnwindDegrees(static_cast<double>(qr) * inv_scale)
+    );
+}
+
+FQuat FNetBitReader::ReadQuat() {
+    const double x = ReadDouble();
+    const double y = ReadDouble();
+    const double z = ReadDouble();
+    const double w = ReadDouble();
+    return FQuat(x, y, z, w);
+}
+
+std::string FNetBitReader::ReadString() {
+    const uint32_t len = ReadUInt32();
+    if (bError_ || len > kMaxStringBytes || GetBitsLeft() < static_cast<size_t>(len) * 8u) {
+        bError_ = true;
+        return {};
+    }
+    std::string out(len, '\0');
+    if (len > 0) {
+        ReadBytes(reinterpret_cast<uint8_t*>(out.data()), len);
+    }
+    return out;
+}
+
+ooovio::Uuid7 FNetBitReader::ReadUuid() {
+    ooovio::Uuid7 id = ooovio::Uuid7::Nil();
+    ReadBytes(id.raw.bytes, 16);
+    return id;
+}
+
+// ============================================================================
+// UVioNetDriver
+// ============================================================================
+
+UVioNetDriver::UVioNetDriver() : DriverId(ooovio::Uuid7::New()) {}
+
+UVioNetDriver::~UVioNetDriver() {
+    DisconnectLoopback();
+    CloseUdp();
+}
+
+void UVioNetDriver::ConnectLoopback(UVioNetDriver* peer) {
+    if (peer == this) return;
+    DisconnectLoopback();
+    if (!peer) return;
+    if (peer->LoopbackPeer_ && peer->LoopbackPeer_ != this) {
+        peer->DisconnectLoopback();
+    }
+    LoopbackPeer_ = peer;
+    peer->LoopbackPeer_ = this;
+}
+
+void UVioNetDriver::DisconnectLoopback() {
+    if (LoopbackPeer_) {
+        UVioNetDriver* other = LoopbackPeer_;
+        LoopbackPeer_ = nullptr;
+        if (other->LoopbackPeer_ == this) {
+            other->LoopbackPeer_ = nullptr;
+        }
+    }
+}
+
+bool UVioNetDriver::BindUdp(uint16_t port) {
+    VioEnsureSocketsInit();
+    CloseUdp();
+
+    const int fd = static_cast<int>(::socket(AF_INET, SOCK_DGRAM, 0));
+    if (fd < 0) return false;
+
+    const int reuse = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+    if (!VioSetNonBlocking(fd)) {
+        VioCloseSocket(fd);
+        return false;
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0) {
+        VioCloseSocket(fd);
+        return false;
+    }
+
+    sockaddr_in bound_addr{};
+    vio_socklen_t bound_len = sizeof(bound_addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound_addr), &bound_len) == 0) {
+        BoundUdpPort_ = ntohs(bound_addr.sin_port);
+    } else {
+        BoundUdpPort_ = port;
+    }
+
+    UdpFd_ = fd;
+    return true;
+}
+
+bool UVioNetDriver::SetRemoteUdp(const std::string& host, uint16_t port) {
+    if (host.empty() || port == 0) {
+        bHasRemoteUdp_ = false;
+        return false;
+    }
+
+    uint32_t resolved = 0;
+    if (!ResolveIpv4Host(host, resolved)) {
+        bHasRemoteUdp_ = false;
+        return false;
+    }
+    RemoteIpv4Addr_ = resolved;
+    RemoteUdpPort_ = port;
+    bHasRemoteUdp_ = true;
+    return true;
+}
+
+void UVioNetDriver::CloseUdp() {
+    if (UdpFd_ >= 0) {
+        VioCloseSocket(UdpFd_);
+        UdpFd_ = -1;
+    }
+    BoundUdpPort_ = 0;
+    bHasRemoteUdp_ = false;
+    RemoteIpv4Addr_ = 0;
+    RemoteUdpPort_ = 0;
+    bMultiClientServer_ = false;
+    Clients_.clear();
+    EndpointToClientId_.clear();
+    DelayedOutbound_.clear();
+}
+
+void UVioNetDriver::SetEncryptionKey(const uint8_t key[32]) {
+    if (!key) {
+        ClearEncryptionKey();
+        return;
+    }
+    std::memcpy(EncryptionKey_, key, 32);
+    bEncryptionEnabled_ = true;
+    Crypto_ = std::make_unique<VioNetCrypto>(EncryptionKey_);
+    for (auto& kv : Clients_) {
+        kv.second.crypto = std::make_unique<VioNetCrypto>(EncryptionKey_);
+    }
+}
+
+void UVioNetDriver::ClearEncryptionKey() {
+    std::memset(EncryptionKey_, 0, sizeof(EncryptionKey_));
+    bEncryptionEnabled_ = false;
+    Crypto_.reset();
+    for (auto& kv : Clients_) {
+        kv.second.crypto.reset();
+    }
+}
+
+void UVioNetDriver::SetImpairmentConfig(const FVioNetImpairmentConfig& cfg) {
+    ImpairmentConfig_ = cfg;
+    ImpairmentConfig_.packet_loss_rate = std::clamp(cfg.packet_loss_rate, 0.0f, 1.0f);
+    ImpairmentConfig_.reorder_rate = std::clamp(cfg.reorder_rate, 0.0f, 1.0f);
+    ImpairmentConfig_.base_latency_ms = std::max(0.0f, cfg.base_latency_ms);
+    ImpairmentConfig_.jitter_ms = std::max(0.0f, cfg.jitter_ms);
+    RngState_ = (cfg.rng_seed != 0ULL) ? cfg.rng_seed : 0x564E4554ULL;
+}
+
+bool UVioNetDriver::EnableMultiClientServer(uint16_t port) {
+    if (!BindUdp(port)) {
+        return false;
+    }
+    bMultiClientServer_ = true;
+    Clients_.clear();
+    EndpointToClientId_.clear();
+    return true;
+}
+
+ooovio::Uuid7 UVioNetDriver::RegisterClientPeer(const std::string& host, uint16_t port) {
+    if (host.empty() || port == 0) return ooovio::Uuid7::Nil();
+    uint32_t ipv4 = 0;
+    if (!ResolveIpv4Host(host, ipv4)) return ooovio::Uuid7::Nil();
+
+    const FEndpointKey key{ipv4, port};
+    auto existing = EndpointToClientId_.find(key);
+    if (existing != EndpointToClientId_.end()) {
+        return existing->second;
+    }
+
+    FClientPeer peer;
+    peer.client_id = ooovio::Uuid7::New();
+    peer.ipv4_addr = ipv4;
+    peer.udp_port = port;
+    if (bEncryptionEnabled_) {
+        peer.crypto = std::make_unique<VioNetCrypto>(EncryptionKey_);
+    }
+
+    const ooovio::Uuid7 cid = peer.client_id;
+    Clients_.emplace(cid, std::move(peer));
+    EndpointToClientId_.emplace(key, cid);
+    return cid;
+}
+
+bool UVioNetDriver::RemoveClientPeer(const ooovio::Uuid7& client_id) {
+    auto it = Clients_.find(client_id);
+    if (it == Clients_.end()) return false;
+    const FEndpointKey key{it->second.ipv4_addr, it->second.udp_port};
+    EndpointToClientId_.erase(key);
+    Clients_.erase(it);
+    return true;
+}
+
+std::vector<ooovio::Uuid7> UVioNetDriver::GetConnectedClientIds() const {
+    std::vector<ooovio::Uuid7> ids;
+    ids.reserve(Clients_.size());
+    for (const auto& kv : Clients_) {
+        ids.push_back(kv.first);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+size_t UVioNetDriver::GetConnectedClientCount() const {
+    return Clients_.size();
+}
+
+void UVioNetDriver::ClearBaseline(const ooovio::Uuid7& actor_id) {
+    Baselines_.erase(actor_id);
+    for (auto& kv : Clients_) {
+        kv.second.baselines.erase(actor_id);
+    }
+}
+
+void UVioNetDriver::ClearAllBaselines() {
+    Baselines_.clear();
+    for (auto& kv : Clients_) {
+        kv.second.baselines.clear();
+    }
+}
+
+bool UVioNetDriver::SetActorReplicationId(AActor* actor, const ooovio::Uuid7& net_id) {
+    if (!actor || !net_id.IsValid()) return false;
+    return ooovio::ObjectRegistry::Get().RebindObjectId(actor, net_id);
+}
+
+bool UVioNetDriver::ReplicateActorDelta(const AActor* actor, FNetBitWriter& out, double vector_precision) {
+    return ReplicateActorDeltaInto(actor, out, vector_precision, Baselines_);
+}
+
+bool UVioNetDriver::ReplicateActorDeltaInto(const AActor* actor,
+                                            FNetBitWriter& out,
+                                            double vector_precision,
+                                            std::unordered_map<ooovio::Uuid7, FActorBaseline>& baselines) {
+    LastReplicatedPropCount_ = 0;
+    if (!actor) return false;
+
+    const UClass* cls = actor->GetClass();
+    const std::vector<const FProperty*> all_props = CollectReflectedProperties(cls);
+    std::vector<const FProperty*> rep_props;
+    rep_props.reserve(all_props.size());
+    for (const FProperty* p : all_props) {
+        if (p && IsPropertyReplicable(*p)) {
+            rep_props.push_back(p);
+        }
+    }
+
+    FActorBaseline& baseline = baselines[actor->ObjectId];
+    if (baseline.property_snapshots.size() != rep_props.size()) {
+        baseline.property_snapshots.resize(rep_props.size());
+        baseline.has_baseline = false;
+    }
+
+    // Check transform changes
+    const bool has_root = (actor->GetRootComponent() != nullptr);
+    const FTransform cur_xf = actor->GetActorTransform();
+    const FVector cur_loc = cur_xf.GetLocation();
+    const FRotator cur_rot = cur_xf.Rotator();
+    const FVector cur_scale = cur_xf.GetScale3D();
+
+    const double vec_tol = (vector_precision > 0.0) ? (vector_precision * 0.5) : SMALL_NUMBER;
+    bool loc_dirty = false;
+    bool rot_dirty = false;
+    bool scale_dirty = false;
+    if (has_root) {
+        if (!baseline.has_baseline || !baseline.has_transform) {
+            loc_dirty = true;
+            rot_dirty = true;
+            scale_dirty = true;
+        } else {
+            loc_dirty = !cur_loc.Equals(baseline.last_location, vec_tol);
+            rot_dirty = RotatorsDiffer(cur_rot, baseline.last_rotation);
+            scale_dirty = !cur_scale.Equals(baseline.last_scale, vec_tol);
+        }
+    }
+    const bool transform_dirty = loc_dirty || rot_dirty || scale_dirty;
+
+    // Check reflected properties against baseline snapshots
+    std::vector<bool> prop_dirty(rep_props.size(), false);
+    std::vector<std::vector<uint8_t>> current_snaps(rep_props.size());
+    size_t dirty_prop_count = 0;
+
+    for (size_t i = 0; i < rep_props.size(); ++i) {
+        FNetBitWriter snap_writer;
+        WritePropertyValue(actor, *rep_props[i], snap_writer, vector_precision);
+        current_snaps[i] = snap_writer.TakeBuffer();
+
+        if (!baseline.has_baseline || current_snaps[i] != baseline.property_snapshots[i]) {
+            prop_dirty[i] = true;
+            ++dirty_prop_count;
+        }
+    }
+
+    if (!transform_dirty && dirty_prop_count == 0) {
+        baseline.has_baseline = true;
+        return false;
+    }
+
+    // Emit compact delta header + ONLY changed fields
+    out.WriteUuid(actor->ObjectId);
+    out.WriteBit(transform_dirty);
+    if (transform_dirty) {
+        out.WriteBit(loc_dirty);
+        out.WriteBit(rot_dirty);
+        out.WriteBit(scale_dirty);
+        if (loc_dirty) out.WriteVector(cur_loc, vector_precision);
+        if (rot_dirty) out.WriteRotator(cur_rot);
+        if (scale_dirty) out.WriteVector(cur_scale, vector_precision);
+
+        baseline.has_transform = true;
+        baseline.last_location = cur_loc;
+        baseline.last_rotation = cur_rot;
+        baseline.last_scale = cur_scale;
+    }
+
+    const uint32_t prop_count = static_cast<uint32_t>(std::min<size_t>(rep_props.size(), 65535u));
+    out.WriteBits(prop_count, 16);
+    for (uint32_t i = 0; i < prop_count; ++i) {
+        out.WriteBit(prop_dirty[i]);
+    }
+    for (uint32_t i = 0; i < prop_count; ++i) {
+        if (prop_dirty[i]) {
+            WritePropertyValue(actor, *rep_props[i], out, vector_precision);
+            baseline.property_snapshots[i] = std::move(current_snaps[i]);
+        }
+    }
+
+    baseline.has_baseline = true;
+    LastReplicatedPropCount_ = dirty_prop_count;
+    return true;
+}
+
+bool UVioNetDriver::ApplyActorDelta(AActor* actor, FNetBitReader& in, double vector_precision) {
+    const ooovio::Uuid7 actor_id = in.ReadUuid();
+    if (in.HasError()) return false;
+
+    if (!actor) {
+        actor = Cast<AActor>(ooovio::ObjectRegistry::Get().FindObjectById(actor_id));
+    }
+    if (!actor || actor->IsGarbage()) return false;
+
+    const bool transform_dirty = in.ReadBit();
+    if (in.HasError()) return false;
+
+    if (transform_dirty) {
+        const bool loc_dirty = in.ReadBit();
+        const bool rot_dirty = in.ReadBit();
+        const bool scale_dirty = in.ReadBit();
+        if (in.HasError()) return false;
+
+        if (loc_dirty) {
+            const FVector loc = in.ReadVector(vector_precision);
+            if (!in.HasError()) actor->SetActorLocation(loc);
+        }
+        if (rot_dirty) {
+            const FRotator rot = in.ReadRotator();
+            if (!in.HasError()) actor->SetActorRotation(rot);
+        }
+        if (scale_dirty) {
+            const FVector scl = in.ReadVector(vector_precision);
+            if (!in.HasError()) actor->SetActorScale3D(scl);
+        }
+        if (in.HasError()) return false;
+    }
+
+    const uint32_t prop_count = in.ReadBits(16);
+    if (in.HasError()) return false;
+
+    std::vector<bool> prop_dirty(prop_count, false);
+    for (uint32_t i = 0; i < prop_count; ++i) {
+        prop_dirty[i] = in.ReadBit();
+    }
+    if (in.HasError()) return false;
+
+    const std::vector<const FProperty*> all_props = CollectReflectedProperties(actor->GetClass());
+    std::vector<const FProperty*> rep_props;
+    rep_props.reserve(all_props.size());
+    for (const FProperty* p : all_props) {
+        if (p && IsPropertyReplicable(*p)) {
+            rep_props.push_back(p);
+        }
+    }
+
+    if (prop_count > rep_props.size()) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < prop_count; ++i) {
+        if (prop_dirty[i]) {
+            ReadPropertyValue(actor, *rep_props[i], in, vector_precision, &RemoteToLocalActorMap_);
+            if (in.HasError()) return false;
+        }
+    }
+
+    return !in.HasError();
+}
+
+bool UVioNetDriver::SendActorDelta(const AActor* actor, double vector_precision) {
+    FNetBitWriter delta_writer;
+    if (!ReplicateActorDelta(actor, delta_writer, vector_precision)) {
+        return false;
+    }
+
+    FNetBitWriter pkt_writer;
+    pkt_writer.WriteBits(kPacketTypeActorDelta, 8);
+    pkt_writer.WriteDouble(vector_precision);
+    const size_t delta_bits = delta_writer.GetNumBits();
+    const std::vector<uint8_t> delta_bytes = delta_writer.TakeBuffer();
+    pkt_writer.WriteUInt32(static_cast<uint32_t>(delta_bits));
+    pkt_writer.WriteUInt32(static_cast<uint32_t>(delta_bytes.size()));
+    if (!delta_bytes.empty()) {
+        pkt_writer.WriteBytes(delta_bytes.data(), delta_bytes.size());
+    }
+
+    FVioNetPacket pkt;
+    pkt.sequence = ++LocalSequence_;
+    pkt.ack = RemoteAck_;
+    pkt.ack_bits = RemoteAckBits_;
+    pkt.data = pkt_writer.TakeBuffer();
+    TransmitPacket(pkt);
+    return true;
+}
+
+bool UVioNetDriver::BroadcastActorDelta(const AActor* actor, double vector_precision) {
+    if (!actor) return false;
+    if (!bMultiClientServer_) {
+        return SendActorDelta(actor, vector_precision);
+    }
+
+    bool any_sent = false;
+    const std::vector<ooovio::Uuid7> client_ids = GetConnectedClientIds();
+    for (const ooovio::Uuid7& cid : client_ids) {
+        auto it = Clients_.find(cid);
+        if (it == Clients_.end()) continue;
+        FClientPeer& peer = it->second;
+
+        FNetBitWriter delta_writer;
+        if (!ReplicateActorDeltaInto(actor, delta_writer, vector_precision, peer.baselines)) {
+            continue;
+        }
+
+        FNetBitWriter pkt_writer;
+        pkt_writer.WriteBits(kPacketTypeActorDelta, 8);
+        pkt_writer.WriteDouble(vector_precision);
+        const size_t delta_bits = delta_writer.GetNumBits();
+        const std::vector<uint8_t> delta_bytes = delta_writer.TakeBuffer();
+        pkt_writer.WriteUInt32(static_cast<uint32_t>(delta_bits));
+        pkt_writer.WriteUInt32(static_cast<uint32_t>(delta_bytes.size()));
+        if (!delta_bytes.empty()) {
+            pkt_writer.WriteBytes(delta_bytes.data(), delta_bytes.size());
+        }
+
+        FVioNetPacket pkt;
+        pkt.sequence = ++peer.local_sequence;
+        pkt.ack = peer.remote_ack;
+        pkt.ack_bits = peer.remote_ack_bits;
+        pkt.data = pkt_writer.TakeBuffer();
+        TransmitPacketToClient(cid, pkt);
+        any_sent = true;
+    }
+    return any_sent;
+}
+
+static UStaticMesh* BuildNetReplicatedBoxMesh(const FVector& half_ext) {
+    UStaticMesh* mesh = NewObject<UStaticMesh>();
+    FStaticMeshLODResources lod;
+    const float hx = static_cast<float>(std::max(1.0, half_ext.X));
+    const float hy = static_cast<float>(std::max(1.0, half_ext.Y));
+    const float hz = static_cast<float>(std::max(1.0, half_ext.Z));
+    struct Face { float n[3]; float p[4][3]; };
+    const Face faces[6] = {
+        {{0,0,1},  {{-hx,-hy,hz},{hx,-hy,hz},{hx,hy,hz},{-hx,hy,hz}}},
+        {{0,0,-1}, {{-hx,hy,-hz},{hx,hy,-hz},{hx,-hy,-hz},{-hx,-hy,-hz}}},
+        {{1,0,0},  {{hx,-hy,-hz},{hx,hy,-hz},{hx,hy,hz},{hx,-hy,hz}}},
+        {{-1,0,0}, {{-hx,hy,-hz},{-hx,-hy,-hz},{-hx,-hy,hz},{-hx,hy,hz}}},
+        {{0,1,0},  {{hx,hy,-hz},{-hx,hy,-hz},{-hx,hy,hz},{hx,hy,hz}}},
+        {{0,-1,0}, {{-hx,-hy,-hz},{hx,-hy,-hz},{hx,-hy,hz},{-hx,-hy,hz}}}
+    };
+    const FVector2f uvs[4] = {{0.f,0.f},{1.f,0.f},{1.f,1.f},{0.f,1.f}};
+    for (int f = 0; f < 6; ++f) {
+        uint32 base = static_cast<uint32>(lod.Positions.Num());
+        for (int c = 0; c < 4; ++c) {
+            lod.Positions.Add(FVector3f(faces[f].p[c][0], faces[f].p[c][1], faces[f].p[c][2]));
+            lod.Normals.Add(FVector3f(faces[f].n[0], faces[f].n[1], faces[f].n[2]));
+            lod.UVs.Add(uvs[c]);
+        }
+        lod.Indices.Add(base + 0); lod.Indices.Add(base + 1); lod.Indices.Add(base + 2);
+        lod.Indices.Add(base + 0); lod.Indices.Add(base + 2); lod.Indices.Add(base + 3);
+    }
+    lod.CachedVertexCount = static_cast<uint32>(lod.Positions.Num());
+    lod.CachedIndexCount = static_cast<uint32>(lod.Indices.Num());
+    mesh->RenderData->LODResources.Add(std::move(lod));
+    mesh->RenderData->Bounds = FBox(FVector(-hx, -hy, -hz), FVector(hx, hy, hz));
+    return mesh;
+}
+
+static std::vector<uint8_t> BuildActorSpawnPacketData(const AActor* actor,
+                                                      double vector_precision,
+                                                      const std::vector<uint8_t>& init_delta_bytes,
+                                                      size_t init_delta_bits) {
+    FNetBitWriter w;
+    w.WriteBits(kPacketTypeActorSpawn, 8);
+    w.WriteUuid(ooovio::Uuid7::New()); // packet dedup ID
+    w.WriteUuid(actor->ObjectId);
+    const std::string cls_path = (actor->GetClass() && !actor->GetClass()->ScriptPath.IsEmpty())
+        ? actor->GetClass()->ScriptPath.Std()
+        : std::string("/Script/Engine.Actor");
+    w.WriteString(cls_path);
+    w.WriteDouble(vector_precision);
+    w.WriteVector(actor->GetActorLocation(), vector_precision);
+    w.WriteRotator(actor->GetActorRotation());
+    w.WriteVector(actor->GetActorTransform().GetScale3D(), vector_precision);
+    w.WriteUuid(actor->Owner ? actor->Owner->ObjectId : ooovio::Uuid7::Nil());
+
+    // Subobject (OwnedComponents) NetGUID mapping table
+    std::vector<std::pair<std::string, ooovio::Uuid7>> subobjs;
+    subobjs.reserve(static_cast<size_t>(actor->OwnedComponents.Num()));
+    const UStaticMeshComponent* vis_smc = nullptr;
+    for (UActorComponent* c : actor->OwnedComponents) {
+        if (c && !c->IsGarbage() && c->ObjectId.IsValid()) {
+            subobjs.emplace_back(c->GetName().Std(), c->ObjectId);
+            if (!vis_smc) {
+                if (auto* smc = Cast<UStaticMeshComponent>(c)) {
+                    if (smc->IsVisible() && smc->GetStaticMesh()) vis_smc = smc;
+                }
+            }
+        }
+    }
+    const uint32_t sub_cnt = static_cast<uint32_t>(std::min<size_t>(subobjs.size(), 255u));
+    w.WriteBits(sub_cnt, 16);
+    for (uint32_t i = 0; i < sub_cnt; ++i) {
+        w.WriteString(subobjs[i].first);
+        w.WriteUuid(subobjs[i].second);
+    }
+
+    // Visual static-mesh descriptor so dynamically spawned props render visibly on clients
+    w.WriteBit(vis_smc != nullptr);
+    if (vis_smc) {
+        UStaticMesh* sm = vis_smc->GetStaticMesh();
+        std::string mesh_path;
+        if (sm && !sm->GetName().IsEmpty()) {
+            std::string nm = sm->GetName().Std();
+            if (!nm.empty() && nm[0] == '/') mesh_path = nm;
+        }
+        FVector half_ext(50.0, 50.0, 50.0);
+        if (sm && sm->GetRenderData() && sm->GetRenderData()->Bounds.IsValid) {
+            FVector ext = sm->GetRenderData()->Bounds.GetExtent();
+            if (ext.SizeSquared() > 1.0) half_ext = ext;
+        }
+        FLinearColor base_col(0.8f, 0.8f, 0.8f, 1.0f);
+        if (UMaterialInterface* m0 = vis_smc->GetMaterial(0)) {
+            base_col = m0->GetEffectiveBaseColorTint();
+        }
+        w.WriteString(mesh_path);
+        w.WriteVector(half_ext, vector_precision);
+        w.WriteFloat(base_col.R);
+        w.WriteFloat(base_col.G);
+        w.WriteFloat(base_col.B);
+        w.WriteFloat(base_col.A);
+        w.WriteVector(vis_smc->GetRelativeScale3D(), vector_precision);
+    }
+
+    w.WriteUInt32(static_cast<uint32_t>(init_delta_bits));
+    w.WriteUInt32(static_cast<uint32_t>(init_delta_bytes.size()));
+    if (!init_delta_bytes.empty()) {
+        w.WriteBytes(init_delta_bytes.data(), init_delta_bytes.size());
+    }
+    return w.TakeBuffer();
+}
+
+bool UVioNetDriver::SendActorSpawn(const AActor* actor, double vector_precision) {
+    if (!actor || actor->IsGarbage()) return false;
+    FNetBitWriter delta_w;
+    ClearBaseline(actor->ObjectId);
+    ReplicateActorDelta(actor, delta_w, vector_precision);
+    const size_t dbits = delta_w.GetNumBits();
+    const std::vector<uint8_t> dbytes = delta_w.TakeBuffer();
+
+    FVioNetPacket pkt;
+    pkt.sequence = ++LocalSequence_;
+    pkt.ack = RemoteAck_;
+    pkt.ack_bits = RemoteAckBits_;
+    pkt.data = BuildActorSpawnPacketData(actor, vector_precision, dbytes, dbits);
+    PendingReliable_[pkt.sequence] = FPendingReliable{pkt, SimTimeSeconds_};
+    TransmitPacket(pkt);
+    SyncedReplicatedActorIds_.insert(actor->ObjectId);
+    return true;
+}
+
+bool UVioNetDriver::BroadcastActorSpawn(const AActor* actor, double vector_precision) {
+    if (!actor || actor->IsGarbage()) return false;
+    if (!bMultiClientServer_) return SendActorSpawn(actor, vector_precision);
+    bool any = false;
+    const std::vector<ooovio::Uuid7> client_ids = GetConnectedClientIds();
+    for (const ooovio::Uuid7& cid : client_ids) {
+        auto it = Clients_.find(cid);
+        if (it == Clients_.end()) continue;
+        FClientPeer& peer = it->second;
+        peer.baselines.erase(actor->ObjectId);
+        FNetBitWriter delta_w;
+        ReplicateActorDeltaInto(actor, delta_w, vector_precision, peer.baselines);
+        const size_t dbits = delta_w.GetNumBits();
+        const std::vector<uint8_t> dbytes = delta_w.TakeBuffer();
+
+        FVioNetPacket pkt;
+        pkt.sequence = ++peer.local_sequence;
+        pkt.ack = peer.remote_ack;
+        pkt.ack_bits = peer.remote_ack_bits;
+        pkt.data = BuildActorSpawnPacketData(actor, vector_precision, dbytes, dbits);
+        peer.pending_reliable[pkt.sequence] = FPendingReliable{pkt, SimTimeSeconds_};
+        TransmitPacketToClient(cid, pkt);
+        any = true;
+    }
+    if (any) SyncedReplicatedActorIds_.insert(actor->ObjectId);
+    return any;
+}
+
+bool UVioNetDriver::SendActorDestroy(const ooovio::Uuid7& net_actor_id) {
+    if (!net_actor_id.IsValid()) return false;
+    FNetBitWriter w;
+    w.WriteBits(kPacketTypeActorDestroy, 8);
+    w.WriteUuid(ooovio::Uuid7::New());
+    w.WriteUuid(net_actor_id);
+
+    FVioNetPacket pkt;
+    pkt.sequence = ++LocalSequence_;
+    pkt.ack = RemoteAck_;
+    pkt.ack_bits = RemoteAckBits_;
+    pkt.data = w.TakeBuffer();
+    PendingReliable_[pkt.sequence] = FPendingReliable{pkt, SimTimeSeconds_};
+    TransmitPacket(pkt);
+    ClearBaseline(net_actor_id);
+    SyncedReplicatedActorIds_.erase(net_actor_id);
+    return true;
+}
+
+bool UVioNetDriver::BroadcastActorDestroy(const ooovio::Uuid7& net_actor_id) {
+    if (!net_actor_id.IsValid()) return false;
+    if (!bMultiClientServer_) return SendActorDestroy(net_actor_id);
+    bool any = false;
+    const std::vector<ooovio::Uuid7> client_ids = GetConnectedClientIds();
+    for (const ooovio::Uuid7& cid : client_ids) {
+        auto it = Clients_.find(cid);
+        if (it == Clients_.end()) continue;
+        FClientPeer& peer = it->second;
+        FNetBitWriter w;
+        w.WriteBits(kPacketTypeActorDestroy, 8);
+        w.WriteUuid(ooovio::Uuid7::New());
+        w.WriteUuid(net_actor_id);
+
+        FVioNetPacket pkt;
+        pkt.sequence = ++peer.local_sequence;
+        pkt.ack = peer.remote_ack;
+        pkt.ack_bits = peer.remote_ack_bits;
+        pkt.data = w.TakeBuffer();
+        peer.pending_reliable[pkt.sequence] = FPendingReliable{pkt, SimTimeSeconds_};
+        TransmitPacketToClient(cid, pkt);
+        peer.baselines.erase(net_actor_id);
+        any = true;
+    }
+    SyncedReplicatedActorIds_.erase(net_actor_id);
+    return any;
+}
+
+void UVioNetDriver::SetActorNetDormancy(const ooovio::Uuid7& actor_id, bool dormant) {
+    if (!actor_id.IsValid()) return;
+    if (dormant) {
+        DormantActorIds_.insert(actor_id);
+        FlushDormancyActorIds_.erase(actor_id);
+    } else {
+        DormantActorIds_.erase(actor_id);
+        FlushDormancyActorIds_.erase(actor_id);
+    }
+}
+
+bool UVioNetDriver::IsActorNetDormant(const ooovio::Uuid7& actor_id) const {
+    return DormantActorIds_.find(actor_id) != DormantActorIds_.end();
+}
+
+void UVioNetDriver::FlushActorDormancy(const ooovio::Uuid7& actor_id) {
+    if (!actor_id.IsValid()) return;
+    FlushDormancyActorIds_.insert(actor_id);
+}
+
+void UVioNetDriver::SetActorNetUpdateFrequency(const ooovio::Uuid7& actor_id, float hz) {
+    if (!actor_id.IsValid()) return;
+    if (hz <= 0.0f) ActorUpdateFreqHz_.erase(actor_id);
+    else ActorUpdateFreqHz_[actor_id] = hz;
+}
+
+float UVioNetDriver::GetActorNetUpdateFrequency(const ooovio::Uuid7& actor_id) const {
+    auto it = ActorUpdateFreqHz_.find(actor_id);
+    return (it != ActorUpdateFreqHz_.end()) ? it->second : 0.0f;
+}
+
+size_t UVioNetDriver::SyncWorldReplicatedActors(UWorld* world, double vector_precision) {
+    if (!world) return 0u;
+    size_t ops = 0u;
+    std::unordered_set<ooovio::Uuid7> current_rep;
+    for (AActor* a : world->Actors) {
+        if (!a || a->IsGarbage() || a->bActorBeingDestroyed || !a->bReplicates) continue;
+        current_rep.insert(a->ObjectId);
+        if (SyncedReplicatedActorIds_.find(a->ObjectId) == SyncedReplicatedActorIds_.end()) {
+            if (bMultiClientServer_ ? BroadcastActorSpawn(a, vector_precision) : SendActorSpawn(a, vector_precision)) {
+                ActorLastSyncTime_[a->ObjectId] = SimTimeSeconds_;
+                ++ops;
+            }
+        } else {
+            const bool is_dormant = (DormantActorIds_.find(a->ObjectId) != DormantActorIds_.end());
+            const bool is_flushed = (FlushDormancyActorIds_.erase(a->ObjectId) > 0u);
+            if (is_dormant && !is_flushed) continue;
+            if (auto fit = ActorUpdateFreqHz_.find(a->ObjectId); fit != ActorUpdateFreqHz_.end() && fit->second > 0.0f && !is_flushed) {
+                const double min_interval = 1.0 / static_cast<double>(fit->second);
+                auto lit = ActorLastSyncTime_.find(a->ObjectId);
+                if (lit != ActorLastSyncTime_.end() && (SimTimeSeconds_ - lit->second) + 1e-6 < min_interval) {
+                    continue;
+                }
+            }
+            if (bMultiClientServer_ ? BroadcastActorDelta(a, vector_precision) : SendActorDelta(a, vector_precision)) {
+                ActorLastSyncTime_[a->ObjectId] = SimTimeSeconds_;
+                ++ops;
+            }
+        }
+    }
+    std::vector<ooovio::Uuid7> removed;
+    for (const auto& prev_id : SyncedReplicatedActorIds_) {
+        if (current_rep.find(prev_id) == current_rep.end()) {
+            removed.push_back(prev_id);
+        }
+    }
+    for (const auto& rid : removed) {
+        if (bMultiClientServer_ ? BroadcastActorDestroy(rid) : SendActorDestroy(rid)) {
+            ++ops;
+        }
+    }
+    return ops;
+}
+
+ooovio::Uuid7 UVioNetDriver::SendRpc(const ooovio::Uuid7& target_id,
+                                     const std::string& fn_name,
+                                     const std::vector<uint8_t>& payload,
+                                     bool reliable) {
+    const ooovio::Uuid7 rpc_id = ooovio::Uuid7::New();
+    const uint32_t rpc_seq = ++RpcSequence_;
+
+    FNetBitWriter w;
+    w.WriteBits(kPacketTypeRpc, 8);
+    w.WriteUuid(rpc_id);
+    w.WriteUuid(target_id);
+    w.WriteString(fn_name);
+    w.WriteBit(reliable);
+    w.WriteUInt32(rpc_seq);
+    const uint32_t plen = static_cast<uint32_t>(std::min<size_t>(payload.size(), kMaxPayloadBytes));
+    w.WriteUInt32(plen);
+    if (plen > 0) {
+        w.WriteBytes(payload.data(), plen);
+    }
+
+    FVioNetPacket pkt;
+    pkt.sequence = ++LocalSequence_;
+    pkt.ack = RemoteAck_;
+    pkt.ack_bits = RemoteAckBits_;
+    pkt.data = w.TakeBuffer();
+
+    if (reliable) {
+        PendingReliable_[pkt.sequence] = FPendingReliable{pkt, SimTimeSeconds_};
+    }
+
+    TransmitPacket(pkt);
+    return rpc_id;
+}
+
+ooovio::Uuid7 UVioNetDriver::SendRpcToClient(const ooovio::Uuid7& client_id,
+                                             const ooovio::Uuid7& target_id,
+                                             const std::string& fn_name,
+                                             const std::vector<uint8_t>& payload,
+                                             bool reliable) {
+    auto it = Clients_.find(client_id);
+    if (it == Clients_.end()) {
+        return ooovio::Uuid7::Nil();
+    }
+    FClientPeer& peer = it->second;
+
+    const ooovio::Uuid7 rpc_id = ooovio::Uuid7::New();
+    const uint32_t rpc_seq = ++peer.rpc_sequence;
+
+    FNetBitWriter w;
+    w.WriteBits(kPacketTypeRpc, 8);
+    w.WriteUuid(rpc_id);
+    w.WriteUuid(target_id);
+    w.WriteString(fn_name);
+    w.WriteBit(reliable);
+    w.WriteUInt32(rpc_seq);
+    const uint32_t plen = static_cast<uint32_t>(std::min<size_t>(payload.size(), kMaxPayloadBytes));
+    w.WriteUInt32(plen);
+    if (plen > 0) {
+        w.WriteBytes(payload.data(), plen);
+    }
+
+    FVioNetPacket pkt;
+    pkt.sequence = ++peer.local_sequence;
+    pkt.ack = peer.remote_ack;
+    pkt.ack_bits = peer.remote_ack_bits;
+    pkt.data = w.TakeBuffer();
+
+    if (reliable) {
+        peer.pending_reliable[pkt.sequence] = FPendingReliable{pkt, SimTimeSeconds_};
+    }
+
+    TransmitPacketToClient(client_id, pkt);
+    return rpc_id;
+}
+
+size_t UVioNetDriver::GetPendingReliableCount() const {
+    size_t total = PendingReliable_.size();
+    for (const auto& kv : Clients_) {
+        total += kv.second.pending_reliable.size();
+    }
+    return total;
+}
+
+size_t UVioNetDriver::PollIncoming(std::vector<FVioRpcMessage>& out_rpcs, UWorld* apply_world) {
+    DrainUdpSocket();
+
+    size_t received_rpcs = 0;
+    bool need_ack = false;
+    std::unordered_set<ooovio::Uuid7> clients_needing_ack;
+
+    while (!IncomingQueue_.empty()) {
+        FVioNetPacket pkt = std::move(IncomingQueue_.front());
+        IncomingQueue_.pop_front();
+        ++RxPacketCount_;
+
+        FClientPeer* peer = nullptr;
+        if (bMultiClientServer_ && pkt.source_client_id.IsValid()) {
+            auto pit = Clients_.find(pkt.source_client_id);
+            if (pit != Clients_.end()) {
+                peer = &pit->second;
+            }
+        }
+
+        if (peer) {
+            RecordReceivedSequence(pkt.sequence, peer->remote_ack, peer->remote_ack_bits);
+            if (pkt.ack > 0 && !peer->pending_reliable.empty()) {
+                for (auto it = peer->pending_reliable.begin(); it != peer->pending_reliable.end(); ) {
+                    if (IsSequenceAcked(it->first, pkt.ack, pkt.ack_bits)) {
+                        it = peer->pending_reliable.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        } else {
+            RecordReceivedSequence(pkt.sequence, RemoteAck_, RemoteAckBits_);
+            if (pkt.ack > 0 && !PendingReliable_.empty()) {
+                for (auto it = PendingReliable_.begin(); it != PendingReliable_.end(); ) {
+                    if (IsSequenceAcked(it->first, pkt.ack, pkt.ack_bits)) {
+                        it = PendingReliable_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+
+        if (pkt.data.empty()) continue;
+
+        FNetBitReader r(pkt.data);
+        const uint32_t pkt_type = r.ReadBits(8);
+        if (r.HasError()) continue;
+
+        if (pkt_type == kPacketTypeAckOnly) {
+            continue;
+        }
+
+        if (pkt_type == kPacketTypeRpc) {
+            FVioRpcMessage msg;
+            msg.rpc_id = r.ReadUuid();
+            msg.target_object_id = r.ReadUuid();
+            msg.function_name = r.ReadString();
+            msg.reliable = r.ReadBit();
+            msg.seq = r.ReadUInt32();
+            msg.sender_client_id = peer ? peer->client_id : ooovio::Uuid7::Nil();
+            const uint32_t plen = r.ReadUInt32();
+            if (r.HasError() || plen > kMaxPayloadBytes || r.GetBitsLeft() < static_cast<size_t>(plen) * 8u) {
+                continue;
+            }
+            msg.payload.resize(plen);
+            if (plen > 0) {
+                r.ReadBytes(msg.payload.data(), plen);
+            }
+            if (r.HasError()) continue;
+
+            if (msg.reliable) {
+                if (peer) {
+                    clients_needing_ack.insert(peer->client_id);
+                    if (!peer->received_reliable_rpc_ids.insert(msg.rpc_id).second) {
+                        continue;
+                    }
+                } else {
+                    need_ack = true;
+                    if (!ReceivedReliableRpcIds_.insert(msg.rpc_id).second) {
+                        continue;
+                    }
+                }
+            }
+
+            if (apply_world) {
+                UObject* target = ooovio::ObjectRegistry::Get().FindObjectById(msg.target_object_id);
+                if (target && !target->IsGarbage()) {
+                    if (UFunction* fn = target->GetClass()->FindFunctionByName(FName(msg.function_name.c_str()))) {
+                        if (fn->NativeFunc) {
+                            fn->NativeFunc(target, msg.payload.empty() ? nullptr : msg.payload.data());
+                        }
+                    }
+                }
+            }
+
+            out_rpcs.push_back(std::move(msg));
+            ++received_rpcs;
+        } else if (pkt_type == kPacketTypeActorDelta) {
+            const double vec_prec = r.ReadDouble();
+            const uint32_t delta_bits = r.ReadUInt32();
+            const uint32_t delta_len = r.ReadUInt32();
+            if (r.HasError() || delta_len > kMaxPayloadBytes || r.GetBitsLeft() < static_cast<size_t>(delta_len) * 8u) {
+                continue;
+            }
+            std::vector<uint8_t> delta_buf(delta_len);
+            if (delta_len > 0) {
+                r.ReadBytes(delta_buf.data(), delta_len);
+            }
+            if (r.HasError() || !apply_world) continue;
+
+            FNetBitReader peek_reader(delta_buf, delta_bits);
+            const ooovio::Uuid7 target_actor_id = peek_reader.ReadUuid();
+            ooovio::Uuid7 lookup_actor_id = target_actor_id;
+            if (auto mit = RemoteToLocalActorMap_.find(target_actor_id); mit != RemoteToLocalActorMap_.end()) {
+                lookup_actor_id = mit->second;
+            }
+            AActor* target_actor = nullptr;
+            if (!peek_reader.HasError()) {
+                for (AActor* candidate : apply_world->Actors) {
+                    if (candidate && !candidate->IsGarbage() && candidate->ObjectId == lookup_actor_id) {
+                        target_actor = candidate;
+                        break;
+                    }
+                }
+                if (!target_actor && target_actor_id.IsValid()) {
+                    // Auto-spawn a replicated proxy actor with the server's exact UUIDv7
+                    target_actor = apply_world->SpawnActor<AActor>(FVector::ZeroVector, FRotator::ZeroRotator);
+                    if (target_actor) {
+                        if (!target_actor->RootComponent) {
+                            auto* root_sc = NewObject<USceneComponent>(target_actor, TEXT("NetProxyRoot"));
+                            target_actor->SetRootComponent(root_sc);
+                            root_sc->RegisterComponent();
+                        }
+                        SetActorReplicationId(target_actor, target_actor_id);
+                    }
+                }
+            }
+
+            FNetBitReader delta_reader(delta_buf, delta_bits);
+            ApplyActorDelta(target_actor, delta_reader, vec_prec);
+        } else if (pkt_type == kPacketTypeActorSpawn) {
+            const ooovio::Uuid7 pkt_id = r.ReadUuid();
+            const ooovio::Uuid7 remote_actor_id = r.ReadUuid();
+            const std::string cls_path = r.ReadString();
+            const double vec_prec = r.ReadDouble();
+            const FVector loc = r.ReadVector(vec_prec);
+            const FRotator rot = r.ReadRotator();
+            const FVector scl = r.ReadVector(vec_prec);
+            const ooovio::Uuid7 owner_remote_id = r.ReadUuid();
+            const uint32_t sub_cnt = r.ReadBits(16);
+            std::vector<std::pair<std::string, ooovio::Uuid7>> subobjs;
+            if (!r.HasError() && sub_cnt <= 256u) {
+                subobjs.reserve(sub_cnt);
+                for (uint32_t si = 0; si < sub_cnt; ++si) {
+                    std::string sname = r.ReadString();
+                    ooovio::Uuid7 sid = r.ReadUuid();
+                    subobjs.emplace_back(std::move(sname), sid);
+                }
+            }
+            const bool has_vis_mesh = r.ReadBit();
+            std::string vis_mesh_path;
+            FVector vis_half_ext(50.0, 50.0, 50.0);
+            FLinearColor vis_color(0.8f, 0.8f, 0.8f, 1.0f);
+            FVector vis_rel_scale = FVector::OneVector;
+            if (has_vis_mesh && !r.HasError()) {
+                vis_mesh_path = r.ReadString();
+                vis_half_ext = r.ReadVector(vec_prec);
+                vis_color.R = r.ReadFloat();
+                vis_color.G = r.ReadFloat();
+                vis_color.B = r.ReadFloat();
+                vis_color.A = r.ReadFloat();
+                vis_rel_scale = r.ReadVector(vec_prec);
+            }
+            const uint32_t delta_bits = r.ReadUInt32();
+            const uint32_t delta_len = r.ReadUInt32();
+            if (r.HasError() || delta_len > kMaxPayloadBytes || r.GetBitsLeft() < static_cast<size_t>(delta_len) * 8u) {
+                continue;
+            }
+            std::vector<uint8_t> delta_buf(delta_len);
+            if (delta_len > 0) r.ReadBytes(delta_buf.data(), delta_len);
+            if (r.HasError()) continue;
+
+            if (peer) clients_needing_ack.insert(peer->client_id);
+            else need_ack = true;
+            if (!ReceivedSpawnPacketIds_.insert(pkt_id).second) continue;
+            if (!apply_world || !remote_actor_id.IsValid()) continue;
+
+            AActor* local_actor = nullptr;
+            if (auto mit = RemoteToLocalActorMap_.find(remote_actor_id); mit != RemoteToLocalActorMap_.end()) {
+                local_actor = Cast<AActor>(ooovio::ObjectRegistry::Get().FindObjectById(mit->second));
+            }
+            if (!local_actor) {
+                UClass* cls = ooovio::ClassRegistry::Get().FindClassByPath(cls_path);
+                if (!cls) cls = ooovio::ResolveAssetClass(cls_path);
+                if (!cls) cls = AActor::StaticClass();
+                local_actor = apply_world->SpawnActorByClass(cls);
+                if (!local_actor) local_actor = apply_world->SpawnActor<AActor>(loc, rot);
+                if (local_actor) {
+                    if (!local_actor->RootComponent) {
+                        auto* root_sc = NewObject<USceneComponent>(local_actor, TEXT("NetSpawnRoot"));
+                        local_actor->SetRootComponent(root_sc);
+                        root_sc->RegisterComponent();
+                    }
+                    if (has_vis_mesh) {
+                        bool already_has_mesh = false;
+                        for (UActorComponent* c : local_actor->OwnedComponents) {
+                            if (auto* smc = Cast<UStaticMeshComponent>(c)) {
+                                if (smc->GetStaticMesh()) { already_has_mesh = true; break; }
+                            }
+                        }
+                        if (!already_has_mesh) {
+                            auto* smc = NewObject<UStaticMeshComponent>(local_actor, TEXT("NetReplicatedMesh"));
+                            UStaticMesh* loaded_sm = nullptr;
+                            if (!vis_mesh_path.empty()) {
+                                loaded_sm = LoadObject<UStaticMesh>(nullptr, vis_mesh_path.c_str());
+                            }
+                            if (!loaded_sm) loaded_sm = BuildNetReplicatedBoxMesh(vis_half_ext);
+                            smc->SetStaticMesh(loaded_sm);
+                            auto* mid = UMaterialInstanceDynamic::Create(nullptr, smc);
+                            mid->SetVectorParameterValue(FName(TEXT("BaseColor")), vis_color);
+                            mid->SetScalarParameterValue(FName(TEXT("Roughness")), 0.35f);
+                            smc->SetMaterial(0, mid);
+                            smc->SetupAttachment(local_actor->RootComponent);
+                            smc->SetRelativeScale3D(vis_rel_scale);
+                            local_actor->OwnedComponents.Add(smc);
+                            smc->OwnerPrivate = local_actor;
+                            smc->RegisterComponent();
+                        }
+                    }
+                    local_actor->LocalRole = ROLE_SimulatedProxy;
+                    local_actor->RemoteRole = ROLE_Authority;
+                    local_actor->SetActorLocationAndRotation(loc, rot);
+                    local_actor->SetActorScale3D(scl);
+                    if (owner_remote_id.IsValid()) {
+                        ooovio::Uuid7 local_owner_id = ResolveLocalActorId(owner_remote_id);
+                        if (auto* owner_act = Cast<AActor>(ooovio::ObjectRegistry::Get().FindObjectById(local_owner_id))) {
+                            local_actor->SetOwner(owner_act);
+                        }
+                    }
+                    RemoteToLocalActorMap_[remote_actor_id] = local_actor->ObjectId;
+                    for (const auto& [sname, sid] : subobjs) {
+                        for (UActorComponent* c : local_actor->OwnedComponents) {
+                            if (c && c->GetName().Std() == sname) {
+                                RemoteToLocalActorMap_[sid] = c->ObjectId;
+                                break;
+                            }
+                        }
+                    }
+                    ++DynamicSpawnedActorCount_;
+                }
+            }
+            if (local_actor && !delta_buf.empty()) {
+                FNetBitReader dr(delta_buf, delta_bits);
+                ApplyActorDelta(local_actor, dr, vec_prec);
+            }
+        } else if (pkt_type == kPacketTypeActorDestroy) {
+            const ooovio::Uuid7 pkt_id = r.ReadUuid();
+            const ooovio::Uuid7 remote_actor_id = r.ReadUuid();
+            if (r.HasError()) continue;
+
+            if (peer) clients_needing_ack.insert(peer->client_id);
+            else need_ack = true;
+            if (!ReceivedDestroyPacketIds_.insert(pkt_id).second) continue;
+            if (!apply_world || !remote_actor_id.IsValid()) continue;
+
+            ooovio::Uuid7 local_id = ResolveLocalActorId(remote_actor_id);
+            if (AActor* target = Cast<AActor>(ooovio::ObjectRegistry::Get().FindObjectById(local_id))) {
+                for (UActorComponent* c : target->OwnedComponents) {
+                    if (!c) continue;
+                    for (auto it = RemoteToLocalActorMap_.begin(); it != RemoteToLocalActorMap_.end();) {
+                        if (it->second == c->ObjectId) it = RemoteToLocalActorMap_.erase(it);
+                        else ++it;
+                    }
+                }
+                target->Destroy();
+                ++DynamicDestroyedActorCount_;
+            }
+            RemoteToLocalActorMap_.erase(remote_actor_id);
+            ClearBaseline(remote_actor_id);
+        }
+    }
+
+    if (need_ack) {
+        SendAckPacket();
+    }
+    for (const ooovio::Uuid7& cid : clients_needing_ack) {
+        SendAckPacketToClient(cid);
+    }
+
+    return received_rpcs;
+}
+
+void UVioNetDriver::RetransmitUnackedReliable() {
+    for (auto& kv : PendingReliable_) {
+        kv.second.packet.ack = RemoteAck_;
+        kv.second.packet.ack_bits = RemoteAckBits_;
+        kv.second.last_sent_time = SimTimeSeconds_;
+        TransmitPacket(kv.second.packet);
+    }
+    for (auto& ckv : Clients_) {
+        FClientPeer& peer = ckv.second;
+        for (auto& pkv : peer.pending_reliable) {
+            pkv.second.packet.ack = peer.remote_ack;
+            pkv.second.packet.ack_bits = peer.remote_ack_bits;
+            pkv.second.last_sent_time = SimTimeSeconds_;
+            TransmitPacketToClient(peer.client_id, pkv.second.packet);
+        }
+    }
+}
+
+void UVioNetDriver::TickNetwork(float dt_seconds) {
+    if (dt_seconds > 0.0f) {
+        SimTimeSeconds_ += static_cast<double>(dt_seconds);
+    }
+
+    // 1. Flush any delayed/jittered/reordered outbound packets whose delivery time has arrived
+    if (!DelayedOutbound_.empty()) {
+        std::vector<FDelayedOutbound> due;
+        std::vector<FDelayedOutbound> remaining;
+        remaining.reserve(DelayedOutbound_.size());
+        for (auto& item : DelayedOutbound_) {
+            if (item.deliver_at <= SimTimeSeconds_) {
+                due.push_back(std::move(item));
+            } else {
+                remaining.push_back(std::move(item));
+            }
+        }
+        DelayedOutbound_ = std::move(remaining);
+
+        std::sort(due.begin(), due.end(), [](const FDelayedOutbound& a, const FDelayedOutbound& b) {
+            return a.deliver_at < b.deliver_at;
+        });
+        for (const auto& item : due) {
+            if (item.to_client) {
+                TransmitPacketToClientImmediate(item.target_client_id, item.packet);
+            } else {
+                TransmitPacketImmediate(item.packet);
+            }
+        }
+    }
+
+    // 2. Retransmit unacked reliable packets that have exceeded the retransmit interval
+    for (auto& kv : PendingReliable_) {
+        if (SimTimeSeconds_ - kv.second.last_sent_time >= kRetransmitIntervalSeconds) {
+            kv.second.packet.ack = RemoteAck_;
+            kv.second.packet.ack_bits = RemoteAckBits_;
+            kv.second.last_sent_time = SimTimeSeconds_;
+            TransmitPacket(kv.second.packet);
+        }
+    }
+    for (auto& ckv : Clients_) {
+        FClientPeer& peer = ckv.second;
+        for (auto& pkv : peer.pending_reliable) {
+            if (SimTimeSeconds_ - pkv.second.last_sent_time >= kRetransmitIntervalSeconds) {
+                pkv.second.packet.ack = peer.remote_ack;
+                pkv.second.packet.ack_bits = peer.remote_ack_bits;
+                pkv.second.last_sent_time = SimTimeSeconds_;
+                TransmitPacketToClient(peer.client_id, pkv.second.packet);
+            }
+        }
+    }
+}
+
+uint64_t UVioNetDriver::NextRngU64() {
+    uint64_t x = RngState_;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    RngState_ = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+float UVioNetDriver::NextRngUnitFloat() {
+    const uint64_t r = NextRngU64() >> 40; // 24 bits of mantissa
+    return static_cast<float>(r) / static_cast<float>(1u << 24);
+}
+
+bool UVioNetDriver::ShouldDropOrDelay(double& out_delay_seconds) {
+    out_delay_seconds = 0.0;
+    if (ImpairmentConfig_.packet_loss_rate > 0.0f) {
+        if (NextRngUnitFloat() < ImpairmentConfig_.packet_loss_rate) {
+            ++DroppedPacketCount_;
+            return true; // drop
+        }
+    }
+    if (ImpairmentConfig_.base_latency_ms > 0.0f) {
+        out_delay_seconds += static_cast<double>(ImpairmentConfig_.base_latency_ms) * 0.001;
+    }
+    if (ImpairmentConfig_.jitter_ms > 0.0f) {
+        out_delay_seconds += static_cast<double>(NextRngUnitFloat() * ImpairmentConfig_.jitter_ms) * 0.001;
+    }
+    if (ImpairmentConfig_.reorder_rate > 0.0f) {
+        if (NextRngUnitFloat() < ImpairmentConfig_.reorder_rate) {
+            const double extra_ms = std::max(15.0, static_cast<double>(ImpairmentConfig_.jitter_ms) * 1.5);
+            out_delay_seconds += (extra_ms + static_cast<double>(NextRngUnitFloat()) * 20.0) * 0.001;
+        }
+    }
+    return false;
+}
+
+bool UVioNetDriver::EncodeWireBytes(const FVioNetPacket& packet,
+                                    VioNetCrypto* crypto,
+                                    std::vector<uint8_t>& out_wire) {
+    FNetBitWriter plain;
+    plain.WriteBits(kPacketMagic, 16);
+    plain.WriteUInt32(packet.sequence);
+    plain.WriteUInt32(packet.ack);
+    plain.WriteUInt64(packet.ack_bits);
+    plain.WriteUInt32(static_cast<uint32_t>(packet.data.size()));
+    if (!packet.data.empty()) {
+        plain.WriteBytes(packet.data.data(), packet.data.size());
+    }
+
+    if (!bEncryptionEnabled_) {
+        out_wire = plain.TakeBuffer();
+        return true;
+    }
+
+    if (!crypto) return false;
+    std::vector<uint8_t> encrypted;
+    if (!crypto->EncryptPacket(plain.GetBuffer(), encrypted)) {
+        return false;
+    }
+
+    out_wire.clear();
+    out_wire.reserve(2u + encrypted.size());
+    out_wire.push_back(static_cast<uint8_t>(kEncryptedMagic & 0xFFu));
+    out_wire.push_back(static_cast<uint8_t>((kEncryptedMagic >> 8) & 0xFFu));
+    out_wire.insert(out_wire.end(), encrypted.begin(), encrypted.end());
+    return true;
+}
+
+bool UVioNetDriver::DecodeWireBytes(const uint8_t* wire,
+                                    size_t len,
+                                    VioNetCrypto* crypto,
+                                    FVioNetPacket& out_pkt) {
+    if (!wire || len < 2u) return false;
+
+    std::vector<uint8_t> decrypted;
+    const uint8_t* plain_ptr = wire;
+    size_t plain_len = len;
+
+    if (bEncryptionEnabled_) {
+        const uint16_t magic = static_cast<uint16_t>(wire[0]) | (static_cast<uint16_t>(wire[1]) << 8);
+        if (magic != kEncryptedMagic || !crypto || len < 2u + VioNetCrypto::kOverheadBytes) {
+            ++DecryptionFailureCount_;
+            return false;
+        }
+        if (!crypto->DecryptAndVerifyPacket(wire + 2u, len - 2u, decrypted)) {
+            ++DecryptionFailureCount_;
+            return false;
+        }
+        plain_ptr = decrypted.data();
+        plain_len = decrypted.size();
+    }
+
+    FNetBitReader r(plain_ptr, plain_len);
+    const uint32_t magic = r.ReadBits(16);
+    if (r.HasError() || magic != kPacketMagic) return false;
+
+    out_pkt.sequence = r.ReadUInt32();
+    out_pkt.ack = r.ReadUInt32();
+    out_pkt.ack_bits = r.ReadUInt64();
+    const uint32_t dlen = r.ReadUInt32();
+    if (r.HasError() || dlen > kMaxPayloadBytes || r.GetBitsLeft() < static_cast<size_t>(dlen) * 8u) {
+        return false;
+    }
+    out_pkt.data.resize(dlen);
+    if (dlen > 0) {
+        r.ReadBytes(out_pkt.data.data(), dlen);
+    }
+    return !r.HasError();
+}
+
+void UVioNetDriver::EnqueueIncoming(FVioNetPacket&& packet) {
+    IncomingQueue_.push_back(std::move(packet));
+}
+
+void UVioNetDriver::EnqueueIncomingWire(const uint8_t* wire, size_t len) {
+    FVioNetPacket pkt;
+    if (DecodeWireBytes(wire, len, Crypto_.get(), pkt)) {
+        IncomingQueue_.push_back(std::move(pkt));
+    }
+}
+
+void UVioNetDriver::SendAckPacket() {
+    FNetBitWriter w;
+    w.WriteBits(kPacketTypeAckOnly, 8);
+
+    FVioNetPacket pkt;
+    pkt.sequence = 0; // Ack-only control packets do not consume sequence numbers
+    pkt.ack = RemoteAck_;
+    pkt.ack_bits = RemoteAckBits_;
+    pkt.data = w.TakeBuffer();
+    TransmitPacket(pkt);
+}
+
+void UVioNetDriver::SendAckPacketToClient(const ooovio::Uuid7& client_id) {
+    auto it = Clients_.find(client_id);
+    if (it == Clients_.end()) return;
+
+    FNetBitWriter w;
+    w.WriteBits(kPacketTypeAckOnly, 8);
+
+    FVioNetPacket pkt;
+    pkt.sequence = 0;
+    pkt.ack = it->second.remote_ack;
+    pkt.ack_bits = it->second.remote_ack_bits;
+    pkt.data = w.TakeBuffer();
+    TransmitPacketToClient(client_id, pkt);
+}
+
+void UVioNetDriver::TransmitPacket(const FVioNetPacket& packet) {
+    double delay_sec = 0.0;
+    if (ShouldDropOrDelay(delay_sec)) {
+        return;
+    }
+    if (delay_sec > 0.0) {
+        FDelayedOutbound entry;
+        entry.deliver_at = SimTimeSeconds_ + delay_sec;
+        entry.to_client = false;
+        entry.packet = packet;
+        DelayedOutbound_.push_back(std::move(entry));
+        return;
+    }
+    TransmitPacketImmediate(packet);
+}
+
+void UVioNetDriver::TransmitPacketToClient(const ooovio::Uuid7& client_id, const FVioNetPacket& packet) {
+    double delay_sec = 0.0;
+    if (ShouldDropOrDelay(delay_sec)) {
+        return;
+    }
+    if (delay_sec > 0.0) {
+        FDelayedOutbound entry;
+        entry.deliver_at = SimTimeSeconds_ + delay_sec;
+        entry.to_client = true;
+        entry.target_client_id = client_id;
+        entry.packet = packet;
+        DelayedOutbound_.push_back(std::move(entry));
+        return;
+    }
+    TransmitPacketToClientImmediate(client_id, packet);
+}
+
+void UVioNetDriver::TransmitPacketImmediate(const FVioNetPacket& packet) {
+    ++TxPacketCount_;
+    if (LoopbackPeer_) {
+        if (bEncryptionEnabled_ || LoopbackPeer_->bEncryptionEnabled_) {
+            std::vector<uint8_t> wire;
+            if (EncodeWireBytes(packet, Crypto_.get(), wire)) {
+                LoopbackPeer_->EnqueueIncomingWire(wire.data(), wire.size());
+            }
+        } else {
+            FVioNetPacket copy = packet;
+            LoopbackPeer_->EnqueueIncoming(std::move(copy));
+        }
+    }
+
+    if (UdpFd_ >= 0 && bHasRemoteUdp_) {
+        std::vector<uint8_t> wire;
+        if (!EncodeWireBytes(packet, Crypto_.get(), wire)) return;
+
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = RemoteIpv4Addr_;
+        dst.sin_port = htons(RemoteUdpPort_);
+
+        (void)::sendto(UdpFd_, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    }
+}
+
+void UVioNetDriver::TransmitPacketToClientImmediate(const ooovio::Uuid7& client_id, const FVioNetPacket& packet) {
+    if (UdpFd_ < 0) return;
+    ++TxPacketCount_;
+    auto it = Clients_.find(client_id);
+    if (it == Clients_.end()) return;
+    FClientPeer& peer = it->second;
+
+    std::vector<uint8_t> wire;
+    if (!EncodeWireBytes(packet, peer.crypto.get(), wire)) return;
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = peer.ipv4_addr;
+    dst.sin_port = htons(peer.udp_port);
+
+    (void)::sendto(UdpFd_, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+}
+
+void UVioNetDriver::DrainUdpSocket() {
+    if (UdpFd_ < 0) return;
+
+    std::vector<uint8_t> rx_buf(65536u);
+    while (true) {
+        sockaddr_in src{};
+        vio_socklen_t src_len = sizeof(src);
+        const vio_ssize_t n = ::recvfrom(UdpFd_, reinterpret_cast<char*>(rx_buf.data()),
+                                         static_cast<int>(rx_buf.size()), 0,
+                                         reinterpret_cast<sockaddr*>(&src), &src_len);
+        if (n <= 0) {
+#ifndef _WIN32
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                break;
+            }
+#endif
+            break;
+        }
+
+        if (!bMultiClientServer_) {
+            FVioNetPacket pkt;
+            if (DecodeWireBytes(rx_buf.data(), static_cast<size_t>(n), Crypto_.get(), pkt)) {
+                IncomingQueue_.push_back(std::move(pkt));
+            }
+            continue;
+        }
+
+        const FEndpointKey ep_key{src.sin_addr.s_addr, ntohs(src.sin_port)};
+        auto ep_it = EndpointToClientId_.find(ep_key);
+        if (ep_it != EndpointToClientId_.end()) {
+            auto peer_it = Clients_.find(ep_it->second);
+            if (peer_it != Clients_.end()) {
+                FVioNetPacket pkt;
+                if (DecodeWireBytes(rx_buf.data(), static_cast<size_t>(n), peer_it->second.crypto.get(), pkt)) {
+                    pkt.source_client_id = peer_it->first;
+                    IncomingQueue_.push_back(std::move(pkt));
+                }
+            }
+            continue;
+        }
+
+        // First datagram from a new remote UDP endpoint: verify authenticity before auto-registering!
+        std::unique_ptr<VioNetCrypto> candidate_crypto;
+        if (bEncryptionEnabled_) {
+            candidate_crypto = std::make_unique<VioNetCrypto>(EncryptionKey_);
+        }
+        FVioNetPacket pkt;
+        if (!DecodeWireBytes(rx_buf.data(), static_cast<size_t>(n), candidate_crypto.get(), pkt)) {
+            continue;
+        }
+
+        FClientPeer peer;
+        peer.client_id = ooovio::Uuid7::New();
+        peer.ipv4_addr = ep_key.ipv4_addr;
+        peer.udp_port = ep_key.udp_port;
+        peer.crypto = std::move(candidate_crypto);
+
+        const ooovio::Uuid7 new_cid = peer.client_id;
+        Clients_.emplace(new_cid, std::move(peer));
+        EndpointToClientId_.emplace(ep_key, new_cid);
+
+        pkt.source_client_id = new_cid;
+        IncomingQueue_.push_back(std::move(pkt));
+    }
+}

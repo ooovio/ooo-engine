@@ -1,0 +1,1418 @@
+#include "Engine/World.h"
+#include "Subsystems/WorldSubsystem.h"
+#include "Engine/Engine.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/SkeletalMesh.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/PoseableMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "ooovio/vio_particles.h"
+#include "ooovio/vio_joints.h"
+#include "ooovio/vio_cloth_fracture.h"
+#include "ooovio/vio_sim_ext.h"
+#include "ooovio/vio_anim_ext.h"
+#include "ooovio/vio_ai_ext.h"
+#include "ooovio/vio_framework_ext.h"
+#include "ooovio/vio_net_replay.h"
+#include "ooovio/blueprint_runtime.h"
+#include "ooovio/vio_sdf_gi.h"
+#include "ooovio/vio_sequencer.h"
+#include "ooovio/vio_streaming.h"
+#include "ooovio/audio.h"
+#include "GameFramework/GameplayFrameworkExt.h"
+#include "UI/UserWidget.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/PointLightComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Components/SkyAtmosphereComponent.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "GameFramework/GameModeBase.h"
+#include "GameFramework/Pawn.h"
+#include "AI/BehaviorTree.h"
+#include "GameFramework/HUD.h"
+#include "GameFramework/PlayerController.h"
+#include "GameFramework/Character.h"
+#include "EnhancedInput.h"
+#include "ProceduralMeshComponent.h"
+#include "UnrealClient.h"
+#include "ooovio/telemetry.h"
+
+#include <mutex>
+#include <queue>
+#include <sstream>
+#include <unordered_map>
+
+// ============================================================================
+// IConsoleManager & UEngine
+// ============================================================================
+namespace {
+
+class ConsoleVarImpl final : public IConsoleVariable {
+public:
+    ConsoleVarImpl() = default;
+    explicit ConsoleVarImpl(int32 v) : IntVal(v), FloatVal(static_cast<float>(v)), StrVal(FString::FromInt(v)) {}
+    explicit ConsoleVarImpl(float v) : IntVal(static_cast<int32>(v)), FloatVal(v), StrVal(FString::SanitizeFloat(v)) {}
+
+    void Set(int32 InValue, uint32) override {
+        IntVal = InValue;
+        FloatVal = static_cast<float>(InValue);
+        StrVal = FString::FromInt(InValue);
+    }
+    void Set(float InValue, uint32) override {
+        FloatVal = InValue;
+        IntVal = static_cast<int32>(InValue);
+        StrVal = FString::SanitizeFloat(InValue);
+    }
+    void Set(const TCHAR* InValue, uint32) override {
+        StrVal = FString(InValue);
+        IntVal = FCString::Atoi(InValue);
+        FloatVal = FCString::Atof(InValue);
+    }
+    int32 GetInt() const override { return IntVal; }
+    float GetFloat() const override { return FloatVal; }
+    FString GetString() const override { return StrVal; }
+
+private:
+    int32 IntVal = 0;
+    float FloatVal = 0.f;
+    FString StrVal;
+};
+
+struct ConsoleManagerState {
+    std::mutex Mutex;
+    std::unordered_map<std::string, std::unique_ptr<ConsoleVarImpl>> Vars;
+};
+
+static ConsoleManagerState& GetConsoleState() {
+    static ConsoleManagerState S;
+    return S;
+}
+
+static std::string LowerStr(const char* s) {
+    std::string r = s ? s : "";
+    for (char& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return r;
+}
+
+} // namespace
+
+IConsoleManager& IConsoleManager::Get() {
+    static IConsoleManager M;
+    return M;
+}
+
+IConsoleVariable* IConsoleManager::FindConsoleVariable(const TCHAR* Name) {
+    auto& S = GetConsoleState();
+    std::lock_guard<std::mutex> lk(S.Mutex);
+    std::string key = LowerStr(Name);
+    auto it = S.Vars.find(key);
+    if (it != S.Vars.end()) return it->second.get();
+    // Auto-create known UE renderer cvars dynamically so game code setting them always succeeds
+    auto cv = std::make_unique<ConsoleVarImpl>(0);
+    auto* raw = cv.get();
+    S.Vars[std::move(key)] = std::move(cv);
+    return raw;
+}
+
+IConsoleVariable* IConsoleManager::RegisterConsoleVariable(const TCHAR* Name, int32 DefaultValue) {
+    auto& S = GetConsoleState();
+    std::lock_guard<std::mutex> lk(S.Mutex);
+    auto cv = std::make_unique<ConsoleVarImpl>(DefaultValue);
+    auto* raw = cv.get();
+    S.Vars[LowerStr(Name)] = std::move(cv);
+    return raw;
+}
+
+IConsoleVariable* IConsoleManager::RegisterConsoleVariable(const TCHAR* Name, float DefaultValue) {
+    auto& S = GetConsoleState();
+    std::lock_guard<std::mutex> lk(S.Mutex);
+    auto cv = std::make_unique<ConsoleVarImpl>(DefaultValue);
+    auto* raw = cv.get();
+    S.Vars[LowerStr(Name)] = std::move(cv);
+    return raw;
+}
+
+UEngine* GEngine = nullptr;
+
+UEngine::UEngine() {
+    LargeFont = NewObject<UFont>(this, FName(TEXT("DefaultLargeFont")));
+    LargeFont->GlyphWidth = 10.f;
+    LargeFont->GlyphHeight = 18.f;
+}
+
+void UEngine::AddOnScreenDebugMessage(uint64 Key, float TimeToDisplay, FColor DisplayColor, const FString& DebugMessage) {
+    if (Key != static_cast<uint64>(-1)) {
+        for (auto& m : OnScreenMessages) {
+            if (m.Key == Key) {
+                m.TimeRemaining = TimeToDisplay;
+                m.DisplayColor = DisplayColor;
+                m.Message = DebugMessage;
+                return;
+            }
+        }
+    }
+    OnScreenMessages.Add({Key, TimeToDisplay, DisplayColor, DebugMessage});
+}
+
+void UEngine::TickDebugMessages(float DeltaSeconds) {
+    for (int32 i = OnScreenMessages.Num() - 1; i >= 0; --i) {
+        OnScreenMessages[i].TimeRemaining -= DeltaSeconds;
+        if (OnScreenMessages[i].TimeRemaining <= 0.f) {
+            OnScreenMessages.RemoveAt(i);
+        }
+    }
+}
+
+// ============================================================================
+// FScreenshotRequest
+// ============================================================================
+namespace {
+std::mutex g_shot_mutex;
+std::queue<FString> g_shot_queue;
+} // namespace
+
+void FScreenshotRequest::RequestScreenshot(const FString& InFilename, bool, bool) {
+    std::lock_guard<std::mutex> lk(g_shot_mutex);
+    g_shot_queue.push(InFilename);
+}
+
+bool FScreenshotRequest::HasPendingRequest() {
+    std::lock_guard<std::mutex> lk(g_shot_mutex);
+    return !g_shot_queue.empty();
+}
+
+FString FScreenshotRequest::ConsumePendingRequest() {
+    std::lock_guard<std::mutex> lk(g_shot_mutex);
+    if (g_shot_queue.empty()) return {};
+    FString s = g_shot_queue.front();
+    g_shot_queue.pop();
+    return s;
+}
+
+// ============================================================================
+// UActorComponent / USceneComponent / UPrimitiveComponent / AActor
+// ============================================================================
+UWorld* UActorComponent::GetWorld() const {
+    if (OwnerPrivate) return OwnerPrivate->GetWorld();
+    if (auto* a = Cast<AActor>(OuterPrivate)) return a->GetWorld();
+    return Cast<UWorld>(OuterPrivate);
+}
+
+void UActorComponent::RegisterComponent() {
+    if (!OwnerPrivate) OwnerPrivate = Cast<AActor>(OuterPrivate);
+    bRegistered = true;
+    if (OwnerPrivate && !OwnerPrivate->OwnedComponents.Contains(this)) {
+        OwnerPrivate->OwnedComponents.Add(this);
+    }
+    if (UWorld* W = GetWorld()) {
+        if (auto* sc = Cast<USceneComponent>(this)) W->RegisterSceneComponent(sc);
+        if (auto* pc = Cast<UPrimitiveComponent>(this)) {
+            W->RegisterPrimitive(pc);
+            pc->SyncCollisionBody();
+        }
+    }
+}
+
+void UActorComponent::UnregisterComponent() {
+    if (UWorld* W = GetWorld()) {
+        if (auto* pc = Cast<UPrimitiveComponent>(this)) {
+            W->UnregisterPrimitive(pc);
+        }
+    }
+    bRegistered = false;
+}
+
+void USceneComponent::SetupAttachment(USceneComponent* InParent, FName) {
+    if (AttachParent == InParent) return;
+    AttachParent = InParent;
+    if (InParent && !InParent->AttachChildren.Contains(this)) {
+        InParent->AttachChildren.Add(this);
+    }
+    if (!OwnerPrivate && InParent) OwnerPrivate = InParent->OwnerPrivate;
+    UpdateBounds();
+    OnTransformChanged();
+}
+
+void USceneComponent::UpdateBounds() {
+    Bounds = FBoxSphereBounds(GetComponentLocation(), FVector::ZeroVector, 0.0);
+    bBoundsValid = false;
+}
+
+FTransform USceneComponent::GetComponentTransform() const {
+    if (bWorldTransformDirty) {
+        CachedWorldTransform = AttachParent ? (RelativeTransform * AttachParent->GetComponentTransform()) : RelativeTransform;
+        bWorldTransformDirty = false;
+    }
+    return CachedWorldTransform;
+}
+
+static void PropagateTransformChanged(USceneComponent* Comp) {
+    Comp->bWorldTransformDirty = true;
+    Comp->UpdateBounds();
+    Comp->OnTransformChanged();
+    for (USceneComponent* Child : Comp->AttachChildren) {
+        if (Child) PropagateTransformChanged(Child);
+    }
+}
+
+void USceneComponent::SetRelativeLocation(const FVector& NewLocation) {
+    RelativeTransform.SetLocation(NewLocation);
+    PropagateTransformChanged(this);
+}
+void USceneComponent::SetRelativeRotation(const FRotator& NewRotation) {
+    RelativeTransform.SetRotation(NewRotation.Quaternion());
+    PropagateTransformChanged(this);
+}
+void USceneComponent::SetRelativeRotation(const FQuat& NewRotation) {
+    RelativeTransform.SetRotation(NewRotation.GetNormalized());
+    PropagateTransformChanged(this);
+}
+void USceneComponent::SetRelativeScale3D(const FVector& NewScale) {
+    RelativeTransform.SetScale3D(NewScale);
+    PropagateTransformChanged(this);
+}
+void USceneComponent::SetRelativeTransform(const FTransform& NewTransform) {
+    RelativeTransform = NewTransform;
+    PropagateTransformChanged(this);
+}
+
+void USceneComponent::SetWorldTransform(const FTransform& NewTransform) {
+    if (AttachParent) {
+        RelativeTransform = NewTransform.GetRelativeTransform(AttachParent->GetComponentTransform());
+    } else {
+        RelativeTransform = NewTransform;
+    }
+    PropagateTransformChanged(this);
+}
+
+void USceneComponent::SetWorldLocation(const FVector& NewLocation) {
+    FTransform W = GetComponentTransform();
+    W.SetLocation(NewLocation);
+    SetWorldTransform(W);
+}
+void USceneComponent::SetWorldRotation(const FRotator& NewRotation) {
+    FTransform W = GetComponentTransform();
+    W.SetRotation(NewRotation.Quaternion());
+    SetWorldTransform(W);
+}
+void USceneComponent::SetWorldRotation(const FQuat& NewRotation) {
+    FTransform W = GetComponentTransform();
+    W.SetRotation(NewRotation.GetNormalized());
+    SetWorldTransform(W);
+}
+void USceneComponent::SetWorldScale3D(const FVector& NewScale) {
+    FTransform W = GetComponentTransform();
+    W.SetScale3D(NewScale);
+    SetWorldTransform(W);
+}
+void USceneComponent::SetWorldLocationAndRotation(const FVector& NewLocation, const FRotator& NewRotation) {
+    FTransform W = GetComponentTransform();
+    W.SetLocation(NewLocation);
+    W.SetRotation(NewRotation.Quaternion());
+    SetWorldTransform(W);
+}
+void USceneComponent::SetWorldLocationAndRotation(const FVector& NewLocation, const FQuat& NewRotation) {
+    FTransform W = GetComponentTransform();
+    W.SetLocation(NewLocation);
+    W.SetRotation(NewRotation.GetNormalized());
+    SetWorldTransform(W);
+}
+
+void USceneComponent::SetVisibility(bool bNewVisibility, bool bPropagateToChildren) {
+    bVisible = bNewVisibility;
+    if (bPropagateToChildren) {
+        for (USceneComponent* Child : AttachChildren) {
+            if (Child) Child->SetVisibility(bNewVisibility, true);
+        }
+    }
+}
+
+UPrimitiveComponent::~UPrimitiveComponent() {
+    if (CollisionBodyId.IsValid()) {
+        std::vector<UObject*> all_objs;
+        ooovio::ObjectRegistry::Get().GetAllObjects(all_objs);
+        for (UObject* obj : all_objs) {
+            if (!obj || obj == this || obj->IsGarbage()) continue;
+            if (auto* W = Cast<UWorld>(obj)) {
+                if (W->Collision.FindBody(CollisionBodyId) != nullptr) {
+                    W->Collision.RemoveBody(CollisionBodyId);
+                    break;
+                }
+            }
+        }
+        CollisionBodyId = ooovio::Uuid7::Nil();
+    }
+}
+
+void UPrimitiveComponent::SetCollisionEnabled(ECollisionEnabled::Type NewType) {
+    CollisionEnabled = NewType;
+    SyncCollisionBody();
+}
+
+void UPrimitiveComponent::SetCollisionResponseToAllChannels(ECollisionResponse NewResponse) {
+    CollisionBlockMask = (NewResponse == ECR_Block) ? 0xFFFFFFFFu : 0u;
+    if (UWorld* W = GetWorld(); W && CollisionBodyId.IsValid()) {
+        W->Collision.UpdateBodyState(CollisionBodyId, IsCollisionEnabled(), CollisionBlockMask);
+    }
+}
+
+void UPrimitiveComponent::SetCollisionResponseToChannel(ECollisionChannel Channel, ECollisionResponse NewResponse) {
+    uint32 bit = (1u << static_cast<uint32>(Channel));
+    if (NewResponse == ECR_Block) CollisionBlockMask |= bit;
+    else CollisionBlockMask &= ~bit;
+    if (UWorld* W = GetWorld(); W && CollisionBodyId.IsValid()) {
+        W->Collision.UpdateBodyState(CollisionBodyId, IsCollisionEnabled(), CollisionBlockMask);
+    }
+}
+
+void UPrimitiveComponent::AddImpulse(FVector Impulse, FName BoneName, bool bVelChange) {
+    (void)BoneName;
+    if (UWorld* W = GetWorld(); W && CollisionBodyId.IsValid()) {
+        if (auto* body = W->PhysicsSim.FindBody(CollisionBodyId); body && body->type == ooovio::VioBodyType::Dynamic) {
+            FVector eff = bVelChange ? (Impulse * body->mass) : Impulse;
+            W->PhysicsSim.AddImpulse(CollisionBodyId, eff);
+        }
+    }
+}
+
+void UPrimitiveComponent::AddForce(FVector Force, FName BoneName, bool bAccelChange) {
+    (void)BoneName;
+    if (UWorld* W = GetWorld(); W && CollisionBodyId.IsValid()) {
+        if (auto* body = W->PhysicsSim.FindBody(CollisionBodyId); body && body->type == ooovio::VioBodyType::Dynamic) {
+            FVector eff = bAccelChange ? (Force * body->mass) : Force;
+            W->PhysicsSim.AddForce(CollisionBodyId, eff);
+        }
+    }
+}
+
+void UPrimitiveComponent::AddImpulseAtLocation(FVector Impulse, FVector Location, FName BoneName) {
+    (void)Location;
+    AddImpulse(Impulse, BoneName, false);
+}
+
+void UPrimitiveComponent::SetMaterial(int32 ElementIndex, UMaterialInterface* Material) {
+    if (ElementIndex < 0) return;
+    if (OverrideMaterials.Num() <= ElementIndex) {
+        OverrideMaterials.SetNumZeroed(ElementIndex + 1);
+    }
+    OverrideMaterials[ElementIndex] = Material;
+    MarkRenderStateDirty();
+}
+
+UMaterialInterface* UPrimitiveComponent::GetMaterial(int32 ElementIndex) const {
+    return OverrideMaterials.IsValidIndex(ElementIndex) ? OverrideMaterials[ElementIndex] : nullptr;
+}
+
+UMaterialInstanceDynamic* UPrimitiveComponent::CreateDynamicMaterialInstance(
+    int32 ElementIndex, UMaterialInterface* SourceMaterial, FName OptionalName) {
+    UMaterialInterface* Parent = SourceMaterial ? SourceMaterial : GetMaterial(ElementIndex);
+    if (!Parent) {
+        if (auto* smc = Cast<UStaticMeshComponent>(this)) {
+            if (smc->GetStaticMesh() && smc->GetStaticMesh()->StaticMaterials.IsValidIndex(ElementIndex)) {
+                Parent = smc->GetStaticMesh()->StaticMaterials[ElementIndex];
+            }
+        } else if (auto* pmc = Cast<UPoseableMeshComponent>(this)) {
+            if (pmc->GetSkinnedAsset() && pmc->GetSkinnedAsset()->Materials.IsValidIndex(ElementIndex)) {
+                Parent = pmc->GetSkinnedAsset()->Materials[ElementIndex];
+            }
+        }
+    }
+    UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Parent, this, OptionalName);
+    SetMaterial(ElementIndex, MID);
+    return MID;
+}
+
+void UPrimitiveComponent::SyncCollisionBody() {
+    if (UWorld* W = GetWorld(); W && CollisionBodyId.IsValid()) {
+        W->Collision.UpdateBodyState(CollisionBodyId, IsCollisionEnabled(), CollisionBlockMask);
+        W->Collision.UpdateBodyTransform(CollisionBodyId, GetComponentTransform());
+    }
+}
+
+void UPrimitiveComponent::OnTransformChanged() {
+    if (UWorld* W = GetWorld(); W && CollisionBodyId.IsValid()) {
+        W->Collision.UpdateBodyTransform(CollisionBodyId, GetComponentTransform());
+    }
+}
+
+bool UPrimitiveComponent::LineTraceComponent(FHitResult& OutHit, const FVector& Start, const FVector& End,
+                                             const FCollisionQueryParams&) const {
+    OutHit = FHitResult{};
+    OutHit.TraceStart = Start;
+    OutHit.TraceEnd = End;
+    UWorld* W = GetWorld();
+    if (!W || !CollisionBodyId.IsValid()) return false;
+    ooovio::BVHRayHit h;
+    if (!W->Collision.LineTraceBody(CollisionBodyId, Start, End, h)) return false;
+    OutHit.bBlockingHit = true;
+    OutHit.Distance = static_cast<float>(h.distance);
+    OutHit.Time = static_cast<float>(h.time);
+    OutHit.Location = h.impact_point;
+    OutHit.ImpactPoint = h.impact_point;
+    OutHit.Normal = h.impact_normal;
+    OutHit.ImpactNormal = h.impact_normal;
+    OutHit.Component = const_cast<UPrimitiveComponent*>(this);
+    OutHit.HitActor = GetOwner();
+    OutHit.FaceIndex = static_cast<int32>(h.triangle_index);
+    return true;
+}
+
+void AActor::SetRootComponent(USceneComponent* NewRoot) {
+    RootComponent = NewRoot;
+    if (NewRoot) NewRoot->OwnerPrivate = this;
+}
+
+// ============================================================================
+// UStaticMesh & UStaticMeshComponent
+// ============================================================================
+void UStaticMesh::RebuildCollisionBVH() {
+    if (!RenderData || RenderData->LODResources.IsEmpty()) return;
+    const auto& lod = RenderData->LODResources[0];
+    if (lod.Positions.IsEmpty() || lod.Indices.Num() < 3) return;
+    std::vector<ooovio::BVHTriangle> tris;
+    tris.reserve(static_cast<size_t>(lod.Indices.Num() / 3));
+    for (int32 i = 0; i + 2 < lod.Indices.Num(); i += 3) {
+        uint32 i0 = lod.Indices[i], i1 = lod.Indices[i + 1], i2 = lod.Indices[i + 2];
+        if (!lod.Positions.IsValidIndex(static_cast<int32>(i0)) ||
+            !lod.Positions.IsValidIndex(static_cast<int32>(i1)) ||
+            !lod.Positions.IsValidIndex(static_cast<int32>(i2))) continue;
+        const auto& p0 = lod.Positions[static_cast<int32>(i0)];
+        const auto& p1 = lod.Positions[static_cast<int32>(i1)];
+        const auto& p2 = lod.Positions[static_cast<int32>(i2)];
+        ooovio::BVHTriangle t{};
+        t.v0[0] = p0.X; t.v0[1] = p0.Y; t.v0[2] = p0.Z;
+        t.v1[0] = p1.X; t.v1[1] = p1.Y; t.v1[2] = p1.Z;
+        t.v2[0] = p2.X; t.v2[1] = p2.Y; t.v2[2] = p2.Z;
+        t.section_index = 0;
+        tris.push_back(t);
+    }
+    CollisionBVH = std::make_shared<ooovio::BVHMesh>();
+    CollisionBVH->Build(std::move(tris));
+}
+
+bool UStaticMeshComponent::SetStaticMesh(UStaticMesh* NewMesh) {
+    StaticMesh = NewMesh;
+    UpdateBounds();
+    MarkRenderStateDirty();
+    SyncCollisionBody();
+    return StaticMesh != nullptr;
+}
+
+void UStaticMeshComponent::UpdateBounds() {
+    if (!StaticMesh) {
+        USceneComponent::UpdateBounds();
+        return;
+    }
+    FBox local = StaticMesh->GetBoundingBox();
+    if (!local.IsValid) {
+        USceneComponent::UpdateBounds();
+        return;
+    }
+    FTransform xf = GetComponentTransform();
+    FBox worldBox;
+    const double xs[2] = {local.Min.X, local.Max.X};
+    const double ys[2] = {local.Min.Y, local.Max.Y};
+    const double zs[2] = {local.Min.Z, local.Max.Z};
+    for (int ix = 0; ix < 2; ++ix)
+        for (int iy = 0; iy < 2; ++iy)
+            for (int iz = 0; iz < 2; ++iz)
+                worldBox += xf.TransformPosition(FVector(xs[ix], ys[iy], zs[iz]));
+    Bounds = FBoxSphereBounds(worldBox);
+    bBoundsValid = worldBox.IsValid != 0;
+}
+
+void UStaticMeshComponent::SyncCollisionBody() {
+    UWorld* W = GetWorld();
+    if (!W) return;
+    if (!StaticMesh || !IsCollisionEnabled()) {
+        if (CollisionBodyId.IsValid()) {
+            W->Collision.UpdateBodyState(CollisionBodyId, false, CollisionBlockMask);
+        }
+        return;
+    }
+    StaticMesh->bAnyCollidingInstance = true;
+    if (StaticMesh->CollisionBVH) {
+        if (StaticMesh->CollisionBVH->IsEmpty()) return;
+        CollisionBodyId = W->Collision.AddOrUpdateBody(
+            CollisionBodyId, StaticMesh->CollisionBVH, GetComponentTransform(),
+            true, CollisionBlockMask, this, GetOwner());
+        return;
+    }
+    // Lazy BVH construction: only builds CollisionBVH on first actual query intersecting this body's world AABB!
+    // Eliminates eager BVH cooking for hundreds of NoCollision foliage/water/prop static meshes.
+    UStaticMesh* mesh_ptr = StaticMesh;
+    FBox local_box = mesh_ptr->GetBoundingBox();
+    if (!local_box.IsValid) return;
+    CollisionBodyId = W->Collision.AddOrUpdateLazyBody(
+        CollisionBodyId, local_box,
+        [mesh_ptr]() -> std::shared_ptr<ooovio::BVHMesh> {
+            if (!mesh_ptr->CollisionBVH) mesh_ptr->RebuildCollisionBVH();
+            return mesh_ptr->CollisionBVH;
+        },
+        GetComponentTransform(), true, CollisionBlockMask, this, GetOwner());
+}
+
+// ============================================================================
+// USkinnedMeshComponent & UPoseableMeshComponent
+// ============================================================================
+void USkinnedMeshComponent::UpdateBounds() {
+    if (!SkinnedAsset || !SkinnedAsset->Bounds.IsValid) {
+        USceneComponent::UpdateBounds();
+        return;
+    }
+    // Conservative animated bounds (pad by 1.5x extent for limbs/wings/tails moving from bind pose)
+    FBox local = SkinnedAsset->Bounds;
+    FVector center = local.GetCenter();
+    FVector ext = local.GetExtent() * 1.5 + FVector(100.0, 100.0, 100.0);
+    FTransform xf = GetComponentTransform();
+    FVector wCenter = xf.TransformPosition(center);
+    FVector scl = xf.GetScale3D().GetAbs();
+    double maxScl = FMath::Max(scl.X, FMath::Max(scl.Y, scl.Z));
+    FVector wExt = ext * maxScl;
+    Bounds = FBoxSphereBounds(wCenter, wExt, wExt.Size());
+    bBoundsValid = true;
+}
+
+void USkinnedMeshComponent::RefreshBoneTransforms() {
+    if (!SkinnedAsset) return;
+    const auto& ref = SkinnedAsset->GetRefSkeleton();
+    const int32 n = ref.GetNum();
+    if (BoneSpaceTransforms.Num() != n) BoneSpaceTransforms = ref.GetRefBonePose();
+    ComponentSpaceTransforms.SetNum(n);
+    for (int32 i = 0; i < n; ++i) {
+        int32 parent = ref.GetParentIndex(i);
+        if (parent >= 0 && parent < i) {
+            ComponentSpaceTransforms[i] = BoneSpaceTransforms[i] * ComponentSpaceTransforms[parent];
+        } else {
+            ComponentSpaceTransforms[i] = BoneSpaceTransforms[i];
+        }
+    }
+    bRefreshTransformDirty = false;
+    bRenderDynamicDataDirty = true;
+}
+
+void UPoseableMeshComponent::SetBoneTransformByName(FName BoneName, const FTransform& InTransform, EBoneSpaces::Type BoneSpace) {
+    if (!SkinnedAsset) return;
+    int32 idx = GetBoneIndex(BoneName);
+    if (idx == INDEX_NONE || !BoneSpaceTransforms.IsValidIndex(idx)) return;
+    FTransform comp_xf = (BoneSpace == EBoneSpaces::WorldSpace)
+        ? InTransform.GetRelativeTransform(GetComponentTransform())
+        : InTransform;
+    int32 parent = SkinnedAsset->GetRefSkeleton().GetParentIndex(idx);
+    if (parent >= 0 && ComponentSpaceTransforms.IsValidIndex(parent)) {
+        if (bRefreshTransformDirty) RefreshBoneTransforms();
+        BoneSpaceTransforms[idx] = comp_xf.GetRelativeTransform(ComponentSpaceTransforms[parent]);
+    } else {
+        BoneSpaceTransforms[idx] = comp_xf;
+    }
+    bRefreshTransformDirty = true;
+    bRenderDynamicDataDirty = true;
+}
+
+FTransform UPoseableMeshComponent::GetBoneTransformByName(FName BoneName, EBoneSpaces::Type BoneSpace) const {
+    if (!SkinnedAsset) return FTransform::Identity;
+    int32 idx = GetBoneIndex(BoneName);
+    if (idx == INDEX_NONE || !ComponentSpaceTransforms.IsValidIndex(idx)) return FTransform::Identity;
+    if (BoneSpace == EBoneSpaces::WorldSpace) {
+        return ComponentSpaceTransforms[idx] * GetComponentTransform();
+    }
+    return ComponentSpaceTransforms[idx];
+}
+
+// ============================================================================
+// UProceduralMeshComponent
+// ============================================================================
+void UProceduralMeshComponent::CreateMeshSection(int32 SectionIndex,
+                                                 const TArray<FVector>& Vertices,
+                                                 const TArray<int32>& Triangles,
+                                                 const TArray<FVector>& Normals,
+                                                 const TArray<FVector2D>& UV0,
+                                                 const TArray<FColor>& VertexColors,
+                                                 const TArray<FProcMeshTangent>& Tangents,
+                                                 bool bCreateCollision) {
+    if (SectionIndex < 0) return;
+    if (ProcMeshSections.Num() <= SectionIndex) {
+        ProcMeshSections.SetNum(SectionIndex + 1);
+    }
+    FProcMeshSection& Sec = ProcMeshSections[SectionIndex];
+    Sec.CollisionPositions.Empty();
+    Sec.CompressedGpuBlob.clear();
+    Sec.CompressedVertexCount = 0;
+    Sec.CompressedIndexCount = 0;
+    Sec.ProcVertexBuffer.Reset(Vertices.Num());
+    Sec.SectionLocalBox = FBox();
+
+    for (int32 i = 0; i < Vertices.Num(); ++i) {
+        FProcMeshVertex V;
+        V.Position = Vertices[i];
+        V.Normal = Normals.IsValidIndex(i) ? Normals[i] : FVector::UpVector;
+        V.UV0 = UV0.IsValidIndex(i) ? UV0[i] : FVector2D::ZeroVector;
+        V.Color = VertexColors.IsValidIndex(i) ? VertexColors[i] : FColor::White;
+        V.Tangent = Tangents.IsValidIndex(i) ? Tangents[i] : FProcMeshTangent();
+        Sec.ProcVertexBuffer.Add(V);
+        Sec.SectionLocalBox += V.Position;
+    }
+
+    Sec.ProcIndexBuffer.Reset(Triangles.Num());
+    for (int32 idx : Triangles) {
+        Sec.ProcIndexBuffer.Add(static_cast<uint32>(idx));
+    }
+    Sec.bEnableCollision = bCreateCollision;
+    Sec.bSectionVisible = true;
+    GeometryRevision++;
+    UpdateBounds();
+    MarkRenderStateDirty();
+
+    if (bCreateCollision) {
+        SyncCollisionBody();
+    }
+}
+
+void UProceduralMeshComponent::UpdateBounds() {
+    FBox local;
+    for (const auto& s : ProcMeshSections) {
+        if (s.bSectionVisible && s.SectionLocalBox.IsValid) local += s.SectionLocalBox;
+    }
+    if (!local.IsValid) {
+        USceneComponent::UpdateBounds();
+        return;
+    }
+    FTransform xf = GetComponentTransform();
+    FBox worldBox;
+    const double xs[2] = {local.Min.X, local.Max.X};
+    const double ys[2] = {local.Min.Y, local.Max.Y};
+    const double zs[2] = {local.Min.Z, local.Max.Z};
+    for (int ix = 0; ix < 2; ++ix)
+        for (int iy = 0; iy < 2; ++iy)
+            for (int iz = 0; iz < 2; ++iz)
+                worldBox += xf.TransformPosition(FVector(xs[ix], ys[iy], zs[iz]));
+    Bounds = FBoxSphereBounds(worldBox);
+    bBoundsValid = worldBox.IsValid != 0;
+}
+
+void UProceduralMeshComponent::UpdateMeshSection(int32 SectionIndex,
+                                                 const TArray<FVector>& Vertices,
+                                                 const TArray<FVector>& Normals,
+                                                 const TArray<FVector2D>& UV0,
+                                                 const TArray<FColor>& VertexColors,
+                                                 const TArray<FProcMeshTangent>& Tangents) {
+    FProcMeshSection* Sec = GetProcMeshSection(SectionIndex);
+    if (!Sec) return;
+    Sec->bAllowCpuVertexRelease = false;
+    if (Sec->ProcVertexBuffer.IsEmpty() && !Vertices.IsEmpty()) {
+        Sec->ProcVertexBuffer.SetNum(Vertices.Num());
+    }
+    int32 n = FMath::Min(Sec->ProcVertexBuffer.Num(), Vertices.Num());
+    Sec->SectionLocalBox = FBox();
+    for (int32 i = 0; i < n; ++i) {
+        auto& V = Sec->ProcVertexBuffer[i];
+        V.Position = Vertices[i];
+        if (Normals.IsValidIndex(i)) V.Normal = Normals[i];
+        if (UV0.IsValidIndex(i)) V.UV0 = UV0[i];
+        if (VertexColors.IsValidIndex(i)) V.Color = VertexColors[i];
+        if (Tangents.IsValidIndex(i)) V.Tangent = Tangents[i];
+        Sec->SectionLocalBox += V.Position;
+    }
+    GeometryRevision++;
+    UpdateBounds();
+    MarkRenderStateDirty();
+    if (Sec->bEnableCollision) SyncCollisionBody();
+}
+
+void UProceduralMeshComponent::ClearMeshSection(int32 SectionIndex) {
+    if (FProcMeshSection* Sec = GetProcMeshSection(SectionIndex)) {
+        Sec->ProcVertexBuffer.Empty();
+        Sec->ProcIndexBuffer.Empty();
+        Sec->CollisionPositions.Empty();
+        Sec->CompressedGpuBlob.clear();
+        Sec->CompressedVertexCount = 0;
+        Sec->CompressedIndexCount = 0;
+        Sec->bEnableCollision = false;
+        GeometryRevision++;
+        MarkRenderStateDirty();
+    }
+}
+
+void UProceduralMeshComponent::ClearAllMeshSections() {
+    ProcMeshSections.Empty();
+    GeometryRevision++;
+    MarkRenderStateDirty();
+    SyncCollisionBody();
+}
+
+void UProceduralMeshComponent::SyncCollisionBody() {
+    UWorld* W = GetWorld();
+    if (!W) return;
+    if (!IsCollisionEnabled()) {
+        if (CollisionBodyId.IsValid()) W->Collision.UpdateBodyState(CollisionBodyId, false, CollisionBlockMask);
+        return;
+    }
+
+    FString mesh_id_str;
+    GetMeshId(mesh_id_str); // Honor UParkSurfaceComponent::GetMeshId override!
+
+    FBox local;
+    bool has_collidable_section = false;
+    for (int32 s = 0; s < ProcMeshSections.Num(); ++s) {
+        const auto& sec = ProcMeshSections[s];
+        if (!sec.bEnableCollision || sec.ProcIndexBuffer.Num() < 3) continue;
+        has_collidable_section = true;
+        if (sec.SectionLocalBox.IsValid) local += sec.SectionLocalBox;
+    }
+
+    if (!has_collidable_section) {
+        if (CollisionBodyId.IsValid()) W->Collision.RemoveBody(CollisionBodyId);
+        CollisionBodyId = ooovio::Uuid7::Nil();
+        return;
+    }
+    if (!local.IsValid) {
+        local = FBox(FVector(-1.0, -1.0, -1.0), FVector(1.0, 1.0, 1.0));
+    }
+
+    UProceduralMeshComponent* pmc = this;
+    CollisionBodyId = W->Collision.AddOrUpdateLazyBody(
+        CollisionBodyId, local,
+        [pmc]() -> std::shared_ptr<ooovio::BVHMesh> {
+            std::vector<ooovio::BVHTriangle> tris;
+            for (int32 s = 0; s < pmc->ProcMeshSections.Num(); ++s) {
+                const auto& sec = pmc->ProcMeshSections[s];
+                const bool use_compact = !sec.CollisionPositions.IsEmpty();
+                if (!sec.bEnableCollision || sec.ProcIndexBuffer.Num() < 3 ||
+                    (!use_compact && sec.ProcVertexBuffer.IsEmpty())) continue;
+                for (int32 i = 0; i + 2 < sec.ProcIndexBuffer.Num(); i += 3) {
+                    uint32 i0 = sec.ProcIndexBuffer[i];
+                    uint32 i1 = sec.ProcIndexBuffer[i + 1];
+                    uint32 i2 = sec.ProcIndexBuffer[i + 2];
+                    ooovio::BVHTriangle t{};
+                    if (use_compact) {
+                        if (!sec.CollisionPositions.IsValidIndex(static_cast<int32>(i0)) ||
+                            !sec.CollisionPositions.IsValidIndex(static_cast<int32>(i1)) ||
+                            !sec.CollisionPositions.IsValidIndex(static_cast<int32>(i2))) continue;
+                        const auto& p0 = sec.CollisionPositions[static_cast<int32>(i0)];
+                        const auto& p1 = sec.CollisionPositions[static_cast<int32>(i1)];
+                        const auto& p2 = sec.CollisionPositions[static_cast<int32>(i2)];
+                        t.v0[0] = p0.X; t.v0[1] = p0.Y; t.v0[2] = p0.Z;
+                        t.v1[0] = p1.X; t.v1[1] = p1.Y; t.v1[2] = p1.Z;
+                        t.v2[0] = p2.X; t.v2[1] = p2.Y; t.v2[2] = p2.Z;
+                    } else {
+                        if (!sec.ProcVertexBuffer.IsValidIndex(static_cast<int32>(i0)) ||
+                            !sec.ProcVertexBuffer.IsValidIndex(static_cast<int32>(i1)) ||
+                            !sec.ProcVertexBuffer.IsValidIndex(static_cast<int32>(i2))) continue;
+                        const auto& p0 = sec.ProcVertexBuffer[static_cast<int32>(i0)].Position;
+                        const auto& p1 = sec.ProcVertexBuffer[static_cast<int32>(i1)].Position;
+                        const auto& p2 = sec.ProcVertexBuffer[static_cast<int32>(i2)].Position;
+                        t.v0[0] = static_cast<float>(p0.X); t.v0[1] = static_cast<float>(p0.Y); t.v0[2] = static_cast<float>(p0.Z);
+                        t.v1[0] = static_cast<float>(p1.X); t.v1[1] = static_cast<float>(p1.Y); t.v1[2] = static_cast<float>(p1.Z);
+                        t.v2[0] = static_cast<float>(p2.X); t.v2[1] = static_cast<float>(p2.Y); t.v2[2] = static_cast<float>(p2.Z);
+                    }
+                    t.section_index = static_cast<uint32_t>(s);
+                    tris.push_back(t);
+                }
+            }
+            if (tris.empty()) return nullptr;
+            auto bvh = std::make_shared<ooovio::BVHMesh>();
+            bvh->Build(std::move(tris));
+            // Once BVH is built, release compact collision positions & indices for GPU-uploaded sections
+            for (int32 s = 0; s < pmc->ProcMeshSections.Num(); ++s) {
+                auto& sec = pmc->ProcMeshSections[s];
+                if (sec.bEnableCollision && sec.bAllowCpuVertexRelease && sec.ProcVertexBuffer.IsEmpty()) {
+                    if (!sec.CollisionPositions.IsEmpty()) {
+                        sec.CollisionPositions.Empty();
+                        sec.CollisionPositions.Shrink();
+                    }
+                    if (!sec.ProcIndexBuffer.IsEmpty()) {
+                        sec.CachedIndexCount = static_cast<uint32>(sec.ProcIndexBuffer.Num());
+                        sec.ProcIndexBuffer.Empty();
+                        sec.ProcIndexBuffer.Shrink();
+                    }
+                }
+            }
+            return bvh;
+        },
+        GetComponentTransform(),
+        true, CollisionBlockMask, this, GetOwner());
+}
+
+// ============================================================================
+// UWorld
+// ============================================================================
+UWorld::UWorld() = default;
+UWorld::~UWorld() {
+    std::vector<UObject*> all_objs;
+    ooovio::ObjectRegistry::Get().GetAllObjects(all_objs);
+    for (UObject* obj : all_objs) {
+        if (!obj || obj == this) continue;
+        if (obj->OuterPrivate == this) obj->OuterPrivate = nullptr;
+        if (auto* p = Cast<UPrimitiveComponent>(obj)) {
+            if (p->CollisionBodyId.IsValid() && Collision.FindBody(p->CollisionBodyId) != nullptr) {
+                p->CollisionBodyId = ooovio::Uuid7::Nil();
+            }
+        }
+        if (auto* a = Cast<AActor>(obj)) {
+            if (a->WorldPrivate == this) a->WorldPrivate = nullptr;
+        }
+    }
+}
+
+ooovio::VioArticulatedWorld& UWorld::GetArticulatedPhysics() {
+    if (!ArticulatedPhysics) {
+        ArticulatedPhysics = std::make_unique<ooovio::VioArticulatedWorld>();
+    }
+    return *ArticulatedPhysics;
+}
+
+FVioAIPerceptionSystem& UWorld::GetAIPerception() {
+    if (!AIPerception) {
+        AIPerception = std::make_unique<FVioAIPerceptionSystem>();
+    }
+    return *AIPerception;
+}
+
+UVioCameraModifierStack& UWorld::GetCameraModifiers() {
+    if (!CameraModifiers) {
+        CameraModifiers = std::make_unique<UVioCameraModifierStack>();
+    }
+    return *CameraModifiers;
+}
+
+FVioDataLayerManager& UWorld::GetDataLayerManager() {
+    if (!DataLayerManager) {
+        DataLayerManager = std::make_unique<FVioDataLayerManager>();
+    }
+    return *DataLayerManager;
+}
+
+ooovio::FVioIrradianceProbeGrid& UWorld::GetIrradianceGrid() {
+    if (!IrradianceGrid) {
+        IrradianceGrid = std::make_unique<ooovio::FVioIrradianceProbeGrid>();
+    }
+    return *IrradianceGrid;
+}
+
+ooovio::FVioGlobalSDF& UWorld::GetGlobalSDF() {
+    if (!GlobalSDF) {
+        GlobalSDF = std::make_unique<ooovio::FVioGlobalSDF>();
+    }
+    return *GlobalSDF;
+}
+
+void UWorld::RegisterSequencePlayer(UVioSequencePlayer* Player) {
+    if (Player && !ActiveSequencePlayers.Contains(Player)) {
+        ActiveSequencePlayers.Add(Player);
+    }
+}
+
+void UWorld::UnregisterSequencePlayer(UVioSequencePlayer* Player) {
+    int32 idx = ActiveSequencePlayers.Find(Player);
+    if (idx != INDEX_NONE) ActiveSequencePlayers.RemoveAt(idx);
+}
+
+AActor* UWorld::SpawnActorByClass(UClass* Class) {
+    if (!Class) return nullptr;
+    AActor* Actor = NewObject<AActor>(this, Class);
+    if (Actor) RegisterActor(Actor);
+    return Actor;
+}
+
+void UWorld::FinalizePawnAutoPossess(AActor* Actor) {
+    APawn* Pawn = Cast<APawn>(Actor);
+    if (!Pawn || Pawn->GetController() != nullptr) return;
+    if (Pawn->AutoPossessAI != EAutoPossessAI::Spawned &&
+        Pawn->AutoPossessAI != EAutoPossessAI::PlacedInWorldOrSpawned) {
+        return;
+    }
+    UClass* CtrlClass = Pawn->AIControllerClass.Get();
+    if (!CtrlClass) {
+        CtrlClass = AAIController::StaticClass();
+    }
+    AController* Ctrl = Cast<AController>(SpawnActorByClass(CtrlClass));
+    if (!Ctrl) return;
+    Ctrl->SetActorLocation(Pawn->GetActorLocation());
+    Ctrl->PreRegisterAllComponents();
+    Ctrl->PostInitializeComponents();
+    Ctrl->Possess(Pawn);
+    Ctrl->BeginPlay();
+}
+
+void UWorld::RegisterActor(AActor* Actor) {
+    if (!Actor) return;
+    Actor->WorldPrivate = this;
+    if (!Actors.Contains(Actor)) Actors.Add(Actor);
+
+    std::function<void(USceneComponent*)> registerTree = [&](USceneComponent* sc) {
+        if (!sc) return;
+        sc->OwnerPrivate = Actor;
+        if (!Actor->OwnedComponents.Contains(sc)) Actor->OwnedComponents.Add(sc);
+        if (!sc->bRegistered) sc->RegisterComponent();
+        else RegisterSceneComponent(sc);
+        for (USceneComponent* child : sc->AttachChildren) {
+            registerTree(child);
+        }
+    };
+    if (Actor->RootComponent) {
+        registerTree(Actor->RootComponent);
+    }
+    TArray<UActorComponent*> owned_snap = Actor->OwnedComponents;
+    for (UActorComponent* comp : owned_snap) {
+        if (!comp) continue;
+        comp->OwnerPrivate = Actor;
+        if (!comp->bRegistered) comp->RegisterComponent();
+    }
+}
+
+void UWorld::RegisterPrimitive(UPrimitiveComponent* Prim) {
+    if (Prim && !PrimitiveComponents.Contains(Prim)) PrimitiveComponents.Add(Prim);
+}
+
+void UWorld::UnregisterPrimitive(UPrimitiveComponent* Prim) {
+    if (!Prim) return;
+    if (Prim->CollisionBodyId.IsValid()) {
+        Collision.RemoveBody(Prim->CollisionBodyId);
+        Prim->CollisionBodyId = ooovio::Uuid7::Nil();
+    }
+    int32 idx = PrimitiveComponents.Find(Prim);
+    if (idx != INDEX_NONE) PrimitiveComponents.RemoveAt(idx);
+}
+
+void UWorld::RegisterSceneComponent(USceneComponent* Comp) {
+    if (Comp && !SceneComponents.Contains(Comp)) SceneComponents.Add(Comp);
+}
+
+bool UWorld::LineTraceSingleByChannel(FHitResult& OutHit, const FVector& Start, const FVector& End,
+                                      ECollisionChannel TraceChannel, const FCollisionQueryParams& Params) const {
+    const_cast<UWorld*>(this)->RaycastCountThisFrame++;
+    OutHit = FHitResult{};
+    OutHit.TraceStart = Start;
+    OutHit.TraceEnd = End;
+    ooovio::BVHRayHit h;
+    uint32 bit = (1u << static_cast<uint32>(TraceChannel));
+    if (!Collision.LineTraceSingle(Start, End, bit, Params.IgnoredComponents, Params.IgnoredActors, h)) {
+        return false;
+    }
+    OutHit.bBlockingHit = true;
+    OutHit.Distance = static_cast<float>(h.distance);
+    OutHit.Time = static_cast<float>(h.time);
+    OutHit.Location = h.impact_point;
+    OutHit.ImpactPoint = h.impact_point;
+    OutHit.Normal = h.impact_normal;
+    OutHit.ImpactNormal = h.impact_normal;
+    OutHit.Component = static_cast<UPrimitiveComponent*>(h.user_component);
+    OutHit.PhysMaterial = OutHit.Component ? OutHit.Component->PhysMaterial : nullptr;
+    OutHit.HitActor = static_cast<AActor*>(h.user_actor);
+    OutHit.FaceIndex = static_cast<int32>(h.triangle_index);
+    return true;
+}
+
+bool UWorld::LineTraceTestByChannel(const FVector& Start, const FVector& End,
+                                    ECollisionChannel TraceChannel, const FCollisionQueryParams& Params) const {
+    const_cast<UWorld*>(this)->RaycastCountThisFrame++;
+    uint32 bit = (1u << static_cast<uint32>(TraceChannel));
+    return Collision.LineTraceTest(Start, End, bit, Params.IgnoredComponents, Params.IgnoredActors);
+}
+
+bool UWorld::OverlapBlockingTestByChannel(const FVector& Pos, const FQuat& Rot,
+                                          ECollisionChannel TraceChannel, const FCollisionShape& Shape,
+                                          const FCollisionQueryParams& Params) const {
+    const_cast<UWorld*>(this)->OverlapCountThisFrame++;
+    uint32 bit = (1u << static_cast<uint32>(TraceChannel));
+    return Collision.OverlapBlockingTest(Pos, Rot, Shape.Desc, bit, Params.IgnoredComponents, Params.IgnoredActors);
+}
+
+bool UWorld::OverlapMultiByChannel(TArray<FOverlapResult>& OutOverlaps, const FVector& Pos, const FQuat& Rot,
+                                   ECollisionChannel TraceChannel, const FCollisionShape& Shape,
+                                   const FCollisionQueryParams& Params) const {
+    const_cast<UWorld*>(this)->OverlapCountThisFrame++;
+    OutOverlaps.Empty();
+    uint32 bit = (1u << static_cast<uint32>(TraceChannel));
+    std::vector<ooovio::BVHOverlap> hits;
+    if (!Collision.OverlapMulti(Pos, Rot, Shape.Desc, bit, Params.IgnoredComponents, Params.IgnoredActors, hits)) {
+        return false;
+    }
+    for (const auto& h : hits) {
+        FOverlapResult r;
+        r.Component = static_cast<UPrimitiveComponent*>(h.user_component);
+        r.OverlapObjectHandle = static_cast<AActor*>(h.user_actor);
+        r.bBlockingHit = true;
+        OutOverlaps.Add(r);
+    }
+    return !OutOverlaps.IsEmpty();
+}
+
+bool UWorld::SweepSingleByChannel(FHitResult& OutHit, const FVector& Start, const FVector& End,
+                                  const FQuat& Rot, ECollisionChannel TraceChannel,
+                                  const FCollisionShape& CollisionShape,
+                                  const FCollisionQueryParams& Params) const {
+    OutHit = FHitResult{};
+    OutHit.TraceStart = Start;
+    OutHit.TraceEnd = End;
+    uint32 bit = (1u << static_cast<uint32>(TraceChannel));
+    FVector delta = End - Start;
+    double totalLen = delta.Size();
+
+    // Check initial penetration at t=0
+    std::vector<ooovio::BVHOverlap> hits;
+    if (Collision.OverlapMulti(Start, Rot, CollisionShape.Desc, bit, Params.IgnoredComponents, Params.IgnoredActors, hits) && !hits.empty()) {
+        OutHit.bBlockingHit = true;
+        OutHit.bStartPenetrating = true;
+        OutHit.Time = 0.f;
+        OutHit.Distance = 0.f;
+        OutHit.Location = Start;
+        OutHit.ImpactPoint = Start;
+        OutHit.Normal = totalLen > 1e-6 ? (-delta / totalLen) : FVector::UpVector;
+        OutHit.ImpactNormal = OutHit.Normal;
+        OutHit.Component = static_cast<UPrimitiveComponent*>(hits[0].user_component);
+        OutHit.HitActor = static_cast<AActor*>(hits[0].user_actor);
+        return true;
+    }
+
+    if (totalLen <= 1e-6) return false;
+
+    // Conservative step + binary refinement TOI sweep against BVH geometry
+    double radius = std::max(4.0, CollisionShape.Desc.extent.X * 0.5);
+    int steps = FMath::Clamp(static_cast<int>(std::ceil(totalLen / radius)), 4, 64);
+    double prevT = 0.0;
+    bool found = false;
+    double hitT = 1.0;
+    ooovio::BVHOverlap hitInfo{};
+    for (int s = 1; s <= steps; ++s) {
+        double t = static_cast<double>(s) / static_cast<double>(steps);
+        FVector p = Start + delta * t;
+        hits.clear();
+        if (Collision.OverlapMulti(p, Rot, CollisionShape.Desc, bit, Params.IgnoredComponents, Params.IgnoredActors, hits) && !hits.empty()) {
+            double lo = prevT, hi = t;
+            hitInfo = hits[0];
+            for (int iter = 0; iter < 8; ++iter) {
+                double mid = 0.5 * (lo + hi);
+                hits.clear();
+                if (Collision.OverlapMulti(Start + delta * mid, Rot, CollisionShape.Desc, bit, Params.IgnoredComponents, Params.IgnoredActors, hits) && !hits.empty()) {
+                    hi = mid;
+                    hitInfo = hits[0];
+                } else {
+                    lo = mid;
+                }
+            }
+            hitT = hi;
+            found = true;
+            break;
+        }
+        prevT = t;
+    }
+    if (!found) return false;
+
+    OutHit.bBlockingHit = true;
+    OutHit.Time = static_cast<float>(hitT);
+    OutHit.Distance = static_cast<float>(hitT * totalLen);
+    OutHit.Location = Start + delta * hitT;
+    OutHit.ImpactPoint = OutHit.Location;
+    // Estimate surface normal via fine raycast along sweep direction
+    ooovio::BVHRayHit rh;
+    if (Collision.LineTraceSingle(Start, End + (delta / totalLen) * (CollisionShape.Desc.extent.X + 2.0), bit,
+                                  Params.IgnoredComponents, Params.IgnoredActors, rh) && rh.hit) {
+        OutHit.ImpactNormal = rh.impact_normal;
+        OutHit.Normal = rh.impact_normal;
+    } else {
+        OutHit.ImpactNormal = -delta / totalLen;
+        OutHit.Normal = OutHit.ImpactNormal;
+    }
+    OutHit.Component = static_cast<UPrimitiveComponent*>(hitInfo.user_component);
+    OutHit.HitActor = static_cast<AActor*>(hitInfo.user_actor);
+    return true;
+}
+
+bool UWorld::SweepMultiByChannel(TArray<FHitResult>& OutHits, const FVector& Start, const FVector& End,
+                                 const FQuat& Rot, ECollisionChannel TraceChannel,
+                                 const FCollisionShape& CollisionShape,
+                                 const FCollisionQueryParams& Params) const {
+    OutHits.Empty();
+    FHitResult single;
+    if (SweepSingleByChannel(single, Start, End, Rot, TraceChannel, CollisionShape, Params)) {
+        OutHits.Add(single);
+        return true;
+    }
+    return false;
+}
+
+void UWorld::Tick(float DeltaSeconds) {
+    OOOVIO_TRACE_SCOPE("UWorld::Tick", "sim");
+    const double t_tick_start = FPlatformTime::Seconds();
+    TimeSeconds += static_cast<double>(DeltaSeconds);
+    RaycastCountThisFrame = 0;
+    OverlapCountThisFrame = 0;
+    const double t_timers0 = FPlatformTime::Seconds();
+    TimerManager.Tick(DeltaSeconds);
+    SubsystemCollection.ForEachSubsystem([DeltaSeconds](USubsystem* sub) {
+        if (auto* tws = Cast<UTickableWorldSubsystem>(sub)) {
+            if (tws->IsTickable()) {
+                tws->Tick(DeltaSeconds);
+            }
+        }
+    });
+    const double t_phys0 = FPlatformTime::Seconds();
+    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "TimersAndSubsystems", (t_phys0 - t_timers0) * 1000.0);
+    if (FixedPhysicsStepHz > 1.0f) {
+        const double fixed_dt = 1.0 / static_cast<double>(FixedPhysicsStepHz);
+        PhysicsAccumulatorSeconds = std::min(PhysicsAccumulatorSeconds + static_cast<double>(DeltaSeconds), fixed_dt * 8.0);
+        while (PhysicsAccumulatorSeconds >= fixed_dt) {
+            if (PhysicsSim.BodyCount() > 0) PhysicsSim.Step(fixed_dt, &Collision, 1);
+            if (ArticulatedPhysics && ArticulatedPhysics->BodyCount() > 0) {
+                ArticulatedPhysics->Step(fixed_dt, &Collision, 1, 6);
+            }
+            PhysicsAccumulatorSeconds -= fixed_dt;
+        }
+    } else {
+        if (PhysicsSim.BodyCount() > 0) {
+            PhysicsSim.Step(static_cast<double>(DeltaSeconds), &Collision, 2);
+        }
+        if (ArticulatedPhysics && ArticulatedPhysics->BodyCount() > 0) {
+            ArticulatedPhysics->Step(static_cast<double>(DeltaSeconds), &Collision, 2, 6);
+        }
+    }
+    for (UVioSequencePlayer* sp : ActiveSequencePlayers) {
+        if (sp && sp->IsPlaying()) {
+            sp->Tick(DeltaSeconds);
+        }
+    }
+    if (WorldStreamer) {
+        FVector viewer_pos = FVector::ZeroVector;
+        if (FirstPlayerController && FirstPlayerController->GetViewTarget()) {
+            viewer_pos = FirstPlayerController->GetViewTarget()->GetActorLocation();
+        }
+        WorldStreamer->UpdateStreaming(viewer_pos);
+        if (DataLayerManager) {
+            DataLayerManager->UpdateHLOD(viewer_pos);
+        }
+    }
+    if (AIPerception) {
+        AIPerception->Tick(this, DeltaSeconds);
+    }
+    if (CameraModifiers) {
+        CameraModifiers->Tick(DeltaSeconds);
+    }
+    // Keep 3D audio listener synchronized with active view target / player pawn
+    if (FirstPlayerController) {
+        AActor* listener_actor = FirstPlayerController->GetViewTarget();
+        if (!listener_actor) listener_actor = FirstPlayerController->GetPawn();
+        if (IsValid(listener_actor)) {
+            const FVector lpos = listener_actor->GetActorLocation();
+            const FRotator lrot = listener_actor->GetActorRotation();
+            const double yr = lrot.Yaw * (PI / 180.0);
+            const FVector lright(-std::sin(yr), std::cos(yr), 0.0);
+            ooovio::AudioEngine::Get().SetListenerTransform(lpos, lright);
+        }
+    }
+    const double t_anim0 = FPlatformTime::Seconds();
+    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "PhysicsAndWorldSystems", (t_anim0 - t_phys0) * 1000.0);
+    UVioWaterBodyComponent* primary_water = nullptr;
+    for (UPrimitiveComponent* pc : PrimitiveComponents) {
+        if (!pc) continue;
+        if (pc->GetOwner() && pc->GetOwner()->IsActorBeingDestroyed()) continue;
+        if (pc->PrimitiveKind == EPrimitiveKind::SkinnedMesh) {
+            if (auto* skc = Cast<USkeletalMeshComponent>(pc)) {
+                const bool always_full = skc->bSimulatePhysics || skc->bActiveMontagePlaying ||
+                    (FirstPlayerController && skc->GetOwner() == FirstPlayerController->GetPawn());
+                if (always_full) {
+                    skc->TickAnimation(DeltaSeconds);
+                } else {
+                    float eff_dt = DeltaSeconds;
+                    if (ooovio::ShouldTickSkinnedAnimThisFrame(skc->ObjectId, DeltaSeconds, eff_dt)) {
+                        skc->TickAnimation(eff_dt);
+                    }
+                }
+            }
+        } else if (pc->PrimitiveKind == EPrimitiveKind::ParticleSystem) {
+            auto* vpc = static_cast<UVioParticleComponent*>(pc);
+            if (vpc->IsActive() && !vpc->Asset) {
+                // Ensure active Niagara/VFX components spawned without a CDO asset emit a visible glowing burst
+                auto* sys = NewObject<UVioParticleSystem>(vpc, TEXT("DefaultGlowingVfx"));
+                auto* em = NewObject<UVioParticleEmitter>(sys, TEXT("GlowEmitter"));
+                em->SpawnRate = 65.0f;
+                em->MinLifetime = 0.35f;
+                em->MaxLifetime = 0.55f;
+                em->StartSize = 18.0f;
+                em->EndSize = 4.0f;
+                em->StartColor = FLinearColor(0.35f, 0.78f, 1.0f, 0.95f);
+                em->EndColor = FLinearColor(0.65f, 0.25f, 1.0f, 0.0f);
+                em->InitialVelocityMin = FVector(-35.0, -35.0, -35.0);
+                em->InitialVelocityMax = FVector(35.0, 35.0, 35.0);
+                em->Gravity = FVector::ZeroVector;
+                sys->AddEmitter(em);
+                vpc->SetAsset(sys);
+            }
+            vpc->TickParticles(DeltaSeconds);
+        } else if (pc->PrimitiveKind == EPrimitiveKind::ProceduralMesh) {
+            if (auto* cloth = Cast<UVioClothComponent>(pc)) {
+                cloth->TickCloth(DeltaSeconds, this);
+            } else if (auto* dest = Cast<UVioDestructibleComponent>(pc)) {
+                dest->TickDestructible(DeltaSeconds, this);
+            } else if (auto* water = Cast<UVioWaterBodyComponent>(pc)) {
+                water->TickWater(DeltaSeconds);
+                if (!primary_water) primary_water = water;
+            }
+        }
+    }
+    const double t_ui0 = FPlatformTime::Seconds();
+    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "AnimationAndPrimitives", (t_ui0 - t_anim0) * 1000.0);
+    ooovio::TickUIWidgets(DeltaSeconds);
+    const double t_bp0 = FPlatformTime::Seconds();
+    ooovio::TickWorldBlueprintRuntimes(this, DeltaSeconds);
+    const double t_bp1 = FPlatformTime::Seconds();
+    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "UI", (t_bp0 - t_ui0) * 1000.0);
+    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "BlueprintRuntimes", (t_bp1 - t_bp0) * 1000.0);
+
+    // Pump possessed-pawn player input (Enhanced Input first, then standard WASD/Jump/Mouse fallback)
+    bool pawn_input_active = false;
+    FVector pawn_pre_loc = FVector::ZeroVector;
+    APawn* possessed_pawn = FirstPlayerController ? FirstPlayerController->GetPawn() : nullptr;
+    if (FirstPlayerController && possessed_pawn && IsValid(possessed_pawn)) {
+        pawn_pre_loc = possessed_pawn->GetActorLocation();
+        bool handled_by_enhanced = false;
+        if (ULocalPlayer* lp = FirstPlayerController->GetLocalPlayer()) {
+            if (auto* eis = lp->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>()) {
+                if (!eis->ActiveContexts.IsEmpty()) {
+                    if (auto* eic = possessed_pawn->FindComponentByClass<UEnhancedInputComponent>()) {
+                        eis->ProcessPlayerInput(FirstPlayerController, eic, DeltaSeconds);
+                        handled_by_enhanced = true;
+                    }
+                }
+            }
+        }
+        if (!handled_by_enhanced) {
+            float mdx = 0.0f, mdy = 0.0f;
+            FirstPlayerController->GetInputMouseDelta(mdx, mdy);
+            if (std::fabs(mdx) > 1e-4f || std::fabs(mdy) > 1e-4f) {
+                FirstPlayerController->ControlRotation.Yaw += static_cast<double>(mdx) * 0.25;
+                FirstPlayerController->ControlRotation.Pitch = std::clamp(
+                    FirstPlayerController->ControlRotation.Pitch - static_cast<double>(mdy) * 0.20,
+                    -70.0, 70.0);
+                pawn_input_active = true;
+            }
+            const double yaw_rad = FirstPlayerController->ControlRotation.Yaw * (PI / 180.0);
+            const FVector fwd(std::cos(yaw_rad), std::sin(yaw_rad), 0.0);
+            const FVector right(-std::sin(yaw_rad), std::cos(yaw_rad), 0.0);
+            FVector move_dir = FVector::ZeroVector;
+            if (FirstPlayerController->IsInputKeyDown(EKeys::W)) move_dir += fwd;
+            if (FirstPlayerController->IsInputKeyDown(EKeys::S)) move_dir -= fwd;
+            if (FirstPlayerController->IsInputKeyDown(EKeys::D)) move_dir += right;
+            if (FirstPlayerController->IsInputKeyDown(EKeys::A)) move_dir -= right;
+            if (!move_dir.IsNearlyZero(1e-4)) {
+                move_dir.Normalize();
+                possessed_pawn->AddMovementInput(move_dir, 1.0f);
+                const double target_yaw = std::atan2(move_dir.Y, move_dir.X) * (180.0 / PI);
+                FRotator cur_rot = possessed_pawn->GetActorRotation();
+                double dyaw = target_yaw - cur_rot.Yaw;
+                while (dyaw > 180.0) dyaw -= 360.0;
+                while (dyaw < -180.0) dyaw += 360.0;
+                const double step = std::clamp(static_cast<double>(DeltaSeconds) * 12.0, 0.0, 1.0);
+                cur_rot.Yaw += dyaw * step;
+                possessed_pawn->SetActorRotation(cur_rot);
+                pawn_input_active = true;
+            }
+            if (FirstPlayerController->WasInputKeyJustPressed(EKeys::SpaceBar)) {
+                if (auto* ch = Cast<ACharacter>(possessed_pawn)) {
+                    ch->Jump();
+                    pawn_input_active = true;
+                }
+            }
+        }
+    }
+
+    // Snapshot actors so actors spawned during Tick don't invalidate iteration
+    TArray<AActor*> snap = Actors;
+    const double t_actors0 = FPlatformTime::Seconds();
+    for (AActor* Actor : snap) {
+        if (!IsValid(Actor)) continue;
+        if (Actor->IsActorBeingDestroyed()) continue;
+        // Pooled / deactivated actors (hidden with collision disabled via ReleaseToPool) must not tick movement/overlap components
+        if (Actor->bHidden && !Actor->bActorEnableCollision) continue;
+        const double t_a0 = FPlatformTime::Seconds();
+        for (UActorComponent* Comp : Actor->OwnedComponents) {
+            if (!Comp) continue;
+            if (Actor->IsActorBeingDestroyed()) break;
+            if (auto* veh = Cast<UVioVehicleMovementComponent>(Comp)) {
+                veh->TickVehicle(this, DeltaSeconds);
+            } else if (auto* asc = Cast<UVioAbilitySystemComponent>(Comp)) {
+                asc->Tick(DeltaSeconds);
+            } else if (auto* buoy = Cast<UVioBuoyancyComponent>(Comp)) {
+                if (primary_water) buoy->TickBuoyancy(DeltaSeconds, primary_water, this);
+            } else if (auto* phys_anim = Cast<UVioPhysicalAnimationComponent>(Comp)) {
+                if (phys_anim->IsInitialized()) {
+                    phys_anim->TickPhysicalAnimation(DeltaSeconds, GetArticulatedPhysics());
+                }
+            }
+            if (Comp->IsActive()) {
+                Comp->TickComponent(DeltaSeconds, LEVELTICK_All, &Comp->PrimaryComponentTick);
+            }
+            if (Actor->IsActorBeingDestroyed()) break;
+        }
+        if (!Actor->IsActorBeingDestroyed() &&
+            Actor->PrimaryActorTick.bCanEverTick && Actor->PrimaryActorTick.bStartWithTickEnabled) {
+            Actor->Tick(DeltaSeconds);
+        }
+        const double a_ms = (FPlatformTime::Seconds() - t_a0) * 1000.0;
+        ooovio::RecordCpuHotspot("Actor", Actor->ObjectId, Actor->GetName().Std(), a_ms);
+    }
+    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "ActorTicksTotal", (FPlatformTime::Seconds() - t_actors0) * 1000.0);
+    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "UWorld::Tick", (FPlatformTime::Seconds() - t_tick_start) * 1000.0);
+
+    // Disable collision bodies on newly destroyed actors so spent projectiles/props cannot block subsequent traces
+    for (AActor* Actor : Actors) {
+        if (!Actor || !Actor->IsActorBeingDestroyed()) continue;
+        for (UActorComponent* Comp : Actor->OwnedComponents) {
+            if (auto* prim = Cast<UPrimitiveComponent>(Comp)) {
+                if (prim->CollisionEnabled != ECollisionEnabled::NoCollision) {
+                    prim->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+                }
+            }
+        }
+    }
+
+    // Smooth chase-camera follow for possessed pawn when moving or looking (preserves static MCP camera overrides)
+    if (FirstPlayerController && possessed_pawn && IsValid(possessed_pawn)) {
+        const FVector pawn_post_loc = possessed_pawn->GetActorLocation();
+        const bool pawn_moved = (pawn_post_loc - pawn_pre_loc).SizeSquared() > 1e-4;
+        if (pawn_input_active || pawn_moved) {
+            if (auto* cam = Cast<ACameraActor>(FirstPlayerController->GetViewTarget())) {
+                const FRotator ctrl = FirstPlayerController->ControlRotation;
+                const double yaw_rad = ctrl.Yaw * (PI / 180.0);
+                const FVector fwd(std::cos(yaw_rad), std::sin(yaw_rad), 0.0);
+                const FVector desired_cam_loc = pawn_post_loc - fwd * 360.0 + FVector(0.0, 0.0, 160.0);
+                const FRotator desired_cam_rot(std::clamp(ctrl.Pitch - 12.0, -70.0, 45.0), ctrl.Yaw, 0.0);
+                cam->SetActorLocation(desired_cam_loc);
+                cam->SetActorRotation(desired_cam_rot);
+            }
+        }
+    }
+    if (ActiveReplayDriver) {
+        if (ActiveReplayDriver->IsRecording()) {
+            ActiveReplayDriver->RecordFrame(this, DeltaSeconds);
+        } else if (ActiveReplayDriver->IsPlaying()) {
+            ActiveReplayDriver->TickPlayback(this, DeltaSeconds);
+        }
+    }
+}
+
+std::string UWorld::DumpSceneJson() const {
+    std::ostringstream oss;
+    oss << "{"
+        << "\"world_id\":\"" << ObjectId.ToString() << "\","
+        << "\"time_seconds\":" << TimeSeconds << ","
+        << "\"actor_count\":" << Actors.Num() << ","
+        << "\"primitive_count\":" << PrimitiveComponents.Num() << ","
+        << "\"collision_bodies\":" << Collision.BodyCount() << ","
+        << "\"actors\":[";
+    for (int32 i = 0; i < Actors.Num(); ++i) {
+        const AActor* a = Actors[i];
+        if (i) oss << ",";
+        FVector loc = a->GetActorLocation();
+        FRotator rot = a->GetActorRotation();
+        oss << "{\"id\":\"" << a->ObjectId.ToString() << "\""
+            << ",\"class\":\"" << ooovio::Telemetry::EscapeJson(a->GetClass()->ClassName.Std()) << "\""
+            << ",\"location\":[" << loc.X << "," << loc.Y << "," << loc.Z << "]"
+            << ",\"rotation\":[" << rot.Pitch << "," << rot.Yaw << "," << rot.Roll << "]"
+            << ",\"components\":" << a->OwnedComponents.Num() << "}";
+    }
+    oss << "]}";
+    return oss.str();
+}

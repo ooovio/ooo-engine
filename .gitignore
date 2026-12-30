@@ -1,0 +1,59 @@
+# Build directories & artifacts
+build/
+build_*/
+cmake-build-*/
+out/
+dist/
+
+# Prebuilt platform-specific Vulkan binaries (use scripts/setup_vulkan_macos.sh)
+third_party/vulkan/
+
+# Compiled objects, libraries, executables & shader binaries
+*.o
+*.d
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.air
+*.metallib
+*.spv
+*.dxil
+*.cso
+
+# Generated test captures, replays, and logs
+*.png
+*.jpg
+*.jpeg
+*.mp4
+*.wav
+*.vioreplay
+*.usdc
+*.jsonl
+*.log
+*.tmp
+
+# Keep documentation images if ever added under docs/
+!docs/**/*.png
+!docs/**/*.jpg
+
+# IDE, editor, and OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+compile_commands.json
+
+# Local environment & secrets
+.env
+.env.*

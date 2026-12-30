@@ -50,7 +50,7 @@ jobs:
           cp src/rhi/vulkan/shaders/ooovio_vulkan.glsl "$STAGE/Shaders/"
           cp src/rhi/dx12/shaders/ooovio_dx12.hlsl "$STAGE/Shaders/"
           cp -R include "$STAGE/"
-          cp LICENSE README.md HANDOFF.md "$STAGE/"
+          cp LICENSE README.md "$STAGE/"
           cp docs/ARCHITECTURE.md "$STAGE/docs/"
           tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
           mkdir -p /tmp/pkg-smoke-macos
@@ -128,7 +128,7 @@ jobs:
           cp src/rhi/vulkan/shaders/ooovio_vulkan.glsl "$STAGE/Shaders/"
           cp src/rhi/dx12/shaders/ooovio_dx12.hlsl "$STAGE/Shaders/"
           cp -R include "$STAGE/"
-          cp LICENSE README.md HANDOFF.md "$STAGE/"
+          cp LICENSE README.md "$STAGE/"
           cp docs/ARCHITECTURE.md "$STAGE/docs/"
           tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
           mkdir -p /tmp/pkg-smoke-linux
@@ -201,7 +201,7 @@ jobs:
           Copy-Item "src\rhi\vulkan\shaders\ooovio_vulkan.glsl" "$stage\Shaders\"
           Copy-Item "src\rhi\dx12\shaders\ooovio_dx12.hlsl" "$stage\Shaders\"
           Copy-Item "include" "$stage\include" -Recurse
-          Copy-Item "LICENSE", "README.md", "HANDOFF.md" "$stage\"
+          Copy-Item "LICENSE", "README.md" "$stage\"
           Copy-Item "docs\ARCHITECTURE.md" "$stage\docs\"
           Compress-Archive -Path $stage -DestinationPath $zipPath -Force
           New-Item -ItemType Directory -Force -Path $smoke | Out-Null

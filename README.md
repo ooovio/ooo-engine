@@ -105,7 +105,7 @@ All 305 unit tests are self-contained and pass cleanly on CI without external sa
 
 ## Documentation & Governance
 
-- [HANDOFF.md](HANDOFF.md) — Current project status, live CI diagnostics, and Windows/Direct3D 12 & NVIDIA CUDA roadmap
+- [GitHub Issues](https://github.com/ooovio/ooo-engine/issues) — Tracked bugs, platform bring-up, and engineering roadmap
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Subsystem layout, GPU POD invariants, and RHI backend matrix
 - [CONTRIBUTING.md](CONTRIBUTING.md) — SDLC workflow, coding standards, shader validation, and verification checklist
 - [.github/workflows/ci.yml](.github/workflows/ci.yml) — Multi-platform CI (macOS Apple Silicon Metal 3, Linux Clang + Vulkan 1.3 GLSL validation, Windows MSVC + Direct3D 12 HLSL validation)

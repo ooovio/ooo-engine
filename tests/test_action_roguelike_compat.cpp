@@ -1056,7 +1056,7 @@ OOOVIO_TEST(ue53_tscf_png_stored_deflate_and_rm_classification) {
 OOOVIO_TEST(cropout_ue53_real_project_validation) {
     const fs::path proj_root = ooovio_test::CropoutRoot();
     const fs::path uproj = proj_root / "CropoutSampleProject.uproject";
-    if (!fs::exists(uproj)) return; // Optional external sample project
+    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     // 1. UE 5.3 inline 136-byte FSoftSkinVertex SkeletalMeshes
     {

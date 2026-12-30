@@ -215,7 +215,7 @@ OOOVIO_TEST(P2_RealActionRoguelikeUmgWidgetBlueprintsAndAnimBP) {
     using namespace ooovio;
     const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
     std::error_code ec;
-    if (!fs::is_directory(ar_root + "/Content/ActionRoguelike/UI", ec)) return;
+    if (!fs::is_directory(ar_root + "/Content/ActionRoguelike/UI", ec)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     FPaths::SetProjectDir(FString(ar_root));
 

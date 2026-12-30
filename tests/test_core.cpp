@@ -1,5 +1,6 @@
 #include "test_framework.h"
 #include "ooovio/uuid7.h"
+#include "ooovio/job_system.h"
 #include "ooovio/telemetry.h"
 #include "ooovio/uht.h"
 #include "ue/CoreMinimal.h"
@@ -15,7 +16,12 @@
 #include "ue/SQLitePreparedStatement.h"
 #include "ue/InputCoreTypes.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -285,25 +291,306 @@ OOOVIO_TEST(ooovio_uht_generates_uclass_reflection) {
     CHECK(gen_text.Contains(TEXT("/Script/Sample.ASampleMode")));
 }
 
-int main(int argc, char** argv) {
-    std::string filter = (argc > 1) ? argv[1] : "";
-    int passed = 0, failed = 0;
-    for (const auto& tc : ooovio_test::Registry()) {
-        if (!filter.empty() && tc.name.find(filter) == std::string::npos) continue;
-        ooovio_test::CurrentTestFails() = 0;
-        std::fflush(stdout);
-        std::fflush(stderr);
-        tc.fn();
-        if (ooovio_test::CurrentTestFails() == 0) {
-            std::printf("[PASS] %s\n", tc.name.c_str());
-            passed++;
-        } else {
-            std::printf("[FAIL] %s (%d assertions failed)\n", tc.name.c_str(), ooovio_test::CurrentTestFails());
-            failed++;
-        }
-        std::fflush(stdout);
-        std::fflush(stderr);
+OOOVIO_TEST(job_system_parallel_for_exception_safety) {
+    // 1. Exact #5 reproducer: throwing serial ParallelFor must not poison nesting depth
+    bool caught_serial = false;
+    try {
+        ooovio::JobSystem::Get().ParallelFor(1, 1, [](size_t, size_t) {
+            throw std::runtime_error("serial boom");
+        });
+    } catch (const std::runtime_error&) {
+        caught_serial = true;
     }
-    std::printf("\nooovio-tests: %d passed, %d failed\n", passed, failed);
-    return failed == 0 ? 0 : 1;
+    CHECK(caught_serial);
+
+    std::atomic<int> chunks_after_serial{0};
+    ooovio::JobSystem::Get().ParallelFor(20, 1, [&](size_t b, size_t e) {
+        chunks_after_serial.fetch_add(static_cast<int>(e - b), std::memory_order_relaxed);
+    });
+    CHECK_EQ(chunks_after_serial.load(), 20);
+
+    // 2. Worker-thread throw: all in-flight worker invocations must drain before unwind
+    std::atomic<int> in_flight{0};
+    std::atomic<int> saw_workers{0};
+    bool caught_worker = false;
+    try {
+        ooovio::JobSystem::Get().ParallelFor(64, 1, [&](size_t b, size_t) {
+            in_flight.fetch_add(1, std::memory_order_acq_rel);
+            struct FlightGuard {
+                std::atomic<int>& c;
+                ~FlightGuard() noexcept { c.fetch_sub(1, std::memory_order_acq_rel); }
+            } fg{in_flight};
+            saw_workers.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (b == 12) {
+                throw std::runtime_error("worker boom");
+            }
+        });
+    } catch (const std::runtime_error& ex) {
+        caught_worker = (std::strcmp(ex.what(), "worker boom") == 0);
+    }
+    CHECK(caught_worker);
+    CHECK_EQ(in_flight.load(std::memory_order_acquire), 0);
+    CHECK(saw_workers.load() >= 1);
+
+    // 3. Worker pool remains alive and executes all chunks after worker exception
+    std::atomic<int> post_worker_total{0};
+    ooovio::JobSystem::Get().ParallelFor(64, 1, [&](size_t b, size_t e) {
+        post_worker_total.fetch_add(static_cast<int>(e - b), std::memory_order_relaxed);
+    });
+    CHECK_EQ(post_worker_total.load(), 64);
+
+    // 4. Nested ParallelFor throwing & caught inside parallel callback preserves outer & subsequent runs
+    std::atomic<int> nested_caught{0};
+    std::atomic<int> outer_total{0};
+    ooovio::JobSystem::Get().ParallelFor(8, 1, [&](size_t b, size_t e) {
+        try {
+            ooovio::JobSystem::Get().ParallelFor(4, 1, [](size_t, size_t) {
+                throw std::runtime_error("nested boom");
+            });
+        } catch (const std::runtime_error&) {
+            nested_caught.fetch_add(1, std::memory_order_relaxed);
+        }
+        outer_total.fetch_add(static_cast<int>(e - b), std::memory_order_relaxed);
+    });
+    CHECK_EQ(nested_caught.load(), 8);
+    CHECK_EQ(outer_total.load(), 8);
+
+    std::atomic<int> final_total{0};
+    ooovio::JobSystem::Get().ParallelFor(32, 1, [&](size_t b, size_t e) {
+        final_total.fetch_add(static_cast<int>(e - b), std::memory_order_relaxed);
+    });
+    CHECK_EQ(final_total.load(), 32);
+}
+
+OOOVIO_TEST(uuid7_from_string_strict_validation) {
+    ooovio::Uuid7 gen = ooovio::Uuid7::New();
+    CHECK(gen.IsRfc9562V7());
+    CHECK(!ooovio::Uuid7::Nil().IsRfc9562V7());
+
+    const char* kCanonLower = "01890abc-def0-7123-8123-456789abcdef";
+    const char* kCanonUpper = "01890ABC-DEF0-7123-8123-456789ABCDEF";
+    const char* kCompact    = "01890abcdef071238123456789abcdef";
+    const char* kNilCanon   = "00000000-0000-0000-0000-000000000000";
+    const char* kNilCompact = "00000000000000000000000000000000";
+    const char* kV4Canon    = "01890abc-def0-4123-8123-456789abcdef";
+
+    ooovio::Uuid7 u1, u2, u3, un1, un2, uv4;
+    CHECK(ooovio_uuid7_from_string(kCanonLower, &u1.raw));
+    CHECK(ooovio_uuid7_from_string(kCanonUpper, &u2.raw));
+    CHECK(ooovio_uuid7_from_string(kCompact, &u3.raw));
+    CHECK(u1 == u2);
+    CHECK(u1 == u3);
+    CHECK(u1.IsRfc9562V7());
+
+    CHECK(ooovio_uuid7_from_string(kNilCanon, &un1.raw));
+    CHECK(ooovio_uuid7_from_string(kNilCompact, &un2.raw));
+    CHECK(un1.IsNil() && un2.IsNil());
+    CHECK(!un1.IsRfc9562V7());
+
+    CHECK(ooovio_uuid7_from_string(kV4Canon, &uv4.raw));
+    CHECK(!uv4.IsRfc9562V7());
+
+    const ooovio::Uuid7 sentinel = u1;
+    const char* kInvalid[] = {
+        "01890abc-def0-7123-8123-456789abcdef-extra",
+        "01890abc-def0-7123-8123-456789abcdef0",
+        " 01890abc-def0-7123-8123-456789abcdef",
+        "01890abc-def0-7123-8123-456789abcdef ",
+        "0189-0abcdef0-7123-8123-456789abcdef",
+        "01890abc--def0-7123-8123-456789abcdef",
+        "01890abc-def071238123456789abcde",
+        "",
+        "01890abcdef071238123456789abcde",
+        "01890abcdef071238123456789abcdef0",
+        "01890abcdef0-7123-8123-456789abcdef",
+        "01890abc-def0-7123-8123-456789abcdeg",
+        "01890abc-def0-7123-8123-456789abcdeZ",
+    };
+    for (const char* bad : kInvalid) {
+        ooovio::Uuid7 out = sentinel;
+        CHECK(!ooovio_uuid7_from_string(bad, &out.raw));
+        CHECK(out == sentinel);
+    }
+    CHECK(!ooovio_uuid7_from_string(nullptr, &u1.raw));
+    CHECK(!ooovio_uuid7_from_string(kCanonLower, nullptr));
+}
+
+OOOVIO_TEST(json_rfc8259_unicode_numbers_and_depth) {
+    auto Parse = [](const std::string& s, TSharedPtr<FJsonValue>& out) -> bool {
+        return FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FString(s)), out);
+    };
+
+    // BMP escapes & non-BMP surrogate pair (\uD83D\uDE00 -> F0 9F 98 80)
+    {
+        const std::string bmp_and_emoji =
+            std::string("{\"a\":\"\\u0041\",\"e\":\"\\u00E9\",\"c\":\"\\u4E2D\",\"emoji\":\"\\uD83D\\uDE00\",\"raw\":\"\xF0\x9F\x98\x80\"}");
+        TSharedPtr<FJsonValue> v;
+        CHECK(Parse(bmp_and_emoji, v));
+        CHECK(v.IsValid() && v->Type == EJson::Object);
+        auto o = v->AsObject();
+        CHECK_EQ(o->GetStringField(TEXT("a")).Std(), std::string("A"));
+        CHECK_EQ(o->GetStringField(TEXT("e")).Std(), std::string("\xC3\xA9"));
+        CHECK_EQ(o->GetStringField(TEXT("c")).Std(), std::string("\xE4\xB8\xAD"));
+        const std::string emoji = o->GetStringField(TEXT("emoji")).Std();
+        CHECK_EQ(emoji.size(), 4u);
+        CHECK_EQ(static_cast<uint8_t>(emoji[0]), 0xF0u);
+        CHECK_EQ(static_cast<uint8_t>(emoji[1]), 0x9Fu);
+        CHECK_EQ(static_cast<uint8_t>(emoji[2]), 0x98u);
+        CHECK_EQ(static_cast<uint8_t>(emoji[3]), 0x80u);
+        CHECK_EQ(o->GetStringField(TEXT("raw")).Std(), emoji);
+    }
+
+    // Invalid escapes, surrogates, control characters, and raw UTF-8
+    const std::string kBadStrings[] = {
+        R"({"s":"\uD83D"})",
+        R"({"s":"\uD83D\u0041"})",
+        R"({"s":"\uDE00"})",
+        std::string("{\"s\":\"a\nb\"}"),
+        std::string("{\"s\":\"a\x00" "b\"}", 11u),
+        std::string("{\"s\":\"a\x1F" "b\"}"),
+        std::string("{\"s\":\"\xFF\"}"),
+        std::string("{\"s\":\"\xC0\xAF\"}"),
+    };
+    for (const auto& bad : kBadStrings) {
+        TSharedPtr<FJsonValue> v;
+        CHECK(!Parse(bad, v));
+    }
+
+    // Valid numbers
+    {
+        TSharedPtr<FJsonValue> v;
+        CHECK(Parse(R"([0,-0,42,-12.34e-5,1E+10,1.7976931348623157e308])", v));
+        CHECK(v.IsValid() && v->Type == EJson::Array);
+        CHECK_EQ(v->AsArray().Num(), 6);
+        CHECK_NEAR(v->AsArray()[0]->AsNumber(), 0.0, 0.0);
+        CHECK_NEAR(v->AsArray()[2]->AsNumber(), 42.0, 0.0);
+        CHECK_NEAR(v->AsArray()[3]->AsNumber(), -12.34e-5, 1e-12);
+        CHECK_NEAR(v->AsArray()[4]->AsNumber(), 1e10, 1.0);
+    }
+
+    // Invalid numbers (RFC 8259 + finite-number policy)
+    const char* kBadNumbers[] = {
+        R"({"n":01})",
+        R"({"n":-01})",
+        R"({"n":00})",
+        R"({"n":1.})",
+        R"({"n":.5})",
+        R"({"n":+1})",
+        R"({"n":1e})",
+        R"({"n":1e+})",
+        R"({"n":1e400})",
+        R"({"n":-1e400})",
+        R"({"n":NaN})",
+        R"({"n":Infinity})",
+        R"({"n":-})",
+    };
+    for (const char* bad : kBadNumbers) {
+        TSharedPtr<FJsonValue> v;
+        CHECK(!Parse(bad, v));
+    }
+
+    // Nesting depth enforcement
+    {
+        const std::string ok64 = std::string(64, '[') + "1" + std::string(64, ']');
+        TSharedPtr<FJsonValue> v;
+        CHECK(Parse(ok64, v));
+
+        const std::string bad130 = std::string(130, '[') + "1" + std::string(130, ']');
+        TSharedPtr<FJsonValue> v2;
+        CHECK(!Parse(bad130, v2));
+    }
+}
+
+OOOVIO_TEST(test_harness_skip_and_unmatched_filter_semantics) {
+    std::vector<ooovio_test::TestCase> synth = {
+        {"alpha_pass", "unit", []() { CHECK(true); }},
+        {"beta_skip", "hardware", []() { OOOVIO_SKIP_TEST("no gpu"); }},
+        {"gamma_fail_beats_skip", "integration", []() {
+            ooovio_test::CurrentTestFails()++;
+            OOOVIO_SKIP_TEST("should not hide fail");
+        }},
+    };
+
+    // Full run across all suites
+    {
+        ooovio_test::TestRunOptions opts;
+        opts.quiet = true;
+        ooovio_test::TestRunSummary sum;
+        const int rc = ooovio_test::RunRegisteredTests(synth, opts, &sum);
+        CHECK_EQ(rc, 1);
+        CHECK_EQ(sum.matched, 3);
+        CHECK_EQ(sum.passed, 1);
+        CHECK_EQ(sum.skipped, 1);
+        CHECK_EQ(sum.failed, 1);
+        CHECK(!sum.unmatched_filter);
+        CHECK_EQ(sum.results[1].skip_reason, std::string("no gpu"));
+        CHECK(sum.results[2].outcome == ooovio_test::TestOutcome::Fail);
+
+        // Machine-readable JSON output must parse cleanly with strict FJsonSerializer
+        const std::string json = ooovio_test::FormatTestRunJson(sum);
+        TSharedPtr<FJsonObject> obj;
+        CHECK(FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FString(json)), obj));
+        CHECK_EQ(obj->GetIntegerField(TEXT("passed")), 1);
+        CHECK_EQ(obj->GetIntegerField(TEXT("skipped")), 1);
+        CHECK_EQ(obj->GetIntegerField(TEXT("failed")), 1);
+    }
+
+    // Suite filtering
+    {
+        ooovio_test::TestRunOptions opts;
+        opts.quiet = true;
+        opts.suite_filter = "hardware";
+        ooovio_test::TestRunSummary sum;
+        const int rc = ooovio_test::RunRegisteredTests(synth, opts, &sum);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(sum.matched, 1);
+        CHECK_EQ(sum.skipped, 1);
+        CHECK_EQ(sum.passed, 0);
+        CHECK_EQ(sum.failed, 0);
+    }
+
+    // Nonempty unmatched filter MUST exit nonzero
+    {
+        ooovio_test::TestRunOptions opts;
+        opts.quiet = true;
+        opts.filter = "does_not_exist_anywhere";
+        ooovio_test::TestRunSummary sum;
+        const int rc = ooovio_test::RunRegisteredTests(synth, opts, &sum);
+        CHECK_EQ(rc, 1);
+        CHECK(sum.unmatched_filter);
+        CHECK_EQ(sum.matched, 0);
+    }
+}
+
+int main(int argc, char** argv) {
+    ooovio_test::TestRunOptions opts;
+    bool list_only = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--suite" && i + 1 < argc) {
+            opts.suite_filter = argv[++i];
+        } else if (arg == "--json") {
+            opts.json_stdout = true;
+        } else if (arg == "--json-out" && i + 1 < argc) {
+            opts.json_out_path = argv[++i];
+        } else if (arg == "--list") {
+            list_only = true;
+        } else if (!arg.empty() && arg[0] != '-') {
+            opts.filter = arg;
+        } else {
+            std::fprintf(stderr, "Unknown option: %s\n", arg.c_str());
+            return 2;
+        }
+    }
+    if (list_only) {
+        const bool use_suite = !opts.suite_filter.empty() && opts.suite_filter != "all";
+        for (const auto& tc : ooovio_test::Registry()) {
+            if (use_suite && tc.suite != opts.suite_filter) continue;
+            if (!opts.filter.empty() && tc.name.find(opts.filter) == std::string::npos) continue;
+            std::printf("[%s] %s\n", tc.suite.c_str(), tc.name.c_str());
+        }
+        return 0;
+    }
+    return ooovio_test::RunRegisteredTests(ooovio_test::Registry(), opts);
 }

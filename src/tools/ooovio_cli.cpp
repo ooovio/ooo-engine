@@ -425,6 +425,8 @@ int main(int argc, char** argv) {
                        << "\",\"error\":\"Failed to initialize project session\"}";
                 continue;
             }
+            (void)srv.HandleJsonRpcMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ooovio-bench\",\"version\":\"1\"}}}");
             std::string bench_json = callMcpTool(srv, 1, "render_hardware_benchmark",
                 "{\"frames\":" + std::to_string(frames) + ",\"warmup_frames\":2}");
             std::string prof_json = callMcpTool(srv, 2, "profiler_pass_breakdown", "{\"render_fresh_frame\":false}");
@@ -488,8 +490,27 @@ int main(int argc, char** argv) {
 
     if (cmd == "test") {
         fs::path exe_dir = fs::weakly_canonical(fs::path(argv[0])).parent_path();
-        std::string test_bin = (exe_dir / "ooovio-tests").string();
-        if (argc > 2) test_bin += std::string(" ") + argv[2];
+        fs::path test_path = exe_dir / "ooovio-tests";
+#ifdef _WIN32
+        if (!fs::exists(test_path) && fs::exists(exe_dir / "ooovio-tests.exe")) {
+            test_path = exe_dir / "ooovio-tests.exe";
+        }
+#endif
+        std::string test_bin = "\"" + test_path.string() + "\"";
+        for (int i = 2; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg.find_first_of(" \t\"") != std::string::npos) {
+                std::string quoted = "\"";
+                for (char c : arg) {
+                    if (c == '"') quoted += "\\\"";
+                    else quoted.push_back(c);
+                }
+                quoted.push_back('"');
+                test_bin += " " + quoted;
+            } else {
+                test_bin += " " + arg;
+            }
+        }
         return std::system(test_bin.c_str()) == 0 ? 0 : 1;
     }
 

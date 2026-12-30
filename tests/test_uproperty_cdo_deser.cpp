@@ -141,7 +141,7 @@ OOOVIO_TEST(UProp_RealActionRoguelikeInputAndDataAssetDeserialization) {
     using namespace ooovio;
     const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
     std::error_code ec;
-    if (!fs::exists(ar_root + "/ActionRoguelike.uproject", ec)) return;
+    if (!fs::exists(ar_root + "/ActionRoguelike.uproject", ec)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     FPaths::SetProjectDir(FString(ar_root));
 

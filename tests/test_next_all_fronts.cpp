@@ -553,6 +553,7 @@ OOOVIO_TEST(Front5_McpAutonomousAgentTools) {
     cfg.width = 256;
     cfg.height = 144;
     CHECK(server.Initialize(cfg));
+    (void)server.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // 1. tools/list must advertise all 4 new autonomous AI-agent tools
     const std::string list_resp = server.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})");

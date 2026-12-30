@@ -102,10 +102,10 @@ OOOVIO_TEST(vio_lz_blake3_verified_sample_assets) {
 
 OOOVIO_TEST(uasset_reader_real_sample_assets) {
     fs::path proj_dir = DiscoverSampleProjectDir();
-    if (proj_dir.empty()) return;
+    if (proj_dir.empty()) OOOVIO_SKIP_TEST("optional sample project not present");
     const std::string base = (proj_dir / "Content" / "Generated").string();
     std::error_code ec;
-    if (!fs::is_directory(base, ec)) return;
+    if (!fs::is_directory(base, ec)) OOOVIO_SKIP_TEST("optional sample project Content/Generated not present");
 
     // 1. StaticMesh (GuestWalk)
     {

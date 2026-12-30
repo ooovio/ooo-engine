@@ -15,15 +15,22 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <clocale>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <locale>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -579,6 +586,82 @@ bool FFileHelper::SaveArrayToFile(const TArray<uint8>& Array, const TCHAR* Filen
 // ============================================================================
 namespace {
 
+bool ParseFiniteDoubleClassic(const char* begin, size_t len, double& out) {
+    if (!begin || len == 0) return false;
+    char stack_buf[64];
+    std::string heap_buf;
+    const char* buf = nullptr;
+    if (len < sizeof(stack_buf)) {
+        std::memcpy(stack_buf, begin, len);
+        stack_buf[len] = '\0';
+        buf = stack_buf;
+    } else {
+        heap_buf.assign(begin, len);
+        buf = heap_buf.c_str();
+    }
+
+    char* ep = nullptr;
+    double v = 0.0;
+    errno = 0;
+#if defined(_WIN32)
+    static _locale_t c_loc = _create_locale(LC_NUMERIC, "C");
+    if (c_loc) {
+        v = _strtod_l(buf, &ep, c_loc);
+    } else {
+        std::istringstream iss(std::string(buf, len));
+        iss.imbue(std::locale::classic());
+        if (!(iss >> v) || !iss.eof() || !std::isfinite(v)) return false;
+        out = v;
+        return true;
+    }
+#elif defined(__APPLE__) || defined(__linux__)
+    static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0));
+    if (c_loc) {
+        v = strtod_l(buf, &ep, c_loc);
+    } else {
+        std::istringstream iss(std::string(buf, len));
+        iss.imbue(std::locale::classic());
+        if (!(iss >> v) || !iss.eof() || !std::isfinite(v)) return false;
+        out = v;
+        return true;
+    }
+#else
+    std::istringstream iss(std::string(buf, len));
+    iss.imbue(std::locale::classic());
+    if (!(iss >> v) || !iss.eof() || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+#endif
+    if (ep != buf + len || errno == ERANGE || !std::isfinite(v)) {
+        // Underflow to 0.0 sets ERANGE on some libcs while still finite; allow finite underflow.
+        if (errno == ERANGE && ep == buf + len && std::isfinite(v) && std::fabs(v) < 1.0) {
+            out = v;
+            return true;
+        }
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+void AppendUtf8(std::string& Out, uint32_t cp) {
+    if (cp < 0x80u) {
+        Out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        Out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        Out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        Out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        Out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        Out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        Out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        Out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        Out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        Out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
 class JsonParser {
 public:
     explicit JsonParser(const std::string& src) : S(src), Pos(0) {}
@@ -604,11 +687,28 @@ public:
     bool AtEnd() { SkipWs(); return Pos >= S.size(); }
 
 private:
+    static constexpr int kMaxDepth = 128;
     const std::string& S;
     size_t Pos;
+    int Depth = 0;
 
     void SkipWs() {
         while (Pos < S.size() && (S[Pos] == ' ' || S[Pos] == '\t' || S[Pos] == '\r' || S[Pos] == '\n')) ++Pos;
+    }
+
+    bool ParseHex4(uint32_t& out) {
+        if (Pos + 4 > S.size()) return false;
+        uint32_t cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            char h = S[Pos++];
+            cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
+            else return false;
+        }
+        out = cp;
+        return true;
     }
 
     bool ParseString(std::string& Out) {
@@ -616,9 +716,10 @@ private:
         ++Pos;
         Out.clear();
         while (Pos < S.size()) {
-            char c = S[Pos++];
-            if (c == '"') return true;
-            if (c == '\\') {
+            unsigned char uc = static_cast<unsigned char>(S[Pos++]);
+            if (uc == '"') return true;
+            if (uc < 0x20u) return false; // Unescaped control characters forbidden per RFC 8259
+            if (uc == '\\') {
                 if (Pos >= S.size()) return false;
                 char e = S[Pos++];
                 switch (e) {
@@ -631,47 +732,106 @@ private:
                     case 'r':  Out.push_back('\r'); break;
                     case 't':  Out.push_back('\t'); break;
                     case 'u': {
-                        if (Pos + 4 > S.size()) return false;
-                        unsigned cp = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = S[Pos++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= (h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
-                            else return false;
-                        }
-                        if (cp < 0x80) {
-                            Out.push_back(static_cast<char>(cp));
-                        } else if (cp < 0x800) {
-                            Out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                            Out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        uint32_t u1 = 0;
+                        if (!ParseHex4(u1)) return false;
+                        if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                            // High surrogate MUST be followed by \uXXXX low surrogate
+                            if (Pos + 2 > S.size() || S[Pos] != '\\' || S[Pos + 1] != 'u') return false;
+                            Pos += 2;
+                            uint32_t u2 = 0;
+                            if (!ParseHex4(u2) || u2 < 0xDC00u || u2 > 0xDFFFu) return false;
+                            const uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                            AppendUtf8(Out, cp);
+                        } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                            return false; // Unpaired low surrogate
                         } else {
-                            Out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                            Out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            Out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            AppendUtf8(Out, u1);
                         }
                         break;
                     }
                     default: return false;
                 }
+            } else if ((uc & 0x80u) == 0u) {
+                Out.push_back(static_cast<char>(uc));
+            } else if ((uc & 0xE0u) == 0xC0u) {
+                if (Pos >= S.size()) return false;
+                unsigned char b1 = static_cast<unsigned char>(S[Pos++]);
+                if ((b1 & 0xC0u) != 0x80u) return false;
+                const uint32_t cp = ((static_cast<uint32_t>(uc & 0x1Fu)) << 6) | (b1 & 0x3Fu);
+                if (cp < 0x80u) return false; // Overlong encoding
+                Out.push_back(static_cast<char>(uc));
+                Out.push_back(static_cast<char>(b1));
+            } else if ((uc & 0xF0u) == 0xE0u) {
+                if (Pos + 1 >= S.size()) return false;
+                unsigned char b1 = static_cast<unsigned char>(S[Pos++]);
+                unsigned char b2 = static_cast<unsigned char>(S[Pos++]);
+                if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+                const uint32_t cp = ((static_cast<uint32_t>(uc & 0x0Fu)) << 12) |
+                                    ((static_cast<uint32_t>(b1 & 0x3Fu)) << 6) |
+                                    (b2 & 0x3Fu);
+                if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false; // Overlong or UTF-8 surrogate
+                Out.push_back(static_cast<char>(uc));
+                Out.push_back(static_cast<char>(b1));
+                Out.push_back(static_cast<char>(b2));
+            } else if ((uc & 0xF8u) == 0xF0u) {
+                if (Pos + 2 >= S.size()) return false;
+                unsigned char b1 = static_cast<unsigned char>(S[Pos++]);
+                unsigned char b2 = static_cast<unsigned char>(S[Pos++]);
+                unsigned char b3 = static_cast<unsigned char>(S[Pos++]);
+                if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+                const uint32_t cp = ((static_cast<uint32_t>(uc & 0x07u)) << 18) |
+                                    ((static_cast<uint32_t>(b1 & 0x3Fu)) << 12) |
+                                    ((static_cast<uint32_t>(b2 & 0x3Fu)) << 6) |
+                                    (b3 & 0x3Fu);
+                if (cp < 0x10000u || cp > 0x10FFFFu) return false; // Overlong or out of Unicode range
+                Out.push_back(static_cast<char>(uc));
+                Out.push_back(static_cast<char>(b1));
+                Out.push_back(static_cast<char>(b2));
+                Out.push_back(static_cast<char>(b3));
             } else {
-                Out.push_back(c);
+                return false; // Invalid UTF-8 leading byte or stray continuation byte
             }
         }
         return false;
     }
 
     TSharedPtr<FJsonValue> ParseNumber() {
-        const char* start = S.c_str() + Pos;
-        char* end = nullptr;
-        double v = std::strtod(start, &end);
-        if (end == start) return nullptr;
-        Pos = static_cast<size_t>(end - S.c_str());
+        const size_t num_start = Pos;
+        size_t p = Pos;
+        if (p < S.size() && S[p] == '-') ++p;
+        if (p >= S.size()) return nullptr;
+        if (S[p] == '0') {
+            ++p;
+            if (p < S.size() && S[p] >= '0' && S[p] <= '9') return nullptr; // Leading zeros forbidden
+        } else if (S[p] >= '1' && S[p] <= '9') {
+            while (p < S.size() && S[p] >= '0' && S[p] <= '9') ++p;
+        } else {
+            return nullptr;
+        }
+        if (p < S.size() && S[p] == '.') {
+            ++p;
+            if (p >= S.size() || S[p] < '0' || S[p] > '9') return nullptr; // Must have >= 1 fractional digit
+            while (p < S.size() && S[p] >= '0' && S[p] <= '9') ++p;
+        }
+        if (p < S.size() && (S[p] == 'e' || S[p] == 'E')) {
+            ++p;
+            if (p < S.size() && (S[p] == '+' || S[p] == '-')) ++p;
+            if (p >= S.size() || S[p] < '0' || S[p] > '9') return nullptr; // Must have >= 1 exponent digit
+            while (p < S.size() && S[p] >= '0' && S[p] <= '9') ++p;
+        }
+
+        double v = 0.0;
+        if (!ParseFiniteDoubleClassic(S.data() + num_start, p - num_start, v)) {
+            return nullptr;
+        }
+        Pos = p;
         return FJsonValue::MakeNumber(v);
     }
 
     TSharedPtr<FJsonValue> ParseArray() {
+        if (Depth >= kMaxDepth) return nullptr;
+        ++Depth;
+        struct DepthPop { int& d; ~DepthPop() { --d; } } pop{Depth};
         ++Pos; // '['
         TArray<TSharedPtr<FJsonValue>> arr;
         SkipWs();
@@ -689,6 +849,9 @@ private:
     }
 
     TSharedPtr<FJsonValue> ParseObject() {
+        if (Depth >= kMaxDepth) return nullptr;
+        ++Depth;
+        struct DepthPop { int& d; ~DepthPop() { --d; } } pop{Depth};
         ++Pos; // '{'
         auto obj = MakeShared<FJsonObject>();
         SkipWs();

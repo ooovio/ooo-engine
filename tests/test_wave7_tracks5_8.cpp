@@ -878,6 +878,7 @@ OOOVIO_TEST(Wave7_Track8_NewMcpToolsAnd114Count) {
     cfg.width = 480;
     cfg.height = 270;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // Verify 120 tools
     TSharedPtr<FJsonObject> tl;
@@ -943,6 +944,7 @@ OOOVIO_TEST(Wave7_Track8_GBufferContactSheetCapture) {
     cfg.width = 1280;
     cfg.height = 720;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // Frame camera over a colorful multi-depth scene with a fast-moving hero actor for vivid velocity vectors
     CHECK(CallMcpW7(srv, 1, "camera_set_view",

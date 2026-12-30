@@ -432,3 +432,156 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     fs::remove_all(sg_dir, ec_clean);
     srv.Shutdown();
 }
+
+OOOVIO_TEST(mcp_framing_and_jsonrpc_conformance) {
+    // 1. Bounded incremental decoder: chunked byte-by-byte + concatenated frames
+    {
+        ooovio::McpFrameDecoder dec(1024u, 256u);
+        const std::string m1 = R"({"jsonrpc":"2.0","id":1,"method":"ping"})";
+        const std::string m2 = R"({"jsonrpc":"2.0","id":"two","method":"ping"})";
+        const std::string stream =
+            "Content-Length: " + std::to_string(m1.size()) + "\r\n\r\n" + m1 +
+            m2 + "\n";
+
+        std::vector<ooovio::McpDecodedFrame> frames;
+        for (char c : stream) {
+            dec.Feed(&c, 1u);
+            ooovio::McpDecodedFrame f;
+            std::string err;
+            const auto st = dec.NextFrame(false, f, err);
+            CHECK(st != ooovio::McpFrameDecoder::PollStatus::ProtocolError);
+            if (st == ooovio::McpFrameDecoder::PollStatus::Frame) {
+                frames.push_back(std::move(f));
+            }
+        }
+        CHECK_EQ(frames.size(), 2u);
+        if (frames.size() == 2u) {
+            CHECK(frames[0].content_length_framed);
+            CHECK_EQ(frames[0].payload, m1);
+            CHECK(!frames[1].content_length_framed);
+            CHECK_EQ(frames[1].payload, m2);
+        }
+    }
+
+    // 2. Malformed headers recover cleanly to the next valid frame
+    {
+        ooovio::McpFrameDecoder dec(512u, 128u);
+        const std::string ok = R"({"jsonrpc":"2.0","id":9,"method":"ping"})";
+        const std::string bad_stream =
+            "Content-Length: abc\r\n\r\n"
+            "Content-Length: -5\r\n\r\n"
+            "Content-Length: 0\r\n\r\n"
+            "Content-Length: 9999\r\n\r\n"
+            "BadHeaderNoColon\r\n\r\n"
+            "Content-Length: 10\r\nContent-Length: 12\r\n\r\n"
+            "Content-Length: " + std::to_string(ok.size()) + "\r\n\r\n" + ok;
+        dec.Feed(bad_stream.data(), bad_stream.size());
+        int errs = 0;
+        std::vector<std::string> good;
+        while (true) {
+            ooovio::McpDecodedFrame f;
+            std::string err;
+            const auto st = dec.NextFrame(true, f, err);
+            if (st == ooovio::McpFrameDecoder::PollStatus::NeedMoreData) break;
+            if (st == ooovio::McpFrameDecoder::PollStatus::ProtocolError) ++errs;
+            else good.push_back(f.payload);
+        }
+        CHECK_EQ(errs, 6);
+        CHECK_EQ(good.size(), 1u);
+        if (good.size() == 1u) CHECK_EQ(good[0], ok);
+    }
+
+    // 3. Truncated body at EOF yields ProtocolError and NEVER dispatches a partial frame
+    {
+        ooovio::McpFrameDecoder dec(1024u, 256u);
+        const std::string trunc = "Content-Length: 50\r\n\r\n{\"jsonrpc\":\"2.0\"";
+        dec.Feed(trunc.data(), trunc.size());
+        ooovio::McpDecodedFrame f;
+        std::string err;
+        CHECK(dec.NextFrame(true, f, err) == ooovio::McpFrameDecoder::PollStatus::ProtocolError);
+        CHECK(f.payload.empty());
+    }
+
+    // 4. Envelope validation, notification semantics, lifecycle gating, params validation, Unicode
+    ooovio::McpServer srv;
+    ooovio::McpServerConfig cfg;
+    cfg.headless = true;
+    cfg.width = 64;
+    cfg.height = 64;
+    CHECK(srv.Initialize(cfg));
+
+    auto ErrCode = [&](const std::string& resp) -> int {
+        auto o = ParseObj(resp);
+        if (!o.IsValid()) return 0;
+        const TSharedPtr<FJsonObject>* e = nullptr;
+        if (!o->TryGetObjectField(TEXT("error"), e) || !e || !e->IsValid()) return 0;
+        return static_cast<int>((*e)->GetIntegerField(TEXT("code")));
+    };
+
+    // Parse & envelope errors
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage("{not json")), -32700);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage("[]")), -32600);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"id":1,"method":"ping"})")), -32600);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"1.0","id":1,"method":"ping"})")), -32600);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":true,"method":"ping"})")), -32600);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":1})")), -32600);
+
+    // Notifications (no id) NEVER receive a response
+    CHECK_EQ(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","method":"notifications/initialized"})"), std::string(""));
+    CHECK_EQ(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","method":"ping"})"), std::string(""));
+    CHECK_EQ(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","method":"tools/list"})"), std::string(""));
+    CHECK_EQ(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","method":"unknown/notification"})"), std::string(""));
+
+    // Before initialize: ping succeeds (id echoed for int, string, null); tools/list & tools/call rejected
+    {
+        auto p_int = ParseObj(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":7,"method":"ping"})"));
+        CHECK(p_int.IsValid() && p_int->GetIntegerField(TEXT("id")) == 7);
+        auto p_str = ParseObj(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":"req-42","method":"ping"})"));
+        CHECK(p_str.IsValid() && p_str->GetStringField(TEXT("id")).Std() == "req-42");
+        auto p_null = ParseObj(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":null,"method":"ping"})"));
+        CHECK(p_null.IsValid() && p_null->HasField(TEXT("id")));
+    }
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})")), -32002);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"world_get_snapshot"}})")), -32002);
+
+    // Initialize unlocks tools/list & tools/call
+    {
+        auto init_r = ParseObj(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":4,"method":"initialize","params":{}})"));
+        CHECK(init_r.IsValid() && init_r->HasField(TEXT("result")));
+        auto tl = ParseObj(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":5,"method":"tools/list"})"));
+        CHECK(tl.IsValid() && tl->HasField(TEXT("result")));
+    }
+
+    // Params validation & unknown method
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":6,"method":"tools/list","params":[]})")), -32602);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"world_get_snapshot","arguments":"bad"}})")), -32602);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"world_get_snapshot","arguments":[1,2]}})")), -32602);
+    CHECK_EQ(ErrCode(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":9,"method":"nonexistent/method"})")), -32601);
+
+    // Unicode surrogate pair round-trip through MCP HandleJsonRpcMessage
+    {
+        auto uni = ParseObj(srv.HandleJsonRpcMessage(
+            R"({"jsonrpc":"2.0","id":"\uD83D\uDE00","method":"ping"})"));
+        CHECK(uni.IsValid());
+        const std::string id_str = uni->GetStringField(TEXT("id")).Std();
+        CHECK_EQ(id_str.size(), 4u);
+        CHECK_EQ(static_cast<uint8_t>(id_str[0]), 0xF0u);
+        CHECK_EQ(static_cast<uint8_t>(id_str[1]), 0x9Fu);
+        CHECK_EQ(static_cast<uint8_t>(id_str[2]), 0x98u);
+        CHECK_EQ(static_cast<uint8_t>(id_str[3]), 0x80u);
+    }
+
+    // RunStdioLoop recovers from malformed mid-stream header and serves valid frame
+    {
+        const std::string ok_init = R"({"jsonrpc":"2.0","id":10,"method":"initialize","params":{}})";
+        const std::string raw_in = "Content-Length: nope\r\n\r\n" + ok_init + "\n";
+        std::istringstream iss(raw_in);
+        std::ostringstream oss;
+        CHECK_EQ(srv.RunStdioLoop(iss, oss), 0);
+        const std::string out = oss.str();
+        CHECK(out.find("-32700") != std::string::npos);
+        CHECK(out.find("\"id\":10") != std::string::npos);
+    }
+
+    srv.Shutdown();
+}

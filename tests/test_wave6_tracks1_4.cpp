@@ -244,7 +244,7 @@ TSharedPtr<FJsonObject> ParseToolPayloadW6(const std::string& rpc_line) {
 // ============================================================================
 OOOVIO_TEST(Wave6_Track1_CropoutPopulatedIslandPlayability) {
     const std::string uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
-    if (!fs::exists(uproj)) return;
+    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave6ArtifactDir) + "/wave6_track1_cropout_populated_island.png";
     std::vector<std::string> reqs = {
@@ -290,7 +290,7 @@ OOOVIO_TEST(Wave6_Track1_CropoutPopulatedIslandPlayability) {
 // ============================================================================
 OOOVIO_TEST(Wave6_Track1_ActionRoguelikeLiveCombatKillAndRagdoll) {
     const std::string uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
-    if (!fs::exists(uproj)) return;
+    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave6ArtifactDir) + "/wave6_track1_ar_combat_kill_ragdoll.png";
     std::vector<std::string> reqs = {

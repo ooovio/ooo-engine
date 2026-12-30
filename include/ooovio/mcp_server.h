@@ -34,6 +34,38 @@
 
 namespace ooovio {
 
+struct McpDecodedFrame {
+    std::string payload;
+    bool content_length_framed = false;
+};
+
+// Bounded, incremental MCP stdio/socket frame decoder supporting both
+// Content-Length header framing and newline-delimited JSON-RPC 2.0.
+class McpFrameDecoder {
+public:
+    static constexpr size_t kMaxHeaderBytes = 16 * 1024;
+    static constexpr size_t kMaxMessageBytes = 16 * 1024 * 1024;
+
+    enum class PollStatus : uint8_t {
+        NeedMoreData = 0,
+        Frame,
+        ProtocolError
+    };
+
+    explicit McpFrameDecoder(size_t max_message_bytes = kMaxMessageBytes,
+                             size_t max_header_bytes = kMaxHeaderBytes);
+
+    void Feed(const char* data, size_t len);
+    PollStatus NextFrame(bool eof, McpDecodedFrame& out_frame, std::string& out_error);
+    void Clear();
+
+private:
+    size_t max_message_bytes_ = kMaxMessageBytes;
+    size_t max_header_bytes_ = kMaxHeaderBytes;
+    std::string buf_;
+    bool discard_until_newline_ = false;
+};
+
 struct McpServerConfig {
     std::string uproject_path;
     std::string map_override;
@@ -42,6 +74,7 @@ struct McpServerConfig {
     int width = 1280;
     int height = 720;
     bool headless = true;
+    bool require_initialize = true;
     RHIBackendPreference rhi_backend = RHIBackendPreference::Auto;
 };
 
@@ -92,6 +125,7 @@ private:
     Uuid7 server_id_;
     McpServerConfig config_{};
     bool initialized_ = false;
+    bool mcp_protocol_initialized_ = false;
     bool renderer_ready_ = false;
 
     UWorld* world_ = nullptr;

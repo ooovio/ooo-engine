@@ -619,6 +619,134 @@ OOOVIO_TEST(savegame_compressed_roundtrip_and_blake3_tamper_rejection) {
     std::filesystem::remove_all(TempDir, ec);
 }
 
+OOOVIO_TEST(SaveGameAtomicWritePreservesLastKnownGoodAndBoundsLoad) {
+    UTestCustomSaveGame::RegisterReflectedProps();
+    const std::string TempDir = ooovio_test::TempFilePath("ooovio_savegame_atomic_test");
+    std::error_code ec;
+    std::filesystem::remove_all(TempDir, ec);
+
+    const std::string Slot = "atomic_slot";
+    auto* SaveV1 = NewObject<UTestCustomSaveGame>();
+    SaveV1->SaveSlotName = FString(Slot);
+    SaveV1->UserIndex = 1;
+    SaveV1->PlayerLevel = 10;
+    SaveV1->HeroTitle = FString(TEXT("VersionOne"));
+    SaveV1->StringData.Add(FName(TEXT("Tag")), FString(TEXT("v1")));
+    SaveV1->NumberData.Add(FName(TEXT("Score")), 100.0);
+    CHECK(UVioSaveGameSystem::SaveGameToSlot(SaveV1, TempDir, Slot));
+
+    const std::string FinalPath = UVioSaveGameSystem::GetSlotFilePath(TempDir, Slot);
+    std::vector<uint8_t> V1Bytes;
+    {
+        std::ifstream f(FinalPath, std::ios::binary | std::ios::ate);
+        CHECK(f.good());
+        const auto sz = f.tellg();
+        V1Bytes.resize(static_cast<size_t>(sz));
+        f.seekg(0, std::ios::beg);
+        CHECK(static_cast<bool>(f.read(reinterpret_cast<char*>(V1Bytes.data()), sz)));
+    }
+
+    auto* SaveV2 = NewObject<UTestCustomSaveGame>();
+    SaveV2->SaveSlotName = FString(Slot);
+    SaveV2->UserIndex = 2;
+    SaveV2->PlayerLevel = 99;
+    SaveV2->HeroTitle = FString(TEXT("VersionTwo"));
+    SaveV2->StringData.Add(FName(TEXT("Tag")), FString(TEXT("v2")));
+    SaveV2->NumberData.Add(FName(TEXT("Score")), 9999.0);
+
+    // 1. Inject failures at every commit stage and verify SaveV1 survives with zero leftover .tmp.* files
+    const EVioSaveFailureStage Stages[] = {
+        EVioSaveFailureStage::Write,
+        EVioSaveFailureStage::FlushSync,
+        EVioSaveFailureStage::Close,
+        EVioSaveFailureStage::Validate,
+        EVioSaveFailureStage::Replace
+    };
+    for (EVioSaveFailureStage Stage : Stages) {
+        UVioSaveGameSystem::SetFailureInjectionStageForTesting(Stage);
+        CHECK(!UVioSaveGameSystem::SaveGameToSlot(SaveV2, TempDir, Slot));
+        UVioSaveGameSystem::SetFailureInjectionStageForTesting(EVioSaveFailureStage::None);
+
+        // No temporary files left behind
+        for (const auto& entry : std::filesystem::directory_iterator(TempDir, ec)) {
+            const std::string fname = entry.path().filename().string();
+            CHECK(fname.find(".tmp.") == std::string::npos);
+        }
+
+        UVioSaveGame* Loaded = UVioSaveGameSystem::LoadGameFromSlot(TempDir, Slot);
+        CHECK(Loaded != nullptr);
+        if (Loaded) {
+            CHECK_EQ(Loaded->UserIndex, 1);
+            CHECK(Loaded->StringData.FindRef(FName(TEXT("Tag"))).Equals(FString(TEXT("v1")), ESearchCase::CaseSensitive));
+            auto* Custom = Cast<UTestCustomSaveGame>(Loaded);
+            CHECK(Custom != nullptr);
+            if (Custom) {
+                CHECK_EQ(Custom->PlayerLevel, 10);
+                CHECK(Custom->HeroTitle.Equals(FString(TEXT("VersionOne")), ESearchCase::CaseSensitive));
+            }
+            delete Loaded;
+        }
+    }
+
+    // 2. Orphan interrupted temp file is ignored by ListSaveSlots and does not affect LoadGameFromSlot
+    {
+        std::ofstream orphan(FinalPath + ".tmp.interrupted", std::ios::binary | std::ios::trunc);
+        orphan << "partial garbage";
+    }
+    const auto Slots = UVioSaveGameSystem::ListSaveSlots(TempDir);
+    CHECK_EQ(Slots.size(), 1u);
+    CHECK_EQ(Slots[0], Slot);
+
+    // 3. Successful atomic replacement with backup keeps prior V1 bytes in "<slot>.sav.bak"
+    FVioSaveOptions Opts;
+    Opts.bSyncToDisk = true;
+    Opts.bKeepBackup = true;
+    CHECK(UVioSaveGameSystem::SaveGameToSlot(SaveV2, TempDir, Slot, Opts));
+    {
+        UVioSaveGame* Loaded = UVioSaveGameSystem::LoadGameFromSlot(TempDir, Slot);
+        CHECK(Loaded != nullptr);
+        if (Loaded) {
+            CHECK_EQ(Loaded->UserIndex, 2);
+            CHECK(Loaded->StringData.FindRef(FName(TEXT("Tag"))).Equals(FString(TEXT("v2")), ESearchCase::CaseSensitive));
+            delete Loaded;
+        }
+        std::ifstream bak(FinalPath + ".bak", std::ios::binary | std::ios::ate);
+        CHECK(bak.good());
+        const auto bakSz = bak.tellg();
+        std::vector<uint8_t> bakBytes(static_cast<size_t>(bakSz));
+        bak.seekg(0, std::ios::beg);
+        CHECK(static_cast<bool>(bak.read(reinterpret_cast<char*>(bakBytes.data()), bakSz)));
+        CHECK(bakBytes == V1Bytes);
+    }
+
+    // 4. Malicious / corrupt headers with overflowing compSize or oversized rawSize are rejected safely
+    auto WriteCorrupt = [&](const std::string& slotName, uint64_t rawSize, uint64_t compSize, uint8_t codec) {
+        const std::string p = UVioSaveGameSystem::GetSlotFilePath(TempDir, slotName);
+        std::vector<uint8_t> hdr(64u, 0u);
+        const char magic[8] = {'V','I','O','S','A','V','E','1'};
+        std::memcpy(hdr.data(), magic, 8u);
+        const uint32_t ver = 1u;
+        std::memcpy(hdr.data() + 8u, &ver, 4u);
+        hdr[12] = codec;
+        std::memcpy(hdr.data() + 16u, &rawSize, 8u);
+        std::memcpy(hdr.data() + 24u, &compSize, 8u);
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    };
+    WriteCorrupt("bad_overflow", 16ull, UINT64_MAX, 0u);
+    CHECK(UVioSaveGameSystem::LoadGameFromSlot(TempDir, "bad_overflow") == nullptr);
+    WriteCorrupt("bad_raw_cap", UVioSaveGameSystem::kMaxSaveRawBytes + 1ull, 0ull, 1u);
+    CHECK(UVioSaveGameSystem::LoadGameFromSlot(TempDir, "bad_raw_cap") == nullptr);
+    {
+        const std::string truncPath = UVioSaveGameSystem::GetSlotFilePath(TempDir, "bad_trunc");
+        std::ofstream f(truncPath, std::ios::binary | std::ios::trunc);
+        f << "VIOSAVE";
+    }
+    CHECK(UVioSaveGameSystem::LoadGameFromSlot(TempDir, "bad_trunc") == nullptr);
+
+    std::filesystem::remove_all(TempDir, ec);
+}
+
 // ============================================================================
 // 7. Camera Shakes, Trauma Decay & Camera Fade Ramp
 // ============================================================================

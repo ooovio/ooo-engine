@@ -116,6 +116,10 @@ bool ooovio_uuid7_is_nil(OoovioUuid7 id) {
     return acc == 0;
 }
 
+bool ooovio_uuid7_is_rfc9562_v7(OoovioUuid7 id) {
+    return ((id.bytes[6] >> 4) == 7u) && ((id.bytes[8] >> 6) == 2u);
+}
+
 int ooovio_uuid7_compare(OoovioUuid7 a, OoovioUuid7 b) {
     return memcmp(a.bytes, b.bytes, 16);
 }
@@ -170,17 +174,35 @@ static int hex_val(char c) {
 
 bool ooovio_uuid7_from_string(const char* str, OoovioUuid7* out) {
     if (!str || !out) return false;
+    const size_t len = strlen(str);
     OoovioUuid7 tmp;
-    int bi = 0;
-    for (int i = 0; str[i] != '\0' && bi < 16; ) {
-        if (str[i] == '-') { ++i; continue; }
-        int hi = hex_val(str[i]);
-        int lo = (str[i + 1] != '\0') ? hex_val(str[i + 1]) : -1;
-        if (hi < 0 || lo < 0) return false;
-        tmp.bytes[bi++] = (uint8_t)((hi << 4) | lo);
-        i += 2;
+    if (len == 36u) {
+        if (str[8] != '-' || str[13] != '-' || str[18] != '-' || str[23] != '-') {
+            return false;
+        }
+        size_t pos = 0;
+        for (int bi = 0; bi < 16; ++bi) {
+            if (pos == 8u || pos == 13u || pos == 18u || pos == 23u) {
+                ++pos;
+            }
+            const int hi = hex_val(str[pos]);
+            const int lo = hex_val(str[pos + 1u]);
+            if (hi < 0 || lo < 0) return false;
+            tmp.bytes[bi] = (uint8_t)((hi << 4) | lo);
+            pos += 2u;
+        }
+        if (pos != 36u) return false;
+    } else if (len == 32u) {
+        for (int bi = 0; bi < 16; ++bi) {
+            const size_t pos = (size_t)bi * 2u;
+            const int hi = hex_val(str[pos]);
+            const int lo = hex_val(str[pos + 1u]);
+            if (hi < 0 || lo < 0) return false;
+            tmp.bytes[bi] = (uint8_t)((hi << 4) | lo);
+        }
+    } else {
+        return false;
     }
-    if (bi != 16) return false;
     *out = tmp;
     return true;
 }

@@ -186,7 +186,7 @@ OOOVIO_TEST(P1_RealActionRoguelikeChestMaterialAndMaterialFunctionInlining) {
     const std::string chest_mat = ar_root + "/Content/ExampleContent/Materials/M_Treasure_Chest.uasset";
     const std::string mf_path   = ar_root + "/Content/ActionRoguelike/Materials/MF_HitFlashDemo.uasset";
     std::error_code ec;
-    if (!fs::is_regular_file(chest_mat, ec)) return;
+    if (!fs::is_regular_file(chest_mat, ec)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     FPaths::SetProjectDir(FString(ar_root));
 

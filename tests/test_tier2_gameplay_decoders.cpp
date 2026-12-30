@@ -125,7 +125,7 @@ OOOVIO_TEST(Tier2_AudioImaAdpcmAndOggDecode) {
 
 OOOVIO_TEST(Tier2_ActionRoguelikeAnimBP_VFX_UI_Audio_Physics) {
     const fs::path ar_content = ooovio_test::ActionRoguelikeRoot() + "/Content";
-    if (!fs::is_directory(ar_content)) return;
+    if (!fs::is_directory(ar_content)) OOOVIO_SKIP_TEST("optional sample project not present");
     FPaths::SetProjectDir(FString(ooovio_test::ActionRoguelikeRoot()));
 
     // 1. Multi-state AnimBlueprint & BlendSpace live transition test

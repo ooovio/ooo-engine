@@ -882,6 +882,7 @@ OOOVIO_TEST(Wave3_Track5_AutonomousAgentGameBuildE2E) {
         cfg.width = 480;
         cfg.height = 270;
         CHECK(srv.Initialize(cfg));
+        (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
         // 1. Custom PBR Material Graph
         auto mat_r = CallMcpW3(srv, 1, "material_graph_edit",
@@ -959,6 +960,7 @@ OOOVIO_TEST(Wave3_Track5_AutonomousAgentGameBuildE2E) {
         cfg2.width = 480;
         cfg2.height = 270;
         CHECK(srv2.Initialize(cfg2));
+        (void)srv2.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
         // Reload .viomap.json into fresh world
         TArray<AActor*> existing = srv2.World()->Actors;
@@ -996,7 +998,7 @@ OOOVIO_TEST(Wave3_Track5_AutonomousAgentGameBuildE2E) {
                 "{\"capture_path\":\"" + Telemetry::EscapeJson(cap_png) + "\",\"require_non_blank\":true,\"min_luma_stddev\":5.0,"
                 "\"audio_duration_ms\":120,\"min_audio_rms\":0.005,\"require_audio_event\":true}");
             CHECK(av.IsValid());
-            CHECK(av->GetBoolField(TEXT("passed")));
+            CHECK(av.IsValid() && av->GetBoolField(TEXT("passed")));
         } else if (ooovio_test::RequireLiveGpu()) {
             CHECK(false);
         }

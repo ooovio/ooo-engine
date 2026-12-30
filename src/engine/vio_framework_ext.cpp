@@ -6,13 +6,26 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <unordered_set>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // ============================================================================
 // 1. Streaming Data Layers & HLOD Runtime
@@ -773,7 +786,7 @@ void WriteReflectedProperties(SaveBinaryWriter& w, const UVioSaveGame* obj) {
 
 bool ReadReflectedProperties(SaveBinaryReader& r, UVioSaveGame* obj) {
     uint32_t propCount = 0;
-    if (!r.ReadU32(propCount)) return false;
+    if (!r.ReadU32(propCount) || propCount > UVioSaveGameSystem::kMaxSaveEntryCount) return false;
     const UClass* cls = obj->GetClass();
 
     for (uint32_t i = 0; i < propCount; ++i) {
@@ -859,7 +872,53 @@ bool ReadReflectedProperties(SaveBinaryReader& r, UVioSaveGame* obj) {
     return true;
 }
 
+std::atomic<uint8_t> g_save_failure_stage{static_cast<uint8_t>(EVioSaveFailureStage::None)};
+
+bool VerifySavedFileOnDisk(const std::string& path,
+                           const std::vector<uint8_t>& expectedHeader,
+                           const FBlake3Hash& expectedDigest,
+                           uint64_t expectedPayloadSize) {
+    const uint64_t expectedTotal = static_cast<uint64_t>(kSaveHeaderSize) + expectedPayloadSize;
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(std::filesystem::path(path), ec);
+    if (ec || sz != expectedTotal || sz > UVioSaveGameSystem::kMaxSaveFileBytes) return false;
+
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    if (!in) return false;
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz))) return false;
+    if (expectedHeader.size() != 32u) return false;
+    if (std::memcmp(bytes.data(), expectedHeader.data(), 32u) != 0) return false;
+    if (std::memcmp(bytes.data() + 32u, expectedDigest.GetBytes(), 32u) != 0) return false;
+
+    FBlake3 hasher;
+    hasher.Update(bytes.data(), 32u);
+    if (expectedPayloadSize > 0) {
+        hasher.Update(bytes.data() + kSaveHeaderSize, static_cast<size_t>(expectedPayloadSize));
+    }
+    return hasher.Finalize() == expectedDigest;
+}
+
+bool FsyncParentDirectoryBestEffort(const std::string& filePath) {
+#ifdef _WIN32
+    (void)filePath;
+    return true;
+#else
+    const std::filesystem::path parent = std::filesystem::path(filePath).parent_path();
+    const std::string dirStr = parent.empty() ? std::string(".") : parent.string();
+    const int dfd = ::open(dirStr.c_str(), O_RDONLY);
+    if (dfd < 0) return false;
+    const int rc = ::fsync(dfd);
+    ::close(dfd);
+    return rc == 0;
+#endif
+}
+
 } // namespace
+
+void UVioSaveGameSystem::SetFailureInjectionStageForTesting(EVioSaveFailureStage Stage) {
+    g_save_failure_stage.store(static_cast<uint8_t>(Stage), std::memory_order_release);
+}
 
 std::string UVioSaveGameSystem::GetSlotFilePath(const std::string& Directory, const std::string& SlotName) {
     const std::string safeSlot = SanitizeSlotName(SlotName);
@@ -871,6 +930,13 @@ std::string UVioSaveGameSystem::GetSlotFilePath(const std::string& Directory, co
 bool UVioSaveGameSystem::SaveGameToSlot(const UVioSaveGame* SaveObj,
                                         const std::string& Directory,
                                         const std::string& SlotName) {
+    return SaveGameToSlot(SaveObj, Directory, SlotName, FVioSaveOptions{});
+}
+
+bool UVioSaveGameSystem::SaveGameToSlot(const UVioSaveGame* SaveObj,
+                                        const std::string& Directory,
+                                        const std::string& SlotName,
+                                        const FVioSaveOptions& Options) {
     if (!SaveObj) return false;
     const std::string filePath = GetSlotFilePath(Directory, SlotName);
     if (filePath.empty()) return false;
@@ -918,6 +984,8 @@ bool UVioSaveGameSystem::SaveGameToSlot(const UVioSaveGame* SaveObj,
     // Reflected UClass properties
     WriteReflectedProperties(raw, SaveObj);
 
+    if (raw.Buf.size() > kMaxSaveRawBytes) return false;
+
     // 2. Compress serialized payload
     uint8_t codec = kSaveCodecRaw;
     std::vector<uint8_t> payload = raw.Buf;
@@ -932,6 +1000,10 @@ bool UVioSaveGameSystem::SaveGameToSlot(const UVioSaveGame* SaveObj,
             payload = std::move(compressed);
             codec = kSaveCodecZlib;
         }
+    }
+
+    if (static_cast<uint64_t>(kSaveHeaderSize) + static_cast<uint64_t>(payload.size()) > kMaxSaveFileBytes) {
+        return false;
     }
 
     // 3. Build 64-byte header + BLAKE3 integrity digest over header[0..32) + payload
@@ -952,17 +1024,102 @@ bool UVioSaveGameSystem::SaveGameToSlot(const UVioSaveGame* SaveObj,
     }
     const FBlake3Hash digest = hasher.Finalize();
 
-    // 4. Write final .sav file
-    std::ofstream outFile(filePath, std::ios::binary | std::ios::trunc);
-    if (!outFile) return false;
-    outFile.write(reinterpret_cast<const char*>(headerPrefix.Buf.data()),
-                  static_cast<std::streamsize>(headerPrefix.Buf.size()));
-    outFile.write(reinterpret_cast<const char*>(digest.GetBytes()), 32);
-    if (!payload.empty()) {
-        outFile.write(reinterpret_cast<const char*>(payload.data()),
-                      static_cast<std::streamsize>(payload.size()));
+    // 4. Write to sibling temporary file, flush/sync, close, validate, and atomically commit
+    const EVioSaveFailureStage inject =
+        static_cast<EVioSaveFailureStage>(g_save_failure_stage.load(std::memory_order_acquire));
+    const std::string tmpPath = filePath + ".tmp." + ooovio::Uuid7::New().ToString();
+    auto cleanupTmp = [&]() {
+        std::error_code rm_ec;
+        std::filesystem::remove(std::filesystem::path(tmpPath), rm_ec);
+    };
+
+#ifdef _WIN32
+    const std::wstring wTmp = std::filesystem::path(tmpPath).wstring();
+    const std::wstring wDst = std::filesystem::path(filePath).wstring();
+    FILE* fp = _wfopen(wTmp.c_str(), L"wb");
+#else
+    FILE* fp = std::fopen(tmpPath.c_str(), "wb");
+#endif
+    if (!fp) return false;
+
+    bool writeOk = (std::fwrite(headerPrefix.Buf.data(), 1, headerPrefix.Buf.size(), fp) == headerPrefix.Buf.size());
+    if (writeOk && inject == EVioSaveFailureStage::Write) {
+        writeOk = false;
     }
-    return outFile.good();
+    if (writeOk) {
+        writeOk = (std::fwrite(digest.GetBytes(), 1, 32u, fp) == 32u);
+    }
+    if (writeOk && !payload.empty()) {
+        writeOk = (std::fwrite(payload.data(), 1, payload.size(), fp) == payload.size());
+    }
+    if (!writeOk) {
+        std::fclose(fp);
+        cleanupTmp();
+        return false;
+    }
+
+    bool syncOk = (std::fflush(fp) == 0);
+    if (syncOk && Options.bSyncToDisk) {
+#ifdef _WIN32
+        syncOk = (_commit(_fileno(fp)) == 0);
+#else
+        syncOk = (::fsync(fileno(fp)) == 0);
+#endif
+    }
+    if (inject == EVioSaveFailureStage::FlushSync) {
+        syncOk = false;
+    }
+    if (!syncOk) {
+        std::fclose(fp);
+        cleanupTmp();
+        return false;
+    }
+
+    const int closeRc = std::fclose(fp);
+    fp = nullptr;
+    if (closeRc != 0 || inject == EVioSaveFailureStage::Close) {
+        cleanupTmp();
+        return false;
+    }
+
+    if (inject == EVioSaveFailureStage::Validate ||
+        !VerifySavedFileOnDisk(tmpPath, headerPrefix.Buf, digest, static_cast<uint64_t>(payload.size()))) {
+        cleanupTmp();
+        return false;
+    }
+
+    if (Options.bKeepBackup && std::filesystem::is_regular_file(std::filesystem::path(filePath), ec)) {
+        std::error_code bak_ec;
+        std::filesystem::copy_file(std::filesystem::path(filePath),
+                                   std::filesystem::path(filePath + ".bak"),
+                                   std::filesystem::copy_options::overwrite_existing,
+                                   bak_ec);
+        if (bak_ec) {
+            cleanupTmp();
+            return false;
+        }
+    }
+
+    if (inject == EVioSaveFailureStage::Replace) {
+        cleanupTmp();
+        return false;
+    }
+
+#ifdef _WIN32
+    if (!MoveFileExW(wTmp.c_str(), wDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        cleanupTmp();
+        return false;
+    }
+#else
+    if (::rename(tmpPath.c_str(), filePath.c_str()) != 0) {
+        cleanupTmp();
+        return false;
+    }
+    if (Options.bSyncToDisk) {
+        (void)FsyncParentDirectoryBestEffort(filePath);
+    }
+#endif
+    return true;
 }
 
 UVioSaveGame* UVioSaveGameSystem::LoadGameFromSlot(const std::string& Directory,
@@ -975,14 +1132,16 @@ UVioSaveGame* UVioSaveGameSystem::LoadGameFromSlot(const std::string& Directory,
     if (!inFile) return nullptr;
     const std::streamsize fileSize = inFile.tellg();
     if (fileSize < static_cast<std::streamsize>(kSaveHeaderSize)) return nullptr;
+    const uint64_t fileSizeU64 = static_cast<uint64_t>(fileSize);
+    if (fileSizeU64 > kMaxSaveFileBytes) return nullptr;
 
-    std::vector<uint8_t> bytes(static_cast<size_t>(fileSize));
+    std::vector<uint8_t> bytes(static_cast<size_t>(fileSizeU64));
     inFile.seekg(0, std::ios::beg);
     if (!inFile.read(reinterpret_cast<char*>(bytes.data()), fileSize)) {
         return nullptr;
     }
 
-    // 1. Parse and verify magic + header
+    // 1. Parse and verify magic + header with overflow-safe bounds checks
     if (std::memcmp(bytes.data(), kSaveMagic, sizeof(kSaveMagic)) != 0) {
         return nullptr;
     }
@@ -996,14 +1155,17 @@ UVioSaveGame* UVioSaveGameSystem::LoadGameFromSlot(const std::string& Directory,
         return nullptr;
     }
     if (!hdrReader.ReadU64(rawSize) || !hdrReader.ReadU64(compSize)) return nullptr;
-    if (kSaveHeaderSize + compSize != bytes.size()) return nullptr;
+    if (compSize > fileSizeU64 - static_cast<uint64_t>(kSaveHeaderSize)) return nullptr;
+    if (static_cast<uint64_t>(kSaveHeaderSize) + compSize != fileSizeU64) return nullptr;
+    if (rawSize > kMaxSaveRawBytes) return nullptr;
+    if (codec == kSaveCodecRaw && compSize != rawSize) return nullptr;
 
     // 2. Verify 32-byte BLAKE3 integrity digest BEFORE decompression
     FBlake3Hash storedDigest(bytes.data() + 32);
     FBlake3 hasher;
     hasher.Update(bytes.data(), 32);
     if (compSize > 0) {
-        hasher.Update(bytes.data() + kSaveHeaderSize, compSize);
+        hasher.Update(bytes.data() + kSaveHeaderSize, static_cast<size_t>(compSize));
     }
     const FBlake3Hash computedDigest = hasher.Finalize();
     if (computedDigest != storedDigest) {
@@ -1057,7 +1219,7 @@ UVioSaveGame* UVioSaveGameSystem::LoadGameFromSlot(const std::string& Directory,
     saveObj->UserIndex = userIndex;
 
     uint32_t strCount = 0;
-    if (!r.ReadU32(strCount)) { delete saveObj; return nullptr; }
+    if (!r.ReadU32(strCount) || strCount > kMaxSaveEntryCount) { delete saveObj; return nullptr; }
     for (uint32_t i = 0; i < strCount; ++i) {
         std::string k, v;
         if (!r.ReadString(k) || !r.ReadString(v)) { delete saveObj; return nullptr; }
@@ -1065,7 +1227,7 @@ UVioSaveGame* UVioSaveGameSystem::LoadGameFromSlot(const std::string& Directory,
     }
 
     uint32_t numCount = 0;
-    if (!r.ReadU32(numCount)) { delete saveObj; return nullptr; }
+    if (!r.ReadU32(numCount) || numCount > kMaxSaveEntryCount) { delete saveObj; return nullptr; }
     for (uint32_t i = 0; i < numCount; ++i) {
         std::string k;
         double v = 0.0;

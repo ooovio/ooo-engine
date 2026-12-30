@@ -330,11 +330,213 @@ static const char* BackendTypeName(RHIBackendType t) {
 
 } // namespace
 
+McpFrameDecoder::McpFrameDecoder(size_t max_message_bytes, size_t max_header_bytes)
+    : max_message_bytes_(max_message_bytes), max_header_bytes_(max_header_bytes) {}
+
+void McpFrameDecoder::Clear() {
+    buf_.clear();
+    discard_until_newline_ = false;
+}
+
+void McpFrameDecoder::Feed(const char* data, size_t len) {
+    if (!data || len == 0) return;
+    buf_.append(data, len);
+}
+
+McpFrameDecoder::PollStatus McpFrameDecoder::NextFrame(bool eof, McpDecodedFrame& out_frame, std::string& out_error) {
+    out_frame = {};
+    out_error.clear();
+
+    if (discard_until_newline_) {
+        const size_t nl = buf_.find('\n');
+        if (nl == std::string::npos) {
+            buf_.clear();
+            if (eof) {
+                discard_until_newline_ = false;
+            }
+            return PollStatus::NeedMoreData;
+        }
+        buf_.erase(0, nl + 1);
+        discard_until_newline_ = false;
+    }
+
+    size_t pos = 0;
+    while (pos < buf_.size() &&
+           (buf_[pos] == ' ' || buf_[pos] == '\t' || buf_[pos] == '\r' || buf_[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos > 0) {
+        buf_.erase(0, pos);
+    }
+    if (buf_.empty()) {
+        return PollStatus::NeedMoreData;
+    }
+
+    // Newline-delimited JSON-RPC 2.0 (standard MCP stdio transport)
+    if (buf_[0] == '{' || buf_[0] == '[') {
+        const size_t nl = buf_.find('\n');
+        if (nl == std::string::npos) {
+            if (buf_.size() > max_message_bytes_) {
+                buf_.clear();
+                discard_until_newline_ = !eof;
+                out_error = "Frame exceeds maximum allowed message size";
+                return PollStatus::ProtocolError;
+            }
+            if (!eof) {
+                return PollStatus::NeedMoreData;
+            }
+            std::string payload = std::move(buf_);
+            buf_.clear();
+            while (!payload.empty() && (payload.back() == '\r' || payload.back() == '\n')) {
+                payload.pop_back();
+            }
+            if (payload.empty()) return PollStatus::NeedMoreData;
+            out_frame.payload = std::move(payload);
+            out_frame.content_length_framed = false;
+            return PollStatus::Frame;
+        }
+        if (nl > max_message_bytes_) {
+            buf_.erase(0, nl + 1);
+            out_error = "Frame exceeds maximum allowed message size";
+            return PollStatus::ProtocolError;
+        }
+        std::string payload = buf_.substr(0, nl);
+        buf_.erase(0, nl + 1);
+        while (!payload.empty() && (payload.back() == '\r' || payload.back() == '\n')) {
+            payload.pop_back();
+        }
+        out_frame.payload = std::move(payload);
+        out_frame.content_length_framed = false;
+        return PollStatus::Frame;
+    }
+
+    // Header-framed (Content-Length: N\r\n\r\n<payload>)
+    const size_t hdr_end = buf_.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) {
+        if (buf_.size() > max_header_bytes_) {
+            const size_t nl = buf_.find('\n');
+            if (nl != std::string::npos) {
+                buf_.erase(0, nl + 1);
+            } else {
+                buf_.clear();
+                discard_until_newline_ = !eof;
+            }
+            out_error = "Header block exceeds maximum allowed size";
+            return PollStatus::ProtocolError;
+        }
+        if (eof) {
+            buf_.clear();
+            out_error = "Truncated MCP header block at EOF";
+            return PollStatus::ProtocolError;
+        }
+        return PollStatus::NeedMoreData;
+    }
+
+    if (hdr_end > max_header_bytes_) {
+        buf_.erase(0, hdr_end + 4);
+        out_error = "Header block exceeds maximum allowed size";
+        return PollStatus::ProtocolError;
+    }
+
+    bool saw_content_length = false;
+    size_t content_len = 0;
+    bool header_ok = true;
+    std::string header_err;
+
+    size_t line_start = 0;
+    while (line_start <= hdr_end) {
+        size_t line_end = buf_.find("\r\n", line_start);
+        if (line_end == std::string::npos || line_end > hdr_end) {
+            line_end = hdr_end;
+        }
+        std::string line = buf_.substr(line_start, line_end - line_start);
+        line_start = (line_end == hdr_end) ? (hdr_end + 1) : (line_end + 2);
+        if (line.empty()) continue;
+
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos || colon == 0) {
+            header_ok = false;
+            header_err = "Malformed header line (missing colon)";
+            break;
+        }
+        std::string name = LowerStr(line.substr(0, colon));
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
+        if (name.empty()) {
+            header_ok = false;
+            header_err = "Malformed header name";
+            break;
+        }
+        if (name == "content-length") {
+            std::string val = line.substr(colon + 1);
+            size_t vs = 0;
+            while (vs < val.size() && (val[vs] == ' ' || val[vs] == '\t')) ++vs;
+            size_t ve = val.size();
+            while (ve > vs && (val[ve - 1] == ' ' || val[ve - 1] == '\t')) --ve;
+            if (vs >= ve) {
+                header_ok = false;
+                header_err = "Empty Content-Length header";
+                break;
+            }
+            size_t parsed = 0;
+            for (size_t k = vs; k < ve; ++k) {
+                const unsigned char ch = static_cast<unsigned char>(val[k]);
+                if (ch < '0' || ch > '9') {
+                    header_ok = false;
+                    header_err = "Invalid non-digit Content-Length header";
+                    break;
+                }
+                const size_t digit = static_cast<size_t>(ch - '0');
+                if (parsed > (max_message_bytes_ - digit) / 10u) {
+                    header_ok = false;
+                    header_err = "Content-Length exceeds maximum allowed message size";
+                    break;
+                }
+                parsed = parsed * 10u + digit;
+            }
+            if (!header_ok) break;
+            if (parsed == 0) {
+                header_ok = false;
+                header_err = "Content-Length must be positive";
+                break;
+            }
+            if (saw_content_length && parsed != content_len) {
+                header_ok = false;
+                header_err = "Conflicting duplicate Content-Length headers";
+                break;
+            }
+            saw_content_length = true;
+            content_len = parsed;
+        }
+    }
+
+    if (!header_ok || !saw_content_length) {
+        buf_.erase(0, hdr_end + 4);
+        out_error = header_ok ? "Missing Content-Length header" : header_err;
+        return PollStatus::ProtocolError;
+    }
+
+    const size_t body_start = hdr_end + 4;
+    if (buf_.size() - body_start < content_len) {
+        if (eof) {
+            buf_.clear();
+            out_error = "Truncated MCP message body at EOF";
+            return PollStatus::ProtocolError;
+        }
+        return PollStatus::NeedMoreData;
+    }
+
+    out_frame.payload = buf_.substr(body_start, content_len);
+    out_frame.content_length_framed = true;
+    buf_.erase(0, body_start + content_len);
+    return PollStatus::Frame;
+}
+
 McpServer::McpServer() : server_id_(Uuid7::New()) {}
 McpServer::~McpServer() { Shutdown(); }
 
 bool McpServer::Initialize(const McpServerConfig& config) {
     config_ = config;
+    mcp_protocol_initialized_ = false;
     // Keep all engine logs on stderr so stdout is exclusively the MCP JSON-RPC 2.0 stream!
     Telemetry::Get().SetJsonLogEnabled(false);
     Telemetry::Get().SetLogToStderrOnly(true);
@@ -444,6 +646,7 @@ bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
 
 void McpServer::Shutdown() {
     if (!initialized_) return;
+    mcp_protocol_initialized_ = false;
     snapshots_.clear();
     cloth_sims_.clear();
     material_graphs_.clear();
@@ -622,53 +825,26 @@ int McpServer::RunStdioLoop(std::istream& in, std::ostream& out) {
         out.flush();
     };
 
-    // Interactive windowed desktop MCP mode: real-time main-thread Cocoa/Metal loop + non-blocking MCP JSON-RPC!
+    // Interactive windowed desktop MCP mode: real-time main-thread loop + bounded incremental MCP decoder
     if (!config_.headless && window_ && &in == &std::cin) {
-        std::string rx_buf;
+        McpFrameDecoder decoder;
         bool stdin_eof = false;
         double last_time = FPlatformTime::Seconds();
 
         auto processBufferedMessages = [&]() {
-            while (!rx_buf.empty()) {
-                size_t pos = 0;
-                while (pos < rx_buf.size() && (rx_buf[pos] == ' ' || rx_buf[pos] == '\t' || rx_buf[pos] == '\r' || rx_buf[pos] == '\n')) {
-                    pos++;
+            McpDecodedFrame frame;
+            std::string err;
+            while (true) {
+                const auto st = decoder.NextFrame(stdin_eof, frame, err);
+                if (st == McpFrameDecoder::PollStatus::NeedMoreData) break;
+                if (st == McpFrameDecoder::PollStatus::ProtocolError) {
+                    if (err.rfind("Truncated ", 0) != 0) {
+                        writeReply(MakeJsonRpcError("null", -32700, "Parse error: " + err), false);
+                    }
+                    continue;
                 }
-                if (pos > 0) rx_buf.erase(0, pos);
-                if (rx_buf.empty()) break;
-
-                if (rx_buf[0] == '{') {
-                    size_t nl = rx_buf.find('\n');
-                    if (nl == std::string::npos) {
-                        if (!stdin_eof) break;
-                        nl = rx_buf.size();
-                    }
-                    std::string payload = rx_buf.substr(0, nl);
-                    rx_buf.erase(0, std::min(nl + 1, rx_buf.size()));
-                    while (!payload.empty() && (payload.back() == '\r' || payload.back() == '\n')) payload.pop_back();
-                    if (!payload.empty()) {
-                        writeReply(HandleJsonRpcMessage(payload), false);
-                    }
-                } else {
-                    size_t hdr_end = rx_buf.find("\r\n\r\n");
-                    if (hdr_end == std::string::npos) break;
-                    size_t clen = 0;
-                    std::istringstream hss(rx_buf.substr(0, hdr_end));
-                    std::string line;
-                    while (std::getline(hss, line)) {
-                        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                        std::string low = LowerStr(line);
-                        if (low.rfind("content-length:", 0) == 0) {
-                            clen = static_cast<size_t>(std::strtoull(line.c_str() + 15, nullptr, 10));
-                        }
-                    }
-                    size_t body_start = hdr_end + 4;
-                    if (rx_buf.size() < body_start + clen) break;
-                    std::string payload = rx_buf.substr(body_start, clen);
-                    rx_buf.erase(0, body_start + clen);
-                    if (!payload.empty()) {
-                        writeReply(HandleJsonRpcMessage(payload), true);
-                    }
+                if (!frame.payload.empty()) {
+                    writeReply(HandleJsonRpcMessage(frame.payload), frame.content_length_framed);
                 }
             }
         };
@@ -684,7 +860,7 @@ int McpServer::RunStdioLoop(std::istream& in, std::ostream& out) {
                         char chunk[4096];
                         ssize_t nr = ::read(STDIN_FILENO, chunk, sizeof(chunk));
                         if (nr > 0) {
-                            rx_buf.append(chunk, static_cast<size_t>(nr));
+                            decoder.Feed(chunk, static_cast<size_t>(nr));
                         } else {
                             stdin_eof = true;
                             break;
@@ -723,69 +899,99 @@ int McpServer::RunStdioLoop(std::istream& in, std::ostream& out) {
         return FPlatformMisc::GetExitStatus();
     }
 
-    while (in.good()) {
-        // Peek first non-whitespace character to auto-detect Content-Length vs newline JSON-RPC
-        int ch = in.peek();
-        while (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
-            in.get();
-            ch = in.peek();
-        }
-        if (ch == EOF) break;
-
-        bool use_content_length = false;
-        std::string payload;
-
-        if (ch == '{') {
-            // Newline-delimited JSON-RPC 2.0 (standard MCP stdio transport)
-            std::getline(in, payload);
-            while (!payload.empty() && (payload.back() == '\r' || payload.back() == '\n')) {
-                payload.pop_back();
+    McpFrameDecoder decoder;
+    char chunk[4096];
+    bool eof = false;
+    while (true) {
+        if (!eof) {
+            in.read(chunk, sizeof(chunk));
+            const std::streamsize n = in.gcount();
+            if (n > 0) {
+                decoder.Feed(chunk, static_cast<size_t>(n));
             }
-        } else {
-            // Header-framed (Content-Length: N\r\n\r\n<payload>)
-            use_content_length = true;
-            size_t content_len = 0;
-            std::string line;
-            while (std::getline(in, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line.empty()) break;
-                std::string low = LowerStr(line);
-                if (low.rfind("content-length:", 0) == 0) {
-                    content_len = static_cast<size_t>(std::strtoull(line.c_str() + 15, nullptr, 10));
+            if (!in.good()) {
+                eof = true;
+            }
+        }
+
+        bool made_progress = false;
+        McpDecodedFrame frame;
+        std::string err;
+        while (true) {
+            const auto st = decoder.NextFrame(eof, frame, err);
+            if (st == McpFrameDecoder::PollStatus::NeedMoreData) break;
+            made_progress = true;
+            if (st == McpFrameDecoder::PollStatus::ProtocolError) {
+                if (err.rfind("Truncated ", 0) != 0) {
+                    writeReply(MakeJsonRpcError("null", -32700, "Parse error: " + err), false);
                 }
+                continue;
             }
-            if (content_len == 0) continue;
-            payload.resize(content_len);
-            in.read(payload.data(), static_cast<std::streamsize>(content_len));
-            if (static_cast<size_t>(in.gcount()) < content_len) break;
+            if (!frame.payload.empty()) {
+                writeReply(HandleJsonRpcMessage(frame.payload), frame.content_length_framed);
+            }
         }
 
-        if (payload.empty()) continue;
-        writeReply(HandleJsonRpcMessage(payload), use_content_length);
+        if (eof && !made_progress) break;
     }
     return 0;
 }
 
 std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
-    TSharedPtr<FJsonObject> req;
+    TSharedPtr<FJsonValue> root_val;
     auto reader = TJsonReaderFactory<>::Create(FString(request_json));
-    if (!FJsonSerializer::Deserialize(reader, req) || !req.IsValid()) {
+    if (!FJsonSerializer::Deserialize(reader, root_val) || !root_val.IsValid()) {
         return MakeJsonRpcError("null", -32700, "Parse error: invalid JSON");
     }
+    if (root_val->Type != EJson::Object || !root_val->ObjectVal.IsValid()) {
+        return MakeJsonRpcError("null", -32600, "Invalid Request: expected JSON object");
+    }
+    TSharedPtr<FJsonObject> req = root_val->AsObject();
 
     const bool has_id = req->HasField(TEXT("id"));
-    std::string id_raw = has_id ? SerializeJsonValueRaw(FindJsonField(req, "id")) : "null";
-    std::string method = GetStr(req, "method");
-    if (method.empty()) {
-        return has_id ? MakeJsonRpcError(id_raw, -32600, "Invalid Request: missing method") : "";
+    std::string id_raw = "null";
+    if (has_id) {
+        auto id_val = FindJsonField(req, "id");
+        if (!id_val.IsValid() ||
+            (id_val->Type != EJson::String && id_val->Type != EJson::Number && id_val->Type != EJson::Null)) {
+            return MakeJsonRpcError("null", -32600, "Invalid Request: id must be string, number, or null");
+        }
+        id_raw = SerializeJsonValueRaw(id_val);
     }
 
-    // Notifications (no id) return empty string
-    if (method == "notifications/initialized" || method == "notifications/cancelled") {
+    auto ver_val = FindJsonField(req, "jsonrpc");
+    if (!ver_val.IsValid() || ver_val->Type != EJson::String || ver_val->AsString().Std() != "2.0") {
+        return MakeJsonRpcError(has_id ? id_raw : "null", -32600, "Invalid Request: jsonrpc must be \"2.0\"");
+    }
+
+    auto method_val = FindJsonField(req, "method");
+    if (!method_val.IsValid() || method_val->Type != EJson::String || method_val->AsString().IsEmpty()) {
+        return MakeJsonRpcError(has_id ? id_raw : "null", -32600, "Invalid Request: method must be a non-empty string");
+    }
+    const std::string method = method_val->AsString().Std();
+
+    // JSON-RPC 2.0 §4.1: Notifications (no id) NEVER receive a response.
+    if (!has_id) {
         return "";
     }
 
+    // Validate optional params envelope type up front
+    TSharedPtr<FJsonObject> params;
+    if (req->HasField(TEXT("params"))) {
+        auto pv = FindJsonField(req, "params");
+        if (!pv.IsValid() || pv->Type != EJson::Object || !pv->ObjectVal.IsValid()) {
+            return MakeJsonRpcError(id_raw, -32602, "Invalid params: expected object");
+        }
+        params = pv->AsObject();
+    }
+
+    if (config_.require_initialize && !mcp_protocol_initialized_ &&
+        method != "initialize" && method != "ping") {
+        return MakeJsonRpcError(id_raw, -32002, "Server not initialized: call initialize first");
+    }
+
     if (method == "initialize") {
+        mcp_protocol_initialized_ = true;
         std::ostringstream ss;
         ss << "{\"protocolVersion\":\"2024-11-05\","
            << "\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false},\"prompts\":{\"listChanged\":false}},"
@@ -802,19 +1008,21 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
     }
 
     if (method == "tools/call") {
-        TSharedPtr<FJsonObject> params;
-        if (auto pv = FindJsonField(req, "params"); pv.IsValid() && pv->Type == EJson::Object) {
-            params = pv->AsObject();
+        if (!params.IsValid()) {
+            return MakeJsonRpcError(id_raw, -32602, "Invalid params: expected object");
         }
-        std::string tool_name = GetStr(params, "name");
+        auto name_val = FindJsonField(params, "name");
+        if (!name_val.IsValid() || name_val->Type != EJson::String || name_val->AsString().IsEmpty()) {
+            return MakeJsonRpcError(id_raw, -32602, "Invalid params: missing tool name in tools/call");
+        }
+        const std::string tool_name = name_val->AsString().Std();
         std::string args_json = "{}";
-        if (params.IsValid()) {
-            if (auto av = FindJsonField(params, "arguments"); av.IsValid() && av->Type == EJson::Object) {
-                args_json = SerializeJsonValueRaw(av);
+        if (params->HasField(TEXT("arguments"))) {
+            auto av = FindJsonField(params, "arguments");
+            if (!av.IsValid() || av->Type != EJson::Object) {
+                return MakeJsonRpcError(id_raw, -32602, "Invalid params: arguments must be an object");
             }
-        }
-        if (tool_name.empty()) {
-            return MakeJsonRpcError(id_raw, -32602, "Missing tool name in tools/call");
+            args_json = SerializeJsonValueRaw(av);
         }
         bool is_err = false;
         std::string img_b64;
@@ -833,11 +1041,14 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
     }
 
     if (method == "resources/read") {
-        TSharedPtr<FJsonObject> params;
-        if (auto pv = FindJsonField(req, "params"); pv.IsValid() && pv->Type == EJson::Object) {
-            params = pv->AsObject();
+        if (!params.IsValid()) {
+            return MakeJsonRpcError(id_raw, -32602, "Invalid params: expected object");
         }
-        std::string uri = GetStr(params, "uri");
+        auto uri_val = FindJsonField(params, "uri");
+        if (!uri_val.IsValid() || uri_val->Type != EJson::String || uri_val->AsString().IsEmpty()) {
+            return MakeJsonRpcError(id_raw, -32602, "Invalid params: missing uri in resources/read");
+        }
+        const std::string uri = uri_val->AsString().Std();
         bool ok = false;
         std::string text = ReadResourceUri(uri, ok);
         if (!ok) return MakeJsonRpcError(id_raw, -32002, "Unknown resource URI: " + uri);
@@ -852,11 +1063,14 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
     }
 
     if (method == "prompts/get") {
-        TSharedPtr<FJsonObject> params;
-        if (auto pv = FindJsonField(req, "params"); pv.IsValid() && pv->Type == EJson::Object) {
-            params = pv->AsObject();
+        if (!params.IsValid()) {
+            return MakeJsonRpcError(id_raw, -32602, "Invalid params: expected object");
         }
-        std::string pname = GetStr(params, "name");
+        auto pname_val = FindJsonField(params, "name");
+        if (!pname_val.IsValid() || pname_val->Type != EJson::String || pname_val->AsString().IsEmpty()) {
+            return MakeJsonRpcError(id_raw, -32602, "Invalid params: missing name in prompts/get");
+        }
+        const std::string pname = pname_val->AsString().Std();
         std::string desc = "ooo-engine agent workflow";
         std::string prompt_text = "Call world_get_snapshot, spawn or adjust actors by UUIDv7, set camera_set_view, and verify visually via render_frame_and_capture.";
         if (pname == "build_pbr_material_and_verify") {
@@ -7151,7 +7365,7 @@ int McpServer::RunUnixSocketLoop(const std::string& socket_path, int max_frames)
 
     std::thread net_thread([&]() {
         std::vector<int> clients;
-        std::unordered_map<int, std::string> buffers;
+        std::unordered_map<int, McpFrameDecoder> decoders;
         while (!stop_flag.load(std::memory_order_acquire)) {
             int cfd = ::accept(srv_fd, nullptr, nullptr);
             if (cfd >= 0) {
@@ -7163,22 +7377,27 @@ int McpServer::RunUnixSocketLoop(const std::string& socket_path, int max_frames)
                 char buf[4096];
                 ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
                 if (n > 0) {
-                    buffers[fd].append(buf, static_cast<size_t>(n));
-                    auto& b = buffers[fd];
-                    size_t nl = std::string::npos;
-                    while ((nl = b.find('\n')) != std::string::npos) {
-                        std::string line = b.substr(0, nl);
-                        b.erase(0, nl + 1);
-                        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                        if (!line.empty()) {
+                    auto& dec = decoders[fd];
+                    dec.Feed(buf, static_cast<size_t>(n));
+                    McpDecodedFrame frame;
+                    std::string err;
+                    while (true) {
+                        const auto st = dec.NextFrame(false, frame, err);
+                        if (st == McpFrameDecoder::PollStatus::NeedMoreData) break;
+                        if (st == McpFrameDecoder::PollStatus::ProtocolError) {
+                            const std::string er = MakeJsonRpcError("null", -32700, "Parse error: " + err) + "\n";
+                            (void)::send(fd, er.data(), er.size(), 0);
+                            continue;
+                        }
+                        if (!frame.payload.empty()) {
                             std::lock_guard<std::mutex> lk(q_mu);
-                            q.push({fd, std::move(line)});
+                            q.push({fd, std::move(frame.payload)});
                         }
                     }
                     ++i;
                 } else if (n == 0) {
                     ::close(fd);
-                    buffers.erase(fd);
+                    decoders.erase(fd);
                     clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(i));
                 } else {
                     ++i;

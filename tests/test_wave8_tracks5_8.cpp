@@ -403,6 +403,7 @@ OOOVIO_TEST(Wave8_Track8_McpSceneIntelligenceAndComposition) {
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 640; cfg.height = 360;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     auto sp = CallMcpW8(srv, 1, "actor_spawn",
         R"({"kind":"static_mesh","shape":"box","size_cm":120,"location":[240,0,60],"color":[0.9,0.35,0.2,1.0]})");
@@ -434,6 +435,7 @@ OOOVIO_TEST(Wave8_Track8_McpAutonomousQaPlaytestSwarm) {
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 320; cfg.height = 180;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // 1. Clean 8-world parallel rollout
     auto clean = CallMcpW8(srv, 1, "qa_run_autonomous_playtest_swarm",
@@ -471,6 +473,7 @@ OOOVIO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 480; cfg.height = 270;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // Exact 120 tools check
     TSharedPtr<FJsonObject> tl;
@@ -532,6 +535,7 @@ OOOVIO_TEST(Wave8_Track8_VisualShowcaseContactSheet) {
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 1280; cfg.height = 720;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // Populate a rich architectural hero scene with varied materials and accent lights
     auto sp1 = CallMcpW8(srv, 1, "actor_spawn",

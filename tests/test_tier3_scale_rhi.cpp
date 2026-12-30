@@ -22,7 +22,7 @@ namespace fs = std::filesystem;
 OOOVIO_TEST(Tier3_DynamicGpuSdfGiProbeTracing) {
     OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Tier3_DynamicGpuSdfGiProbeTracing");
     auto dev = ooovio_test::CreatePlatformTestRHIDevice();
-    if (!dev || !dev->Initialize(256, 144, true, nullptr)) return;
+    CHECK(dev != nullptr && dev->Initialize(256, 144, true, nullptr));
 
     // Build a real 3D Global SDF containing a solid wall box
     ooovio::CollisionWorld cworld;
@@ -76,8 +76,9 @@ OOOVIO_TEST(Tier3_DynamicGpuSdfGiProbeTracing) {
 }
 
 OOOVIO_TEST(Tier3_Metal3HardwareMeshShadersAndHiZPyramid) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Tier3_Metal3HardwareMeshShadersAndHiZPyramid");
     ooovio::Renderer renderer;
-    if (!renderer.Initialize(256, 144, true, nullptr)) return;
+    CHECK(renderer.Initialize(256, 144, true, nullptr));
 
     // On Apple Silicon macOS 13+, Metal 3 hardware mesh shaders ([[object]] + [[mesh]]) must be live
     CHECK(renderer.Device()->SupportsMeshShaders());

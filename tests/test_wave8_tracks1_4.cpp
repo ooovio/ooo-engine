@@ -218,7 +218,7 @@ TSharedPtr<FJsonObject> ParseToolPayloadW8(const std::string& rpc_line) {
 // ============================================================================
 OOOVIO_TEST(Wave8_Track1_CropoutAAAIslandAndOcean) {
     const std::string uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
-    if (!fs::exists(uproj)) return;
+    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave8ArtifactDirA) + "/wave8_track1_cropout_aaa_island_ocean.png";
     std::vector<std::string> reqs = {
@@ -813,7 +813,7 @@ OOOVIO_TEST(Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows) {
 OOOVIO_TEST(Wave8_Track4_ActionRoguelikeVisualCheck) {
     const std::string ar_proj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
     const std::string uproj = fs::exists(ar_proj) ? ar_proj : "";
-    if (uproj.empty()) return;
+    if (uproj.empty()) OOOVIO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave8ArtifactDirA) + "/wave8_track4_ar_polish.png";
     std::vector<std::string> reqs = {

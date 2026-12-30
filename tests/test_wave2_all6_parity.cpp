@@ -898,6 +898,7 @@ OOOVIO_TEST(Wave2_Track6_AgentAuthoringAndBench) {
     cfg.width = 320;
     cfg.height = 180;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // Spawn static mesh box actor & skeletal character actor
     auto box_res = CallMcpW2(srv, 1, "actor_spawn",

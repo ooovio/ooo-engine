@@ -227,12 +227,40 @@ public:
     std::vector<uint8_t> CustomBlob;
 };
 
+enum class EVioSaveFailureStage : uint8_t {
+    None = 0,
+    Write,
+    FlushSync,
+    Close,
+    Validate,
+    Replace
+};
+
+struct FVioSaveOptions {
+    // When true, calls _commit (Windows) or fsync (POSIX) on the temp file
+    // (and best-effort directory fsync on POSIX) before atomic replacement.
+    bool bSyncToDisk = true;
+    // When true, copies any existing slot file to "<slot>.sav.bak" before commit.
+    bool bKeepBackup = false;
+};
+
 class UVioSaveGameSystem : public UObject {
     OOOVIO_DECLARE_CLASS(UVioSaveGameSystem, UObject, VioFramework)
 public:
+    static constexpr uint64_t kMaxSaveFileBytes = 64ull * 1024ull * 1024ull;
+    static constexpr uint64_t kMaxSaveRawBytes = 128ull * 1024ull * 1024ull;
+    static constexpr uint32_t kMaxSaveEntryCount = 1000000u;
+
+    // Writes to a sibling temp file, flushes/syncs, closes, validates digest from disk,
+    // optionally backs up prior save, and atomically replaces the destination slot.
     static bool SaveGameToSlot(const UVioSaveGame* SaveObj,
                                const std::string& Directory,
                                const std::string& SlotName);
+
+    static bool SaveGameToSlot(const UVioSaveGame* SaveObj,
+                               const std::string& Directory,
+                               const std::string& SlotName,
+                               const FVioSaveOptions& Options);
 
     static UVioSaveGame* LoadGameFromSlot(const std::string& Directory,
                                           const std::string& SlotName,
@@ -243,6 +271,8 @@ public:
     static std::vector<std::string> ListSaveSlots(const std::string& Directory);
 
     static std::string GetSlotFilePath(const std::string& Directory, const std::string& SlotName);
+
+    static void SetFailureInjectionStageForTesting(EVioSaveFailureStage Stage);
 };
 
 // ============================================================================

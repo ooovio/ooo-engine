@@ -319,6 +319,7 @@ OOOVIO_TEST(All6Parity_TrackC_NativeAnimBlueprintUAssetExecution) {
     cfg.width = 256;
     cfg.height = 144;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     const std::string gideon_abp = ooovio_test::ActionRoguelikeRoot() + "/Content/ControlRig/Characters/Mannequins/Animations/Gideon/GideonManny_AnimBlueprint.uasset";
     const std::string target_abp = fs::is_regular_file(gideon_abp, ec) ? gideon_abp
@@ -457,6 +458,7 @@ OOOVIO_TEST(All6Parity_TrackE_McpAuthoringBlueprintVfxMetaSoundAndAVAssert) {
     cfg.width = 320;
     cfg.height = 180;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // Verify 120 MCP tools exposed
     auto tl = ParseJsonObj6(srv.HandleJsonRpcMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"));
@@ -563,6 +565,7 @@ OOOVIO_TEST(All6Parity_TrackF_VioGauntlet55StressTestAndCookedIoStore) {
     cfg.width = 640;
     cfg.height = 360;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
     UWorld* world = srv.World();
     CHECK(world != nullptr);
 

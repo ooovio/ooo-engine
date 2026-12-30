@@ -16,11 +16,19 @@ typedef struct OoovioUuid7 {
 OoovioUuid7 ooovio_uuid7_nil(void);
 OoovioUuid7 ooovio_uuid7_new(void);
 bool ooovio_uuid7_is_nil(OoovioUuid7 id);
+bool ooovio_uuid7_is_rfc9562_v7(OoovioUuid7 id);
 int ooovio_uuid7_compare(OoovioUuid7 a, OoovioUuid7 b);
 bool ooovio_uuid7_equal(OoovioUuid7 a, OoovioUuid7 b);
 uint64_t ooovio_uuid7_hash(OoovioUuid7 id);
 uint64_t ooovio_uuid7_timestamp_ms(OoovioUuid7 id);
 void ooovio_uuid7_to_string(OoovioUuid7 id, char out[37]);
+/*
+ * Parses a full-string UUID in either:
+ *   - canonical RFC 9562 36-char 8-4-4-4-12 form (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx), or
+ *   - compact 32-char hex form (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx).
+ * Accepts ASCII hex digits only; rejects misplaced hyphens, whitespace, trailing text,
+ * and invalid lengths. Leaves *out unmodified on failure. Allows nil UUID bytes.
+ */
 bool ooovio_uuid7_from_string(const char* str, OoovioUuid7* out);
 
 #ifdef __cplusplus
@@ -42,6 +50,7 @@ struct Uuid7 {
 
     bool IsNil() const { return ooovio_uuid7_is_nil(raw); }
     bool IsValid() const { return !IsNil(); }
+    bool IsRfc9562V7() const { return ooovio_uuid7_is_rfc9562_v7(raw); }
     uint64_t TimestampMs() const { return ooovio_uuid7_timestamp_ms(raw); }
     uint64_t Hash() const { return ooovio_uuid7_hash(raw); }
 

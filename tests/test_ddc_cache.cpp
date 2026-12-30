@@ -118,7 +118,7 @@ OOOVIO_TEST(DDC_MetalBinaryArchiveAutoPersistenceRoundTrip) {
         auto dev = ooovio_test::CreatePlatformTestRHIDevice();
         CHECK(dev != nullptr);
         dev->SetShaderCachePath(cache_file.string());
-        if (!dev->Initialize(64, 64, true, nullptr)) return;
+        CHECK(dev->Initialize(64, 64, true, nullptr));
         // Shutdown automatically calls FlushShaderCache() -> writes binary archive on disk
         dev->Shutdown();
     }

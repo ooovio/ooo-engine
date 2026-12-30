@@ -187,7 +187,7 @@ OOOVIO_TEST(ARCombat_TypedDataTableUhtStructAndEqsRing) {
 OOOVIO_TEST(ARCombat_RealActionRoguelikeMannyAndDataTableAssets) {
     const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
     std::error_code ec;
-    if (!fs::is_directory(ar_root + "/Content", ec)) return;
+    if (!fs::is_directory(ar_root + "/Content", ec)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     FPaths::SetProjectDir(FString(ar_root.c_str()));
 

@@ -107,6 +107,7 @@ OOOVIO_TEST(Bucket4_NewMcpToolsEndToEnd) {
     cfg.height = 144;
     cfg.headless = true;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     auto callTool = [&](const std::string& name, const std::string& args_json) {
         std::string req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" +

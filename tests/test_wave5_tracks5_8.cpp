@@ -167,6 +167,7 @@ OOOVIO_TEST(Wave5_Track5a_SemanticActorUuidPickBufferAnd2dBboxesMcp) {
     McpServerConfig cfg;
     cfg.headless = true; cfg.width = 960; cfg.height = 540;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     std::vector<std::string> spawned_ids;
     const char* specs[4] = {
@@ -269,6 +270,7 @@ OOOVIO_TEST(Wave5_Track5c_ParallelMultiWorldBatchSimulation32Worlds) {
     McpServerConfig cfg;
     cfg.headless = true; cfg.width = 320; cfg.height = 180;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
     for (int i = 0; i < 4; ++i) {
         CallMcpToolW5B(srv, "actor_spawn",
             "{\"kind\":\"static_mesh\",\"shape\":\"cube\",\"location\":[" + std::to_string(i * 100) + ",0,50]}");
@@ -428,6 +430,7 @@ OOOVIO_TEST(Wave5_Track6b_OpenUsdAsciiImportExportRoundTrip) {
     McpServerConfig cfg;
     cfg.headless = true; cfg.width = 320; cfg.height = 180;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     CallMcpToolW5B(srv, "actor_spawn",
         "{\"kind\":\"static_mesh\",\"shape\":\"cube\",\"size_cm\":100,\"location\":[150,250,50],\"color\":[0.85,0.25,0.15,1],\"roughness\":0.3,\"metallic\":0.8}");

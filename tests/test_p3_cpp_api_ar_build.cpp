@@ -77,7 +77,7 @@ OOOVIO_TEST(P3_ActionRoguelikeOutOfTreeCompiledDylibLoadsCleanly) {
     const std::string ar_out   = ooovio_test::TempFilePath("ar_ooovio_build");
     const std::string ar_dylib = ar_out + "/Binaries/Ooovio/libActionRoguelike.dylib";
     std::error_code ec;
-    if (!fs::is_regular_file(ar_uproj, ec)) return;
+    if (!fs::is_regular_file(ar_uproj, ec)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     if (!fs::is_regular_file(ar_dylib, ec)) {
         BuildOptions bo;

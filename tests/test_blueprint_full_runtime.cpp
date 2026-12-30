@@ -367,7 +367,7 @@ OOOVIO_TEST(BPFull_CropoutRealAssetsVerification) {
     const std::string root = ooovio_test::CropoutRoot();
     std::error_code ec;
     if (!fs::exists(root + "/CropoutSampleProject.uproject", ec)) {
-        return; // Guarded when optional external Cropout fixture is absent
+        OOOVIO_SKIP_TEST("optional sample project not present");
     }
 
     // 1. Verify DataTables (DT_Buidables & DT_Jobs)

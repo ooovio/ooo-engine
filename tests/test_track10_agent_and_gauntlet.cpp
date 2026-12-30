@@ -116,6 +116,17 @@ OOOVIO_TEST(Track10_HotReloadStatePreserveReplayVisualAssertAndUnixSocketMcp) {
     }
     CHECK(cfd >= 0);
     if (cfd >= 0) {
+        std::string init_req = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}\n";
+        CHECK(::send(cfd, init_req.data(), init_req.size(), 0) == static_cast<ssize_t>(init_req.size()));
+        std::string init_resp;
+        char init_buf[4096];
+        for (int tries = 0; tries < 200 && init_resp.find('\n') == std::string::npos; ++tries) {
+            ssize_t n = ::recv(cfd, init_buf, sizeof(init_buf), 0);
+            if (n > 0) init_resp.append(init_buf, static_cast<size_t>(n));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(init_resp.find("protocolVersion") != std::string::npos);
+
         std::string req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
         CHECK(::send(cfd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
         std::string resp;
@@ -173,6 +184,7 @@ OOOVIO_TEST(Track10_VioShowcase5thProjectCookedIoStoreFullPipeline) {
     mcfg.width = 256;
     mcfg.height = 144;
     CHECK(srv.Initialize(mcfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     CHECK(CallMcpTool(srv, 1, "actor_spawn",
         "{\"kind\":\"static_mesh\",\"shape\":\"box\",\"size_cm\":140,\"location\":[260,-110,90],\"scale\":[0.5,0.5,2.2],\"color\":[0.08,2.8,3.2,1.0],\"roughness\":0.2}").IsValid());

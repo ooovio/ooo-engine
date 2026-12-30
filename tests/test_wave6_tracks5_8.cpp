@@ -826,6 +826,7 @@ OOOVIO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
     cfg.width = 480;
     cfg.height = 270;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // Verify 120 MCP tools
     TSharedPtr<FJsonObject> tl;
@@ -938,6 +939,7 @@ OOOVIO_TEST(Wave6_Track8_FourProjectStressAndVisualRender) {
     cfg.width = 960;
     cfg.height = 540;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     // Populate a rich 24-actor multi-material scene + UI overlay + live physics + H.264 video capture
     for (int i = 0; i < 16; ++i) {

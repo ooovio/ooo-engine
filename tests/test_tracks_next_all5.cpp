@@ -687,6 +687,7 @@ OOOVIO_TEST(TracksAll5_Track5_McpAuthoringDebuggerProfilerTraceAndPackaging) {
     cfg.height = 90;
     McpServer srv;
     CHECK(srv.Initialize(cfg));
+    (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
     auto callTool = [&](int id, const std::string& name, const std::string& args_json) -> std::string {
         std::string req = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +

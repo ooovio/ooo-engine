@@ -45,10 +45,9 @@ bool RunMcpSubprocess(const std::vector<std::string>& requests,
         if (!::ooovio_test::HasLivePlatformGpu()) {                                      \
             if (::ooovio_test::RequireLiveGpu()) {                                       \
                 CHECK(false);                                                            \
-            } else {                                                                     \
-                std::printf("  [SKIP] %s: no live platform GPU on host\n", (Tag));       \
+                return;                                                                  \
             }                                                                            \
-            return;                                                                      \
+            OOOVIO_SKIP_TEST(std::string(Tag) + ": no live platform GPU on host");       \
         }                                                                                \
     } while (0)
 
@@ -57,9 +56,8 @@ bool RunMcpSubprocess(const std::vector<std::string>& requests,
         if (!::ooovio_test::HasLiveVulkanHardware()) {                                   \
             if (::ooovio_test::RequireLiveGpu()) {                                       \
                 CHECK(false);                                                            \
-            } else {                                                                     \
-                std::printf("  [SKIP] %s: no live Vulkan GPU on host\n", (Tag));         \
+                return;                                                                  \
             }                                                                            \
-            return;                                                                      \
+            OOOVIO_SKIP_TEST(std::string(Tag) + ": no live Vulkan GPU on host");         \
         }                                                                                \
     } while (0)

@@ -291,7 +291,7 @@ OOOVIO_TEST(Wave7_Track1_CropoutStylizedVillageAndVillagers) {
 
     // 3. Load real Cropout /Game/Village & render 1280x720 stylized showcase PNG
     const std::string uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
-    if (!fs::exists(uproj)) return;
+    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
     const std::string png_out = std::string(kWave7ArtifactDirA) + "/wave7_track1_cropout_stylized_village.png";
     std::vector<std::string> reqs = {
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})",
@@ -310,7 +310,7 @@ OOOVIO_TEST(Wave7_Track1_CropoutStylizedVillageAndVillagers) {
 // ============================================================================
 OOOVIO_TEST(Wave7_Track1_ActionRoguelikeFullCombatLoop) {
     const std::string uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
-    if (!fs::exists(uproj)) return;
+    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave7ArtifactDirA) + "/wave7_track1_ar_full_combat_loop.png";
     std::vector<std::string> reqs = {
@@ -337,9 +337,9 @@ OOOVIO_TEST(Wave7_Track1_ActionRoguelikeFullCombatLoop) {
 // ============================================================================
 OOOVIO_TEST(Wave7_Track1_SampleProjectLiveMcpTourAndVideo) {
     const char* env_uproj = std::getenv("OOOVIO_SAMPLE_UPROJECT");
-    if (!env_uproj || env_uproj[0] == '\0') return;
+    if (!env_uproj || env_uproj[0] == '\0') OOOVIO_SKIP_TEST("OOOVIO_SAMPLE_UPROJECT not set");
     const std::string uproj = ooovio_test::NormalizeSlashes(env_uproj);
-    if (!fs::exists(uproj)) return;
+    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave7ArtifactDirA) + "/wave7_track1_sample_tour_mcp.png";
     const std::string mp4_tmp = ooovio_test::TempFilePath("ooovio_w7_sample_tour.mp4");

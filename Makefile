@@ -132,8 +132,8 @@ endif
 	fi
 
 check-hygiene:
-	@! grep -rnE "Nanite|Lumen|Chaos|MetaHuman|WorldPartition|World Partition|Unreal Engine|Epic Games" include/ooovio/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md CMakeLists.txt Dockerfile.linux
-	@! grep -rnE "/Users/|/home/|antigravity-cli" include/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md CMakeLists.txt Dockerfile.linux
+	@! grep -rnE "Nanite|Lumen|Chaos|MetaHuman|WorldPartition|World Partition|Unreal Engine|Epic Games" include/ooovio/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md HANDOFF.md CMakeLists.txt Dockerfile.linux
+	@! grep -rnE "/Users/|/home/|antigravity-cli" include/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md HANDOFF.md CMakeLists.txt Dockerfile.linux
 	@echo "Hygiene check passed: 0 trademark matches, 0 hardcoded user paths."
 
 $(OBJ_DIR)/%.o: src/%.c

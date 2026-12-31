@@ -21,6 +21,15 @@ Produces a 45-second, `1920x1080`, `60fps` MP4 with synchronized flythrough foot
 - **`ffmpeg`** and **`ffprobe`** on `PATH`
 - **Python 3.10+** with `numpy`, `pillow`, `scipy`, `psutil`
 
+### Linux Headless Prerequisites
+
+On headless Ubuntu/Debian systems, install these runtime packages so UE 5.9.0 and Vulkan operate properly:
+- **`libnspr4` and `libnss3`** — required by `UnrealEditor-Cmd` (`libUnrealEditor-MainFrame.so`) during `-run=Cook` (missing `libnspr4.so` causes `SIGSEGV`).
+- **`Xvfb`** (e.g. `DISPLAY=:97 SDL_VIDEODRIVER=x11`) — provides an offscreen X11 surface for Vulkan capture.
+- **Full NVIDIA Vulkan ICD** — compute-only driver packages omit graphics libraries; install `libnvidia-gl-*`, `libegl1`, `libgles2`, and run `sudo ldconfig`, then set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json` so Vulkan targets the hardware GPU instead of `llvmpipe`.
+
+> **UE 5.9.0 Linux capture workaround**: Upstream `MovieRenderPipeline` hits a timing bug on Linux Vulkan (`MoviePipelineTiming.cpp:243`, producing frozen/inverted frames). On Linux, `reproduce.py` automatically switches Stage 4 to `AutomatedLevelSequenceCapture` with `-MovieWarmUpFrames=8`, `r.MotionBlurQuality 0`, hardware ray-tracing CVars, full Epic scalability (`sg.*Quality 3`), and auto-detected frame zero-padding.
+
 ## One-Command Reproduction
 
 ```bash
@@ -52,9 +61,10 @@ bash <video_output_dir>/render.sh
 # Output: <video_output_dir>/out/ooo_vs_ue5_bistro.mp4
 ```
 
-Pre-rendered Windows RTX 4070 SUPER comparison video artifacts:
-- DX12 + CUDA: [`videos/ooo_vs_ue5_bistro_4070_super_dx12.mp4`](../../videos/ooo_vs_ue5_bistro_4070_super_dx12.mp4)
-- Vulkan 1.3: [`videos/ooo_vs_ue5_bistro_4070_super_vulkan.mp4`](../../videos/ooo_vs_ue5_bistro_4070_super_vulkan.mp4)
+Pre-rendered comparison video artifacts:
+- Windows RTX 4070 SUPER (DX12 + CUDA): [`videos/ooo_vs_ue5_bistro_4070_super_dx12.mp4`](../../videos/ooo_vs_ue5_bistro_4070_super_dx12.mp4)
+- Windows RTX 4070 SUPER (Vulkan 1.3): [`videos/ooo_vs_ue5_bistro_4070_super_vulkan.mp4`](../../videos/ooo_vs_ue5_bistro_4070_super_vulkan.mp4)
+- Linux NVIDIA L4 (Vulkan 1.3): [`videos/ooo_vs_ue5_bistro_l4_vulkan.mp4`](../../videos/ooo_vs_ue5_bistro_l4_vulkan.mp4)
 
 ## Reference Results (Windows 11, RTX 4070 SUPER)
 
@@ -83,6 +93,28 @@ Host: `Intel(R) Core(TM) i9-14900F` (`24C / 32T`), `31.85 GB` RAM, `NVIDIA GeFor
 - **Key Vulkan Parity Fixes**: 2048px matrix-cached 3-cascade CSM with 5-plane orthographic caster culling (retaining casters between sun and cascade near plane), 16-tap Poisson PCF with cascade fallback, translucent alpha preservation (`srcAlpha=ZERO, dstAlpha=ONE`) for accurate opaque `amb_ratio`, pre-fog `direct_col` / `amb_col` split with froxel-gated aerial perspective (`flags & 128u`), 2-ring GTAO + 8-step screen-space contact micro-shadows + `surf_proxy`-gated SSGI, 64-bin GPU Auto-Exposure (`ae_hist_buf_` / `ae_state_buf_`), `MultiBounceAO`, and roughness-attenuated specular IBL.
 
 *Known subtle visual differences vs UE 5.9.0 Lumen HW RT: (1) DXR window/glass reflections shade off-screen hits with per-instance mean albedo rather than full textured surface cache cards, so reflected cobbles/foliage appear smoother; (2) recessed doorways and under-awning valances have slightly deeper shadow contrast; (3) the shaded vertical red awning valance shows a minor saturation/coral shift (`1.43%` chroma outlier peak at `t=14s`); and (4) distant sunlit archway haze is slightly softer in UE 5.9.*
+
+## Reference Results (Linux, NVIDIA L4 — Vulkan 1.3)
+
+Host: `Ubuntu 24.04.5 LTS`, `Intel(R) Xeon(R) CPU @ 2.20GHz` (`4C / 8T`), `31.34 GB` RAM, `NVIDIA L4` (`23034 MB` VRAM, driver `580.196.11`), `Unreal Engine 5.9.0`, `1920x1080` offscreen uncapped.
+
+| Metric | Unreal Engine 5.9.0 (Vulkan 1.3) | ooo-engine (Vulkan 1.3) | Delta |
+|---|---:|---:|---:|
+| **Uncapped Avg FPS** | `60.1` | **`134.7`** | **2.24x faster** |
+| **1% Low FPS** | `28.8` | **`116.7`** | **4.05x smoother** |
+| **Frame Time (Avg / P95)** | `16.63 / 23.87 ms` | **`7.42 / 8.11 ms`** | **2.24x lower avg** |
+| **Per-Second Wins vs UE5** | — | **`36/36`** *(+46.4 to +118.5 FPS)* | — |
+| **Peak RAM RSS** | `5,990.7 MB` | **`308.3 MB`** | **19.4x less RAM** |
+| **Peak GPU VRAM** | `3,114.0 MB` | **`290.0 MB`** | **10.7x less VRAM** |
+| **Fresh Cook / Package Time** | `523.05 s` (`379.54 MB`) | **`4.559 s` (`108.13 MB`)** | **114.7x faster** |
+| **Launch to Frame 1** | `33.01 s` | **`6.78 s`** | **4.87x faster** |
+| **Engine Disk Footprint** | `81.44 GB` | **`77.76 MB`** | **1,072.5x smaller** |
+| **2160-Frame 1080p60 Capture** | `90.7 s` (`MAD=72.6`) | **`87.2 s` (`MAD=77.21`)** | **1.04x faster** |
+
+*Note: `ooo-engine` averaged `500` visible draw calls and `1,182,989` visible triangles/frame (`cpu_tick_ms=0.06 ms`); UE5 CSV did not emit draw/triangle counts. Cross-OS determinism: `ooo-engine` Vulkan rendered `MAD=77.21` identically on both Linux NVIDIA L4 and Windows RTX 4070 SUPER (`dt=0` alignment verified against UE5 with minimum mean MAE `23.74` across `-2f..+2f`).*
+
+- **Visual Parity Gate vs UE 5.9.0 Linux Vulkan (`numpy+pil`)**: `avg_dL=3.38` (`<= 6.0` PASS), `avg_dRB=0.027` (`<= 0.055` PASS), `avg_edge=0.751` (`>= 0.74` PASS), `maxChroma=1.175%` (`<= 1.50%` PASS), `maxPurp=0.000%` (`<= 0.02%` PASS). Near-threshold misses occurred only at `t=14s`: `avg_ssim=0.689` (`< 0.69`), `maxT=90.1` (`> 84.0`), `maxP95T=77.7` (`> 73.0`).
+  - Per-timestamp breakdown: `t=4s` (`dL=4.0, dRB=0.034, ssim=0.733, edge=0.757, maxT=84.1, p95T=61.7`), `t=14s` (`dL=0.6, dRB=0.017, ssim=0.586, edge=0.712, maxT=90.1, p95T=77.7`), `t=24s` (`dL=6.5, dRB=0.031, ssim=0.697, edge=0.774, maxT=71.8, p95T=67.5`), `t=34s` (`dL=2.4, dRB=0.024, ssim=0.741, edge=0.760, maxT=69.1, p95T=58.2`).
 
 ### Feature Parity (Live GPU Passes Only — 75/75 DX12 HLSL Entry Points Wired)
 

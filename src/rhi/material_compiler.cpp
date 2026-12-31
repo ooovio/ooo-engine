@@ -3450,7 +3450,7 @@ struct PbrVSOut {
 };
 
 static float HlslMatD_GGX(float ndh, float rough) {
-    float a = rough * rough;
+    float a = max(rough * rough, 0.002);
     float a2 = a * a;
     float d = ndh * ndh * (a2 - 1.0) + 1.0;
     return a2 / max(3.14159265 * d * d, 1e-5);
@@ -3462,7 +3462,77 @@ static float HlslMatG_Smith(float ndv, float ndl, float rough) {
     return gv * gl;
 }
 
-float4 custom_pbr_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) : SV_Target {
+static float3 HlslMatEvalSky(float3 dir) {
+    float3 sun_dir = normalize(g_frame.sun_dir.xyz + float3(0.0, 0.0, 1e-5));
+    float sun_elev = clamp(sun_dir.z, -0.15, 1.0);
+    float view_elev = max(dir.z, 0.0);
+    const float3 beta_R = float3(5.8e-3, 13.5e-3, 33.1e-3);
+    const float beta_M = 21.0e-3;
+    float opt_view = 1.0 / (view_elev + 0.085);
+    float opt_sun  = 1.0 / (max(sun_elev, 0.03) + 0.14);
+    float cos_theta = dot(dir, sun_dir);
+    float rayleigh_phase = 0.75 * (1.0 + cos_theta * cos_theta);
+    const float g = 0.78;
+    float g2 = g * g;
+    float mie_phase = (1.0 - g2) / max(4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-3), 1.5), 1e-4);
+    float3 tau_sun = exp(-(beta_R * 22.0 + float3(beta_M * 6.0, beta_M * 6.0, beta_M * 6.0)) * opt_sun);
+    float3 tau_view = exp(-(beta_R * 18.0 + float3(beta_M * 4.5, beta_M * 4.5, beta_M * 4.5)) * opt_view);
+    float3 scatter_R = beta_R * 26.0 * rayleigh_phase * (1.0 - tau_view);
+    float3 scatter_M = float3(beta_M * 2.4, beta_M * 2.4, beta_M * 2.4) * (0.35 + mie_phase * 2.2) * (1.0 - exp(-beta_M * 6.5 * opt_view));
+    float3 sun_rad = g_frame.sun_color.rgb * lerp(float3(1.15, 0.65, 0.35), float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.35, sun_elev));
+    float3 sky = (scatter_R + scatter_M) * tau_sun * sun_rad * 1.15;
+    float horizon_haze = pow(1.0 - view_elev, 4.5);
+    sky += g_frame.sky_color.rgb * (0.14 + 0.28 * horizon_haze) * max(sun_elev + 0.22, 0.12);
+    if (dir.z < 0.0) {
+        float3 warm_g = float3(0.26, 0.26, 0.22) + sun_rad * (max(sun_elev, 0.0) * 0.16);
+        float3 deep_g = float3(0.11, 0.13, 0.12);
+        sky = lerp(sky, lerp(warm_g, deep_g, saturate(-dir.z * 2.5)), smoothstep(0.0, -0.14, dir.z));
+    }
+    return max(sky, float3(0.0, 0.0, 0.0));
+}
+
+static float HlslMatSampleCsmPCF(float3 wp, float3 wn, float dist_cm, float ndl) {
+    if (g_frame.cascade_splits.x <= 1.0 || g_frame.shadow_params.x < 0.5) return 1.0;
+    int cidx = 2;
+    if (dist_cm < g_frame.cascade_splits.x) cidx = 0;
+    else if (dist_cm < g_frame.cascade_splits.y) cidx = 1;
+    float texel_cm = (cidx == 0) ? 2.5 : ((cidx == 1) ? 9.5 : 32.0);
+    float3 biased_wp = wp + wn * (texel_cm * (0.75 + 1.5 * (1.0 - saturate(ndl))));
+    float4 sc = mul(g_frame.cascade_view_proj[cidx], float4(biased_wp, 1.0));
+    if (abs(sc.w) < 1e-5) return 1.0;
+    float3 ndc = sc.xyz / sc.w;
+    float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0) return 1.0;
+    float bias = max(g_frame.shadow_params.y, 0.0006) + (1.0 - saturate(ndl)) * 0.0018;
+    float texel = (g_frame.shadow_params.z > 0.00001) ? g_frame.shadow_params.z : (1.0 / 1024.0);
+    float vis = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float d = g_shadow_arr.SampleLevel(g_nearest_samp, float3(uv + float2((float)dx, (float)dy) * texel, (float)cidx), 0).r;
+            vis += (ndc.z - bias <= d) ? 1.0 : 0.0;
+        }
+    }
+    return vis / 9.0;
+}
+
+static float3 HlslMatACESFilm(float3 x) {
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
+static float3 HlslMatLinearToSRGB(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, float3(1e-6, 1e-6, 1e-6)), float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) - 0.055;
+    return lerp(hi, lo, step(c, float3(0.0031308, 0.0031308, 0.0031308)));
+}
+
+struct CustomPbrMRTOut {
+    float4 hdr_color    : SV_Target0;
+    float4 normal_rough : SV_Target1;
+    float4 albedo_metal : SV_Target2;
+};
+
+static CustomPbrMRTOut EvaluateCustomMaterialHDR(PbrVSOut input, bool is_front) {
     float3 to_cam = g_frame.camera_pos.xyz - input.world_pos;
     float dist_cm = length(to_cam);
     float3 V = to_cam / max(dist_cm, 1e-4);
@@ -3484,10 +3554,10 @@ float4 custom_pbr_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) : SV_Target
 
     if (g_draw.extra_params.x > 0.001 && mo.opacity < g_draw.extra_params.x) discard;
 
-    float3 albedo = clamp(mo.base_color * g_draw.base_color.rgb, 0.0, 4.0);
+    float3 albedo = clamp(mo.base_color * g_draw.base_color.rgb, 0.0, 4.0) * lerp(1.0, mo.ambient_occlusion, 0.55);
     float rough = clamp(mo.roughness, 0.05, 0.98);
     float metallic = clamp(mo.metallic, 0.0, 1.0);
-    float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float3 F0 = lerp(float3(0.08 * clamp(mo.specular, 0.0, 1.0), 0.08 * clamp(mo.specular, 0.0, 1.0), 0.08 * clamp(mo.specular, 0.0, 1.0)), albedo, metallic);
 
     float3 L = normalize(g_frame.sun_dir.xyz + float3(0.0, 0.0, 1e-5));
     float3 H = normalize(V + L);
@@ -3498,9 +3568,17 @@ float4 custom_pbr_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) : SV_Target
 
     float3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
     float3 spec = (HlslMatD_GGX(ndh, rough) * HlslMatG_Smith(ndv, ndl, rough) * F) / max(4.0 * ndv * ndl, 0.001);
+    float brdf_x = clamp(1.0 - rough * 0.55 - (1.0 - ndv) * 0.35, 0.15, 0.96);
+    float brdf_y = clamp(pow(1.0 - ndv, 4.0) * (1.0 - rough * 0.65), 0.0, 0.85);
+    float Ess = clamp(brdf_x + brdf_y, 0.05, 1.0);
+    float Ems = max(1.0 - Ess, 0.0);
+    float3 Favg = F0 + (1.0 - F0) / 21.0;
+    float3 FmsEms = (Ems * Favg) / max(float3(1.0, 1.0, 1.0) - Favg * Ems, float3(0.05, 0.05, 0.05));
+    spec *= (1.0 + FmsEms);
     float3 kD = (1.0 - F) * (1.0 - metallic);
-    float3 sun_rad = g_frame.sun_color.rgb * max(g_frame.sun_dir.w, 0.1) * 1.25;
-    float3 color = (kD * albedo / 3.14159265 + spec) * sun_rad * ndl;
+    float shadow = HlslMatSampleCsmPCF(input.world_pos, N, dist_cm, ndl);
+    float3 sun_rad = g_frame.sun_color.rgb * max(g_frame.sun_dir.w, 0.1) * 1.35;
+    float3 color = (kD * albedo / 3.14159265 + spec) * sun_rad * ndl * shadow;
 
     uint pl_cnt = min((uint)max(g_frame.post_params.w, 0.0), 16u);
     for (uint i = 0u; i < pl_cnt; ++i) {
@@ -3516,15 +3594,42 @@ float4 custom_pbr_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) : SV_Target
             color += (albedo / 3.14159265) * prad * p_ndl;
         }
     }
-    color += albedo * g_frame.sky_color.rgb * 0.35 + mo.emissive;
+
+    float sky_i = clamp(g_frame.sun_color.w, 0.35, 4.0);
+    float sky_diff_scale = lerp(0.32, 0.50, saturate((sky_i - 1.0) / 3.0));
+    float sky_spec_scale = lerp(0.22, 0.34, saturate((sky_i - 1.0) / 3.0));
+    float3 sky_zen = HlslMatEvalSky(float3(0.0, 0.0, 0.85));
+    float3 sky_hor = HlslMatEvalSky(normalize(float3(L.xy, 0.14)));
+    float3 sky_gnd = HlslMatEvalSky(float3(0.0, 0.0, -0.5));
+    float3 sky_irrad = lerp(sky_gnd, lerp(sky_hor, sky_zen, 0.35), saturate(N.z * 0.5 + 0.5)) * 1.45;
+    float3 R_env = reflect(-V, N);
+    float3 spec_env = lerp(HlslMatEvalSky(R_env), lerp(sky_hor, sky_zen, saturate(R_env.z * 0.5 + 0.5)) * 1.35, saturate(0.35 + rough * 0.65));
+    float3 F_ibl = F0 + (max(float3(1.0 - rough, 1.0 - rough, 1.0 - rough), F0) - F0) * pow(saturate(1.0 - ndv), 5.0);
+    float3 kD_ibl = (1.0 - F_ibl) * (1.0 - metallic);
+    float3 F90_ibl = lerp(float3(saturate(50.0 * F0.g), saturate(50.0 * F0.g), saturate(50.0 * F0.g)), max(F0 * 1.5, float3(0.08, 0.08, 0.08)), metallic * saturate(rough * 1.4));
+    color += kD_ibl * albedo * sky_irrad * sky_diff_scale + spec_env * (F0 * brdf_x + F90_ibl * brdf_y * (1.0 - rough * 0.80)) * lerp(1.0, 0.14, rough * rough) * sky_spec_scale + mo.emissive;
 )";
     if (graph.shading_model == EMaterialShadingModel::Unlit) {
         ss << "    color = albedo + mo.emissive;\n";
     }
-    ss << "    color = color / (color + float3(1.0, 1.0, 1.0));\n";
-    ss << "    color = pow(saturate(color), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));\n";
-    ss << "    return float4(color, saturate(mo.opacity * g_draw.base_color.a));\n";
-    ss << "}\n";
+    ss << R"(    CustomPbrMRTOut o;
+    o.hdr_color = float4(color, saturate(mo.opacity * g_draw.base_color.a));
+    o.normal_rough = float4(N * 0.5 + 0.5, rough);
+    o.albedo_metal = float4(sqrt(saturate(albedo)), metallic);
+    return o;
+}
+
+CustomPbrMRTOut custom_pbr_mrt_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
+    return EvaluateCustomMaterialHDR(input, is_front);
+}
+
+float4 custom_pbr_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) : SV_Target {
+    CustomPbrMRTOut mrt = EvaluateCustomMaterialHDR(input, is_front);
+    float exp_mul = exp2(clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.65);
+    float3 col = HlslMatACESFilm(mrt.hdr_color.rgb * exp_mul) * g_frame.scene_tint.rgb;
+    return float4(HlslMatLinearToSRGB(col), mrt.hdr_color.a);
+}
+)";
 
     core.source = ss.str();
     core.hash = Fnv1a64(core.source);

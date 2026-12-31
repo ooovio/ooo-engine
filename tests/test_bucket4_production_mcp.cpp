@@ -125,9 +125,11 @@ OOOVIO_TEST(Bucket4_NewMcpToolsEndToEnd) {
     CHECK(list_resp.find("render_hardware_benchmark") != std::string::npos);
 
     // 1. render_hardware_benchmark
-    std::string bench = callTool("render_hardware_benchmark", "{\"frames\":4,\"warmup_frames\":1}");
-    CHECK(bench.find("\\\"ok\\\":true") != std::string::npos);
-    CHECK(bench.find("\\\"avg_gpu_ms\\\":") != std::string::npos);
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        std::string bench = callTool("render_hardware_benchmark", "{\"frames\":4,\"warmup_frames\":1}");
+        CHECK(bench.find("\\\"ok\\\":true") != std::string::npos);
+        CHECK(bench.find("\\\"avg_gpu_ms\\\":") != std::string::npos);
+    }
 
     // 2. profiler_memory_breakdown
     std::string mem = callTool("profiler_memory_breakdown", "{}");
@@ -137,7 +139,9 @@ OOOVIO_TEST(Bucket4_NewMcpToolsEndToEnd) {
     // 3. introspect_runtime
     std::string intro = callTool("introspect_runtime", "{}");
     CHECK(intro.find("\\\"ok\\\":true") != std::string::npos);
-    CHECK(intro.find("\\\"temporal_upscaler\\\":") != std::string::npos);
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        CHECK(intro.find("\\\"temporal_upscaler\\\":") != std::string::npos);
+    }
 
     // 4. render_visual_diff (capture two identical frames and diff them -> SSIM ~ 1.0)
     const std::string p1 = ooovio_test::TempFilePath("ooovio_mcp_diff_a.png");

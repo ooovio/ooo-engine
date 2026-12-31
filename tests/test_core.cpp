@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "ooovio/builder.h"
 #include "ooovio/uuid7.h"
 #include "ooovio/job_system.h"
 #include "ooovio/telemetry.h"
@@ -576,6 +577,13 @@ int main(int argc, char** argv) {
             opts.json_out_path = argv[++i];
         } else if (arg == "--list") {
             list_only = true;
+        } else if (arg == "--internal-resolve-modules" && i + 1 < argc) {
+            std::string err;
+            bool rebuilt = false;
+            std::string bins = ooovio::ResolveOrBuildProjectModules(argv[i + 1], "", &err, &rebuilt);
+            std::printf("%s|%s|%s\n", rebuilt ? "1" : "0", bins.c_str(), err.c_str());
+            std::fflush(stdout);
+            return bins.empty() ? 2 : 0;
         } else if (!arg.empty() && arg[0] != '-') {
             opts.filter = arg;
         } else {

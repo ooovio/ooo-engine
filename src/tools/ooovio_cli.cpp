@@ -10,6 +10,7 @@
 #include "ue/Dom/JsonObject.h"
 #include "ue/Serialization/JsonSerializer.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,7 +31,7 @@ __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
 
 static void PrintUsage() {
     std::printf(
-        "ooo-engine CLI (High-Performance C11/C++20 3D Engine — Metal 3, DirectX 12 & CUDA, AI-Agent Optimized)\n"
+        "ooo-engine CLI (High-Performance C11/C++20 3D Engine â€” Metal 3, DirectX 12 & CUDA, AI-Agent Optimized)\n"
         "Usage:\n"
         "  ooovio build <project.uproject> [--out-dir <dir>] [--clean] [--verbose]\n"
         "  ooovio run <project.uproject> [--map <path>] [--module-dir <dir>] [--headless] [--rhi auto|metal|vulkan|dx12|cuda] [--dedicated-server] [--port <P>] [--connect <host:port>] [--net-key <64-hex>] [--json-log] [--json-log-file <path>]\n"

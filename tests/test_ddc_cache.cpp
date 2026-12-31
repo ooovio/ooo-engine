@@ -136,6 +136,7 @@ OOOVIO_TEST(DDC_MetalBinaryArchiveAutoPersistenceRoundTrip) {
 
 OOOVIO_TEST(DDC_AsyncColdShaderPrewarmAndHotSwap) {
     using namespace ooovio;
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("DDC_AsyncColdShaderPrewarmAndHotSwap");
     auto& ddc = DerivedDataCache::Get();
     const std::string prev_dir = ddc.GetCacheDir();
     const bool prev_en = ddc.IsEnabled();
@@ -209,6 +210,7 @@ OOOVIO_TEST(DDC_AsyncColdShaderPrewarmAndHotSwap) {
 
 OOOVIO_TEST(DDC_CpuStagingMemoryTrim) {
     using namespace ooovio;
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("DDC_CpuStagingMemoryTrim");
     auto world = std::make_unique<UWorld>();
     AActor* actor = world->SpawnActor<AActor>(FVector(400, 0, 200), FRotator::ZeroRotator);
     auto* pmc = NewObject<UProceduralMeshComponent>(actor);
@@ -344,6 +346,13 @@ OOOVIO_TEST(DDC_BvhAndMeshAndLazyTextureCacheRoundTrip) {
     mat->BaseColorTexture = lazy_tex;
     pmc->SetMaterial(0, mat);
 
+    if (!::ooovio_test::HasLivePlatformGpu()) {
+        ddc.SetCacheDir(prev_dir);
+        ddc.SetEnabled(prev_en);
+        std::error_code skip_ec;
+        fs::remove_all(tmp_ddc, skip_ec);
+        OOOVIO_SKIP_IF_NO_PLATFORM_GPU("DDC_BvhAndMeshAndLazyTextureCacheRoundTrip");
+    }
     Renderer renderer;
     CHECK(renderer.Initialize(128, 128, true));
     FrameMetrics fm{};

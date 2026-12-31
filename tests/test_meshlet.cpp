@@ -2,6 +2,7 @@
 #include "ooovio/vio_meshlet.h"
 #include "ooovio/rhi.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>

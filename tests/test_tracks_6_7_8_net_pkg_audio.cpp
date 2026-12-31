@@ -14,6 +14,7 @@
 #include "ue/GameFramework/Character.h"
 #include "ue/Materials/MaterialInstanceDynamic.h"
 
+#include <cstring>
 #include <cmath>
 #include <filesystem>
 #include <fstream>

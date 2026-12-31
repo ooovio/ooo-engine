@@ -263,7 +263,25 @@ struct ChildMcpProcW5 {
         ::close(p_in[0]); ::close(p_out[1]);
         to_child = p_in[1]; from_child = p_out[0];
         in_stream = ::fdopen(from_child, "r");
-        return in_stream != nullptr;
+        if (!in_stream) return false;
+        const char* init_msg = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}\n";
+        const size_t init_len = std::strlen(init_msg);
+        size_t sent = 0;
+        while (sent < init_len) {
+            ssize_t n = ::write(to_child, init_msg + sent, init_len - sent);
+            if (n <= 0) { Stop(); return false; }
+            sent += static_cast<size_t>(n);
+        }
+        char buf[4096];
+        std::string resp_line;
+        while (::fgets(buf, sizeof(buf), in_stream)) {
+            resp_line.append(buf);
+            if (!resp_line.empty() && resp_line.back() != '\n') continue;
+            if (resp_line.find("\"jsonrpc\"") != std::string::npos) return true;
+            resp_line.clear();
+        }
+        Stop();
+        return false;
     }
 
     TSharedPtr<FJsonObject> CallTool(const std::string& tool, const std::string& args_json = "{}") {
@@ -341,7 +359,7 @@ OOOVIO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
 
 #ifndef _WIN32
     // 2. Live Cropout /Game/Village probe verifying BP_Spawner decoded SpawnTypes & SpawnInstances
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
     std::error_code ec;
     if (fs::is_regular_file(bin_path, ec) && fs::is_regular_file(crop_uproj, ec)) {
@@ -399,7 +417,7 @@ OOOVIO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
 // ============================================================================
 OOOVIO_TEST(Wave5_Track1b_ActionRoguelikeLiveAiCombatAndRagdollLoop) {
 #ifndef _WIN32
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
     std::error_code ec;
     if (fs::is_regular_file(bin_path, ec) && fs::is_regular_file(ar_uproj, ec)) {

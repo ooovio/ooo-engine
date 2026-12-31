@@ -4,6 +4,7 @@
 #include "ue/Engine/StaticMesh.h"
 #include "ue/Engine/World.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>

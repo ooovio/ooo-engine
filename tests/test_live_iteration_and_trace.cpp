@@ -10,30 +10,91 @@
 #include <sstream>
 #include <string>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {
 
+static std::string ResolveProbeEngineLibDir(const fs::path& engine_dir) {
+#if defined(__APPLE__)
+    const char* lib_name = "libooovio.dylib";
+#elif defined(_WIN32)
+    const char* lib_name = "ooovio.lib";
+#else
+    const char* lib_name = "libooovio.so";
+#endif
+    std::error_code ec;
+    auto hasLib = [&](const fs::path& d) { return !d.empty() && fs::is_regular_file(d / lib_name, ec); };
+    if (const char* env = std::getenv("OOOVIO_LIB_DIR"); env && env[0] != '\0' && hasLib(env)) {
+        return std::string(env);
+    }
+    fs::path exe_dir;
+#if defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            exe_dir = fs::canonical(fs::path(buf.c_str()), ec).parent_path();
+        }
+    }
+#elif !defined(_WIN32)
+    char buf[4096]{};
+    ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) {
+        buf[len] = '\0';
+        exe_dir = fs::path(buf).parent_path();
+    }
+#endif
+    if (hasLib(exe_dir)) return exe_dir.string();
+    if (!exe_dir.empty() && hasLib(exe_dir.parent_path() / "lib")) return (exe_dir.parent_path() / "lib").string();
+    for (const char* bd : {"build_cmake", "build", "lib"}) {
+        fs::path cand = engine_dir / bd;
+        if (hasLib(cand)) return cand.string();
+    }
+    return (engine_dir / "build").string();
+}
+
 static bool CompileHotReloadProbeLib(const fs::path& src_cpp, const fs::path& out_lib) {
     const std::string engine_dir = OOOVIO_SOURCE_DIR;
+    const std::string lib_dir = ResolveProbeEngineLibDir(engine_dir);
     std::ostringstream cmd;
 #if defined(__APPLE__)
-    cmd << "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++"
-        << " -O2 -std=c++20 -fPIC -dynamiclib"
-        << " -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
-        << " -I\"" << engine_dir << "/include\" -I\"" << engine_dir << "/include/ue\""
+    auto runLine = [](const char* c) -> std::string {
+        FILE* p = ::popen(c, "r");
+        if (!p) return {};
+        char buf[2048]{};
+        std::string s;
+        if (std::fgets(buf, sizeof(buf), p)) {
+            s = buf;
+            while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+        }
+        return (::pclose(p) == 0) ? s : std::string{};
+    };
+    std::string cxx = runLine("xcrun --find clang++ 2>/dev/null");
+    if (cxx.empty()) cxx = "clang++";
+    std::string sdk = runLine("xcrun --show-sdk-path 2>/dev/null");
+    cmd << "\"" << cxx << "\" -O2 -std=c++20 -fPIC -dynamiclib";
+    if (!sdk.empty()) cmd << " -isysroot \"" << sdk << "\"";
+    cmd << " -I\"" << engine_dir << "/include\" -I\"" << engine_dir << "/include/ue\""
         << " \"" << src_cpp.string() << "\""
-        << " -L\"" << engine_dir << "/build\" -looovio"
-        << " -Wl,-rpath,\"" << engine_dir << "/build\""
+        << " -L\"" << lib_dir << "\" -looovio"
+        << " -Wl,-rpath,\"" << lib_dir << "\""
         << " -o \"" << out_lib.string() << "\" 2>&1";
 #elif defined(_WIN32)
+    (void)lib_dir;
     return false;
 #else
     cmd << "clang++ -O2 -std=c++20 -fPIC -shared"
         << " -I\"" << engine_dir << "/include\" -I\"" << engine_dir << "/include/ue\""
         << " \"" << src_cpp.string() << "\""
-        << " -L\"" << engine_dir << "/build\" -looovio"
-        << " -Wl,-rpath,\"" << engine_dir << "/build\""
+        << " -L\"" << lib_dir << "\" -looovio"
+        << " -Wl,-rpath,\"" << lib_dir << "\""
         << " -o \"" << out_lib.string() << "\" 2>&1";
 #endif
     return std::system(cmd.str().c_str()) == 0;
@@ -108,10 +169,12 @@ OOOVIO_TEST(LiveIter_CppModuleHotReloadRebindsFactoryAndPreservesUuid7) {
 
     UClass* probe_cls = ClassRegistry::Get().FindClassByName("AHotReloadProbeActor");
     CHECK(probe_cls != nullptr);
+    if (!probe_cls) return;
     const Uuid7 class_id_before = probe_cls->ClassId;
 
     AActor* actor_v1 = world->SpawnActorByClass(probe_cls);
     CHECK(actor_v1 != nullptr);
+    if (!actor_v1) return;
     actor_v1->SetActorLocation(FVector(123.0, 456.0, 789.0));
     const Uuid7 actor_id = actor_v1->ObjectId;
     CHECK(actor_id.IsValid());

@@ -17,6 +17,7 @@
 #include "ue/Engine/World.h"
 #include "ue/Serialization/JsonSerializer.h"
 
+#include <cstring>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -650,7 +651,7 @@ OOOVIO_TEST(Wave7_Track7_OrientationAndStrideWarping) {
 }
 
 // ============================================================================
-// 12. Wave 7 Track 7b: Predictive Foot Lock on 15° Ramp + 4-Effector Full-Body IK + 1280x720 Render
+// 12. Wave 7 Track 7b: Predictive Foot Lock on 15Â° Ramp + 4-Effector Full-Body IK + 1280x720 Render
 // ============================================================================
 OOOVIO_TEST(Wave7_Track7_PredictiveFootLockAndFullBodyIK) {
     int32 pelvis, s1, s2, chest, lt, lc, lf, rt, rc, rf, lua, lfa, lh, rua, rfa, rh;

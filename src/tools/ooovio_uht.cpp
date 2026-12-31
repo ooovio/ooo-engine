@@ -1,5 +1,6 @@
 #include "ooovio/uht.h"
 
+#include <cstring>
 #include <algorithm>
 #include <cctype>
 #include <filesystem>

@@ -14,6 +14,7 @@
 #include <vector>
 
 OOOVIO_TEST(Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds");
     ooovio::Renderer renderer;
     CHECK(renderer.Initialize(256, 144, true, nullptr));
 
@@ -67,6 +68,7 @@ OOOVIO_TEST(Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds) {
 }
 
 OOOVIO_TEST(Bucket2_NativeMetalFXTemporalUpscaler) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_NativeMetalFXTemporalUpscaler");
     ooovio::Renderer renderer;
     CHECK(renderer.Initialize(320, 180, true, nullptr));
 

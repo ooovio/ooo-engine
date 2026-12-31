@@ -256,8 +256,9 @@ OOOVIO_TEST(rhi_dx12_backend_and_hlsl_parity) {
     CHECK(hlsl.Contains(TEXT("float gtao_ps(")));
     CHECK(hlsl.Contains(TEXT("float4 viogi_composite_ps(")));
     CHECK(hlsl.Contains(TEXT("float4 bloom_threshold_ps(")));
-    CHECK(hlsl.Contains(TEXT("float4 bloom_blur_ps(")));
-    CHECK(hlsl.Contains(TEXT("float4 taa_tonemap_ps(")));
+    CHECK(hlsl.Contains(TEXT("float4 bloom_down_ps(")));
+    CHECK(hlsl.Contains(TEXT("float4 bloom_up_ps(")));
+    CHECK(hlsl.Contains(TEXT("TaaTonemapOut taa_tonemap_mrt_ps(")));
     CHECK(hlsl.Contains(TEXT("HudVSOut hud_vs(")));
     CHECK(hlsl.Contains(TEXT("float4 hud_ps(")));
 }

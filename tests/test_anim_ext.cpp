@@ -1,6 +1,7 @@
 #include "test_framework.h"
 #include "ooovio/vio_anim_ext.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 

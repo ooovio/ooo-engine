@@ -650,6 +650,7 @@ OOOVIO_TEST(Wave2_Track3_MeshletCustomAndTwoPhaseHiZ) {
 // ============================================================================
 OOOVIO_TEST(Wave2_Track4_GpuFeedbackRvtBaking) {
     using namespace ooovio;
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave2_Track4_GpuFeedbackRvtBaking");
 
     auto* cv_vt = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioVT"));
     int saved_vt = cv_vt ? cv_vt->GetInt() : 1;
@@ -938,7 +939,9 @@ OOOVIO_TEST(Wave2_Track6_AgentAuthoringAndBench) {
     } else {
         CHECK(vk_spv_ok);
     }
-    CHECK(mat_res->TryGetBoolField(TEXT("gpu_pso_compiled"), pso_ok) && pso_ok);
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        CHECK(mat_res->TryGetBoolField(TEXT("gpu_pso_compiled"), pso_ok) && pso_ok);
+    }
     CHECK(mat_res->TryGetBoolField(TEXT("applied_to_actor"), applied_ok) && applied_ok);
     CHECK(mat_res->TryGetStringField(TEXT("disk_path"), mat_disk) && fs::is_regular_file(mat_disk.Std()));
 

@@ -12,6 +12,7 @@ scratch
 *.exp
 *.pdb
 *.obj
+!fixtures/**/*.obj
 *.o
 *.a
 *.so

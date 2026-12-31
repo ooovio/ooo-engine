@@ -12,6 +12,8 @@ third_party/vulkan/
 *.o
 *.d
 *.obj
+# Keep clean-room Wavefront .obj test fixtures under fixtures/
+!fixtures/**/*.obj
 *.pdb
 *.ilk
 *.exp

@@ -96,6 +96,7 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:C,CXX>:/EHsc>
         $<$<COMPILE_LANGUAGE:C,CXX>:/bigobj>
         $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
+        $<$<COMPILE_LANGUAGE:C,CXX>:/MP>
     )
     target_compile_definitions(ooovio PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     set(OOOVIO_DEF_FILE "${CMAKE_BINARY_DIR}/ooovio.dir/$<CONFIG>/ooovio_exports.def")
@@ -242,7 +243,9 @@ if(MSVC)
     target_link_options(ooovio-cli PRIVATE "/IMPLIB:${CMAKE_CURRENT_BINARY_DIR}/ooovio-cli.lib")
 endif()
 target_link_libraries(ooovio-cli PRIVATE ooovio)
-if(NOT MSVC)
+if(MSVC)
+    target_compile_options(ooovio-cli PRIVATE /MP /EHsc /utf-8)
+else()
     target_compile_options(ooovio-cli PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 endif()
 
@@ -260,7 +263,9 @@ if(OOOVIO_BUILD_TESTS)
         )
     endif()
     target_link_libraries(ooovio-tests PRIVATE ooovio)
-    if(NOT MSVC)
+    if(MSVC)
+        target_compile_options(ooovio-tests PRIVATE /MP /EHsc /bigobj /utf-8)
+    else()
         target_compile_options(ooovio-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
     endif()
 

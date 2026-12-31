@@ -1,8 +1,8 @@
 # VioNet v3 Authenticated Transport Security Specification & Audit Dossier
 
-> **Production Approval Gate:** `VioNetCrypto::IsProductionTransportApproved()` returns **`false`** (`kHasIndependentExternalSecurityReview = false`). Underlying cryptographic primitives are provided by verbatim Cure53-audited **Monocypher 4.0.3** (`src/third_party/monocypher/`), and all protocol-integration findings identified during internal adversarial review have been remediated and covered by automated regression tests. Production untrusted-internet deployment remains gated until an **independent human external security audit** signs off on this protocol integration (Issue `#1`).
+> **Production Approval Gate:** `VioNetCrypto::IsProductionTransportApproved()` returns **`false`** (`kHasIndependentExternalSecurityReview = false`). All UDP production entry points (`UVioNetDriver`, `UVioNetSession`, `EngineHost`, and `McpServer`) **fail closed by default** while unapproved and refuse missing, malformed, or all-zero keys with **no plaintext fallback**. Production untrusted-internet deployment remains gated until an **independent human external security audit** signs off on this protocol integration and vendored primitive set (Issue `#1`).
 
-## 1. Cryptographic Primitives & Entropy
+## 1. Cryptographic Primitives, Entropy & Monocypher Provenance
 
 | Component | Algorithm / Source | Location |
 | :--- | :--- | :--- |
@@ -11,6 +11,14 @@
 | Key Derivation | Keyed BLAKE2b-256 (`crypto_blake2b_keyed_init`) with explicit length-prefixed `(domain, context)` framing | `VioNetCrypto::DeriveSubkey` |
 | Secret Zeroization | Constant-time `crypto_wipe` on destructors, move sources, ephemeral keys, handshake keys, and retired epochs | `src/net/vio_net_advanced.cpp`, `src/net/vio_net_replay.cpp`, `src/net/vio_net.cpp` |
 | OS CSPRNG | macOS `arc4random_buf`, Windows `BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG)`, Linux `getrandom` (`ENOSYS` fallback `/dev/urandom`); fail-closed on error | `ooo::FillCryptoRandomBytes` |
+
+### 1.1 Monocypher Provenance & Audit Attribution (`3.1.1` vs `4.0.3`)
+- **Vendored Version:** `src/third_party/monocypher/monocypher.c`, `monocypher.h`, and `LICENCE.md` match upstream `LoupVaillant/Monocypher` tag **`4.0.3`** verbatim (dual-licensed CC0-1.0 / BSD-2-Clause).
+- **Accurate Audit Scope:** Cure53's published report (`MON-01-report.pdf`, pp. 1–3) audited **Monocypher `3.1.1`**. It does **not** audit or substantiate Monocypher `4.0.3`, and it does **not** certify VioNet's protocol integration.
+- **Changes Between `3.1.1` and `4.0.3` Relevant to VioNet:**
+  - Monocypher 4.0 replaced the v3 incremental AEAD API (`crypto_lock_aead` / `crypto_unlock_aead` / `crypto_lock_init`) with the v4 context API (`crypto_aead_init_ietf` / `crypto_aead_write` / `crypto_aead_read`) and replaced `crypto_blake2b_general_init` with `crypto_blake2b_keyed_init`.
+  - The underlying IETF RFC 8439 ChaCha20-Poly1305, RFC 7748 X25519, and RFC 7693 BLAKE2b algorithms are verified on every CI build against RFC 8439 Section 2.8.2 and RFC 7748 Section 6.1 known-answer test vectors (`Issue1_MonocypherRfc8439AndX25519KnownAnswers`).
+  - Independent external review of the `3.1.1 -> 4.0.3` primitive delta alongside the VioNet `v3` protocol remains required before production approval.
 
 ## 2. Wire Formats (Explicit `v3`, Zero Legacy Fallback)
 
@@ -25,9 +33,11 @@
 - **AEAD Nonce (12B):** `(LE32(epoch) || LE64(counter)) XOR BLAKE2b_12(key, "ooo-vionet-iv-v3" || 0x03 || dir || LE32(epoch))`.
 - **AEAD AAD:** `Header(14B) || CallerAAD` (binds protocol version, direction, epoch, packet counter, and outer session/driver envelope).
 - **Direction Tag (`EVioNetCryptoDirection`):** `0 = Unidirectional`, `1 = ClientToServer`, `2 = ServerToClient`. Reflected or cross-direction packets fail both direction check and MAC verification.
-- **Anti-Replay Window:** 64-packet sliding bitmask per epoch (`CheckReplayWindowState` before decrypt; `AcceptNonceInWindowState` strictly **after** Poly1305 verification succeeds).
+- **Anti-Replay Window:** 64-packet sliding bitmask per epoch (`CheckReplayWindowState` before decrypt; `AcceptNonceInWindowState` strictly **after** Poly1305 verification succeeds). Replay-window and send-counter mutators (`ResetReplayWindow`, `SetSendNonceForTest`) are `private` (restricted to internal lifecycle operations and dedicated friend test access `ooo::VioNetCryptoTestAccess`).
 - **Nonce Exhaustion & Auto-Rekey:** `kAutoRekeyPacketThreshold = 2^30`, hard refusal cap `kMaxPacketsPerKey = 2^32`.
-- **Copy Prevention & Key-Reuse Guard:** `VioNetCrypto` is strictly **move-only** (`copy ctor` and `copy assign` deleted) so live sender counters cannot be cloned. `SetTrafficKey` records a 16-byte keyed BLAKE2b fingerprint (`"ooo-vionet-keyfp-v3"`) of `(key, epoch, dir)` and rejects reinstalling any previously used tuple (blocking `K1 -> K2 -> K1` nonce reset).
+- **Copy Prevention & Enforced Non-Evicting Key Lifetime:**
+  - `VioNetCrypto` is strictly **move-only** (`copy ctor` and `copy assign` deleted) so live sender counters cannot be cloned.
+  - Each `VioNetCrypto` instance enforces a hard, **non-evicting** lifetime ceiling of **`kMaxKeyLifetimeRotations = 256`** key installations/rekeys (`UsedKeyFingerprints_`). No entry is ever evicted; once 256 key tuples have been recorded on a context, further `SetTrafficKey` and `Rekey` calls **fail closed**, requiring a fresh session handshake/context. Within that entire enforced lifetime, reinstalling any previously used `(key, epoch, dir)` tuple (including `K1 -> K2 -> K1` or across `Clear()`) is rejected.
 
 ### 2.2 `UVioNetSession` Handshake & Session Framing (`kSessionProtocolVersion = 3`)
 - **Outer Envelope (entirely passed as `VioNetCrypto` AAD):**
@@ -44,14 +54,16 @@
 - **Mutual Confirmation Proofs:**
   - Client sends `ChallengeResponse` containing `DeriveSubkey(c2sKey, "ooo-vionet-challenge-proof-v3", 0x03 || ServerNonce || ServerSessionId || ClientId || ConnectSalt || ClientEphPub || ServerEphPub)` (verified in constant time via `crypto_verify32`).
   - Server sends `Accept` containing `ServerSessionId(16B) || DeriveSubkey(s2cKey, "ooo-vionet-accept-proof-v3", 0x03 || ServerNonce || ServerSessionId || ClientId || ConnectSalt || ClientEphPub || ServerEphPub)` (verified in constant time via `crypto_verify32`).
-- **Handshake State Machine & Key Erasure:**
+- **Handshake State Machine, Observed UDP Reply Endpoint & Non-Evicting Salt Ceiling:**
   - Server persists `HandshakeRecvCrypto`, `HandshakeSendCrypto`, and `CachedChallengeBody` per pending `ChallengeSent` peer: duplicate counter `Connect` replays are rejected, legitimate counter-incremented retries resend `CachedChallengeBody` at a strictly incremented `HandshakeSendCrypto` counter (zero nonce reuse, zero DH regeneration), and Phase-0 `Connect` targeting an existing `Connected` or `TimedOut` `ClientId` is rejected.
-  - Client only accepts `Challenge` in `ConnectSent` and only accepts `Accept` in `ChallengeSent`.
-  - Both sides immediately wipe Phase-0 handshake contexts, ephemeral X25519 private keys, and confirmation proofs upon completing the handshake.
+  - Server UDP replies target the **observed `recvfrom` source IP and port** (`FVioRpcMessage::source_host` / `source_port`) rather than a hardcoded loopback address or spoofed payload port, supporting off-host and NATed clients.
+  - Server `RecentConnectSaltSet_` enforces a hard, **non-evicting** ceiling of **`kMaxConnectSaltsPerServer = 8192`** distinct handshakes per server instance (fail-closed once reached; requires server rotation/restart).
+  - Non-`VioNetFrame` RPCs arriving on session sockets are rejected.
+  - Client only accepts `Challenge` in `ConnectSent` and only accepts `Accept` in `ChallengeSent`. Both sides immediately wipe Phase-0 handshake contexts, ephemeral X25519 private keys, and confirmation proofs upon completing the handshake.
 - **Confirmed Rekey Lifecycle (`Rekey` / `RekeyAck`):**
   - `RekeyClientSession` rejects overlapping rekeys while a rekey is in flight, encrypts `Rekey(next_epoch, 16B CSPRNG entropy)` under epoch `N`, caches the exact encrypted wire bytes for idempotent zero-nonce-reuse retransmission on packet loss, and ratchets both directional contexts to epoch `N+1` (`"ooo-vionet-rekey-v3"`).
   - Client ratchets on `Rekey(N+1)` and responds with `RekeyAck(N+1)` under `N+1`.
-  - Both server and client wipe retired epoch `N` grace keys (`DropPreviousEpochKey()`) once the peer proves transition to `N+1`.
+  - Both server and client wipe retired epoch `N` grace keys (`DropPreviousEpochKey()`) once the peer proves transition to `N+1` (either via `RekeyAck` or any authenticated epoch `N+1` frame if `RekeyAck` was dropped).
 
 ### 2.3 `UVioNetDriver` Wire Framing (`kDriverProtocolVersion = 3`, Magic `0xEE03`)
 ```
@@ -62,36 +74,55 @@
 ```
 - **Directional Subkeys:** `DeriveSubkey(MasterKey, "ooo-drv-c2s-v3" | "ooo-drv-s2c-v3", Salt(16B))`.
 - **Fail-Closed Salt Generation:** `GenerateDriverSalt` rejects CSPRNG errors and all-zero outputs (never falls back to a constant salt).
-- **Salt-Oscillation Replay Prevention:** Each peer/driver maintains a retired-salt set (`kMaxRetiredSalts = 4096`). Switching to a new salt retires the previous salt permanently after AEAD verification; any packet referencing a retired salt is immediately rejected.
+- **Enforced Non-Evicting Salt Lifetime Across Rotation, Reconnect & Restart:**
+  - Each driver/peer enforces a hard, **non-evicting** ceiling of **`kMaxRetiredSalts = 4096`** salt rotations per master key (`RetiredRecvSalts_` on receive, `TxSaltRotationCount_` on send).
+  - No retired salt is ever evicted. Once 4,096 salts have been retired under a master key, further salt switches (`DecodeWireBytes`) and sender `Rekey()` calls **fail closed** until a **distinct** new 32-byte master key is installed via `SetEncryptionKey`.
+  - Reinstalling the **exact same** master key (`SetEncryptionKey(same_key)`) or disconnecting/rebinding UDP (`CloseUdp()` + `BindUdp()`) **preserves** `RetiredRecvSalts_` and `TxSaltRotationCount_` and cannot reset replay history.
+  - **Process Restart Boundary:** Because `RetiredRecvSalts_` lives in process memory, a full process restart using a static master key on raw `UVioNetDriver` does not persist prior retired salts. Production deployments MUST either derive/provision fresh per-process master keys on restart or use `UVioNetSession` (whose ephemeral X25519 DH + fresh 128-bit `ConnectSalt` + fresh UUIDv7 `ClientId` provide forward-secret per-connection keys across reconnects and restarts).
 
-## 3. Fail-Closed Production Transport Gate
+## 3. Fail-Closed Default Production Enforcement & Isolated Dev Exceptions
 
-Both `UVioNetSession` and `UVioNetDriver` expose `SetRequireProductionApprovedTransport(bool)`:
-- When enabled (`true`) while `VioNetCrypto::IsProductionTransportApproved() == false`, UDP network binding/connection (`StartServerUdp`, `ConnectUdp`, `BindUdp`, `EnableMultiClientServer`) fails closed and returns `false`.
-- Flipping `VioNetCrypto::kHasIndependentExternalSecurityReview` to `true` is prohibited until an independent third-party security review completes and is recorded on Issue `#1`.
+Production approval and valid non-zero 256-bit keys are enforced **by default (fail-closed)** across every networking entry point while `VioNetCrypto::IsProductionTransportApproved() == false`:
+
+| Entry Point | Default Behavior (Unapproved) | Missing / Malformed / All-Zero Key | Isolated Development Opt-In |
+| :--- | :--- | :--- | :--- |
+| `UVioNetDriver::BindUdp` / `EnableMultiClientServer` | **Fails closed** (`bRequireProductionApprovedTransport_ = true`) | **Fails closed** (`bAllowInsecurePlaintextForDevelopment_ = false`, `SetEncryptionKey` returns `false`, `Encode/DecodeWireBytes` refuse plaintext over UDP) | `SetAllowUnapprovedDevelopmentTransport(true)` (and explicit `SetAllowInsecurePlaintextForDevelopment(true)` only for internal `UVioNetSession` carrier sockets) |
+| `UVioNetSession::StartServerUdp` / `ConnectUdp` | **Fails closed** (`bRequireProductionApprovedTransport_ = true`) | **Fails closed** (`StartServer*` / `Connect*` reject null or all-zero `SharedKey`) | `SetAllowUnapprovedDevelopmentTransport(true)` |
+| `EngineHost` (`ooo run --dedicated-server` / `--connect`) | **Fails closed** (`RunProject` returns exit code `1`) | **Fails closed** (strict 64-hex non-zero `--net-key` required; zero plaintext fallback) | Explicit CLI flag `--allow-unapproved-dev-net` (`RunOptions::allow_unapproved_dev_net = true`) |
+| `McpServer` (`net_start_listen_server` / `net_connect_client`) | **Fails closed** (`{"ok":false,"error":...}`) | **Fails closed** (strict 64-hex non-zero `encryption_key_hex` required; zero plaintext fallback) | Explicit JSON parameter `"allow_unapproved_dev_transport": true` |
+
+Flipping `VioNetCrypto::kHasIndependentExternalSecurityReview` to `true` is prohibited until an independent external human security audit completes and is recorded on Issue `#1`.
 
 ## 4. Findings Remediated Prior to External Audit
 
-1. **Original Finding (`#1`):** Replaced custom BLAKE3 stream/MAC cipher, shared bidirectional keys, and same-key rekey counter reset with Monocypher 4.0.3 RFC 8439 ChaCha20-Poly1305 AEAD, X25519 forward-secret handshake, directional keys, AAD binding, and epoch ratcheting (PR `#33`).
-2. **Follow-Up Internal Adversarial Audit Findings (Remediated in `v3`):**
-   - Eliminated Phase-0 `Connect`-retry AEAD nonce reuse and DH overwrite on `UVioNetSession`.
-   - Blocked active-session (`Connected` / `TimedOut`) overwrite DoS via Phase-0 `Connect` on `UVioNetSession`.
-   - Upgraded `UVioNetDriver` salts from 32-bit (fail-open) to 128-bit fail-closed CSPRNG salts and eliminated salt-oscillation replay window bypass.
-   - Added mutual server `Accept` confirmation proof, strict client handshake state checks, and immediate Phase-0 key erasure.
-   - Added `RekeyAck`, idempotent lost-`Rekey` retransmission, overlap refusal, automatic rekey threshold, and post-rollover grace-key erasure.
-   - Made `VioNetCrypto` strictly move-only, removed legacy `SetKey()`, and added key-tuple fingerprint reuse rejection.
+1. **Original Finding (`#1`, PR `#33`):** Replaced custom BLAKE3 stream/MAC cipher, shared bidirectional keys, and same-key rekey counter reset with vendored Monocypher 4.0.3 RFC 8439 ChaCha20-Poly1305 AEAD, X25519 forward-secret handshake, directional keys, AAD binding, and epoch ratcheting.
+2. **Internal Adversarial Audit (`v3`, PR `#57`):** Eliminated Phase-0 `Connect`-retry AEAD nonce reuse & DH overwrite; blocked active-session overwrite DoS; upgraded driver salts to 128-bit fail-closed CSPRNG salts with retired-salt replay protection; added mutual server `Accept` proof & immediate Phase-0 key erasure; added `RekeyAck`, idempotent rekey retransmission, overlap refusal, and retired grace-key wipe; made `VioNetCrypto` strictly move-only and removed legacy `SetKey()`.
+3. **Follow-Up Source & Test Review Remediation (`#1`):**
+   - Changed `UVioNetDriver`, `UVioNetSession`, `EngineHost`, and `McpServer` to **fail closed by default** (explicit isolated dev opt-in only) and eliminated plaintext fallback on missing/malformed/all-zero keys, with entry-point regression tests.
+   - Eliminated silent FIFO eviction in `VioNetCrypto` (`kMaxKeyLifetimeRotations = 256`), `UVioNetDriver` (`kMaxRetiredSalts = 4096`, preserved across same-key reinstall and `CloseUdp()`), and `UVioNetSession` (`kMaxConnectSaltsPerServer = 8192`), with boundary tests; restricted `ResetReplayWindow` and `SetSendNonceForTest` to `private` + `VioNetCryptoTestAccess`.
+   - Corrected Monocypher audit attribution (distinguishing Cure53's `3.1.1` report from vendored `4.0.3` and VioNet).
+   - Fixed `UVioNetSession` server UDP reply path to route to observed `recvfrom` source IP/port (`FVioRpcMessage::source_host`/`source_port`) instead of hardcoded loopback.
+   - Added real packet-loss `Rekey`-drop and `RekeyAck`-drop + same-client reconnect tests to CI.
 
-## 5. External Auditor Verification Commands
+## 5. External Audit Closure Checklist & Verification Commands
+
+Before closing Issue `#1` and flipping `kHasIndependentExternalSecurityReview` to `true`, record on Issue `#1`:
+1. Independent external human reviewer identity / organization.
+2. Exact reviewed commit SHA.
+3. Review scope covering **both** transport paths (`UVioNetSession` + `UVioNetDriver`), `VioNetCrypto`, entry-point gates (`EngineHost` + `McpServer`), and the Monocypher `3.1.1 -> 4.0.3` primitive delta.
+4. Findings list and remediation verification.
+5. Explicit production approval decision.
 
 ```sh
-# 1. Build clean with zero warnings
+# 1. Build clean with zero transport warnings
 make clean && make -j
 
-# 2. Run all RFC 8439 / RFC 7748 KATs and adversarial transport security regression tests
+# 2. Run all RFC 8439 / RFC 7748 KATs, entry-point gates, lifetime boundary & packet-loss rekey tests
 ./build/ooo-tests Issue1_
 
-# 3. Run full networking & security suite + repo/binary hygiene checks
+# 3. Run networking, multi-process, and hygiene verification
 ./build/ooo-tests net_
+./build/ooo-tests MultiProc_
 make check-hygiene
 python3 scripts/check_public_hygiene.py --scan-binary build/ooo --scan-binary build/libooo.dylib --scan-binary build/ooo-tests
 ```

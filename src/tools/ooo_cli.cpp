@@ -212,6 +212,7 @@ int main(int argc, char** argv) {
                 }
             }
             else if (a == "--net-key" && i + 1 < argc) ro.net_key_hex = argv[++i];
+            else if (a == "--allow-unapproved-dev-net") ro.allow_unapproved_dev_net = true;
             else ro.project_args.push_back(a);
         }
         return ooo::RunProject(ro);

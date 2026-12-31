@@ -466,7 +466,14 @@ FVioCrossOsRollbackReport RunLoopbackUdpRollbackStress(const FVioCrossOsRollback
 
     UVioNetDriver* drv_a = NewObject<UVioNetDriver>();
     UVioNetDriver* drv_b = NewObject<UVioNetDriver>();
-    if (!drv_a->BindUdp(0) || !drv_b->BindUdp(0)) {
+    uint8_t stress_key[32]{};
+    for (size_t i = 0; i < 32u; ++i) stress_key[i] = static_cast<uint8_t>(0x61u + i);
+    drv_a->SetAllowUnapprovedDevelopmentTransport(true);
+    drv_b->SetAllowUnapprovedDevelopmentTransport(true);
+    drv_a->SetTransportRole(EVioNetDriverRole::Initiator);
+    drv_b->SetTransportRole(EVioNetDriverRole::Responder);
+    if (!drv_a->SetEncryptionKey(stress_key) || !drv_b->SetEncryptionKey(stress_key) ||
+        !drv_a->BindUdp(0) || !drv_b->BindUdp(0)) {
         return rep;
     }
     const uint16_t port_a = drv_a->GetBoundUdpPort();

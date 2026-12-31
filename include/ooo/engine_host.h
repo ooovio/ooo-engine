@@ -12,6 +12,7 @@ class APlayerController;
 class AHUD;
 class ACameraActor;
 class APawn;
+class UVioNetDriver;
 
 namespace ooo {
 
@@ -41,6 +42,9 @@ struct RunOptions {
     std::string connect_host;
     uint16_t connect_port = 0;
     std::string net_key_hex;
+    // Explicit isolated development opt-in for unapproved transport (Issue #1).
+    // Production entry points fail closed while VioNetCrypto::IsProductionTransportApproved() is false.
+    bool allow_unapproved_dev_net = false;
     std::vector<std::string> project_args;
 };
 
@@ -69,6 +73,15 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
                            const std::string& module_dir_override = "");
 
 int RunProject(const RunOptions& opts);
+
+// Fail-closed networking entry point used by RunProject (dedicated server or client).
+// Enforces VioNetCrypto::IsProductionTransportApproved() unless opts.allow_unapproved_dev_net
+// is explicitly set, and requires a valid non-zero 64-hex-char encryption key (no plaintext fallback).
+bool ConfigureAndStartHostNetDriver(UWorld* world,
+                                    const RunOptions& opts,
+                                    UVioNetDriver*& out_driver,
+                                    std::string& out_mode,
+                                    std::string& out_error);
 
 struct HotReloadResult {
     bool ok = false;

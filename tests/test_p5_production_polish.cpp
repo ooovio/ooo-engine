@@ -215,10 +215,11 @@ OOO_TEST(P5_MultiClientLivePosixUdpSocketStressTest) {
     server_actor->SetActorLocation(FVector(100, 200, 300));
 
     auto* server_net = NewObject<UVioNetDriver>(nullptr, TEXT("ServerUdp"));
+    server_net->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(server_net->SetEncryptionKey(shared_key));
     CHECK(server_net->EnableMultiClientServer(0)); // real AF_INET SOCK_DGRAM socket!
     const uint16_t server_port = server_net->GetBoundUdpPort();
     CHECK(server_port > 0u);
-    server_net->SetEncryptionKey(shared_key);
 
     FVioNetImpairmentConfig imp{};
     imp.packet_loss_rate = 0.10f;
@@ -244,9 +245,10 @@ OOO_TEST(P5_MultiClientLivePosixUdpSocketStressTest) {
         client_proxies[c]->ObjectId = server_actor->ObjectId;
 
         clients[c] = NewObject<UVioNetDriver>(nullptr, FName(("ClientUdp_" + std::to_string(c)).c_str()));
+        clients[c]->SetAllowUnapprovedDevelopmentTransport(true);
+        CHECK(clients[c]->SetEncryptionKey(shared_key));
         CHECK(clients[c]->BindUdp(0));
         CHECK(clients[c]->SetRemoteUdp("127.0.0.1", server_port));
-        clients[c]->SetEncryptionKey(shared_key);
         FVioNetImpairmentConfig cimp = imp;
         cimp.rng_seed ^= static_cast<uint64_t>(c + 1) * 0x9E3779B97F4A7C15ULL;
         clients[c]->SetImpairmentConfig(cimp);

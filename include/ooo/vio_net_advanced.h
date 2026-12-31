@@ -209,17 +209,19 @@ private:
 };
 
 // ============================================================================
-// Authenticated Datagram Cipher (Audited Monocypher 4.0.3 RFC 8439
+// Authenticated Datagram Cipher (Vendored Monocypher 4.0.3 RFC 8439
 // ChaCha20-Poly1305 AEAD + X25519 + BLAKE2b KDF + Anti-Replay Window)
 //
-// Security Status: Underlying primitives come from Cure53-audited Monocypher
-// 4.0.3. The enclosing VioNet protocol integration still requires an
-// independent external security review before enabling production untrusted-
-// internet networking (see VioNetCrypto::IsProductionTransportApproved()).
+// Security Status: Underlying primitives come from vendored upstream
+// Monocypher 4.0.3 (note: Cure53's published MON-01 report audited 3.1.1,
+// not 4.0.3 or VioNet). The enclosing VioNet protocol integration still
+// requires an independent external human security review before enabling
+// production untrusted-internet networking (see IsProductionTransportApproved()).
 // ============================================================================
 
 namespace ooo {
 bool FillCryptoRandomBytes(uint8_t* out, size_t len);
+struct VioNetCryptoTestAccess;
 } // namespace ooo
 
 enum class EVioNetCryptoDirection : uint8_t {
@@ -240,7 +242,9 @@ public:
     static constexpr uint64_t kReplayWindowBits = 64;
     static constexpr uint64_t kAutoRekeyPacketThreshold = (1ULL << 30);
     static constexpr uint64_t kMaxPacketsPerKey = (1ULL << 32);
-    static constexpr size_t kMaxTrackedKeyFingerprints = 256;
+    // Hard non-evicting per-context lifetime ceiling on key installations / rekey epochs.
+    // Once reached, further SetTrafficKey/Rekey calls fail closed and a fresh session is required.
+    static constexpr size_t kMaxKeyLifetimeRotations = 256;
     static constexpr bool kHasIndependentExternalSecurityReview = false;
 
     static bool IsProductionTransportApproved() { return kHasIndependentExternalSecurityReview; }
@@ -268,9 +272,9 @@ public:
 
     // Ratchet to a fresh 256-bit traffic key at KeyEpoch_ + 1, keeping the previous epoch
     // as a bounded grace receive key for in-flight datagrams until DropPreviousEpochKey().
+    // Fails closed once kMaxKeyLifetimeRotations is reached (never evicts prior fingerprints).
     bool Rekey(const uint8_t* extra_entropy = nullptr, size_t entropy_len = 0);
     void DropPreviousEpochKey();
-    void ResetReplayWindow();
 
     bool HasKey() const { return bHasKey_; }
     bool HasPreviousEpochKey() const { return bHasPrevKey_; }
@@ -279,9 +283,9 @@ public:
     EVioNetCryptoDirection GetDirection() const { return Direction_; }
     uint64_t GetSendNonce() const { return SendNonce_; }
     uint64_t GetHighestRecvNonce() const { return HighestAcceptedNonce_; }
-    void SetSendNonceForTest(uint64_t n) { SendNonce_ = n; }
+    size_t GetRecordedKeyTupleCount() const { return UsedKeyFingerprints_.size(); }
 
-    // Audited Monocypher 4.0.3 primitives for session key agreement & KDF
+    // Vendored Monocypher 4.0.3 primitives for session key agreement & KDF
     static bool DeriveSubkey(const uint8_t master_key[kKeyBytes],
                              const char* domain,
                              const uint8_t* context,
@@ -315,6 +319,12 @@ public:
                                 uint64_t* out_nonce = nullptr);
 
 private:
+    friend struct ooo::VioNetCryptoTestAccess;
+
+    // Restricted to internal lifecycle transitions and dedicated unit-test access.
+    void ResetReplayWindow();
+    void SetSendNonceForTest(uint64_t n) { SendNonce_ = n; }
+
     static void DeriveNonceIv(const uint8_t key[kKeyBytes],
                               uint32_t epoch,
                               EVioNetCryptoDirection dir,
@@ -326,7 +336,6 @@ private:
     static std::string ComputeKeyTupleFingerprint(const uint8_t key[kKeyBytes],
                                                   uint32_t epoch,
                                                   EVioNetCryptoDirection dir);
-    void RecordKeyTupleFingerprint(const std::string& fp);
     void WipeActiveAndPreviousKeys();
     static bool CheckReplayWindowState(uint64_t nonce, uint64_t highest, uint64_t mask);
     static void AcceptNonceInWindowState(uint64_t nonce, uint64_t& highest, uint64_t& mask);
@@ -348,9 +357,9 @@ private:
     uint64_t PrevHighestAcceptedNonce_ = 0;
     uint64_t PrevReplayWindowMask_ = 0;
 
-    // Monotonic key-tuple history (16-byte keyed BLAKE2b fingerprints) preventing key/epoch reuse
+    // Non-evicting key-tuple history (16-byte keyed BLAKE2b fingerprints) preventing key/epoch reuse
+    // over the entire enforced kMaxKeyLifetimeRotations lifetime of this context.
     std::unordered_set<std::string> UsedKeyFingerprints_;
-    std::deque<std::string> UsedKeyFingerprintOrder_;
 };
 
 // ============================================================================

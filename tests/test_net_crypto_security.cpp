@@ -1,11 +1,14 @@
 #include "test_framework.h"
 
+#include "ooo/engine_host.h"
+#include "ooo/mcp_server.h"
 #include "ooo/vio_net.h"
 #include "ooo/vio_net_advanced.h"
 #include "ooo/vio_net_replay.h"
 #include "../src/third_party/monocypher/monocypher.h"
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/Actor.h"
+#include "ue/Serialization/JsonSerializer.h"
 
 #include <array>
 #include <chrono>
@@ -43,6 +46,23 @@ static constexpr test_socket_t kInvalidTestSock = -1;
 static inline void TestCloseSock(test_socket_t fd) { ::close(fd); }
 #endif
 
+namespace ooo {
+struct VioNetCryptoTestAccess {
+    static void SetSendNonce(VioNetCrypto& c, uint64_t n) { c.SetSendNonceForTest(n); }
+};
+} // namespace ooo
+
+// Compile-time enforcement (dependent concepts for SFINAE): counter and replay-window
+// mutators are NOT publicly callable on VioNetCrypto
+template <typename T>
+concept HasPublicResetReplayWindow = requires(T& c) { c.ResetReplayWindow(); };
+template <typename T>
+concept HasPublicSetSendNonceForTest = requires(T& c) { c.SetSendNonceForTest(1u); };
+static_assert(!HasPublicResetReplayWindow<VioNetCrypto>,
+              "VioNetCrypto::ResetReplayWindow must not be publicly callable");
+static_assert(!HasPublicSetSendNonceForTest<VioNetCrypto>,
+              "VioNetCrypto::SetSendNonceForTest must not be publicly callable");
+
 namespace {
 
 using namespace ooo;
@@ -66,7 +86,7 @@ std::vector<uint8_t> HexToBytesI1(const char* hex) {
 } // namespace
 
 // ============================================================================
-// 1. Audited Monocypher 4.0.3 RFC 8439 ChaCha20-Poly1305 & RFC 7748 X25519 KATs
+// 1. Vendored Monocypher 4.0.3 RFC 8439 ChaCha20-Poly1305 & RFC 7748 X25519 KATs
 // ============================================================================
 OOO_TEST(Issue1_MonocypherRfc8439AndX25519KnownAnswers) {
     // RFC 8439 Section 2.8.2 AEAD test vector
@@ -272,9 +292,9 @@ OOO_TEST(Issue1_RekeyEpochLifecycleAndNonceExhaustion) {
 
     // Auto-rekey threshold and hard nonce exhaustion refusal at kMaxPacketsPerKey until Rekey()
     CHECK(!tx.NeedsRekey());
-    tx.SetSendNonceForTest(VioNetCrypto::kAutoRekeyPacketThreshold);
+    VioNetCryptoTestAccess::SetSendNonce(tx, VioNetCrypto::kAutoRekeyPacketThreshold);
     CHECK(tx.NeedsRekey());
-    tx.SetSendNonceForTest(VioNetCrypto::kMaxPacketsPerKey);
+    VioNetCryptoTestAccess::SetSendNonce(tx, VioNetCrypto::kMaxPacketsPerKey);
     std::vector<uint8_t> exhausted_pkt;
     CHECK(!tx.EncryptPacket(pt, exhausted_pkt));
     CHECK(tx.Rekey());
@@ -348,11 +368,14 @@ OOO_TEST(Issue1_SessionForwardSecrecyReconnectRekeyAndTamper) {
 
     // Version downgrade / tampered outer envelope rejected on real UDP session
     UVioNetSession* udpSrv = NewObject<UVioNetSession>();
+    udpSrv->SetAllowUnapprovedDevelopmentTransport(true);
     CHECK(udpSrv->StartServerUdp(0, sharedKey));
     const uint16_t udpPort = udpSrv->GetBoundUdpPort();
     CHECK(udpPort > 0u);
 
     UVioNetDriver* rogue = NewObject<UVioNetDriver>();
+    rogue->SetAllowUnapprovedDevelopmentTransport(true);
+    rogue->SetAllowInsecurePlaintextForDevelopment(true);
     CHECK(rogue->BindUdp(0));
     CHECK(rogue->SetRemoteUdp("127.0.0.1", udpPort));
     std::vector<uint8_t> bad_v1_frame(64u, 0x01u); // version=1 (legacy/downgrade)
@@ -378,7 +401,8 @@ OOO_TEST(Issue1_DriverDirectionalIsolationAndAntiReflection) {
 
     // Self-reflection attack over loopback UDP: Initiator sends encrypted packet to its own port
     UVioNetDriver* self_drv = NewObject<UVioNetDriver>();
-    self_drv->SetEncryptionKey(key);
+    self_drv->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(self_drv->SetEncryptionKey(key));
     self_drv->SetTransportRole(EVioNetDriverRole::Initiator);
     CHECK(self_drv->BindUdp(0));
     const uint16_t own_port = self_drv->GetBoundUdpPort();
@@ -425,11 +449,14 @@ OOO_TEST(Issue1_HandshakeRetryNoNonceReuseAndSessionOverwriteRejected) {
 
     UWorld* srvWorld = NewObject<UWorld>();
     UVioNetSession* server = NewObject<UVioNetSession>();
+    server->SetAllowUnapprovedDevelopmentTransport(true);
     CHECK(server->StartServerUdp(0, sharedKey));
     const uint16_t srvPort = server->GetBoundUdpPort();
     CHECK(srvPort > 0u);
 
     UVioNetDriver* cliRaw = NewObject<UVioNetDriver>();
+    cliRaw->SetAllowUnapprovedDevelopmentTransport(true);
+    cliRaw->SetAllowInsecurePlaintextForDevelopment(true);
     CHECK(cliRaw->BindUdp(0));
     const uint16_t cliPort = cliRaw->GetBoundUdpPort();
     CHECK(cliPort > 0u);
@@ -634,12 +661,15 @@ OOO_TEST(Issue1_MutualAcceptProofTamperAndDuplicateChallengeRejected) {
     for (size_t i = 0; i < sizeof(sharedKey); ++i) sharedKey[i] = static_cast<uint8_t>(0x55u + i);
 
     UVioNetDriver* mitmSrv = NewObject<UVioNetDriver>();
+    mitmSrv->SetAllowUnapprovedDevelopmentTransport(true);
+    mitmSrv->SetAllowInsecurePlaintextForDevelopment(true);
     CHECK(mitmSrv->BindUdp(0));
     const uint16_t mitmPort = mitmSrv->GetBoundUdpPort();
     CHECK(mitmPort > 0u);
 
     UWorld* cliWorld = NewObject<UWorld>();
     UVioNetSession* client = NewObject<UVioNetSession>();
+    client->SetAllowUnapprovedDevelopmentTransport(true);
     CHECK(client->ConnectUdp("127.0.0.1", mitmPort, sharedKey));
     const Uuid7 clientId = client->GetLocalClientId();
     const uint16_t cliPort = client->GetBoundUdpPort();
@@ -855,23 +885,24 @@ OOO_TEST(Issue1_DriverSaltOscillationReplayRejectedAndProductionGateFailClosed) 
     uint8_t key[32]{};
     for (size_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0xC1u + i);
 
-    // 1. Fail-closed production transport review gate (must reject UDP while unapproved)
+    // 1. Default fail-closed production transport review gate (NO opt-in call needed!)
     CHECK(!VioNetCrypto::IsProductionTransportApproved());
     UVioNetSession* prodSess = NewObject<UVioNetSession>();
-    prodSess->SetRequireProductionApprovedTransport(true);
     CHECK(prodSess->GetRequireProductionApprovedTransport());
     CHECK(!prodSess->StartServerUdp(0, key));
     CHECK(!prodSess->ConnectUdp("127.0.0.1", 40000, key));
 
     UVioNetDriver* prodDrv = NewObject<UVioNetDriver>();
-    prodDrv->SetRequireProductionApprovedTransport(true);
     CHECK(prodDrv->GetRequireProductionApprovedTransport());
+    CHECK(!prodDrv->GetAllowInsecurePlaintextForDevelopment());
+    CHECK(prodDrv->SetEncryptionKey(key));
     CHECK(!prodDrv->BindUdp(0));
     CHECK(!prodDrv->EnableMultiClientServer(0));
 
     // 2. Salt-oscillation replay defense with a raw UDP capture/replay MITM socket
     UVioNetDriver* rxDrv = NewObject<UVioNetDriver>();
-    rxDrv->SetEncryptionKey(key);
+    rxDrv->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(rxDrv->SetEncryptionKey(key));
     rxDrv->SetTransportRole(EVioNetDriverRole::Responder);
     CHECK(rxDrv->BindUdp(0));
     const uint16_t rxPort = rxDrv->GetBoundUdpPort();
@@ -891,7 +922,8 @@ OOO_TEST(Issue1_DriverSaltOscillationReplayRejectedAndProductionGateFailClosed) 
     const uint16_t mitmPort = ntohs(mitmBound.sin_port);
 
     UVioNetDriver* txDrv = NewObject<UVioNetDriver>();
-    txDrv->SetEncryptionKey(key);
+    txDrv->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(txDrv->SetEncryptionKey(key));
     txDrv->SetTransportRole(EVioNetDriverRole::Initiator);
     CHECK(txDrv->BindUdp(0));
     CHECK(txDrv->SetRemoteUdp("127.0.0.1", mitmPort));
@@ -967,4 +999,544 @@ OOO_TEST(Issue1_DriverSaltOscillationReplayRejectedAndProductionGateFailClosed) 
     TestCloseSock(mitmFd);
     txDrv->CloseUdp();
     rxDrv->CloseUdp();
+}
+
+// ============================================================================
+// 10. Default Fail-Closed Enforcement Across EngineHost, MCP & Raw Drivers
+// ============================================================================
+OOO_TEST(Issue1_DefaultFailClosedEnforcementAndEntryPoints) {
+    const std::string validHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string zeroHex(64u, '0');
+    const std::string badHex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    uint8_t zeroKey[32]{};
+    uint8_t validKey[32]{};
+    for (size_t i = 0; i < 32u; ++i) validKey[i] = static_cast<uint8_t>(0x33u + i);
+
+    // 1. UVioNetDriver & UVioNetSession reject null/all-zero keys and fail closed on UDP by default
+    UVioNetDriver* rawDrv = NewObject<UVioNetDriver>();
+    CHECK(rawDrv->GetRequireProductionApprovedTransport());
+    CHECK(!rawDrv->GetAllowInsecurePlaintextForDevelopment());
+    CHECK(!rawDrv->SetEncryptionKey(nullptr));
+    CHECK(!rawDrv->SetEncryptionKey(zeroKey));
+    rawDrv->SetAllowUnapprovedDevelopmentTransport(true);
+    // Still fails closed without encryption key (no silent plaintext UDP!)
+    CHECK(!rawDrv->BindUdp(0));
+    CHECK(!rawDrv->EnableMultiClientServer(0));
+
+    UVioNetSession* rawSess = NewObject<UVioNetSession>();
+    CHECK(rawSess->GetRequireProductionApprovedTransport());
+    CHECK(!rawSess->StartServer(nullptr));
+    CHECK(!rawSess->StartServer(zeroKey));
+    rawSess->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(!rawSess->StartServerUdp(0, nullptr));
+    CHECK(!rawSess->StartServerUdp(0, zeroKey));
+    CHECK(!rawSess->ConnectUdp("127.0.0.1", 40000, nullptr));
+    CHECK(!rawSess->ConnectUdp("127.0.0.1", 40000, zeroKey));
+
+    // 2. EngineHost::ConfigureAndStartHostNetDriver actual entry point
+    UWorld* hostWorld = NewObject<UWorld>();
+    UVioNetDriver* outDrv = nullptr;
+    std::string outMode, outErr;
+
+    // Default (allow_unapproved_dev_net=false) MUST fail closed even with a valid key
+    {
+        RunOptions ro{};
+        ro.dedicated_server = true;
+        ro.listen_port = 0;
+        ro.net_key_hex = validHex;
+        CHECK(!ConfigureAndStartHostNetDriver(hostWorld, ro, outDrv, outMode, outErr));
+        CHECK(outDrv == nullptr);
+        CHECK(!outErr.empty());
+    }
+    // Missing, malformed, or all-zero --net-key MUST fail closed even with dev opt-in (no plaintext!)
+    for (const std::string& badKeyStr : {std::string(""), std::string("1234"), badHex, zeroHex}) {
+        RunOptions ro{};
+        ro.dedicated_server = true;
+        ro.listen_port = 0;
+        ro.net_key_hex = badKeyStr;
+        ro.allow_unapproved_dev_net = true;
+        CHECK(!ConfigureAndStartHostNetDriver(hostWorld, ro, outDrv, outMode, outErr));
+        CHECK(outDrv == nullptr);
+    }
+    // Isolated dev opt-in + valid non-zero key succeeds for both dedicated server & client!
+    UVioNetDriver* srvHostDrv = nullptr;
+    {
+        RunOptions ro{};
+        ro.dedicated_server = true;
+        ro.listen_port = 0;
+        ro.net_key_hex = validHex;
+        ro.allow_unapproved_dev_net = true;
+        CHECK(ConfigureAndStartHostNetDriver(hostWorld, ro, srvHostDrv, outMode, outErr));
+        CHECK(srvHostDrv != nullptr);
+        CHECK_EQ(outMode, std::string("dedicated_server"));
+        CHECK(srvHostDrv->IsEncryptionEnabled());
+        CHECK(srvHostDrv->GetBoundUdpPort() > 0u);
+    }
+    UVioNetDriver* cliHostDrv = nullptr;
+    {
+        RunOptions ro{};
+        ro.connect_host = "127.0.0.1";
+        ro.connect_port = srvHostDrv->GetBoundUdpPort();
+        ro.net_key_hex = validHex;
+        ro.allow_unapproved_dev_net = false; // default must still fail closed on client!
+        CHECK(!ConfigureAndStartHostNetDriver(hostWorld, ro, cliHostDrv, outMode, outErr));
+        CHECK(cliHostDrv == nullptr);
+
+        ro.allow_unapproved_dev_net = true;
+        CHECK(ConfigureAndStartHostNetDriver(hostWorld, ro, cliHostDrv, outMode, outErr));
+        CHECK(cliHostDrv != nullptr);
+        CHECK_EQ(outMode, std::string("client"));
+        CHECK(cliHostDrv->IsEncryptionEnabled());
+        cliHostDrv->CloseUdp();
+    }
+    srvHostDrv->CloseUdp();
+
+    // 3. McpServer net_start_listen_server & net_connect_client actual entry points
+    McpServer mcp;
+    McpServerConfig cfg{};
+    cfg.headless = true;
+    cfg.width = 160;
+    cfg.height = 90;
+    CHECK(mcp.Initialize(cfg));
+    (void)mcp.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
+
+    auto callMcpTool = [&](int id, const std::string& name, const std::string& argsJson) -> TSharedPtr<FJsonObject> {
+        const std::string req = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+            ",\"method\":\"tools/call\",\"params\":{\"name\":\"" + name +
+            "\",\"arguments\":" + argsJson + "}}";
+        const std::string raw = mcp.HandleJsonRpcMessage(req);
+        TSharedPtr<FJsonObject> env;
+        if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FString(raw)), env) || !env.IsValid()) return nullptr;
+        const TSharedPtr<FJsonObject>* res = nullptr;
+        const TArray<TSharedPtr<FJsonValue>>* content = nullptr;
+        if (!env->TryGetObjectField(TEXT("result"), res) || !(*res)->TryGetArrayField(TEXT("content"), content) || content->Num() == 0) {
+            return nullptr;
+        }
+        FString txt;
+        if (!(*content)[0]->AsObject()->TryGetStringField(TEXT("text"), txt)) return nullptr;
+        TSharedPtr<FJsonObject> parsed;
+        FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(txt), parsed);
+        return parsed;
+    };
+
+    // Default (without allow_unapproved_dev_transport=true) MUST fail closed even with valid key
+    auto r1 = callMcpTool(1, "net_start_listen_server", "{\"port\":0,\"encryption_key_hex\":\"" + validHex + "\"}");
+    CHECK(r1.IsValid() && !r1->GetBoolField(TEXT("ok")));
+
+    // Missing / malformed / all-zero key MUST fail closed even with allow_unapproved_dev_transport=true
+    auto r2 = callMcpTool(2, "net_start_listen_server", "{\"port\":0,\"allow_unapproved_dev_transport\":true}");
+    CHECK(r2.IsValid() && !r2->GetBoolField(TEXT("ok")));
+    auto r3 = callMcpTool(3, "net_start_listen_server",
+        "{\"port\":0,\"encryption_key_hex\":\"" + badHex + "\",\"allow_unapproved_dev_transport\":true}");
+    CHECK(r3.IsValid() && !r3->GetBoolField(TEXT("ok")));
+    auto r4 = callMcpTool(4, "net_start_listen_server",
+        "{\"port\":0,\"encryption_key_hex\":\"" + zeroHex + "\",\"allow_unapproved_dev_transport\":true}");
+    CHECK(r4.IsValid() && !r4->GetBoolField(TEXT("ok")));
+
+    // Isolated dev opt-in + valid key succeeds and enforces encryption
+    auto r5 = callMcpTool(5, "net_start_listen_server",
+        "{\"port\":0,\"encryption_key_hex\":\"" + validHex + "\",\"allow_unapproved_dev_transport\":true}");
+    CHECK(r5.IsValid() && r5->GetBoolField(TEXT("ok")) && r5->GetBoolField(TEXT("encrypted")));
+    const int mcpSrvPort = static_cast<int>(r5->GetNumberField(TEXT("bound_port")));
+    CHECK(mcpSrvPort > 0);
+
+    // Client entry point: default fails closed, missing/bad key fails closed, explicit dev opt-in + valid key succeeds
+    auto c1 = callMcpTool(6, "net_connect_client",
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) + ",\"encryption_key_hex\":\"" + validHex + "\"}");
+    CHECK(c1.IsValid() && !c1->GetBoolField(TEXT("ok")));
+    auto c2 = callMcpTool(7, "net_connect_client",
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) + ",\"allow_unapproved_dev_transport\":true}");
+    CHECK(c2.IsValid() && !c2->GetBoolField(TEXT("ok")));
+    auto c3 = callMcpTool(8, "net_connect_client",
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) +
+        ",\"encryption_key_hex\":\"" + validHex + "\",\"allow_unapproved_dev_transport\":true}");
+    CHECK(c3.IsValid() && c3->GetBoolField(TEXT("ok")) && c3->GetBoolField(TEXT("encrypted")));
+
+    mcp.Shutdown();
+}
+
+// ============================================================================
+// 11. Non-Evicting Key & Salt Lifetime Ceilings Across Rotation & Reconnect
+// ============================================================================
+OOO_TEST(Issue1_LifetimeCeilingsNonEvictingAndPrivateMutators) {
+    // 1. VioNetCrypto non-evicting 256-key lifetime ceiling (zero FIFO eviction!)
+    uint8_t k0[32]{};
+    for (size_t i = 0; i < 32u; ++i) k0[i] = static_cast<uint8_t>(0x71u + i);
+    VioNetCrypto ctx(k0, EVioNetCryptoDirection::ClientToServer, 1u);
+    CHECK_EQ(ctx.GetRecordedKeyTupleCount(), 1u);
+
+    for (size_t i = 1; i < VioNetCrypto::kMaxKeyLifetimeRotations; ++i) {
+        CHECK(ctx.Rekey());
+    }
+    CHECK_EQ(ctx.GetRecordedKeyTupleCount(), VioNetCrypto::kMaxKeyLifetimeRotations);
+    CHECK_EQ(ctx.GetKeyEpoch(), static_cast<uint32_t>(VioNetCrypto::kMaxKeyLifetimeRotations));
+
+    // 257th rotation and any fresh SetTrafficKey MUST fail closed (never evict k0!)
+    CHECK(!ctx.Rekey());
+    uint8_t kFresh[32]{};
+    for (size_t i = 0; i < 32u; ++i) kFresh[i] = static_cast<uint8_t>(0xE0u + i);
+    CHECK(!ctx.SetTrafficKey(kFresh, 999u, EVioNetCryptoDirection::ClientToServer));
+    // Reinstalling k0 (oldest tuple) MUST still be rejected!
+    CHECK(!ctx.SetTrafficKey(k0, 1u, EVioNetCryptoDirection::ClientToServer));
+    // Even after Clear(), k0 MUST NOT be reinstallable on the same context!
+    ctx.Clear();
+    CHECK(!ctx.SetTrafficKey(k0, 1u, EVioNetCryptoDirection::ClientToServer));
+
+    // 2. UVioNetDriver non-evicting 4,096 retired-salt ceiling (receive + send + reconnect)
+    uint8_t masterA[32]{};
+    uint8_t masterB[32]{};
+    for (size_t i = 0; i < 32u; ++i) {
+        masterA[i] = static_cast<uint8_t>(0x41u + i);
+        masterB[i] = static_cast<uint8_t>(0x91u + i);
+    }
+
+    UVioNetDriver* rx = NewObject<UVioNetDriver>();
+    UVioNetDriver* tx = NewObject<UVioNetDriver>();
+    rx->SetAllowUnapprovedDevelopmentTransport(true);
+    tx->SetAllowUnapprovedDevelopmentTransport(true);
+    rx->SetTransportRole(EVioNetDriverRole::Responder);
+    tx->SetTransportRole(EVioNetDriverRole::Initiator);
+    CHECK(rx->SetEncryptionKey(masterA));
+    CHECK(tx->SetEncryptionKey(masterA));
+    tx->ConnectLoopback(rx);
+
+    const Uuid7 tgt = Uuid7::New();
+    std::vector<FVioRpcMessage> rpcs;
+
+    // Build an explicit wire-replay copy of salt #0 using raw VioNetCrypto so we can verify
+    // salt #0 is NEVER evicted even after 4,096 subsequent rotations!
+    auto buildSignedDriverFrame = [&](const uint8_t mkey[32], const std::array<uint8_t, 16>& salt) {
+        uint8_t subkey[32]{};
+        CHECK(VioNetCrypto::DeriveSubkey(mkey, "ooo-drv-c2s-v3", salt.data(), salt.size(), subkey));
+        VioNetCrypto c(subkey, EVioNetCryptoDirection::ClientToServer, 1u);
+        VioNetCrypto::WipeMemory(subkey, sizeof(subkey));
+
+        FNetBitWriter body;
+        body.WriteBits(1u, 8); // kPacketTypeRpc
+        body.WriteUuid(Uuid7::New());
+        body.WriteUuid(tgt);
+        body.WriteString("BoundTest");
+        body.WriteBit(false);
+        body.WriteUInt32(1u);
+        body.WriteUInt32(1u);
+        const uint8_t b = 0x42u;
+        body.WriteBytes(&b, 1u);
+
+        FNetBitWriter plain;
+        plain.WriteBits(0x564Eu, 16); // kPacketMagic
+        plain.WriteUInt32(1u);
+        plain.WriteUInt32(0u);
+        plain.WriteUInt64(0u);
+        const auto& db = body.GetBuffer();
+        plain.WriteUInt32(static_cast<uint32_t>(db.size()));
+        plain.WriteBytes(db.data(), db.size());
+
+        uint8_t hdr[20]{};
+        hdr[0] = 0x03u;
+        hdr[1] = 0xEEu;
+        hdr[2] = 3u;
+        hdr[3] = static_cast<uint8_t>(EVioNetCryptoDirection::ClientToServer);
+        std::memcpy(hdr + 4, salt.data(), 16u);
+
+        std::vector<uint8_t> enc, wire;
+        CHECK(c.EncryptPacket(plain.GetBuffer().data(), plain.GetBuffer().size(), enc, hdr, sizeof(hdr)));
+        wire.insert(wire.end(), hdr, hdr + sizeof(hdr));
+        wire.insert(wire.end(), enc.begin(), enc.end());
+        return wire;
+    };
+
+    // Deliver initial salt #0 via UDP so we retain wire0 for an explicit post-4096 oldest-salt replay test
+    CHECK(rx->BindUdp(0));
+    const uint16_t rxInitPort = rx->GetBoundUdpPort();
+    const test_socket_t initSfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(initSfd != kInvalidTestSock);
+    sockaddr_in initDst{};
+    initDst.sin_family = AF_INET;
+    initDst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    initDst.sin_port = htons(rxInitPort);
+    std::array<uint8_t, 16> salt0{};
+    CHECK(FillCryptoRandomBytes(salt0.data(), salt0.size()));
+    const std::vector<uint8_t> wire0 = buildSignedDriverFrame(masterA, salt0);
+    CHECK(::sendto(initSfd, reinterpret_cast<const char*>(wire0.data()),
+                   static_cast<int>(wire0.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&initDst), sizeof(initDst)) ==
+          static_cast<int>(wire0.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 1u);
+    CHECK_EQ(rx->GetRetiredRecvSaltCount(), 0u);
+    TestCloseSock(initSfd);
+    rx->CloseUdp();
+
+    // First loopback packet from tx retires salt0 (#1) and installs tx's initial salt
+    CHECK(tx->SendRpc(tgt, "Salt1", {'1'}, false).IsValid());
+    rpcs.clear();
+    CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 1u);
+    CHECK_EQ(rx->GetRetiredRecvSaltCount(), 1u);
+
+    // Perform remaining kMaxRetiredSalts - 1 (4095) receive rotations + 1 more tx Rekey to hit 4096
+    for (size_t i = 1; i < UVioNetDriver::kMaxRetiredSalts; ++i) {
+        CHECK(tx->Rekey());
+        CHECK(tx->SendRpc(tgt, "SaltN", {'N'}, false).IsValid());
+        rpcs.clear();
+        CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 1u);
+    }
+    CHECK(tx->Rekey()); // Hits exact kMaxRetiredSalts (4096) sender rotations
+    CHECK_EQ(tx->GetTxSaltRotationCount(), UVioNetDriver::kMaxRetiredSalts);
+    CHECK_EQ(rx->GetRetiredRecvSaltCount(), UVioNetDriver::kMaxRetiredSalts);
+
+    // 4097th sender Rekey() MUST fail closed!
+    CHECK(!tx->Rekey());
+    // Reinstalling the SAME master key MUST NOT reset the exhausted rotation budget!
+    CHECK(!tx->SetEncryptionKey(masterA));
+    CHECK(!rx->SetEncryptionKey(masterA));
+
+    // CloseUdp() + re-BindUdp() under the SAME master key MUST preserve retired salts!
+    CHECK(rx->BindUdp(0));
+    rx->CloseUdp();
+    CHECK_EQ(rx->GetRetiredRecvSaltCount(), UVioNetDriver::kMaxRetiredSalts);
+
+    // Replaying the OLDEST retired salt (salt0) AND sending a 4098th overflow salt MUST BOTH fail closed!
+    std::array<uint8_t, 16> overflowSalt{};
+    CHECK(FillCryptoRandomBytes(overflowSalt.data(), overflowSalt.size()));
+    const std::vector<uint8_t> overflowWire = buildSignedDriverFrame(masterA, overflowSalt);
+    const uint64_t failBeforeReplay = rx->GetDecryptionFailureCount();
+    CHECK(rx->BindUdp(0));
+    const uint16_t rxPort = rx->GetBoundUdpPort();
+    const test_socket_t sfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(sfd != kInvalidTestSock);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(rxPort);
+    // Replay oldest retired salt #0 (must NEVER have been evicted!)
+    CHECK(::sendto(sfd, reinterpret_cast<const char*>(wire0.data()),
+                   static_cast<int>(wire0.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+          static_cast<int>(wire0.size()));
+    // Attempt 4098th distinct salt (must fail closed at kMaxRetiredSalts!)
+    CHECK(::sendto(sfd, reinterpret_cast<const char*>(overflowWire.data()),
+                   static_cast<int>(overflowWire.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+          static_cast<int>(overflowWire.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 0u);
+    CHECK(rx->GetDecryptionFailureCount() >= failBeforeReplay + 2u);
+
+    // Installing a DISTINCT new master key (masterB) starts a clean budget!
+    CHECK(rx->SetEncryptionKey(masterB));
+    CHECK(tx->SetEncryptionKey(masterB));
+    CHECK_EQ(rx->GetRetiredRecvSaltCount(), 0u);
+    CHECK_EQ(tx->GetTxSaltRotationCount(), 0u);
+    CHECK(tx->Rekey());
+
+    TestCloseSock(sfd);
+    rx->CloseUdp();
+    tx->DisconnectLoopback();
+}
+
+// ============================================================================
+// 12. Real Packet-Loss Rekey Drop & RekeyAck Drop + Same-Client Reconnect (CI)
+// ============================================================================
+OOO_TEST(Issue1_RekeyPacketDropAndAckDropWithSameClientReconnect) {
+    uint8_t sharedKey[VioNetCrypto::kKeyBytes]{};
+    for (size_t i = 0; i < sizeof(sharedKey); ++i) sharedKey[i] = static_cast<uint8_t>(0x9Au + i);
+
+    auto runDropScenario = [&](bool dropInitialRekey) {
+        UWorld* srvWorld = NewObject<UWorld>();
+        UWorld* cliWorld = NewObject<UWorld>();
+        UVioNetSession* server = NewObject<UVioNetSession>();
+        CHECK(server->StartServer(sharedKey, 2000.0));
+        UVioNetSession* client = NewObject<UVioNetSession>();
+        CHECK(client->ConnectLoopbackToServer(server, sharedKey));
+
+        double t = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            t += 0.05;
+            client->TickClient(cliWorld, t);
+            server->TickServer(srvWorld, t);
+        }
+        CHECK(client->IsClientConnected());
+        const Uuid7 firstCid = client->GetLocalClientId();
+        CHECK_EQ(server->GetClientKeyEpoch(firstCid), 1u);
+        CHECK_EQ(client->GetLocalKeyEpoch(), 1u);
+
+        FVioNetImpairmentConfig dropAll{};
+        dropAll.packet_loss_rate = 1.0f;
+        FVioNetImpairmentConfig noLoss{};
+        noLoss.packet_loss_rate = 0.0f;
+
+        if (dropInitialRekey) {
+            // Drop the initial server->client Rekey packet
+            CHECK(server->SetServerClientImpairmentConfig(firstCid, dropAll));
+            CHECK(server->RekeyClientSession(firstCid));
+            CHECK(server->SetServerClientImpairmentConfig(firstCid, noLoss));
+
+            // Client ticks immediately -> initial Rekey was truly dropped (still epoch 1)
+            t += 0.05;
+            client->TickClient(cliWorld, t);
+            CHECK_EQ(client->GetLocalKeyEpoch(), 1u);
+            CHECK(server->HasPendingClientRekey(firstCid));
+
+            // Advance past HeartbeatIntervalSeconds so server retransmits cached PendingRekeyWireFrame
+            t += server->HeartbeatIntervalSeconds + 0.1;
+            server->TickServer(srvWorld, t);
+            client->TickClient(cliWorld, t);
+            CHECK_EQ(client->GetLocalKeyEpoch(), 2u);
+            server->TickServer(srvWorld, t + 0.05);
+            CHECK(!server->HasPendingClientRekey(firstCid));
+            CHECK(!server->HasClientPreviousEpochKey(firstCid));
+        } else {
+            // Deliver initial Rekey, then drop the client->server RekeyAck(2) packet
+            CHECK(server->RekeyClientSession(firstCid));
+            CHECK(client->SetClientImpairmentConfig(dropAll));
+            t += 0.05;
+            client->TickClient(cliWorld, t);
+            CHECK_EQ(client->GetLocalKeyEpoch(), 2u);
+            CHECK(client->SetClientImpairmentConfig(noLoss));
+
+            // Server did NOT receive RekeyAck(2) -> pending rekey & grace key still active
+            t += 0.05;
+            server->TickServer(srvWorld, t);
+            CHECK(server->HasPendingClientRekey(firstCid));
+            CHECK(server->HasClientPreviousEpochKey(firstCid));
+
+            // Subsequent client->server epoch-2 traffic (heartbeat after HeartbeatIntervalSeconds)
+            // proves epoch 2 and clears pending + grace key
+            t += client->HeartbeatIntervalSeconds + 0.1;
+            client->TickClient(cliWorld, t);
+            server->TickServer(srvWorld, t);
+            CHECK(!server->HasPendingClientRekey(firstCid));
+            CHECK(!server->HasClientPreviousEpochKey(firstCid));
+        }
+
+        // Bidirectional epoch-2 messages succeed and wipe client's retired epoch-1 grace key
+        const std::vector<uint8_t> s2cMsg = {'s', '2', 'c', '-', 'e', '2'};
+        const std::vector<uint8_t> c2sMsg = {'c', '2', 's', '-', 'e', '2'};
+        CHECK(server->SendMessageToClient(firstCid, s2cMsg).IsValid());
+        CHECK(client->SendMessageToServer(c2sMsg).IsValid());
+        t += 0.05;
+        client->TickClient(cliWorld, t);
+        server->TickServer(srvWorld, t);
+        CHECK(!client->HasLocalPreviousEpochKey());
+        CHECK(!server->HasClientPreviousEpochKey(firstCid));
+
+        std::vector<FVioNetCustomMessage> cliRx, srvRx;
+        client->DrainReceivedMessages(cliRx);
+        server->DrainReceivedMessages(srvRx);
+        CHECK_EQ(cliRx.size(), 1u);
+        if (!cliRx.empty()) CHECK(cliRx[0].Payload == s2cMsg);
+        CHECK_EQ(srvRx.size(), 1u);
+        if (!srvRx.empty()) CHECK(srvRx[0].Payload == c2sMsg);
+
+        // Reconnect the SAME client object with a brand-new UUIDv7 ClientId & fresh X25519 session
+        client->Disconnect();
+        CHECK(client->ConnectLoopbackToServer(server, sharedKey));
+        const Uuid7 secondCid = client->GetLocalClientId();
+        CHECK(secondCid.IsValid());
+        CHECK(secondCid != firstCid);
+        for (int i = 0; i < 6; ++i) {
+            t += 0.05;
+            client->TickClient(cliWorld, t);
+            server->TickServer(srvWorld, t);
+        }
+        CHECK(client->IsClientConnected());
+        CHECK_EQ(client->GetLocalKeyEpoch(), 1u);
+        CHECK_EQ(server->GetClientKeyEpoch(secondCid), 1u);
+
+        const std::vector<uint8_t> reconnMsg = {'r', 'e', 'c', 'o', 'n', 'n'};
+        CHECK(client->SendMessageToServer(reconnMsg).IsValid());
+        t += 0.05;
+        server->TickServer(srvWorld, t);
+        srvRx.clear();
+        server->DrainReceivedMessages(srvRx);
+        CHECK_EQ(srvRx.size(), 1u);
+        if (!srvRx.empty()) {
+            CHECK(srvRx[0].SenderClientId == secondCid);
+            CHECK(srvRx[0].Payload == reconnMsg);
+        }
+
+        client->Disconnect();
+        server->Disconnect();
+    };
+
+    runDropScenario(/*dropInitialRekey=*/true);
+    runDropScenario(/*dropInitialRekey=*/false);
+}
+
+// ============================================================================
+// 13. UVioNetSession Server Replies to Observed UDP Source Endpoint (Off-Host Ready)
+// ============================================================================
+OOO_TEST(Issue1_SessionUdpReplyUsesObservedSourceEndpoint) {
+    uint8_t sharedKey[VioNetCrypto::kKeyBytes]{};
+    for (size_t i = 0; i < sizeof(sharedKey); ++i) sharedKey[i] = static_cast<uint8_t>(0xD4u + i);
+
+    UWorld* srvWorld = NewObject<UWorld>();
+    UVioNetSession* server = NewObject<UVioNetSession>();
+    server->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(server->StartServerUdp(0, sharedKey));
+    const uint16_t srvPort = server->GetBoundUdpPort();
+    CHECK(srvPort > 0u);
+
+    UVioNetDriver* cliRaw = NewObject<UVioNetDriver>();
+    cliRaw->SetAllowUnapprovedDevelopmentTransport(true);
+    cliRaw->SetAllowInsecurePlaintextForDevelopment(true);
+    CHECK(cliRaw->BindUdp(0));
+    const uint16_t actualCliPort = cliRaw->GetBoundUdpPort();
+    CHECK(actualCliPort > 0u);
+    CHECK(cliRaw->SetRemoteUdp("127.0.0.1", srvPort));
+
+    const Uuid7 cid = Uuid7::New();
+    std::array<uint8_t, 16> salt{};
+    CHECK(FillCryptoRandomBytes(salt.data(), salt.size()));
+    uint8_t ephSec[32]{}, ephPub[32]{};
+    CHECK(VioNetCrypto::GenerateX25519Keypair(ephSec, ephPub));
+    VioNetCrypto::WipeMemory(ephSec, sizeof(ephSec));
+
+    uint8_t hsCtx[1u + 16u + 16u]{};
+    hsCtx[0] = UVioNetSession::kSessionProtocolVersion;
+    std::memcpy(hsCtx + 1, cid.raw.bytes, 16);
+    std::memcpy(hsCtx + 17, salt.data(), 16);
+    uint8_t hsC2s[32]{};
+    CHECK(VioNetCrypto::DeriveSubkey(sharedKey, "ooo-vionet-hs-c2s-v3", hsCtx, sizeof(hsCtx), hsC2s));
+    VioNetCrypto hsTx(hsC2s, EVioNetCryptoDirection::ClientToServer, 1u);
+    VioNetCrypto::WipeMemory(hsC2s, sizeof(hsC2s));
+
+    // Deliberately claim a spoofed UDP port (9999) inside the Connect body;
+    // server MUST reply to the observed recvfrom UDP source host & actualCliPort!
+    const uint16_t spoofedPort = (actualCliPort == 9999u) ? 9998u : 9999u;
+    std::vector<uint8_t> pt;
+    pt.push_back(1u); // Connect
+    pt.push_back(UVioNetSession::kSessionProtocolVersion);
+    for (int i = 0; i < 8; ++i) pt.push_back(static_cast<uint8_t>(0x10 + i));
+    pt.push_back(static_cast<uint8_t>(spoofedPort & 0xFFu));
+    pt.push_back(static_cast<uint8_t>((spoofedPort >> 8u) & 0xFFu));
+    pt.insert(pt.end(), ephPub, ephPub + 32);
+
+    std::vector<uint8_t> hdr;
+    hdr.push_back(UVioNetSession::kSessionProtocolVersion);
+    hdr.push_back(0u);
+    hdr.insert(hdr.end(), cid.raw.bytes, cid.raw.bytes + 16);
+    hdr.insert(hdr.end(), salt.begin(), salt.end());
+
+    std::vector<uint8_t> enc, wire;
+    CHECK(hsTx.EncryptPacket(pt.data(), pt.size(), enc, hdr.data(), hdr.size()));
+    wire.insert(wire.end(), hdr.begin(), hdr.end());
+    wire.insert(wire.end(), enc.begin(), enc.end());
+
+    cliRaw->SendRpc(server->SessionId, "VioNetFrame", wire, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    server->TickServer(srvWorld, 0.1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    // Verify server recorded the observed recvfrom IP & port (NOT spoofedPort) and Challenge arrived!
+    CHECK_EQ(server->GetServerClientReplyHost(cid), std::string("127.0.0.1"));
+    CHECK_EQ(server->GetServerClientReplyPort(cid), actualCliPort);
+    std::vector<FVioRpcMessage> chalRx;
+    CHECK_EQ(cliRaw->PollIncoming(chalRx, nullptr), 1u);
+    CHECK_EQ(chalRx[0].source_host, std::string("127.0.0.1"));
+    CHECK(chalRx[0].source_port > 0u);
+
+    cliRaw->CloseUdp();
+    server->Disconnect();
 }

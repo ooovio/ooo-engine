@@ -156,15 +156,18 @@ public:
     virtual ~UVioNetSession() override;
 
     // Role & transport setup
-    void StartServer(const uint8_t SharedKey[VioNetCrypto::kKeyBytes], double CellSizeCm = 2000.0);
+    static constexpr size_t kMaxConnectSaltsPerServer = 8192;
+    bool StartServer(const uint8_t SharedKey[VioNetCrypto::kKeyBytes], double CellSizeCm = 2000.0);
     bool StartServerUdp(uint16_t Port, const uint8_t SharedKey[VioNetCrypto::kKeyBytes], double CellSizeCm = 2000.0);
     bool ConnectLoopbackToServer(UVioNetSession* Server, const uint8_t SharedKey[VioNetCrypto::kKeyBytes]);
     bool ConnectUdp(const std::string& Host, uint16_t ServerPort, const uint8_t SharedKey[VioNetCrypto::kKeyBytes]);
     void Disconnect();
 
     // Key rotation & protocol security diagnostics
+    // Production approval is required by default (fail-closed); development callers must opt out explicitly.
     void SetRequireProductionApprovedTransport(bool bRequire) { bRequireProductionApprovedTransport_ = bRequire; }
     bool GetRequireProductionApprovedTransport() const { return bRequireProductionApprovedTransport_; }
+    void SetAllowUnapprovedDevelopmentTransport(bool bAllow) { bRequireProductionApprovedTransport_ = !bAllow; }
     bool RekeyClientSession(const ooo::Uuid7& ClientId);
     uint32_t GetClientKeyEpoch(const ooo::Uuid7& ClientId) const;
     uint32_t GetLocalKeyEpoch() const { return ClientSessionSendCrypto_.GetKeyEpoch(); }
@@ -174,6 +177,11 @@ public:
         return ClientSessionRecvCrypto_.HasPreviousEpochKey() || ClientSessionSendCrypto_.HasPreviousEpochKey();
     }
     uint64_t GetRejectedFrameCount() const { return RejectedFrameCount_; }
+    size_t GetRecordedConnectSaltCount() const { return RecentConnectSaltSet_.size(); }
+    std::string GetServerClientReplyHost(const ooo::Uuid7& ClientId) const;
+    uint16_t GetServerClientReplyPort(const ooo::Uuid7& ClientId) const;
+    bool SetClientImpairmentConfig(const FVioNetImpairmentConfig& Cfg);
+    bool SetServerClientImpairmentConfig(const ooo::Uuid7& ClientId, const FVioNetImpairmentConfig& Cfg);
 
     EVioNetSessionRole GetRole() const { return Role_; }
     EVioHandshakeState GetClientHandshakeState() const { return ClientHandshakeState_; }
@@ -330,7 +338,7 @@ private:
     EVioNetSessionRole Role_ = EVioNetSessionRole::None;
     std::array<uint8_t, VioNetCrypto::kKeyBytes> SharedKey_{};
     bool bHasSharedKey_ = false;
-    bool bRequireProductionApprovedTransport_ = false;
+    bool bRequireProductionApprovedTransport_ = true;
     uint64_t RejectedFrameCount_ = 0;
 
     // Server-side state
@@ -338,7 +346,6 @@ private:
     std::vector<UVioNetDriver*> ServerLoopbackDrivers_;
     std::unordered_map<ooo::Uuid7, ServerClientPeer> Clients_;
     std::unordered_set<ooo::Uuid7> TimedOutClientIds_;
-    std::deque<std::array<uint8_t, 16>> RecentConnectSalts_;
     std::unordered_set<std::string> RecentConnectSaltSet_;
     FVioReplicationGraph ReplicationGraph_;
     uint64_t ServerFrame_ = 0;

@@ -507,7 +507,7 @@ void FVioReplicationGraph::GatherRelevantActorsForClient(const FVector& client_p
 }
 
 // ============================================================================
-// Authenticated Datagram Cipher (Audited Monocypher 4.0.3 RFC 8439 AEAD)
+// Authenticated Datagram Cipher (Vendored Monocypher 4.0.3 RFC 8439 AEAD)
 // ============================================================================
 
 namespace ooo {
@@ -605,7 +605,6 @@ VioNetCrypto::VioNetCrypto(const uint8_t key[kKeyBytes],
 VioNetCrypto::~VioNetCrypto() {
     Clear();
     UsedKeyFingerprints_.clear();
-    UsedKeyFingerprintOrder_.clear();
 }
 
 VioNetCrypto::VioNetCrypto(VioNetCrypto&& other) noexcept {
@@ -630,10 +629,8 @@ VioNetCrypto& VioNetCrypto::operator=(VioNetCrypto&& other) noexcept {
     PrevHighestAcceptedNonce_ = other.PrevHighestAcceptedNonce_;
     PrevReplayWindowMask_ = other.PrevReplayWindowMask_;
     UsedKeyFingerprints_ = std::move(other.UsedKeyFingerprints_);
-    UsedKeyFingerprintOrder_ = std::move(other.UsedKeyFingerprintOrder_);
     other.Clear();
     other.UsedKeyFingerprints_.clear();
-    other.UsedKeyFingerprintOrder_.clear();
     return *this;
 }
 
@@ -680,16 +677,6 @@ std::string VioNetCrypto::ComputeKeyTupleFingerprint(const uint8_t key[kKeyBytes
     return out;
 }
 
-void VioNetCrypto::RecordKeyTupleFingerprint(const std::string& fp) {
-    if (UsedKeyFingerprints_.insert(fp).second) {
-        UsedKeyFingerprintOrder_.push_back(fp);
-        if (UsedKeyFingerprintOrder_.size() > kMaxTrackedKeyFingerprints) {
-            UsedKeyFingerprints_.erase(UsedKeyFingerprintOrder_.front());
-            UsedKeyFingerprintOrder_.pop_front();
-        }
-    }
-}
-
 void VioNetCrypto::DeriveNonceIv(const uint8_t key[kKeyBytes],
                                  uint32_t epoch,
                                  EVioNetCryptoDirection dir,
@@ -723,6 +710,11 @@ bool VioNetCrypto::SetTrafficKey(const uint8_t key[kKeyBytes],
                                  uint32_t epoch,
                                  EVioNetCryptoDirection dir) {
     if (!key || epoch == 0) return false;
+    // Fail closed once the non-evicting per-context key lifetime ceiling is reached;
+    // callers must establish a fresh handshake/context rather than evicting history.
+    if (UsedKeyFingerprints_.size() >= kMaxKeyLifetimeRotations) {
+        return false;
+    }
     // Never reinstall any previously used (key, epoch, direction) tuple on this context
     // (blocks both immediate reinstall and K1 -> K2 -> K1 nonce-counter reset).
     const std::string fp = ComputeKeyTupleFingerprint(key, epoch, dir);
@@ -737,13 +729,17 @@ bool VioNetCrypto::SetTrafficKey(const uint8_t key[kKeyBytes],
     bHasKey_ = true;
     SendNonce_ = 0;
     ResetReplayWindow();
-    RecordKeyTupleFingerprint(fp);
+    UsedKeyFingerprints_.insert(fp);
     return true;
 }
 
 bool VioNetCrypto::Rekey(const uint8_t* extra_entropy, size_t entropy_len) {
     if (!bHasKey_ || KeyEpoch_ == UINT32_MAX) return false;
     if (entropy_len > 0 && !extra_entropy) return false;
+    // Fail closed once the non-evicting per-context rotation budget is exhausted.
+    if (UsedKeyFingerprints_.size() >= kMaxKeyLifetimeRotations) {
+        return false;
+    }
 
     const uint32_t next_epoch = KeyEpoch_ + 1u;
     uint8_t next_key[kKeyBytes]{};
@@ -762,6 +758,12 @@ bool VioNetCrypto::Rekey(const uint8_t* extra_entropy, size_t entropy_len) {
     crypto_blake2b_final(&ctx, next_key);
     crypto_wipe(&ctx, sizeof(ctx));
 
+    const std::string next_fp = ComputeKeyTupleFingerprint(next_key, next_epoch, Direction_);
+    if (UsedKeyFingerprints_.find(next_fp) != UsedKeyFingerprints_.end()) {
+        crypto_wipe(next_key, sizeof(next_key));
+        return false;
+    }
+
     // Preserve previous epoch for bounded in-flight packet decryption
     std::memcpy(PrevKey_, Key_, kKeyBytes);
     std::memcpy(PrevNonceIv_, NonceIv_, kAeadNonceBytes);
@@ -776,7 +778,7 @@ bool VioNetCrypto::Rekey(const uint8_t* extra_entropy, size_t entropy_len) {
     DeriveNonceIv(Key_, KeyEpoch_, Direction_, NonceIv_);
     SendNonce_ = 0;
     ResetReplayWindow();
-    RecordKeyTupleFingerprint(ComputeKeyTupleFingerprint(Key_, KeyEpoch_, Direction_));
+    UsedKeyFingerprints_.insert(next_fp);
     return true;
 }
 

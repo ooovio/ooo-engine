@@ -68,10 +68,12 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <io.h>
+#include <windows.h>
 #else
-#include <cerrno>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -81,6 +83,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <mutex>
 #include <queue>

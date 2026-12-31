@@ -45,6 +45,8 @@ third_party/vulkan/
 # Keep documentation images if ever added under docs/
 !docs/**/*.png
 !docs/**/*.jpg
+# Keep rendered comparison videos under videos/
+!videos/**/*.mp4
 
 # IDE, editor, and OS files
 .DS_Store

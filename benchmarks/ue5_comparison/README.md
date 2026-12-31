@@ -52,6 +52,8 @@ bash <video_output_dir>/render.sh
 # Output: <video_output_dir>/out/ooo_vs_ue5_bistro.mp4
 ```
 
+Pre-rendered Windows RTX 4070 SUPER comparison video artifact: [`videos/ooo_vs_ue5_bistro.mp4`](../../videos/ooo_vs_ue5_bistro.mp4).
+
 ## Reference Results (Windows 11, RTX 4070 SUPER)
 
 Host: `Intel(R) Core(TM) i9-14900F` (`24C / 32T`), `31.85 GB` RAM, `NVIDIA GeForce RTX 4070 SUPER` (`12282 MB`, driver `621.47`), `Unreal Engine 5.9.0`, `1920x1080` offscreen uncapped.

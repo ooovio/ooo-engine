@@ -1,9 +1,11 @@
 #include "test_framework.h"
 
 #include "ooo/rhi_cuda.h"
+#include "ooo/rhi_vulkan.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -72,4 +74,21 @@ OOO_TEST(Issue20_CudaKernelSuiteParityAndOpaqueFdContract) {
     ooo::CudaReleaseExternalMemory(ext_mem);
     CHECK(!ext_sem.valid);
     CHECK(!ext_mem.valid);
+}
+
+OOO_TEST(Issue20_LinuxLiveVulkanCudaOpaqueFdInterop) {
+#if !defined(__linux__) || !defined(OOO_ENABLE_CUDA)
+    OOO_SKIP_TEST("Linux CUDA build required for live VK_KHR_external_memory_fd interop");
+#else
+    const ooo::CudaDeviceInfo cuda = ooo::QueryCudaDeviceInfo();
+    const ooo::VulkanDeviceInfo vk = ooo::QueryVulkanDeviceInfo();
+    if (!cuda.available || !vk.available || vk.device_name.find("llvmpipe") != std::string::npos) {
+        OOO_SKIP_TEST("Requires live Linux NVIDIA Vulkan 1.3 + CUDA GPU");
+    }
+    float max_err = 999.0f;
+    CHECK(ooo::VerifyVulkanCudaExternalInterop(128u, &max_err));
+    CHECK(max_err < 1e-4f);
+    std::printf("  [Issue20 Linux Vk<->CUDA OpaqueFd] vk=%s cuda=%s max_err=%.6f\n",
+                vk.device_name.c_str(), cuda.device_name.c_str(), max_err);
+#endif
 }

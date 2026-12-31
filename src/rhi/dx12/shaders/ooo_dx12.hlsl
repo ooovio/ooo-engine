@@ -2126,7 +2126,7 @@ void sdf_gi_probe_trace_cs(uint3 gid : SV_DispatchThreadID) {
             float3 ldir = to_l / dist;
             float att = saturate(1.0 - dist / rad);
             att = att * att;
-            float3 lrad = g_frame.point_lights[pi].color_inten.rgb * (g_frame.point_lights[pi].color_inten.w * 0.00018 * att);
+            float3 lrad = g_frame.point_lights[pi].color_inten.rgb * ((g_frame.point_lights[pi].color_inten.w * 0.0005) * 0.00018 * att);
             sh0 += lrad;
             shx += lrad * ldir.x * 1.5;
             shy += lrad * ldir.y * 1.5;
@@ -2309,7 +2309,7 @@ void volumetric_fog_inject_cs(uint3 gid : SV_DispatchThreadID) {
                 float win = saturate(1.0 - ratio * ratio * ratio * ratio);
                 float dm = dist * 0.01;
                 float att = (win * win) / (dm * dm + 0.35 * 0.35);
-                in_scatter += g_frame.point_lights[pi].color_inten.rgb * (g_frame.point_lights[pi].color_inten.w * 0.0018 * att) * sigma_t;
+                in_scatter += g_frame.point_lights[pi].color_inten.rgb * ((g_frame.point_lights[pi].color_inten.w * 0.0005) * 0.0018 * att) * sigma_t;
             }
         }
     }

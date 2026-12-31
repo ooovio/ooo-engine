@@ -1514,6 +1514,7 @@ bool FVioX64JitCompiler::ExecuteDouble(const FVioX64JitBlock& block,
     return out_status == kStatusOk;
 }
 
+#if OOOVIO_X64_JIT_HOST
 template <EVioNeonVecOp Op>
 static void X64VecBatchTrampoline(const FVioSimdVec4* a,
                                   const FVioSimdVec4* b,
@@ -1523,6 +1524,7 @@ static void X64VecBatchTrampoline(const FVioSimdVec4* a,
                                   float param) noexcept {
     X64VectorBatchImpl(Op, a, b, out, out_scalars, count, param);
 }
+#endif
 
 std::shared_ptr<FVioX64JitBlock> FVioX64JitCompiler::CompileVectorBatchOp(EVioNeonVecOp op, std::string* out_err) {
 #if !OOOVIO_X64_JIT_HOST

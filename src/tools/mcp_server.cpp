@@ -68,6 +68,10 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -79,6 +83,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <mutex>
 #include <queue>
@@ -904,13 +909,27 @@ int McpServer::RunStdioLoop(std::istream& in, std::ostream& out) {
     bool eof = false;
     while (true) {
         if (!eof) {
-            in.read(chunk, sizeof(chunk));
-            const std::streamsize n = in.gcount();
+            std::streamsize n = 0;
+            if (&in == &std::cin) {
+#ifdef _WIN32
+                const int r = _read(_fileno(stdin), chunk, static_cast<unsigned int>(sizeof(chunk)));
+#else
+                const ssize_t r = ::read(STDIN_FILENO, chunk, sizeof(chunk));
+#endif
+                if (r > 0) {
+                    n = static_cast<std::streamsize>(r);
+                } else if (r == 0 || errno != EINTR) {
+                    eof = true;
+                }
+            } else {
+                in.read(chunk, sizeof(chunk));
+                n = in.gcount();
+                if (!in.good()) {
+                    eof = true;
+                }
+            }
             if (n > 0) {
                 decoder.Feed(chunk, static_cast<size_t>(n));
-            }
-            if (!in.good()) {
-                eof = true;
             }
         }
 

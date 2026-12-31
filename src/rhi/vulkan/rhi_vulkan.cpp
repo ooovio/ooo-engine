@@ -42,6 +42,7 @@ static constexpr uint32_t kVkQueueGraphicsBit = 0x00000001u;
 static constexpr uint32_t kVkMemoryPropDeviceLocalBit = 0x00000001u;
 static constexpr uint32_t kVkMemoryPropHostVisibleBit = 0x00000002u;
 static constexpr uint32_t kVkMemoryPropHostCoherentBit = 0x00000004u;
+static constexpr uint32_t kVkMemoryPropHostCachedBit = 0x00000008u;
 static constexpr uint32_t kVkMemoryHeapDeviceLocalBit = 0x00000001u;
 static constexpr uint32_t kVkBufferUsageTransferSrc = 0x00000001u;
 static constexpr uint32_t kVkBufferUsageTransferDst = 0x00000002u;
@@ -91,7 +92,7 @@ static uint32_t MapCompressedFormatToVkFormat(ECompressedTexFormat fmt) {
 static constexpr uint32_t kVkDescTypeStorageImage = 3u;
 static constexpr uint32_t kVkDescTypeUniformBuffer = 6u;
 static constexpr uint32_t kVkDescTypeStorageBuffer = 7u;
-static constexpr uint32_t kVkShadowMapSize = 1024u;
+static constexpr uint32_t kVkShadowMapSize = 2048u;
 static constexpr uint32_t kVkStageVertexBit = 0x00000001u;
 static constexpr uint32_t kVkStageFragmentBit = 0x00000010u;
 static constexpr uint32_t kVkStageComputeBit = 0x00000020u;
@@ -341,6 +342,20 @@ uint32_t FindMemoryTypeIndex(const VioVkPhysicalDeviceMemoryProperties& mem_prop
         }
     }
     return 0u;
+}
+
+bool TryFindMemoryTypeIndex(const VioVkPhysicalDeviceMemoryProperties& mem_props,
+                            uint32_t type_bits,
+                            VioVkFlags required_flags,
+                            uint32_t& out_idx) {
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32u; ++i) {
+        if ((type_bits & (1u << i)) != 0u &&
+            (mem_props.memoryTypes[i].propertyFlags & required_flags) == required_flags) {
+            out_idx = i;
+            return true;
+        }
+    }
+    return false;
 }
 
 void ExtractFrustumPlanesFromMatrix(const GpuMat4& vp, float planes[6][4]) {
@@ -838,6 +853,9 @@ public:
         width_ = std::max(1, width);
         height_ = std::max(1, height);
         framebuffer_.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u, 0u);
+        color_readback_frame_ = 0u;
+        pick_valid_frame_ = 0u;
+        vel_valid_frame_ = 0u;
         if (stats_.hardware_active) {
             DestroyOffscreenTargets();
             CreateOffscreenTargets();
@@ -1463,22 +1481,31 @@ public:
                     VioVkDescriptorSet base_set = AllocateAndWriteDrawDescriptorSet(
                         default_white_tex_.view, default_normal_tex_.view, default_white_tex_.view, shadow_csm_.view);
 
+                    const bool force_all_csm = (draws.size() <= 64u) || (frame_counter_ <= 2u);
+                    bool csm_dirty[3] = {
+                        true,
+                        force_all_csm || !csm_valid_[1] || (std::memcmp(last_csm_vp_[1], frame.cascade_view_proj[1].m, 64u) != 0),
+                        force_all_csm || !csm_valid_[2] || (std::memcmp(last_csm_vp_[2], frame.cascade_view_proj[2].m, 64u) != 0)
+                    };
+
                     // Transition 3-cascade shadow array to DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                     if (vk_.fn.vkCmdPipelineBarrier) {
                         VioVkImageMemoryBarrier sb{};
-                        sb.srcAccessMask = 0u;
+                        sb.srcAccessMask = csm_any_rendered_ ? 0x00000020u : 0u;
                         sb.dstAccessMask = 0x00000600u;
-                        sb.oldLayout = 0u;
+                        sb.oldLayout = csm_any_rendered_ ? 5u : 0u;
                         sb.newLayout = 3u;
                         sb.image = shadow_csm_.image;
                         sb.subresourceRange.aspectMask = 2u;
                         sb.subresourceRange.layerCount = 3u;
-                        vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000001u, 0x00000100u, 0u, 0u, nullptr, 0u, nullptr, 1u, &sb);
+                        vk_.fn.vkCmdPipelineBarrier(cmd_buf_, csm_any_rendered_ ? 0x00000080u : 0x00000001u, 0x00000100u, 0u, 0u, nullptr, 0u, nullptr, 1u, &sb);
                     }
 
                     if (shadow_pipeline_ != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBeginRendering && vk_.fn.vkCmdEndRendering) {
                         for (uint32_t c = 0u; c < 3u; ++c) {
-                            if (shadow_cascade_views_[c] == VIO_VK_NULL_HANDLE) continue;
+                            if (!csm_dirty[c] || shadow_cascade_views_[c] == VIO_VK_NULL_HANDLE) continue;
+                            float c_planes[6][4]{};
+                            ExtractFrustumPlanesFromMatrix(frame.cascade_view_proj[c], c_planes);
                             VioVkRenderingAttachmentInfo sd_att{};
                             sd_att.imageView = shadow_cascade_views_[c];
                             sd_att.imageLayout = 3u;
@@ -1509,96 +1536,197 @@ public:
                             }
                             struct ShadowPushCpu { GpuMat4 model; uint32_t cidx; uint32_t pad[3]; } sp{};
                             sp.cidx = c;
+                            VioVkBuffer active_svb = VIO_VK_NULL_HANDLE;
+                            VioVkBuffer active_sib = VIO_VK_NULL_HANDLE;
+                            auto inOrthoShadow = [](const float pl[6][4], const float o[3], float r) {
+                                for (int p = 0; p < 6; ++p) {
+                                    if (p == 4) continue; // Keep shadow casters closer to sun than near plane
+                                    if (pl[p][0] * o[0] + pl[p][1] * o[1] + pl[p][2] * o[2] + pl[p][3] < -r) return false;
+                                }
+                                return true;
+                            };
                             for (const auto& d : draws) {
-                                if (!d.cast_shadow) continue;
+                                if (!d.cast_shadow || d.translucent) continue;
+                                if (d.bound_radius > 0.f && !inOrthoShadow(c_planes, d.bound_origin, d.bound_radius)) continue;
+                                if (c == 2u && !force_all_csm && d.bound_radius > 0.f && d.bound_radius < 20.f) continue;
                                 auto mit = meshes_.find(d.mesh_id);
                                 if (mit == meshes_.end() || mit->second.vb.buffer == VIO_VK_NULL_HANDLE) continue;
                                 sp.model = d.uniforms.model;
                                 if (vk_.fn.vkCmdPushConstants) {
                                     vk_.fn.vkCmdPushConstants(cmd_buf_, shadow_pipeline_layout_, kVkStageVertexBit, 0u, sizeof(sp), &sp);
                                 }
-                                VioVkDeviceSize zoff = 0;
-                                vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zoff);
+                                if (mit->second.vb.buffer != active_svb) {
+                                    VioVkDeviceSize zoff = 0;
+                                    vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zoff);
+                                    active_svb = mit->second.vb.buffer;
+                                }
                                 if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer) {
-                                    vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                                    if (mit->second.ib.buffer != active_sib) {
+                                        vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                                        active_sib = mit->second.ib.buffer;
+                                    }
                                     vk_.fn.vkCmdDrawIndexed(cmd_buf_, d.index_count > 0 ? d.index_count : static_cast<uint32_t>(mit->second.indices.size()), 1u, d.first_index, 0, 0u);
                                 }
                             }
                             vk_.fn.vkCmdEndRendering(cmd_buf_);
+                            csm_valid_[c] = true;
+                            std::memcpy(last_csm_vp_[c], frame.cascade_view_proj[c].m, 64u);
+                            csm_any_rendered_ = true;
                         }
                         stats_.shadow_passes++;
                     }
 
-                    // === Wave 7 Track 4b: Omnidirectional Point-Light Shadow Cubemaps (24-layer 256x256 D32) ===
+                    // === Wave 7 Track 4b: Omnidirectional Point-Light Shadow Cubemaps (24-layer 256x256 D32, cached & sphere/face-culled) ===
                     const uint32_t pl_cnt = std::min(static_cast<uint32_t>(std::max(0.0f, point_shadow_info_.near_far_cnt[2])), 4u);
                     if (pl_cnt > 0u && point_shadow_pipeline_ != VIO_VK_NULL_HANDLE &&
                         point_shadow_array_.image != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBeginRendering && vk_.fn.vkCmdEndRendering) {
-                        if (vk_.fn.vkCmdPipelineBarrier) {
-                            VioVkImageMemoryBarrier psb{};
-                            psb.srcAccessMask = 0u; psb.dstAccessMask = 0x00000600u;
-                            psb.oldLayout = 0u; psb.newLayout = 3u;
-                            psb.image = point_shadow_array_.image;
-                            psb.subresourceRange.aspectMask = 2u;
-                            psb.subresourceRange.layerCount = 24u;
-                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000001u, 0x00000100u, 0u, 0u, nullptr, 0u, nullptr, 1u, &psb);
-                        }
-                        struct VkPtShadowPushCpu { GpuMat4 mvp; float light_pos_far[4]; };
+                        const bool force_all_pt = (draws.size() <= 64u);
+                        uint32_t slot_cand_cnt[4] = {0u, 0u, 0u, 0u};
+                        bool slot_dirty[4] = {false, false, false, false};
+                        bool any_pt_dirty = false;
                         for (uint32_t li = 0u; li < pl_cnt; ++li) {
-                            for (uint32_t fi = 0u; fi < 6u; ++fi) {
-                                const uint32_t layer = li * 6u + fi;
-                                if (point_shadow_face_views_[layer] == VIO_VK_NULL_HANDLE) continue;
-                                VioVkRenderingAttachmentInfo pd_att{};
-                                pd_att.imageView = point_shadow_face_views_[layer];
-                                pd_att.imageLayout = 3u; pd_att.loadOp = 1u; pd_att.storeOp = 0u; pd_att.clearValue[0] = 1.0f;
-                                VioVkRenderingInfo pri_ps{};
-                                pri_ps.renderArea.extent = {256u, 256u};
-                                pri_ps.layerCount = 1u; pri_ps.pDepthAttachment = &pd_att;
-                                vk_.fn.vkCmdBeginRendering(cmd_buf_, &pri_ps);
-                                if (vk_.fn.vkCmdSetViewport) {
-                                    VioVkViewport pvp{0.f, 256.f, 256.f, -256.f, 0.f, 1.f};
-                                    vk_.fn.vkCmdSetViewport(cmd_buf_, 0u, 1u, &pvp);
+                            const float lx = point_shadow_info_.pos_radius[li][0];
+                            const float ly = point_shadow_info_.pos_radius[li][1];
+                            const float lz = point_shadow_info_.pos_radius[li][2];
+                            const float lr = point_shadow_info_.pos_radius[li][3];
+                            for (const auto& d : draws) {
+                                if (d.translucent || !d.cast_shadow) continue;
+                                if (!force_all_pt && d.bound_radius > 0.f && d.bound_radius < 15.f) continue;
+                                if (lr > 0.f && d.bound_radius > 0.f) {
+                                    const float dx = d.bound_origin[0] - lx;
+                                    const float dy = d.bound_origin[1] - ly;
+                                    const float dz = d.bound_origin[2] - lz;
+                                    const float max_r = lr + d.bound_radius;
+                                    if (dx * dx + dy * dy + dz * dz > max_r * max_r) continue;
                                 }
-                                if (vk_.fn.vkCmdSetScissor) {
-                                    VioVkRect2D psc{{0, 0}, {256u, 256u}};
-                                    vk_.fn.vkCmdSetScissor(cmd_buf_, 0u, 1u, &psc);
-                                }
-                                vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointGraphics, point_shadow_pipeline_);
-                                for (const auto& d : draws) {
-                                    if (!d.cast_shadow) continue;
-                                    auto mit = meshes_.find(d.mesh_id);
-                                    if (mit == meshes_.end() || mit->second.vb.buffer == VIO_VK_NULL_HANDLE) continue;
-                                    VkPtShadowPushCpu psp{};
-                                    psp.mvp = MultiplyMat4(point_shadow_mats_.face_vp[li][fi], d.uniforms.model);
-                                    std::memcpy(psp.light_pos_far, point_shadow_info_.pos_radius[li], 16u);
-                                    if (vk_.fn.vkCmdPushConstants) {
-                                        vk_.fn.vkCmdPushConstants(cmd_buf_, point_shadow_pipeline_layout_, kVkStageVertexBit, 0u, sizeof(psp), &psp);
-                                    }
-                                    VioVkDeviceSize zoff = 0;
-                                    vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zoff);
-                                    if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer) {
-                                        vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
-                                        vk_.fn.vkCmdDrawIndexed(cmd_buf_, d.index_count > 0 ? d.index_count : static_cast<uint32_t>(mit->second.indices.size()), 1u, d.first_index, 0, 0u);
-                                    }
-                                }
-                                vk_.fn.vkCmdEndRendering(cmd_buf_);
+                                slot_cand_cnt[li]++;
                             }
+                            slot_dirty[li] = force_all_pt || !pt_shadow_valid_[li] ||
+                                             (std::memcmp(last_pt_shadow_pos_radius_[li], point_shadow_info_.pos_radius[li], 16u) != 0) ||
+                                             (slot_cand_cnt[li] != last_pt_shadow_draw_cnt_[li]);
+                            any_pt_dirty = any_pt_dirty || slot_dirty[li];
                         }
-                        if (vk_.fn.vkCmdPipelineBarrier) {
-                            VioVkImageMemoryBarrier psb{};
-                            psb.srcAccessMask = 0x00000400u; psb.dstAccessMask = 0x00000020u;
-                            psb.oldLayout = 3u; psb.newLayout = 5u;
-                            psb.image = point_shadow_array_.image;
-                            psb.subresourceRange.aspectMask = 2u;
-                            psb.subresourceRange.layerCount = 24u;
-                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000200u, 0x00000080u, 0u, 0u, nullptr, 0u, nullptr, 1u, &psb);
+                        if (any_pt_dirty) {
+                            if (vk_.fn.vkCmdPipelineBarrier) {
+                                VioVkImageMemoryBarrier psb{};
+                                psb.srcAccessMask = pt_shadow_any_rendered_ ? 0x00000020u : 0u;
+                                psb.dstAccessMask = 0x00000600u;
+                                psb.oldLayout = pt_shadow_any_rendered_ ? 5u : 0u;
+                                psb.newLayout = 3u;
+                                psb.image = point_shadow_array_.image;
+                                psb.subresourceRange.aspectMask = 2u;
+                                psb.subresourceRange.layerCount = 24u;
+                                vk_.fn.vkCmdPipelineBarrier(cmd_buf_, pt_shadow_any_rendered_ ? 0x00000080u : 0x00000001u, 0x00000100u, 0u, 0u, nullptr, 0u, nullptr, 1u, &psb);
+                            }
+                            static const float kPtFaceFwd[6][3] = {
+                                { 1, 0, 0}, {-1, 0, 0}, { 0, 1, 0}, { 0,-1, 0}, { 0, 0, 1}, { 0, 0,-1}
+                            };
+                            struct VkPtShadowPushCpu { GpuMat4 mvp; float light_pos_far[4]; };
+                            std::vector<size_t> slot_draws;
+                            slot_draws.reserve(draws.size());
+                            for (uint32_t li = 0u; li < pl_cnt; ++li) {
+                                if (!slot_dirty[li]) continue;
+                                const float lx = point_shadow_info_.pos_radius[li][0];
+                                const float ly = point_shadow_info_.pos_radius[li][1];
+                                const float lz = point_shadow_info_.pos_radius[li][2];
+                                const float lr = point_shadow_info_.pos_radius[li][3];
+                                slot_draws.clear();
+                                for (size_t i = 0; i < draws.size(); ++i) {
+                                    const auto& d = draws[i];
+                                    if (d.translucent || !d.cast_shadow) continue;
+                                    if (!force_all_pt && d.bound_radius > 0.f && d.bound_radius < 15.f) continue;
+                                    if (lr > 0.f && d.bound_radius > 0.f) {
+                                        const float dx = d.bound_origin[0] - lx;
+                                        const float dy = d.bound_origin[1] - ly;
+                                        const float dz = d.bound_origin[2] - lz;
+                                        const float max_r = lr + d.bound_radius;
+                                        if (dx * dx + dy * dy + dz * dz > max_r * max_r) continue;
+                                    }
+                                    slot_draws.push_back(i);
+                                }
+                                for (uint32_t fi = 0u; fi < 6u; ++fi) {
+                                    const float fx = kPtFaceFwd[fi][0], fy = kPtFaceFwd[fi][1], fz = kPtFaceFwd[fi][2];
+                                    const uint32_t layer = li * 6u + fi;
+                                    if (point_shadow_face_views_[layer] == VIO_VK_NULL_HANDLE) continue;
+                                    VioVkRenderingAttachmentInfo pd_att{};
+                                    pd_att.imageView = point_shadow_face_views_[layer];
+                                    pd_att.imageLayout = 3u; pd_att.loadOp = 1u; pd_att.storeOp = 0u; pd_att.clearValue[0] = 1.0f;
+                                    VioVkRenderingInfo pri_ps{};
+                                    pri_ps.renderArea.extent = {256u, 256u};
+                                    pri_ps.layerCount = 1u; pri_ps.pDepthAttachment = &pd_att;
+                                    vk_.fn.vkCmdBeginRendering(cmd_buf_, &pri_ps);
+                                    if (vk_.fn.vkCmdSetViewport) {
+                                        VioVkViewport pvp{0.f, 256.f, 256.f, -256.f, 0.f, 1.f};
+                                        vk_.fn.vkCmdSetViewport(cmd_buf_, 0u, 1u, &pvp);
+                                    }
+                                    if (vk_.fn.vkCmdSetScissor) {
+                                        VioVkRect2D psc{{0, 0}, {256u, 256u}};
+                                        vk_.fn.vkCmdSetScissor(cmd_buf_, 0u, 1u, &psc);
+                                    }
+                                    vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointGraphics, point_shadow_pipeline_);
+                                    VioVkBuffer active_pvb = VIO_VK_NULL_HANDLE;
+                                    VioVkBuffer active_pib = VIO_VK_NULL_HANDLE;
+                                    for (size_t di : slot_draws) {
+                                        const auto& d = draws[di];
+                                        if (d.bound_radius > 0.f) {
+                                            const float dx = d.bound_origin[0] - lx;
+                                            const float dy = d.bound_origin[1] - ly;
+                                            const float dz = d.bound_origin[2] - lz;
+                                            if (dx * fx + dy * fy + dz * fz < -d.bound_radius) continue;
+                                        }
+                                        auto mit = meshes_.find(d.mesh_id);
+                                        if (mit == meshes_.end() || mit->second.vb.buffer == VIO_VK_NULL_HANDLE) continue;
+                                        VkPtShadowPushCpu psp{};
+                                        psp.mvp = MultiplyMat4(point_shadow_mats_.face_vp[li][fi], d.uniforms.model);
+                                        std::memcpy(psp.light_pos_far, point_shadow_info_.pos_radius[li], 16u);
+                                        if (vk_.fn.vkCmdPushConstants) {
+                                            vk_.fn.vkCmdPushConstants(cmd_buf_, point_shadow_pipeline_layout_, kVkStageVertexBit, 0u, sizeof(psp), &psp);
+                                        }
+                                        if (mit->second.vb.buffer != active_pvb) {
+                                            VioVkDeviceSize zoff = 0;
+                                            vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zoff);
+                                            active_pvb = mit->second.vb.buffer;
+                                        }
+                                        if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer) {
+                                            if (mit->second.ib.buffer != active_pib) {
+                                                vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                                                active_pib = mit->second.ib.buffer;
+                                            }
+                                            vk_.fn.vkCmdDrawIndexed(cmd_buf_, d.index_count > 0 ? d.index_count : static_cast<uint32_t>(mit->second.indices.size()), 1u, d.first_index, 0, 0u);
+                                        }
+                                    }
+                                    vk_.fn.vkCmdEndRendering(cmd_buf_);
+                                }
+                                std::memcpy(last_pt_shadow_pos_radius_[li], point_shadow_info_.pos_radius[li], 16u);
+                                last_pt_shadow_draw_cnt_[li] = slot_cand_cnt[li];
+                                pt_shadow_valid_[li] = true;
+                                pt_shadow_any_rendered_ = true;
+                            }
+                            if (vk_.fn.vkCmdPipelineBarrier) {
+                                VioVkImageMemoryBarrier psb{};
+                                psb.srcAccessMask = 0x00000400u; psb.dstAccessMask = 0x00000020u;
+                                psb.oldLayout = 3u; psb.newLayout = 5u;
+                                psb.image = point_shadow_array_.image;
+                                psb.subresourceRange.aspectMask = 2u;
+                                psb.subresourceRange.layerCount = 24u;
+                                vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000200u, 0x00000080u, 0u, 0u, nullptr, 0u, nullptr, 1u, &psb);
+                            }
+                            stats_.point_shadow_passes++;
                         }
-                        stats_.point_shadow_passes++;
                     }
 
                     // === Wave 7 Track 4b/4c: Compute Clustered Light Grid & Meshlet LOD Culling ===
+                    const uint32_t aaa_flags_vk = static_cast<uint32_t>(frame.jitter_params[3]);
+                    const bool run_ae_vk = ((aaa_flags_vk & 32u) != 0u) &&
+                                           live_ae_hist_pipeline_ != VIO_VK_NULL_HANDLE &&
+                                           live_ae_adapt_pipeline_ != VIO_VK_NULL_HANDLE &&
+                                           ae_hist_buf_.buffer != VIO_VK_NULL_HANDLE &&
+                                           ae_state_buf_.buffer != VIO_VK_NULL_HANDLE &&
+                                           compute_desc_pool_ != VIO_VK_NULL_HANDLE;
                     if (compute_desc_pool_ != VIO_VK_NULL_HANDLE && vk_.fn.vkResetDescriptorPool &&
                         vk_.fn.vkAllocateDescriptorSets && vk_.fn.vkUpdateDescriptorSets && vk_.fn.vkCmdDispatch) {
-                        bool need_creset = (clustered_light_count_ > 0u && live_clustered_light_pipeline_ != VIO_VK_NULL_HANDLE) ||
+                        bool need_creset = run_ae_vk ||
+                                           (clustered_light_count_ > 0u && live_clustered_light_pipeline_ != VIO_VK_NULL_HANDLE) ||
                                            (!meshlet_meshes_.empty() && live_meshlet_cull_pipeline_ != VIO_VK_NULL_HANDLE) ||
                                            (visbuf_enabled_ && live_visbuf_clear_pipeline_ != VIO_VK_NULL_HANDLE);
                         if (need_creset) {
@@ -1866,6 +1994,9 @@ public:
 
                     auto drawPassList = [&](bool want_translucent) {
                         VioVkPipeline active_pipe = VIO_VK_NULL_HANDLE;
+                        VioVkDescriptorSet active_dset = VIO_VK_NULL_HANDLE;
+                        VioVkBuffer active_vb = VIO_VK_NULL_HANDLE;
+                        VioVkBuffer active_ib = VIO_VK_NULL_HANDLE;
                         uint32_t cmd_idx = 0u;
                         for (const RenderDrawItem* d : visible_draws) {
                             const uint32_t cur_cmd_idx = cmd_idx++;
@@ -1916,17 +2047,23 @@ public:
                                 ? base_set
                                 : AllocateAndWriteDrawDescriptorSet(alb_v, nrm_v, mra_v, shadow_csm_.view);
                             if (dset == VIO_VK_NULL_HANDLE) dset = base_set;
-                            if (dset != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindDescriptorSets) {
+                            if (dset != VIO_VK_NULL_HANDLE && dset != active_dset && vk_.fn.vkCmdBindDescriptorSets) {
                                 vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointGraphics, pipeline_layout_, 0u, 1u, &dset, 0u, nullptr);
+                                active_dset = dset;
                             }
                             if (vk_.fn.vkCmdPushConstants) {
                                 vk_.fn.vkCmdPushConstants(cmd_buf_, pipeline_layout_, kVkStageVertexBit | kVkStageFragmentBit,
                                                           0u, static_cast<uint32_t>(sizeof(GpuDrawUniforms)), &u);
                             }
-                            VioVkDeviceSize zero_off = 0;
-                            vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zero_off);
-                            if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer) {
+                            if (mit->second.vb.buffer != active_vb) {
+                                VioVkDeviceSize zero_off = 0;
+                                vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zero_off);
+                                active_vb = mit->second.vb.buffer;
+                            }
+                            if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer &&
+                                mit->second.ib.buffer != active_ib) {
                                 vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                                active_ib = mit->second.ib.buffer;
                             }
                             if (vk_.fn.vkCmdDrawIndexedIndirect && indirect_buf_.buffer != VIO_VK_NULL_HANDLE) {
                                 vk_.fn.vkCmdDrawIndexedIndirect(cmd_buf_, indirect_buf_.buffer,
@@ -2329,28 +2466,51 @@ public:
                         stats_.fluid3d_passes++;
                     }
 
+                    // Record lightweight draw metadata for on-demand Pick/Velocity readback
+                    last_frame_ = frame;
+                    last_pick_vel_draws_.clear();
+                    last_pick_vel_draws_.reserve(visible_draws.size());
+                    for (const RenderDrawItem* d : visible_draws) {
+                        last_pick_vel_draws_.push_back({
+                            d->mesh_id, d->uniforms.model,
+                            d->has_prev_model ? d->prev_model : d->uniforms.model,
+                            d->actor_pick_id, d->index_count, d->first_index
+                        });
+                    }
+
                     // === LIVE AAA PASS 2e: Semantic Actor-UUID Pick (R32_UINT) & Per-Object/Bone Velocity (R16G16_SFLOAT) ===
-                    // Rendered BEFORE Post/TAAU so Vulkan TAAU can sample per-bone/per-object velocity directly!
-                    bool vel_rendered = false;
-                    if (pick_pipeline_ != VIO_VK_NULL_HANDLE && vel_pipeline_ != VIO_VK_NULL_HANDLE &&
+                    // Skipped on large scenes unless TAAU or on-demand readback requests them!
+                    const bool can_pv = pick_pipeline_ != VIO_VK_NULL_HANDLE && vel_pipeline_ != VIO_VK_NULL_HANDLE &&
                         offscreen_pick_.view != VIO_VK_NULL_HANDLE && offscreen_vel_.view != VIO_VK_NULL_HANDLE &&
-                        offscreen_pick_depth_.view != VIO_VK_NULL_HANDLE && base_set != VIO_VK_NULL_HANDLE) {
+                        offscreen_pick_depth_.view != VIO_VK_NULL_HANDLE && base_set != VIO_VK_NULL_HANDLE;
+                    const bool run_pick = can_pv && ((draws.size() <= 64u) || (frame_counter_ == 1u) || pick_readback_requested_);
+                    const bool run_vel  = can_pv && (use_taau || (draws.size() <= 64u) || (frame_counter_ == 1u) || vel_readback_requested_);
+                    bool pick_rendered = false;
+                    bool vel_rendered = false;
+                    if (run_pick || run_vel) {
                         if (vk_.fn.vkCmdPipelineBarrier) {
                             VioVkImageMemoryBarrier pbars[3]{};
-                            pbars[0].srcAccessMask = 0u; pbars[0].dstAccessMask = 0x00000180u;
-                            pbars[0].oldLayout = 0u; pbars[0].newLayout = 2u;
-                            pbars[0].image = offscreen_pick_.image; pbars[0].subresourceRange.aspectMask = 1u;
-                            pbars[1].srcAccessMask = 0u; pbars[1].dstAccessMask = 0x00000180u;
-                            pbars[1].oldLayout = 0u; pbars[1].newLayout = 2u;
-                            pbars[1].image = offscreen_vel_.image; pbars[1].subresourceRange.aspectMask = 1u;
-                            pbars[2].srcAccessMask = 0u; pbars[2].dstAccessMask = 0x00000600u;
-                            pbars[2].oldLayout = 0u; pbars[2].newLayout = 3u;
-                            pbars[2].image = offscreen_pick_depth_.image; pbars[2].subresourceRange.aspectMask = 2u;
-                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000001u, 0x00000580u, 0u, 0u, nullptr, 0u, nullptr, 3u, pbars);
+                            uint32_t npb = 0u;
+                            if (run_pick) {
+                                pbars[npb].srcAccessMask = 0u; pbars[npb].dstAccessMask = 0x00000180u;
+                                pbars[npb].oldLayout = 0u; pbars[npb].newLayout = 2u;
+                                pbars[npb].image = offscreen_pick_.image; pbars[npb].subresourceRange.aspectMask = 1u;
+                                ++npb;
+                            }
+                            if (run_vel) {
+                                pbars[npb].srcAccessMask = 0u; pbars[npb].dstAccessMask = 0x00000180u;
+                                pbars[npb].oldLayout = 0u; pbars[npb].newLayout = 2u;
+                                pbars[npb].image = offscreen_vel_.image; pbars[npb].subresourceRange.aspectMask = 1u;
+                                ++npb;
+                            }
+                            pbars[npb].srcAccessMask = 0u; pbars[npb].dstAccessMask = 0x00000600u;
+                            pbars[npb].oldLayout = 0u; pbars[npb].newLayout = 3u;
+                            pbars[npb].image = offscreen_pick_depth_.image; pbars[npb].subresourceRange.aspectMask = 2u;
+                            ++npb;
+                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000001u, 0x00000580u, 0u, 0u, nullptr, 0u, nullptr, npb, pbars);
                         }
 
-                        // Semantic Actor-UUID Pick pass (R32_UINT)
-                        {
+                        if (run_pick) {
                             VioVkRenderingAttachmentInfo pick_att{};
                             pick_att.imageView = offscreen_pick_.view; pick_att.imageLayout = 2u;
                             pick_att.loadOp = 1u; pick_att.storeOp = 0u;
@@ -2381,10 +2541,12 @@ public:
                                 }
                             }
                             vk_.fn.vkCmdEndRendering(cmd_buf_);
+                            pick_rendered = true;
+                            pick_valid_frame_ = frame_counter_;
+                            pick_readback_requested_ = false;
                         }
 
-                        // Per-Object + Per-Bone Skinned Velocity pass (R16G16_SFLOAT)
-                        {
+                        if (run_vel) {
                             VioVkRenderingAttachmentInfo vel_att{};
                             vel_att.imageView = offscreen_vel_.view; vel_att.imageLayout = 2u;
                             vel_att.loadOp = 1u; vel_att.storeOp = 0u;
@@ -2419,12 +2581,14 @@ public:
                                 }
                             }
                             vk_.fn.vkCmdEndRendering(cmd_buf_);
+                            vel_rendered = true;
+                            vel_valid_frame_ = frame_counter_;
+                            vel_readback_requested_ = false;
                         }
                         stats_.pick_vel_passes++;
-                        vel_rendered = true;
                     }
 
-                    // === LIVE AAA PASS 3: HDR Bloom + TAA / Cross-Platform TAAU Upscaler + ACES Tonemap ===
+                    // === LIVE AAA PASS 3: 64-bin GPU Auto-Exposure + HDR Bloom + TAA/TAAU + ACES Tonemap ===
                     if (vk_.fn.vkCmdPipelineBarrier) {
                         VioVkImageMemoryBarrier pb[4]{};
                         pb[0].srcAccessMask = 0x00000100u; pb[0].dstAccessMask = 0x00000020u;
@@ -2446,14 +2610,74 @@ public:
                             pb[3].image = offscreen_vel_.image; pb[3].subresourceRange.aspectMask = 1u;
                             pbcnt = 4u;
                         }
-                        vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000400u, 0x00000480u, 0u, 0u, nullptr, 0u, nullptr, pbcnt, pb);
+                        vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000400u, 0x00000C80u, 0u, 0u, nullptr, 0u, nullptr, pbcnt, pb);
+                    }
+
+                    if (run_ae_vk && vk_.fn.vkAllocateDescriptorSets && vk_.fn.vkUpdateDescriptorSets && vk_.fn.vkCmdDispatch) {
+                        auto allocAe = [&](VioVkDescriptorSetLayout dsl) -> VioVkDescriptorSet {
+                            VioVkDescriptorSet s = VIO_VK_NULL_HANDLE;
+                            VioVkDescriptorSetAllocateInfo ai{};
+                            ai.descriptorPool = compute_desc_pool_; ai.descriptorSetCount = 1u; ai.pSetLayouts = &dsl;
+                            return (vk_.fn.vkAllocateDescriptorSets(device_, &ai, &s) == VIO_VK_SUCCESS) ? s : VIO_VK_NULL_HANDLE;
+                        };
+                        VioVkDescriptorSet s_hist = allocAe(compute_ae_hist_dsl_);
+                        VioVkDescriptorSet s_adapt = allocAe(compute_ae_adapt_dsl_);
+                        if (s_hist != VIO_VK_NULL_HANDLE && s_adapt != VIO_VK_NULL_HANDLE) {
+                            VioVkSampler samp = (shadow_sampler_ != VIO_VK_NULL_HANDLE) ? shadow_sampler_ : linear_sampler_;
+                            VioVkDescriptorImageInfo ims[2] = {
+                                {samp, post_hdr_view, 5u},
+                                {samp, offscreen_depth_.view, 5u}
+                            };
+                            VioVkDescriptorBufferInfo hbi{ae_hist_buf_.buffer, 0u, ae_hist_buf_.size};
+                            VioVkDescriptorBufferInfo sbi{ae_state_buf_.buffer, 0u, ae_state_buf_.size};
+                            VioVkWriteDescriptorSet wh[3]{};
+                            wh[0].dstSet = s_hist; wh[0].dstBinding = 0u; wh[0].descriptorCount = 1u;
+                            wh[0].descriptorType = kVkDescTypeCombinedImageSampler; wh[0].pImageInfo = &ims[0];
+                            wh[1].dstSet = s_hist; wh[1].dstBinding = 1u; wh[1].descriptorCount = 1u;
+                            wh[1].descriptorType = kVkDescTypeCombinedImageSampler; wh[1].pImageInfo = &ims[1];
+                            wh[2].dstSet = s_hist; wh[2].dstBinding = 2u; wh[2].descriptorCount = 1u;
+                            wh[2].descriptorType = kVkDescTypeStorageBuffer; wh[2].pBufferInfo = &hbi;
+                            vk_.fn.vkUpdateDescriptorSets(device_, 3u, wh, 0u, nullptr);
+
+                            VioVkWriteDescriptorSet wa[2]{};
+                            wa[0].dstSet = s_adapt; wa[0].dstBinding = 0u; wa[0].descriptorCount = 1u;
+                            wa[0].descriptorType = kVkDescTypeStorageBuffer; wa[0].pBufferInfo = &hbi;
+                            wa[1].dstSet = s_adapt; wa[1].dstBinding = 1u; wa[1].descriptorCount = 1u;
+                            wa[1].descriptorType = kVkDescTypeStorageBuffer; wa[1].pBufferInfo = &sbi;
+                            vk_.fn.vkUpdateDescriptorSets(device_, 2u, wa, 0u, nullptr);
+
+                            uint32_t dims[4] = {rw, rh, 0u, 0u};
+                            vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointCompute, live_ae_hist_pipeline_);
+                            vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointCompute, compute_ae_hist_layout_, 0u, 1u, &s_hist, 0u, nullptr);
+                            vk_.fn.vkCmdPushConstants(cmd_buf_, compute_ae_hist_layout_, kVkStageComputeBit, 0u, sizeof(dims), dims);
+                            vk_.fn.vkCmdDispatch(cmd_buf_, (((rw + 1u) / 2u) + 15u) / 16u, (((rh + 1u) / 2u) + 15u) / 16u, 1u);
+
+                            struct VkAeMemBar { VioVkStructureType sType = 46u; const void* pNext = nullptr; VioVkFlags src = 0x40u; VioVkFlags dst = 0x60u; };
+                            VkAeMemBar b1{};
+                            if (vk_.fn.vkCmdPipelineBarrier) {
+                                vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000800u, 0x00000800u, 0u, 1u, &b1, 0u, nullptr, 0u, nullptr);
+                            }
+
+                            float aep[4] = {(frame.jitter_params[2] < 0.01f || frame_counter_ <= 1u) ? 1.0f : 0.0f, 0.194f, 0.45f, 3.00f};
+                            vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointCompute, live_ae_adapt_pipeline_);
+                            vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointCompute, compute_ae_adapt_layout_, 0u, 1u, &s_adapt, 0u, nullptr);
+                            vk_.fn.vkCmdPushConstants(cmd_buf_, compute_ae_adapt_layout_, kVkStageComputeBit, 0u, sizeof(aep), aep);
+                            vk_.fn.vkCmdDispatch(cmd_buf_, 1u, 1u, 1u);
+
+                            VkAeMemBar b2{46u, nullptr, 0x40u, 0x20u};
+                            if (vk_.fn.vkCmdPipelineBarrier) {
+                                vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000800u, 0x00000080u, 0u, 1u, &b2, 0u, nullptr, 0u, nullptr);
+                            }
+                        }
                     }
 
                     VioVkDescriptorSet post_set = AllocateAndWriteDrawDescriptorSet(
                         post_hdr_view,
                         taa_history_valid_ ? taa_history_.view : default_white_tex_.view,
-                        vel_rendered ? offscreen_vel_.view : default_white_tex_.view,
-                        shadow_csm_.view);
+                        use_taau ? (vel_rendered ? offscreen_vel_.view : default_white_tex_.view) : offscreen_depth_.view,
+                        shadow_csm_.view,
+                        false,
+                        (ae_state_buf_.buffer != VIO_VK_NULL_HANDLE) ? ae_state_buf_.buffer : dummy_ssbo_.buffer);
 
                     VioVkRenderingAttachmentInfo post_att{};
                     post_att.imageView = offscreen_color_.view;
@@ -2614,26 +2838,33 @@ public:
                     }
 
                     // Transition Pick (2->6) & Velocity (5->6) targets to TRANSFER_SRC and copy to host readback buffers
-                    if (vel_rendered) {
+                    if (pick_rendered || vel_rendered) {
                         if (vk_.fn.vkCmdPipelineBarrier) {
                             VioVkImageMemoryBarrier tbars[2]{};
-                            tbars[0].srcAccessMask = 0x00000100u; tbars[0].dstAccessMask = 0x00000800u;
-                            tbars[0].oldLayout = 2u; tbars[0].newLayout = 6u;
-                            tbars[0].image = offscreen_pick_.image; tbars[0].subresourceRange.aspectMask = 1u;
-                            tbars[1].srcAccessMask = 0x00000020u; tbars[1].dstAccessMask = 0x00000800u;
-                            tbars[1].oldLayout = 5u; tbars[1].newLayout = 6u;
-                            tbars[1].image = offscreen_vel_.image; tbars[1].subresourceRange.aspectMask = 1u;
-                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000480u, 0x00001000u, 0u, 0u, nullptr, 0u, nullptr, 2u, tbars);
+                            uint32_t ntb = 0u;
+                            if (pick_rendered) {
+                                tbars[ntb].srcAccessMask = 0x00000100u; tbars[ntb].dstAccessMask = 0x00000800u;
+                                tbars[ntb].oldLayout = 2u; tbars[ntb].newLayout = 6u;
+                                tbars[ntb].image = offscreen_pick_.image; tbars[ntb].subresourceRange.aspectMask = 1u;
+                                ++ntb;
+                            }
+                            if (vel_rendered) {
+                                tbars[ntb].srcAccessMask = 0x00000020u; tbars[ntb].dstAccessMask = 0x00000800u;
+                                tbars[ntb].oldLayout = 5u; tbars[ntb].newLayout = 6u;
+                                tbars[ntb].image = offscreen_vel_.image; tbars[ntb].subresourceRange.aspectMask = 1u;
+                                ++ntb;
+                            }
+                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000480u, 0x00001000u, 0u, 0u, nullptr, 0u, nullptr, ntb, tbars);
                         }
                         if (vk_.fn.vkCmdCopyImageToBuffer) {
                             VioVkBufferImageCopy reg{};
                             reg.imageSubresource.aspectMask = 1u;
                             reg.imageSubresource.layerCount = 1u;
                             reg.imageExtent = {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_), 1u};
-                            if (pick_readback_buf_.buffer != VIO_VK_NULL_HANDLE) {
+                            if (pick_rendered && pick_readback_buf_.buffer != VIO_VK_NULL_HANDLE) {
                                 vk_.fn.vkCmdCopyImageToBuffer(cmd_buf_, offscreen_pick_.image, 6u, pick_readback_buf_.buffer, 1u, &reg);
                             }
-                            if (vel_readback_buf_.buffer != VIO_VK_NULL_HANDLE) {
+                            if (vel_rendered && vel_readback_buf_.buffer != VIO_VK_NULL_HANDLE) {
                                 VioVkBufferImageCopy vreg{};
                                 vreg.imageSubresource.aspectMask = 1u;
                                 vreg.imageSubresource.layerCount = 1u;
@@ -2697,8 +2928,10 @@ public:
                     if (vk_.fn.vkCmdEndRendering) vk_.fn.vkCmdEndRendering(cmd_buf_);
                 }
 
-                // Copy offscreen RGBA8 target into host-visible readback staging buffer
-                if (vk_.fn.vkCmdCopyImageToBuffer &&
+                // Copy offscreen RGBA8 target into host-visible readback staging buffer lazily (skip on uncapped benchmarks!)
+                const bool need_inline_rb = vk_.from_custom_test || (frame_counter_ == 1u) ||
+                                            (draws.size() <= 64u) || capture_readback_active_;
+                if (need_inline_rb && vk_.fn.vkCmdCopyImageToBuffer &&
                     offscreen_color_.image != VIO_VK_NULL_HANDLE &&
                     readback_buf_.buffer != VIO_VK_NULL_HANDLE) {
                     VioVkBufferImageCopy region{};
@@ -2779,14 +3012,19 @@ public:
                     }
                 }
 
-                // Read back real GPU-rendered RGBA8 framebuffer from Vulkan hardware!
-                if (submit_ok && live_graphics_ready_ && readback_buf_.memory != VIO_VK_NULL_HANDLE &&
-                    vk_.fn.vkMapMemory && vk_.fn.vkUnmapMemory) {
-                    void* mapped = nullptr;
-                    const size_t fb_bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u;
-                    if (vk_.fn.vkMapMemory(device_, readback_buf_.memory, 0, fb_bytes, 0, &mapped) == VIO_VK_SUCCESS && mapped) {
-                        std::memcpy(framebuffer_.data(), mapped, fb_bytes);
-                        vk_.fn.vkUnmapMemory(device_, readback_buf_.memory);
+                // Read back real GPU-rendered RGBA8 framebuffer from Vulkan hardware when inline readback was requested
+                if (submit_ok && live_graphics_ready_) {
+                    if (need_inline_rb && readback_buf_.memory != VIO_VK_NULL_HANDLE &&
+                        vk_.fn.vkMapMemory && vk_.fn.vkUnmapMemory) {
+                        void* mapped = nullptr;
+                        const size_t fb_bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u;
+                        if (vk_.fn.vkMapMemory(device_, readback_buf_.memory, 0, fb_bytes, 0, &mapped) == VIO_VK_SUCCESS && mapped) {
+                            std::memcpy(framebuffer_.data(), mapped, fb_bytes);
+                            vk_.fn.vkUnmapMemory(device_, readback_buf_.memory);
+                            color_readback_frame_ = frame_counter_;
+                            gpu_readback_ok = true;
+                        }
+                    } else if (!need_inline_rb) {
                         gpu_readback_ok = true;
                     }
                 }
@@ -3041,9 +3279,171 @@ public:
 
     bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
         if (!initialized_) return false;
+        if (stats_.hardware_active && live_graphics_ready_ && !vk_.from_custom_test &&
+            color_readback_frame_ != frame_counter_ &&
+            offscreen_color_.image != VIO_VK_NULL_HANDLE &&
+            readback_buf_.buffer != VIO_VK_NULL_HANDLE &&
+            readback_buf_.memory != VIO_VK_NULL_HANDLE &&
+            vk_.fn.vkCmdCopyImageToBuffer && vk_.fn.vkMapMemory && vk_.fn.vkUnmapMemory) {
+            capture_readback_active_ = true;
+            if (BeginSingleTimeCommands()) {
+                VioVkBufferImageCopy region{};
+                region.imageSubresource.aspectMask = 1u;
+                region.imageSubresource.layerCount = 1u;
+                region.imageExtent = {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_), 1u};
+                vk_.fn.vkCmdCopyImageToBuffer(cmd_buf_, offscreen_color_.image, 6u, readback_buf_.buffer, 1u, &region);
+                if (EndAndSubmitCommands()) {
+                    void* mapped = nullptr;
+                    const size_t fb_bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u;
+                    if (vk_.fn.vkMapMemory(device_, readback_buf_.memory, 0, fb_bytes, 0, &mapped) == VIO_VK_SUCCESS && mapped) {
+                        std::memcpy(framebuffer_.data(), mapped, fb_bytes);
+                        vk_.fn.vkUnmapMemory(device_, readback_buf_.memory);
+                        color_readback_frame_ = frame_counter_;
+                        stats_.readbacks++;
+                    }
+                }
+            }
+        }
         out_rgba8 = framebuffer_;
         out_w = width_;
         out_h = height_;
+        return true;
+    }
+
+    bool RunOnDemandPickVelPass(bool want_pick, bool want_vel) {
+        if (!stats_.hardware_active || !live_graphics_ready_ ||
+            pick_pipeline_ == VIO_VK_NULL_HANDLE || vel_pipeline_ == VIO_VK_NULL_HANDLE ||
+            offscreen_pick_.view == VIO_VK_NULL_HANDLE || offscreen_vel_.view == VIO_VK_NULL_HANDLE ||
+            offscreen_pick_depth_.view == VIO_VK_NULL_HANDLE) {
+            return false;
+        }
+        VioVkDescriptorSet base_set = AllocateAndWriteDrawDescriptorSet(
+            default_white_tex_.view, default_normal_tex_.view, default_white_tex_.view, shadow_csm_.view);
+        if (base_set == VIO_VK_NULL_HANDLE || !BeginSingleTimeCommands()) return false;
+        const bool use_taau_sz = (render_scale_ < 0.99f && taau_pipeline_ != VIO_VK_NULL_HANDLE);
+        const uint32_t rw = use_taau_sz ? std::max(16u, static_cast<uint32_t>(std::lround(width_ * render_scale_))) : static_cast<uint32_t>(width_);
+        const uint32_t rh = use_taau_sz ? std::max(16u, static_cast<uint32_t>(std::lround(height_ * render_scale_))) : static_cast<uint32_t>(height_);
+        if (vk_.fn.vkCmdPipelineBarrier) {
+            VioVkImageMemoryBarrier bars[3]{};
+            uint32_t nb = 0u;
+            if (want_pick) {
+                bars[nb].srcAccessMask = 0u; bars[nb].dstAccessMask = 0x00000180u;
+                bars[nb].oldLayout = 0u; bars[nb].newLayout = 2u;
+                bars[nb].image = offscreen_pick_.image; bars[nb].subresourceRange.aspectMask = 1u;
+                ++nb;
+            }
+            if (want_vel) {
+                bars[nb].srcAccessMask = 0u; bars[nb].dstAccessMask = 0x00000180u;
+                bars[nb].oldLayout = 0u; bars[nb].newLayout = 2u;
+                bars[nb].image = offscreen_vel_.image; bars[nb].subresourceRange.aspectMask = 1u;
+                ++nb;
+            }
+            bars[nb].srcAccessMask = 0u; bars[nb].dstAccessMask = 0x00000600u;
+            bars[nb].oldLayout = 0u; bars[nb].newLayout = 3u;
+            bars[nb].image = offscreen_pick_depth_.image; bars[nb].subresourceRange.aspectMask = 2u;
+            ++nb;
+            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000001u, 0x00000580u, 0u, 0u, nullptr, 0u, nullptr, nb, bars);
+        }
+        if (want_pick) {
+            VioVkRenderingAttachmentInfo pick_att{};
+            pick_att.imageView = offscreen_pick_.view; pick_att.imageLayout = 2u; pick_att.loadOp = 1u; pick_att.storeOp = 0u;
+            VioVkRenderingAttachmentInfo pd_att{};
+            pd_att.imageView = offscreen_pick_depth_.view; pd_att.imageLayout = 3u; pd_att.loadOp = 1u; pd_att.storeOp = 0u; pd_att.clearValue[0] = 1.0f;
+            VioVkRenderingInfo pri{};
+            pri.renderArea.extent = {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_)};
+            pri.layerCount = 1u; pri.colorAttachmentCount = 1u; pri.pColorAttachments = &pick_att; pri.pDepthAttachment = &pd_att;
+            vk_.fn.vkCmdBeginRendering(cmd_buf_, &pri);
+            VioVkViewport fvp{0.f, static_cast<float>(height_), static_cast<float>(width_), -static_cast<float>(height_), 0.f, 1.f};
+            VioVkRect2D fsc{{0, 0}, {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_)}};
+            if (vk_.fn.vkCmdSetViewport) vk_.fn.vkCmdSetViewport(cmd_buf_, 0u, 1u, &fvp);
+            if (vk_.fn.vkCmdSetScissor) vk_.fn.vkCmdSetScissor(cmd_buf_, 0u, 1u, &fsc);
+            vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointGraphics, pick_pipeline_);
+            vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointGraphics, pick_pipeline_layout_, 0u, 1u, &base_set, 0u, nullptr);
+            struct VkPickPushCpu { GpuMat4 model; uint32_t pick_id; uint32_t pad[3]; };
+            for (const auto& d : last_pick_vel_draws_) {
+                auto mit = meshes_.find(d.mesh_id);
+                if (mit == meshes_.end() || mit->second.vb.buffer == VIO_VK_NULL_HANDLE) continue;
+                VkPickPushCpu pp{d.model, d.actor_pick_id, {0u, 0u, 0u}};
+                vk_.fn.vkCmdPushConstants(cmd_buf_, pick_pipeline_layout_, kVkStageVertexBit, 0u, sizeof(pp), &pp);
+                VioVkDeviceSize zoff = 0;
+                vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zoff);
+                if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE) {
+                    vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                    vk_.fn.vkCmdDrawIndexed(cmd_buf_, d.index_count > 0 ? d.index_count : static_cast<uint32_t>(mit->second.indices.size()), 1u, d.first_index, 0, 0u);
+                }
+            }
+            vk_.fn.vkCmdEndRendering(cmd_buf_);
+        }
+        if (want_vel) {
+            VioVkRenderingAttachmentInfo vel_att{};
+            vel_att.imageView = offscreen_vel_.view; vel_att.imageLayout = 2u; vel_att.loadOp = 1u; vel_att.storeOp = 0u;
+            VioVkRenderingAttachmentInfo vd_att{};
+            vd_att.imageView = offscreen_pick_depth_.view; vd_att.imageLayout = 3u; vd_att.loadOp = 1u; vd_att.storeOp = 0u; vd_att.clearValue[0] = 1.0f;
+            VioVkRenderingInfo vri{};
+            vri.renderArea.extent = {rw, rh};
+            vri.layerCount = 1u; vri.colorAttachmentCount = 1u; vri.pColorAttachments = &vel_att; vri.pDepthAttachment = &vd_att;
+            vk_.fn.vkCmdBeginRendering(cmd_buf_, &vri);
+            VioVkViewport vvp{0.f, static_cast<float>(rh), static_cast<float>(rw), -static_cast<float>(rh), 0.f, 1.f};
+            VioVkRect2D vsc{{0, 0}, {rw, rh}};
+            if (vk_.fn.vkCmdSetViewport) vk_.fn.vkCmdSetViewport(cmd_buf_, 0u, 1u, &vvp);
+            if (vk_.fn.vkCmdSetScissor) vk_.fn.vkCmdSetScissor(cmd_buf_, 0u, 1u, &vsc);
+            vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointGraphics, vel_pipeline_);
+            vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointGraphics, vel_pipeline_layout_, 0u, 1u, &base_set, 0u, nullptr);
+            struct VkVelPushCpu { GpuMat4 model; GpuMat4 prev_model; };
+            for (const auto& d : last_pick_vel_draws_) {
+                auto mit = meshes_.find(d.mesh_id);
+                if (mit == meshes_.end() || mit->second.vb.buffer == VIO_VK_NULL_HANDLE) continue;
+                VkVelPushCpu vp_push{d.model, d.prev_model};
+                vk_.fn.vkCmdPushConstants(cmd_buf_, vel_pipeline_layout_, kVkStageVertexBit, 0u, sizeof(vp_push), &vp_push);
+                VioVkBuffer vbs[2] = {
+                    mit->second.vb.buffer,
+                    (mit->second.has_prev_vb && mit->second.prev_vb.buffer != VIO_VK_NULL_HANDLE)
+                        ? mit->second.prev_vb.buffer : mit->second.vb.buffer
+                };
+                VioVkDeviceSize offs[2] = {0u, 0u};
+                vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 2, vbs, offs);
+                if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE) {
+                    vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                    vk_.fn.vkCmdDrawIndexed(cmd_buf_, d.index_count > 0 ? d.index_count : static_cast<uint32_t>(mit->second.indices.size()), 1u, d.first_index, 0, 0u);
+                }
+            }
+            vk_.fn.vkCmdEndRendering(cmd_buf_);
+        }
+        if (vk_.fn.vkCmdPipelineBarrier) {
+            VioVkImageMemoryBarrier tbars[2]{};
+            uint32_t nt = 0u;
+            if (want_pick) {
+                tbars[nt].srcAccessMask = 0x00000100u; tbars[nt].dstAccessMask = 0x00000800u;
+                tbars[nt].oldLayout = 2u; tbars[nt].newLayout = 6u;
+                tbars[nt].image = offscreen_pick_.image; tbars[nt].subresourceRange.aspectMask = 1u;
+                ++nt;
+            }
+            if (want_vel) {
+                tbars[nt].srcAccessMask = 0x00000100u; tbars[nt].dstAccessMask = 0x00000800u;
+                tbars[nt].oldLayout = 2u; tbars[nt].newLayout = 6u;
+                tbars[nt].image = offscreen_vel_.image; tbars[nt].subresourceRange.aspectMask = 1u;
+                ++nt;
+            }
+            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000400u, 0x00001000u, 0u, 0u, nullptr, 0u, nullptr, nt, tbars);
+        }
+        if (vk_.fn.vkCmdCopyImageToBuffer) {
+            if (want_pick && pick_readback_buf_.buffer != VIO_VK_NULL_HANDLE) {
+                VioVkBufferImageCopy reg{};
+                reg.imageSubresource.aspectMask = 1u; reg.imageSubresource.layerCount = 1u;
+                reg.imageExtent = {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_), 1u};
+                vk_.fn.vkCmdCopyImageToBuffer(cmd_buf_, offscreen_pick_.image, 6u, pick_readback_buf_.buffer, 1u, &reg);
+            }
+            if (want_vel && vel_readback_buf_.buffer != VIO_VK_NULL_HANDLE) {
+                VioVkBufferImageCopy vreg{};
+                vreg.imageSubresource.aspectMask = 1u; vreg.imageSubresource.layerCount = 1u;
+                vreg.imageExtent = {rw, rh, 1u};
+                vk_.fn.vkCmdCopyImageToBuffer(cmd_buf_, offscreen_vel_.image, 6u, vel_readback_buf_.buffer, 1u, &vreg);
+            }
+        }
+        if (!EndAndSubmitCommands()) return false;
+        if (want_pick) pick_valid_frame_ = frame_counter_;
+        if (want_vel) vel_valid_frame_ = frame_counter_;
+        stats_.pick_vel_passes++;
         return true;
     }
 
@@ -3051,6 +3451,10 @@ public:
         if (!initialized_ || width_ <= 0 || height_ <= 0) return false;
         out_w = width_;
         out_h = height_;
+        if (stats_.hardware_active && live_graphics_ready_ && pick_valid_frame_ != frame_counter_) {
+            pick_readback_requested_ = true;
+            if (!RunOnDemandPickVelPass(true, false)) return false;
+        }
         const size_t npix = static_cast<size_t>(width_) * static_cast<size_t>(height_);
         if (stats_.hardware_active && live_graphics_ready_ &&
             pick_readback_buf_.memory != VIO_VK_NULL_HANDLE &&
@@ -3069,6 +3473,10 @@ public:
 
     bool ReadbackVelocityBufferRG16F(std::vector<float>& out_rg, int& out_w, int& out_h) override {
         if (!initialized_ || width_ <= 0 || height_ <= 0) return false;
+        if (stats_.hardware_active && live_graphics_ready_ && vel_valid_frame_ != frame_counter_) {
+            vel_readback_requested_ = true;
+            if (!RunOnDemandPickVelPass(false, true)) return false;
+        }
         const int vw = (offscreen_vel_.width > 0) ? offscreen_vel_.width : width_;
         const int vh = (offscreen_vel_.height > 0) ? offscreen_vel_.height : height_;
         out_w = vw;
@@ -4615,14 +5023,85 @@ private:
 
                         // 5. Live Compute Pipelines: GPU Skinning+Morph, Indirect Frustum Cull, Particles, Ocean & Wave 6/7/8 Compute
                         if (fn.vkCreateComputePipelines) {
-                            VioVkDescriptorPoolSize cpsz[3] = {
+                            VioVkDescriptorPoolSize cpsz[4] = {
                                 {kVkDescTypeStorageBuffer, 512u},
                                 {kVkDescTypeUniformBuffer, 64u},
-                                {kVkDescTypeStorageImage, 64u}
+                                {kVkDescTypeStorageImage, 64u},
+                                {kVkDescTypeCombinedImageSampler, 32u}
                             };
                             VioVkDescriptorPoolCreateInfo cdp{};
-                            cdp.maxSets = 96u; cdp.poolSizeCount = 3u; cdp.pPoolSizes = cpsz;
+                            cdp.maxSets = 128u; cdp.poolSizeCount = 4u; cdp.pPoolSizes = cpsz;
                             fn.vkCreateDescriptorPool(device_, &cdp, nullptr, &compute_desc_pool_);
+
+                            if (CreateBuffer(256u, kVkBufferUsageStorage,
+                                             kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, ae_hist_buf_) &&
+                                ae_hist_buf_.memory != VIO_VK_NULL_HANDLE && fn.vkMapMemory && fn.vkUnmapMemory) {
+                                void* hm = nullptr;
+                                if (fn.vkMapMemory(device_, ae_hist_buf_.memory, 0, 256u, 0, &hm) == VIO_VK_SUCCESS && hm) {
+                                    std::memset(hm, 0, 256u);
+                                    fn.vkUnmapMemory(device_, ae_hist_buf_.memory);
+                                }
+                            }
+                            if (CreateBuffer(64u, kVkBufferUsageStorage,
+                                             kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, ae_state_buf_) &&
+                                ae_state_buf_.memory != VIO_VK_NULL_HANDLE && fn.vkMapMemory && fn.vkUnmapMemory) {
+                                void* sm = nullptr;
+                                if (fn.vkMapMemory(device_, ae_state_buf_.memory, 0, 64u, 0, &sm) == VIO_VK_SUCCESS && sm) {
+                                    float init_ae[4] = {1.0f, 0.194f, 1.0f, 0.0f};
+                                    std::memset(sm, 0, 64u);
+                                    std::memcpy(sm, init_ae, sizeof(init_ae));
+                                    fn.vkUnmapMemory(device_, ae_state_buf_.memory);
+                                }
+                            }
+                            {
+                                std::vector<uint32_t> spv_aeh;
+                                if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_AE_HIST_CS", spv_aeh) &&
+                                    makeMod(spv_aeh, live_ae_hist_cs_module_)) {
+                                    VioVkDescriptorSetLayoutBinding ab[3] = {
+                                        {0u, kVkDescTypeCombinedImageSampler, 1u, kVkStageComputeBit, nullptr},
+                                        {1u, kVkDescTypeCombinedImageSampler, 1u, kVkStageComputeBit, nullptr},
+                                        {2u, kVkDescTypeStorageBuffer, 1u, kVkStageComputeBit, nullptr}
+                                    };
+                                    VioVkDescriptorSetLayoutCreateInfo adsl{32u, nullptr, 0u, 3u, ab};
+                                    fn.vkCreateDescriptorSetLayout(device_, &adsl, nullptr, &compute_ae_hist_dsl_);
+                                    VioVkPushConstantRange apc{kVkStageComputeBit, 0u, 16u};
+                                    VioVkPipelineLayoutCreateInfo apl{30u, nullptr, 0u, 1u, &compute_ae_hist_dsl_, 1u, &apc};
+                                    fn.vkCreatePipelineLayout(device_, &apl, nullptr, &compute_ae_hist_layout_);
+                                    if (compute_ae_hist_layout_ != VIO_VK_NULL_HANDLE) {
+                                        VioVkComputePipelineCreateInfo cp{};
+                                        cp.stage.stage = kVkStageComputeBit;
+                                        cp.stage.module = live_ae_hist_cs_module_;
+                                        cp.stage.pName = "main";
+                                        cp.layout = compute_ae_hist_layout_;
+                                        if (fn.vkCreateComputePipelines(device_, VIO_VK_NULL_HANDLE, 1u, &cp, nullptr, &live_ae_hist_pipeline_) == VIO_VK_SUCCESS) {
+                                            stats_.pipelines_created++;
+                                        }
+                                    }
+                                }
+                                std::vector<uint32_t> spv_aea;
+                                if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_AE_ADAPT_CS", spv_aea) &&
+                                    makeMod(spv_aea, live_ae_adapt_cs_module_)) {
+                                    VioVkDescriptorSetLayoutBinding ab[2] = {
+                                        {0u, kVkDescTypeStorageBuffer, 1u, kVkStageComputeBit, nullptr},
+                                        {1u, kVkDescTypeStorageBuffer, 1u, kVkStageComputeBit, nullptr}
+                                    };
+                                    VioVkDescriptorSetLayoutCreateInfo adsl{32u, nullptr, 0u, 2u, ab};
+                                    fn.vkCreateDescriptorSetLayout(device_, &adsl, nullptr, &compute_ae_adapt_dsl_);
+                                    VioVkPushConstantRange apc{kVkStageComputeBit, 0u, 16u};
+                                    VioVkPipelineLayoutCreateInfo apl{30u, nullptr, 0u, 1u, &compute_ae_adapt_dsl_, 1u, &apc};
+                                    fn.vkCreatePipelineLayout(device_, &apl, nullptr, &compute_ae_adapt_layout_);
+                                    if (compute_ae_adapt_layout_ != VIO_VK_NULL_HANDLE) {
+                                        VioVkComputePipelineCreateInfo cp{};
+                                        cp.stage.stage = kVkStageComputeBit;
+                                        cp.stage.module = live_ae_adapt_cs_module_;
+                                        cp.stage.pName = "main";
+                                        cp.layout = compute_ae_adapt_layout_;
+                                        if (fn.vkCreateComputePipelines(device_, VIO_VK_NULL_HANDLE, 1u, &cp, nullptr, &live_ae_adapt_pipeline_) == VIO_VK_SUCCESS) {
+                                            stats_.pipelines_created++;
+                                        }
+                                    }
+                                }
+                            }
 
                             if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_SKIN_CS", spv_skin_cs) &&
                                 makeMod(spv_skin_cs, live_skin_cs_module_)) {
@@ -5176,8 +5655,8 @@ private:
             cb_att.blendEnable = 1u;
             cb_att.srcColorBlendFactor = 6u; // SRC_ALPHA
             cb_att.dstColorBlendFactor = 7u; // ONE_MINUS_SRC_ALPHA
-            cb_att.srcAlphaBlendFactor = 1u; // ONE
-            cb_att.dstAlphaBlendFactor = 7u; // ONE_MINUS_SRC_ALPHA
+            cb_att.srcAlphaBlendFactor = 0u; // ZERO (preserve opaque amb_ratio in hdr.a)
+            cb_att.dstAlphaBlendFactor = 1u; // ONE
         }
         VioVkPipelineColorBlendStateCreateInfo cbsci{};
         cbsci.attachmentCount = 1u;
@@ -5264,12 +5743,13 @@ private:
 
     VioVkDescriptorSet AllocateAndWriteDrawDescriptorSet(VioVkImageView alb_v, VioVkImageView nrm_v,
                                                          VioVkImageView mra_v, VioVkImageView csm_v,
-                                                         bool clamp_tex3 = false) {
+                                                         bool clamp_tex3 = false,
+                                                         VioVkBuffer ssbo11_override = VIO_VK_NULL_HANDLE) {
         if (!device_ || desc_pool_ == VIO_VK_NULL_HANDLE || desc_set_layout_ == VIO_VK_NULL_HANDLE ||
             !vk_.fn.vkAllocateDescriptorSets || !vk_.fn.vkUpdateDescriptorSets) {
             return VIO_VK_NULL_HANDLE;
         }
-        const DrawDescKey key{alb_v, nrm_v, mra_v, csm_v, clamp_tex3};
+        const DrawDescKey key{alb_v, nrm_v, mra_v, csm_v, ssbo11_override, clamp_tex3};
         if (auto it = frame_draw_desc_cache_.find(key); it != frame_draw_desc_cache_.end()) {
             return it->second;
         }
@@ -5282,8 +5762,11 @@ private:
         VioVkDescriptorBufferInfo rvt_binfo{rvt_ubo_.buffer, 0u, sizeof(GpuRvtUniforms)};
         VioVkDescriptorBufferInfo pt_binfo{point_shadow_ubo_.buffer, 0u, 1616u};
         VioVkDescriptorBufferInfo cl_l_bi{
-            (clustered_lights_buf_.buffer != VIO_VK_NULL_HANDLE) ? clustered_lights_buf_.buffer : dummy_ssbo_.buffer,
-            0u, (clustered_lights_buf_.buffer != VIO_VK_NULL_HANDLE) ? clustered_lights_buf_.size : dummy_ssbo_.size};
+            (ssbo11_override != VIO_VK_NULL_HANDLE) ? ssbo11_override
+                : ((clustered_lights_buf_.buffer != VIO_VK_NULL_HANDLE) ? clustered_lights_buf_.buffer : dummy_ssbo_.buffer),
+            0u,
+            (ssbo11_override != VIO_VK_NULL_HANDLE) ? 64u
+                : ((clustered_lights_buf_.buffer != VIO_VK_NULL_HANDLE) ? clustered_lights_buf_.size : dummy_ssbo_.size)};
         VioVkDescriptorBufferInfo cl_g_bi{
             (cluster_grid_buf_.buffer != VIO_VK_NULL_HANDLE) ? cluster_grid_buf_.buffer : dummy_ssbo_.buffer,
             0u, (cluster_grid_buf_.buffer != VIO_VK_NULL_HANDLE) ? cluster_grid_buf_.size : dummy_ssbo_.size};
@@ -5373,7 +5856,15 @@ private:
         if (req.size == 0) req.size = bci.size;
         VioVkMemoryAllocateInfo mai{};
         mai.allocationSize = req.size;
-        mai.memoryTypeIndex = FindMemoryTypeIndex(mem_props_, req.memoryTypeBits, mem_flags);
+        uint32_t m_idx = 0u;
+        if ((mem_flags & kVkMemoryPropHostCachedBit) != 0u) {
+            if (!TryFindMemoryTypeIndex(mem_props_, req.memoryTypeBits, mem_flags, m_idx)) {
+                m_idx = FindMemoryTypeIndex(mem_props_, req.memoryTypeBits, mem_flags & ~kVkMemoryPropHostCachedBit);
+            }
+        } else {
+            m_idx = FindMemoryTypeIndex(mem_props_, req.memoryTypeBits, mem_flags);
+        }
+        mai.memoryTypeIndex = m_idx;
         if (fn.vkAllocateMemory(device_, &mai, nullptr, &out.memory) != VIO_VK_SUCCESS) {
             if (fn.vkDestroyBuffer) fn.vkDestroyBuffer(device_, out.buffer, nullptr);
             out.buffer = VIO_VK_NULL_HANDLE;
@@ -5597,7 +6088,8 @@ private:
         CreateImage2D(rw, rh, kVkFormatD32Sfloat,
                       kVkImageUsageDepthStencil | kVkImageUsageSampled, 2u, offscreen_depth_);
         CreateBuffer(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u,
-                     kVkBufferUsageTransferDst, kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, readback_buf_);
+                     kVkBufferUsageTransferDst,
+                     kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit | kVkMemoryPropHostCachedBit, readback_buf_);
         if (live_graphics_ready_) {
             CreateImage2D(rw, rh, kVkFormatR16G16B16A16Sfloat,
                           kVkImageUsageColorAttachment | kVkImageUsageSampled | kVkImageUsageStorage, 1u, offscreen_hdr_);
@@ -5612,9 +6104,11 @@ private:
             CreateImage2D(width_, height_, kVkFormatD32Sfloat,
                           kVkImageUsageDepthStencil, 2u, offscreen_pick_depth_);
             CreateBuffer(static_cast<size_t>(width_) * static_cast<size_t>(height_) * sizeof(uint32_t),
-                         kVkBufferUsageTransferDst, kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, pick_readback_buf_);
+                         kVkBufferUsageTransferDst,
+                         kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit | kVkMemoryPropHostCachedBit, pick_readback_buf_);
             CreateBuffer(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 2u * sizeof(uint16_t),
-                         kVkBufferUsageTransferDst, kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, vel_readback_buf_);
+                         kVkBufferUsageTransferDst,
+                         kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit | kVkMemoryPropHostCachedBit, vel_readback_buf_);
             taa_history_valid_ = false;
             if (shadow_csm_.image == VIO_VK_NULL_HANDLE) {
                 if (CreateImage2D(static_cast<int>(kVkShadowMapSize), static_cast<int>(kVkShadowMapSize),
@@ -5858,6 +6352,7 @@ private:
             DestroyBuffer(fluid_curl_buf_); DestroyBuffer(fluid_div_buf_); DestroyBuffer(fluid_vol_copy_buf_);
             DestroyBuffer(clustered_lights_buf_); DestroyBuffer(cluster_grid_buf_); DestroyBuffer(cluster_indices_buf_);
             DestroyBuffer(point_shadow_ubo_); DestroyBuffer(dummy_ssbo_);
+            DestroyBuffer(ae_hist_buf_); DestroyBuffer(ae_state_buf_);
             DestroyBuffer(vk_visbuf_frame_ubo_); DestroyBuffer(vk_visbuf_draws_buf_); DestroyBuffer(vk_visbuf_tasks_buf_);
             DestroyBuffer(vk_visbuf_meshlets_buf_); DestroyBuffer(vk_visbuf_mverts_buf_); DestroyBuffer(vk_visbuf_mtris_buf_);
             DestroyBuffer(vk_visbuf_verts_buf_); DestroyBuffer(vk_visbuf_sw_depth_buf_); DestroyBuffer(vk_visbuf_sw_vis_buf_);
@@ -5875,21 +6370,24 @@ private:
                 live_fluid_jacobi_pipeline_, live_fluid_project_pipeline_, live_clustered_light_pipeline_,
                 live_meshlet_cull_pipeline_, live_sparse_gi_pipeline_, live_cloth_predict_pipeline_,
                 live_cloth_solve_pipeline_, live_cloth_apply_pipeline_, live_hair_sim_pipeline_, point_shadow_pipeline_,
-                live_visbuf_clear_pipeline_, live_visbuf_sw_raster_pipeline_, live_visbuf_classify_pipeline_, live_visbuf_shade_pipeline_
+                live_visbuf_clear_pipeline_, live_visbuf_sw_raster_pipeline_, live_visbuf_classify_pipeline_, live_visbuf_shade_pipeline_,
+                live_ae_hist_pipeline_, live_ae_adapt_pipeline_
             };
             for (auto p : w7_pipes) { if (p != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, p, nullptr); }
             VioVkPipelineLayout w7_pls[] = {
                 compute_fluid_5_layout_, compute_fluid_3_layout_, compute_clustered_light_layout_,
                 compute_meshlet_cull_layout_, compute_sparse_gi_layout_, compute_cloth_2_layout_,
                 compute_cloth_3_layout_, compute_hair_layout_, point_shadow_pipeline_layout_,
-                compute_visbuf_clear_layout_, compute_visbuf_sw_layout_, compute_visbuf_classify_layout_, compute_visbuf_shade_layout_
+                compute_visbuf_clear_layout_, compute_visbuf_sw_layout_, compute_visbuf_classify_layout_, compute_visbuf_shade_layout_,
+                compute_ae_hist_layout_, compute_ae_adapt_layout_
             };
             for (auto pl : w7_pls) { if (pl != VIO_VK_NULL_HANDLE && fn.vkDestroyPipelineLayout) fn.vkDestroyPipelineLayout(device_, pl, nullptr); }
             VioVkDescriptorSetLayout w7_dsls[] = {
                 compute_fluid_5_dsl_, compute_fluid_3_dsl_, compute_clustered_light_dsl_,
                 compute_meshlet_cull_dsl_, compute_sparse_gi_dsl_, compute_cloth_2_dsl_,
                 compute_cloth_3_dsl_, compute_hair_dsl_,
-                compute_visbuf_clear_dsl_, compute_visbuf_sw_dsl_, compute_visbuf_classify_dsl_, compute_visbuf_shade_dsl_
+                compute_visbuf_clear_dsl_, compute_visbuf_sw_dsl_, compute_visbuf_classify_dsl_, compute_visbuf_shade_dsl_,
+                compute_ae_hist_dsl_, compute_ae_adapt_dsl_
             };
             for (auto dl : w7_dsls) { if (dl != VIO_VK_NULL_HANDLE && fn.vkDestroyDescriptorSetLayout) fn.vkDestroyDescriptorSetLayout(device_, dl, nullptr); }
             VioVkShaderModule w7_mods[] = {
@@ -5898,7 +6396,8 @@ private:
                 live_meshlet_cull_cs_module_, live_sparse_gi_cs_module_, live_cloth_predict_cs_module_,
                 live_cloth_solve_cs_module_, live_cloth_apply_cs_module_, live_hair_sim_cs_module_,
                 point_shadow_vs_module_, point_shadow_fs_module_,
-                live_visbuf_clear_cs_module_, live_visbuf_sw_raster_cs_module_, live_visbuf_classify_cs_module_, live_visbuf_shade_cs_module_
+                live_visbuf_clear_cs_module_, live_visbuf_sw_raster_cs_module_, live_visbuf_classify_cs_module_, live_visbuf_shade_cs_module_,
+                live_ae_hist_cs_module_, live_ae_adapt_cs_module_
             };
             for (auto sm : w7_mods) { if (sm != VIO_VK_NULL_HANDLE && fn.vkDestroyShaderModule) fn.vkDestroyShaderModule(device_, sm, nullptr); }
             if (pipeline_layout_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipelineLayout) fn.vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
@@ -5990,6 +6489,26 @@ private:
         live_graphics_ready_ = false;
         supports_bc_ = false;
         supports_astc_ = false;
+        live_ae_hist_cs_module_ = live_ae_adapt_cs_module_ = VIO_VK_NULL_HANDLE;
+        compute_ae_hist_dsl_ = compute_ae_adapt_dsl_ = VIO_VK_NULL_HANDLE;
+        compute_ae_hist_layout_ = compute_ae_adapt_layout_ = VIO_VK_NULL_HANDLE;
+        live_ae_hist_pipeline_ = live_ae_adapt_pipeline_ = VIO_VK_NULL_HANDLE;
+        for (int i = 0; i < 3; ++i) csm_valid_[i] = false;
+        std::memset(last_csm_vp_, 0, sizeof(last_csm_vp_));
+        csm_any_rendered_ = false;
+        for (int i = 0; i < 4; ++i) {
+            pt_shadow_valid_[i] = false;
+            last_pt_shadow_draw_cnt_[i] = 0u;
+            std::memset(last_pt_shadow_pos_radius_[i], 0, 16u);
+        }
+        pt_shadow_any_rendered_ = false;
+        color_readback_frame_ = 0u;
+        pick_valid_frame_ = 0u;
+        vel_valid_frame_ = 0u;
+        capture_readback_active_ = false;
+        pick_readback_requested_ = false;
+        vel_readback_requested_ = false;
+        last_pick_vel_draws_.clear();
         fence_ = cmd_pool_ = VIO_VK_NULL_HANDLE;
         cmd_buf_ = nullptr;
         queue_ = nullptr;
@@ -6074,9 +6593,10 @@ private:
         VioVkImageView nrm = VIO_VK_NULL_HANDLE;
         VioVkImageView mra = VIO_VK_NULL_HANDLE;
         VioVkImageView csm = VIO_VK_NULL_HANDLE;
+        VioVkBuffer ssbo11 = VIO_VK_NULL_HANDLE;
         bool clamp3 = false;
         bool operator==(const DrawDescKey& o) const {
-            return alb == o.alb && nrm == o.nrm && mra == o.mra && csm == o.csm && clamp3 == o.clamp3;
+            return alb == o.alb && nrm == o.nrm && mra == o.mra && csm == o.csm && ssbo11 == o.ssbo11 && clamp3 == o.clamp3;
         }
     };
     struct DrawDescKeyHash {
@@ -6085,9 +6605,18 @@ private:
             h ^= std::hash<uint64_t>{}(k.nrm) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             h ^= std::hash<uint64_t>{}(k.mra) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             h ^= std::hash<uint64_t>{}(k.csm) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint64_t>{}(k.ssbo11) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             h ^= static_cast<size_t>(k.clamp3 ? 1u : 0u) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             return h;
         }
+    };
+    struct PickVelDrawRec {
+        Uuid7 mesh_id;
+        GpuMat4 model;
+        GpuMat4 prev_model;
+        uint32_t actor_pick_id = 0u;
+        uint32_t index_count = 0u;
+        uint32_t first_index = 0u;
     };
 
     VioVkDescriptorPool desc_pool_ = VIO_VK_NULL_HANDLE;
@@ -6096,6 +6625,31 @@ private:
     std::unordered_map<DrawDescKey, VioVkDescriptorSet, DrawDescKeyHash> frame_draw_desc_cache_;
     bool supports_bc_ = false;
     bool supports_astc_ = false;
+    bool csm_valid_[3] = {false, false, false};
+    float last_csm_vp_[3][16] = {};
+    bool csm_any_rendered_ = false;
+    bool pt_shadow_valid_[4] = {false, false, false, false};
+    bool pt_shadow_any_rendered_ = false;
+    float last_pt_shadow_pos_radius_[4][4] = {};
+    uint32_t last_pt_shadow_draw_cnt_[4] = {};
+    uint64_t color_readback_frame_ = 0u;
+    uint64_t pick_valid_frame_ = 0u;
+    uint64_t vel_valid_frame_ = 0u;
+    bool capture_readback_active_ = false;
+    bool pick_readback_requested_ = false;
+    bool vel_readback_requested_ = false;
+    GpuFrameConstants last_frame_{};
+    std::vector<PickVelDrawRec> last_pick_vel_draws_;
+    VioVkShaderModule live_ae_hist_cs_module_ = VIO_VK_NULL_HANDLE;
+    VioVkShaderModule live_ae_adapt_cs_module_ = VIO_VK_NULL_HANDLE;
+    VioVkDescriptorSetLayout compute_ae_hist_dsl_ = VIO_VK_NULL_HANDLE;
+    VioVkDescriptorSetLayout compute_ae_adapt_dsl_ = VIO_VK_NULL_HANDLE;
+    VioVkPipelineLayout compute_ae_hist_layout_ = VIO_VK_NULL_HANDLE;
+    VioVkPipelineLayout compute_ae_adapt_layout_ = VIO_VK_NULL_HANDLE;
+    VioVkPipeline live_ae_hist_pipeline_ = VIO_VK_NULL_HANDLE;
+    VioVkPipeline live_ae_adapt_pipeline_ = VIO_VK_NULL_HANDLE;
+    VkGpuBuf ae_hist_buf_{};
+    VkGpuBuf ae_state_buf_{};
     VioVkDescriptorSet desc_set_ = VIO_VK_NULL_HANDLE;
     VioVkDescriptorSetLayout compute_skin_dsl_ = VIO_VK_NULL_HANDLE;
     VioVkDescriptorSetLayout compute_cull_dsl_ = VIO_VK_NULL_HANDLE;

@@ -17,12 +17,12 @@ ifeq ($(UNAME_S),Darwin)
   SYSROOT_FLAGS := -isysroot $(SDKROOT)
   PLATFORM_LDFLAGS := -framework Metal -weak_framework MetalFX -weak_framework GameController -framework QuartzCore -framework Cocoa -framework CoreGraphics -framework ImageIO -framework Foundation -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -lsqlite3 -lz
   SHLIB_EXT := dylib
-  SHLIB_FLAGS := -dynamiclib -install_name @rpath/libooovio.dylib
+  SHLIB_FLAGS := -dynamiclib -install_name @rpath/libooo.dylib
   RPATH_FLAGS := -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/build
 else
   CC  := clang
   CXX := clang++
-  SYSROOT_FLAGS :=
+  SYSROOT_FLAGS := -D_POSIX_C_SOURCE=200809L
   PLATFORM_LDFLAGS := -lsqlite3 -lz -ldl -lpthread
   SHLIB_EXT := so
   SHLIB_FLAGS := -shared -fPIC
@@ -103,9 +103,9 @@ CLI_OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(CLI_SRCS))
 TEST_SRCS := $(wildcard tests/*.cpp)
 TEST_OBJS := $(patsubst tests/%.cpp,$(OBJ_DIR)/tests/%.o,$(TEST_SRCS))
 
-LIB_TARGET  := $(BUILD_DIR)/libooovio.$(SHLIB_EXT)
-CLI_TARGET  := $(BUILD_DIR)/ooovio
-TEST_TARGET := $(BUILD_DIR)/ooovio-tests
+LIB_TARGET  := $(BUILD_DIR)/libooo.$(SHLIB_EXT)
+CLI_TARGET  := $(BUILD_DIR)/ooo
+TEST_TARGET := $(BUILD_DIR)/ooo-tests
 
 .PHONY: all lib cli tests run-tests validate-shaders check-hygiene clean
 
@@ -164,11 +164,11 @@ $(LIB_TARGET): $(LIB_OBJS)
 
 $(CLI_TARGET): $(CLI_OBJS) $(LIB_TARGET)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(CLI_OBJS) -L$(BUILD_DIR) -looovio $(RPATH_FLAGS) $(PLATFORM_LDFLAGS) -o $@
+	$(CXX) $(CXXFLAGS) $(CLI_OBJS) -L$(BUILD_DIR) -looo $(RPATH_FLAGS) $(PLATFORM_LDFLAGS) -o $@
 
 $(TEST_TARGET): $(TEST_OBJS) $(LIB_TARGET)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(TEST_OBJS) -L$(BUILD_DIR) -looovio $(RPATH_FLAGS) $(PLATFORM_LDFLAGS) -o $@
+	$(CXX) $(CXXFLAGS) $(TEST_OBJS) -L$(BUILD_DIR) -looo $(RPATH_FLAGS) $(PLATFORM_LDFLAGS) -o $@
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -82,7 +82,7 @@ def find_ooovio(explicit: str | None) -> Path:
             return p.resolve()
         raise FileNotFoundError(f"Explicit ooovio binary not found: {p}")
     candidates: list[Path] = []
-    exe_names = ["ooovio.exe", "ooo.exe"] if sys.platform == "win32" else ["ooovio", "ooo"]
+    exe_names = ["ooo.exe", "ooovio.exe"] if sys.platform == "win32" else ["ooo", "ooovio"]
     for nm in exe_names:
         for build_dir in REPO_ROOT.glob("build*"):
             candidates.append(build_dir / "Release" / nm)

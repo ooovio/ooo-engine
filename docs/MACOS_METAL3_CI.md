@@ -16,7 +16,7 @@ Standard GitHub-hosted `macos-15` runners execute inside Apple Virtualization Fr
 
 ### Explicit `SKIP` Reporting Policy
 
-- Tests that require bare-metal Metal 3 hardware call `OOOVIO_SKIP_TEST("<reason>")`, which records `"outcome": "SKIP"` and a non-empty `"skip_reason"` in `ooovio-tests --json-out <file>` (never silently reporting `"PASS"`).
+- Tests that require bare-metal Metal 3 hardware call `OOOVIO_SKIP_TEST("<reason>")`, which records `"outcome": "SKIP"` and a non-empty `"skip_reason"` in `ooo-tests --json-out <file>` (never silently reporting `"PASS"`).
 - `scripts/verify_macos_metal3_lane.py` validates test JSON reports under two strict modes:
   - `--require-baremetal-metal3`: Fails (`exit 1`) if any required Metal 3 GPU test is missing, `SKIP`, or `FAIL`.
   - `--allow-paravirtual-skip`: Allows `SKIP` outcomes on virtualized runners only when `failed == 0` and every skipped test includes a non-empty `skip_reason`.
@@ -71,7 +71,7 @@ The dedicated workflow `.github/workflows/macos-metal3-baremetal.yml` runs autom
 ```sh
 # Build and run the Metal 3 CI lane tests with JSON output
 make -j
-./build/ooovio-tests --json-out build/metal3-test-report.json
+./build/ooo-tests --json-out build/metal3-test-report.json
 
 # Enforce bare-metal Metal 3 execution (fails if core Metal 3 tests SKIP)
 python3 scripts/verify_macos_metal3_lane.py \

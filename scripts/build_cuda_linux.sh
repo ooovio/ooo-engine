@@ -78,26 +78,26 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" \
     "${CMAKE_EXTRA_ARGS[@]}"
 
 echo ""
-echo "[3/5] Building targets: ooovio, ooovio-cli, ooovio-tests (${JOBS} jobs)..."
+echo "[3/5] Building targets: ooo, ooo-cli, ooo-tests (${JOBS} jobs)..."
 mkdir -p "${BUILD_DIR}"
 PTXAS_LOG="${BUILD_DIR}/ptxas_audit.log"
 if [ "${AUDIT_PTXAS}" -eq 1 ]; then
-    cmake --build "${BUILD_DIR}" --target ooovio ooovio-cli ooovio-tests -j "${JOBS}" 2>&1 | tee "${PTXAS_LOG}"
+    cmake --build "${BUILD_DIR}" --target ooo ooo-cli ooo-tests -j "${JOBS}" 2>&1 | tee "${PTXAS_LOG}"
     echo ""
     echo "[3b/5] Auditing PTXAS register usage and local-memory spills..."
     python3 "${REPO_ROOT}/scripts/audit_cuda_ptxas.py" \
         --log "${PTXAS_LOG}" \
         --require-zero-spills
 else
-    cmake --build "${BUILD_DIR}" --target ooovio ooovio-cli ooovio-tests -j "${JOBS}"
+    cmake --build "${BUILD_DIR}" --target ooo ooo-cli ooo-tests -j "${JOBS}"
 fi
 
 echo ""
 echo "[4/5] Running CUDA parity and test suite..."
-if [ -x "${BUILD_DIR}/ooovio-tests" ]; then
-    "${BUILD_DIR}/ooovio-tests" Issue20_
-    "${BUILD_DIR}/ooovio-tests" P4_
-    "${BUILD_DIR}/ooovio-tests"
+if [ -x "${BUILD_DIR}/ooo-tests" ]; then
+    "${BUILD_DIR}/ooo-tests" Issue20_
+    "${BUILD_DIR}/ooo-tests" P4_
+    "${BUILD_DIR}/ooo-tests"
 fi
 
 if [ "${RUN_SANITIZER}" -eq 1 ]; then
@@ -108,9 +108,9 @@ if [ "${RUN_SANITIZER}" -eq 1 ]; then
         exit 1
     fi
     compute-sanitizer --tool memcheck --error-exitcode 1 \
-        "${BUILD_DIR}/ooovio-tests" P4_ 2>&1 | tee "${BUILD_DIR}/sanitizer_memcheck.log"
+        "${BUILD_DIR}/ooo-tests" P4_ 2>&1 | tee "${BUILD_DIR}/sanitizer_memcheck.log"
     compute-sanitizer --tool racecheck --error-exitcode 1 \
-        "${BUILD_DIR}/ooovio-tests" P4_ 2>&1 | tee "${BUILD_DIR}/sanitizer_racecheck.log"
+        "${BUILD_DIR}/ooo-tests" P4_ 2>&1 | tee "${BUILD_DIR}/sanitizer_racecheck.log"
 else
     echo ""
     echo "[5/5] Skipping compute-sanitizer (pass --run-sanitizer to enable memcheck/racecheck)."

@@ -43,7 +43,7 @@ OOOVIO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
     std::string msvc_lcmd = FormatModuleLinkCommand(msvc_l);
     CHECK(msvc_lcmd.find("link.exe") != std::string::npos);
     CHECK(msvc_lcmd.find("/nologo /DLL /OUT:\"C:/proj/Binaries/ActionRoguelike.dll\"") != std::string::npos);
-    CHECK(msvc_lcmd.find("ooovio.lib") != std::string::npos);
+    CHECK(msvc_lcmd.find("ooo.lib") != std::string::npos);
 
     // 2. Windows clang-cl + lld-link
     FModuleCompileCommandSpec ccl = msvc_c;
@@ -79,7 +79,7 @@ OOOVIO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
     mac_l.out_lib_path = "/proj/libSampleGame.dylib";
     std::string mac_lcmd = FormatModuleLinkCommand(mac_l);
     CHECK(mac_lcmd.find("-dynamiclib") != std::string::npos);
-    CHECK(mac_lcmd.find("-looovio") != std::string::npos);
+    CHECK(mac_lcmd.find("-looo") != std::string::npos);
 
     // 4. Linux Clang + -shared
     FModuleLinkCommandSpec lin_l = mac_l;
@@ -87,7 +87,7 @@ OOOVIO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
     lin_l.out_lib_path = "/proj/libSampleGame.so";
     std::string lin_lcmd = FormatModuleLinkCommand(lin_l);
     CHECK(lin_lcmd.find("-shared") != std::string::npos);
-    CHECK(lin_lcmd.find("-looovio") != std::string::npos);
+    CHECK(lin_lcmd.find("-looo") != std::string::npos);
 }
 
 OOOVIO_TEST(XPlat_GamepadInputToCharacterMovement) {
@@ -253,7 +253,10 @@ OOOVIO_TEST(XPlat_HlslDx12CudaCbufferAndWinLinuxPortabilityAudit) {
 
     const std::string dockerfile = readAll("Dockerfile.linux");
     CHECK(dockerfile.find("FROM ubuntu:24.04") != std::string::npos);
-    CHECK(dockerfile.find("ooovio-tests") != std::string::npos);
+    CHECK(dockerfile.find("ooo-tests") != std::string::npos);
+    // Verify phased `namespace ooo = ooovio;` alias (Issue #22)
+    ooo::Uuid7 alias_id = ooo::Uuid7::New();
+    CHECK(alias_id.IsValid());
 
     const std::string ci_yml = readAll(".github/workflows/ci.yml");
     CHECK(ci_yml.find("macos-15") != std::string::npos);

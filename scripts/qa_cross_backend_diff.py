@@ -33,20 +33,25 @@ def discover_ooovio_binary(explicit: str | None) -> Path:
 
     repo_root = Path(__file__).resolve().parent.parent
     candidates = [
+        Path("build_cmake/ooo"),
+        Path("build_cmake/Release/ooo.exe"),
+        Path("build_dx12/Release/ooo.exe"),
+        Path("build_dx12_cuda/Release/ooo.exe"),
+        Path("build/ooo"),
+        repo_root / "build_cmake" / "ooo",
+        repo_root / "build_cmake" / "Release" / "ooo.exe",
+        repo_root / "build_dx12" / "Release" / "ooo.exe",
+        repo_root / "build_dx12_cuda" / "Release" / "ooo.exe",
+        repo_root / "build" / "ooo",
         Path("build_cmake/ooovio"),
         Path("build_cmake/Release/ooovio.exe"),
-        Path("build_dx12/Release/ooovio.exe"),
         Path("build/ooovio"),
-        repo_root / "build_cmake" / "ooovio",
-        repo_root / "build_cmake" / "Release" / "ooovio.exe",
-        repo_root / "build_dx12" / "Release" / "ooovio.exe",
-        repo_root / "build" / "ooovio",
     ]
     for cand in candidates:
         if cand.is_file():
             return cand
     raise FileNotFoundError(
-        "Could not locate ooovio CLI binary in build_cmake/ or build/; pass --ooovio <path>"
+        "Could not locate ooo CLI binary in build_cmake/ or build/; pass --ooovio <path>"
     )
 
 

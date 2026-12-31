@@ -143,8 +143,8 @@ def run_self_test() -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify ooovio-tests JSON report for Linux Vulkan 1.3 CI.")
-    parser.add_argument("--json", dest="json_path", help="Path to ooovio-tests --json-out file")
+    parser = argparse.ArgumentParser(description="Verify ooo-tests JSON report for Linux Vulkan 1.3 CI.")
+    parser.add_argument("--json", dest="json_path", help="Path to ooo-tests --json-out file")
     parser.add_argument("--require-hardware-vulkan", action="store_true")
     parser.add_argument("--allow-headless-skip", action="store_true")
     parser.add_argument("--required-pass", action="append", default=[])

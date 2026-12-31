@@ -291,7 +291,7 @@ inline int RunRegisteredTests(const std::vector<TestCase>& cases,
         std::printf("%s\n", json.c_str());
         std::fflush(stdout);
     } else if (!opts.quiet) {
-        std::printf("\nooovio-tests: %d passed, %d skipped, %d failed\n",
+        std::printf("\nooo-tests: %d passed, %d skipped, %d failed\n",
                     summary.passed, summary.skipped, summary.failed);
         std::fflush(stdout);
     }

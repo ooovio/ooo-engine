@@ -4,7 +4,7 @@
     Cross-platform Windows 10/11 x64 DirectX 12 (D3D12 + HLSL SM 6.x) CI build & validation script for ooo-engine.
 .DESCRIPTION
     Configures CMake with MSVC or Clang-CL linking d3d12, dxgi, and d3dcompiler,
-    builds the `ooovio` engine library/CLI and `ooovio-tests`, runs `.\build\Release\ooovio.exe test`,
+    builds the `ooo` engine library/CLI and `ooo-tests`, runs `.\build\Release\ooo.exe test`,
     and validates all HLSL SM 6.x entry points with `dxc.exe` when available.
 #>
 [CmdletBinding()]
@@ -69,28 +69,28 @@ try {
         throw "CMake configuration failed with exit code $LASTEXITCODE"
     }
 
-    Write-Host "`n[2/4] Building targets: ooovio, ooovio-cli, ooovio-tests..." -ForegroundColor Yellow
-    & $cmakeExe --build $BuildDir --config $Config --target ooovio ooovio-cli ooovio-tests --parallel
+    Write-Host "`n[2/4] Building targets: ooo, ooo-cli, ooo-tests..." -ForegroundColor Yellow
+    & $cmakeExe --build $BuildDir --config $Config --target ooo ooo-cli ooo-tests --parallel
     if ($LASTEXITCODE -ne 0) {
         throw "Build failed with exit code $LASTEXITCODE"
     }
 
     if (-not $SkipTests) {
         Write-Host "`n[3/4] Running test suite..." -ForegroundColor Yellow
-        $cliExe = Join-Path $BuildDir (Join-Path $Config "ooovio.exe")
+        $cliExe = Join-Path $BuildDir (Join-Path $Config "ooo.exe")
         if (-not (Test-Path $cliExe)) {
             throw "Expected CLI executable not found at $cliExe"
         }
         & $cliExe test
         if ($LASTEXITCODE -ne 0) {
-            throw "ooovio.exe test failed with exit code $LASTEXITCODE"
+            throw "ooo.exe test failed with exit code $LASTEXITCODE"
         }
 
-        $unitTestsExe = Join-Path $BuildDir (Join-Path $Config "ooovio-tests.exe")
+        $unitTestsExe = Join-Path $BuildDir (Join-Path $Config "ooo-tests.exe")
         if (Test-Path $unitTestsExe) {
             & $unitTestsExe
             if ($LASTEXITCODE -ne 0) {
-                throw "ooovio-tests.exe failed with exit code $LASTEXITCODE"
+                throw "ooo-tests.exe failed with exit code $LASTEXITCODE"
             }
         }
     } else {

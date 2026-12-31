@@ -30,8 +30,8 @@ python3 scripts/audit_cuda_ptxas.py --run-self-test
 
 Or run manually against any filtered test suite:
 ```sh
-compute-sanitizer --tool memcheck --error-exitcode 1 ./build_cuda/ooovio-tests P4_
-compute-sanitizer --tool racecheck --error-exitcode 1 ./build_cuda/ooovio-tests P4_
+compute-sanitizer --tool memcheck --error-exitcode 1 ./build_cuda/ooo-tests P4_
+compute-sanitizer --tool racecheck --error-exitcode 1 ./build_cuda/ooo-tests P4_
 ```
 
 ---
@@ -48,13 +48,13 @@ compute-sanitizer --tool racecheck --error-exitcode 1 ./build_cuda/ooovio-tests 
 ```sh
 # End-to-end timeline capture (1920x1080 & 3840x2160)
 nsys profile -o build_cuda/ooo_1080p --trace=cuda,vulkan,nvtx \
-  ./build_cuda/ooovio run /path/to/Project.uproject --headless --rhi vulkan --width 1920 --height 1080 --max-frames 300
+  ./build_cuda/ooo run /path/to/Project.uproject --headless --rhi vulkan --width 1920 --height 1080 --max-frames 300
 
 nsys profile -o build_cuda/ooo_4k --trace=cuda,vulkan,nvtx \
-  ./build_cuda/ooovio run /path/to/Project.uproject --headless --rhi vulkan --width 3840 --height 2160 --max-frames 120
+  ./build_cuda/ooo run /path/to/Project.uproject --headless --rhi vulkan --width 3840 --height 2160 --max-frames 120
 
 # Per-kernel occupancy and memory throughput audit
-ncu --set full -o build_cuda/ooo_kernels ./build_cuda/ooovio-tests P4_
+ncu --set full -o build_cuda/ooo_kernels ./build_cuda/ooo-tests P4_
 ```
 
 ---

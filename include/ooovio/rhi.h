@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ooovio/ooo_namespace.h"
 #include "ooovio/uuid7.h"
 #include "ooovio/texture_decode.h"
 #include "ue/CoreMinimal.h"

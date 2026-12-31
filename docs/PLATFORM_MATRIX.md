@@ -9,7 +9,7 @@ This document provides an evidence-backed record of what `ooo-engine` compiles, 
 | Tier | Meaning |
 | :--- | :--- |
 | **Compile-Only / Shader-Validated** | C11/C++20 library, CLI, tests, and/or offline shader compiler (`xcrun metal`, `glslangValidator`, `dxc`) pass without device execution. |
-| **CPU Fallback / Headless** | Core runtime, asset loaders, physics, AI, networking, simulation, and headless 120-tool MCP server (`ooovio mcp`) pass on CPU-only or paravirtual CI runners; GPU-only tests report explicit `SKIP` with `skip_reason`. |
+| **CPU Fallback / Headless** | Core runtime, asset loaders, physics, AI, networking, simulation, and headless 120-tool MCP server (`ooo mcp`) pass on CPU-only or paravirtual CI runners; GPU-only tests report explicit `SKIP` with `skip_reason`. |
 | **Real-Device GPU Runtime** | Offscreen/windowed RHI rendering, compute pipelines, and readback pass live on physical GPU hardware (not paravirtual/software-only). |
 | **Visual Correctness** | Rendered frames validated via deterministic SSIM / luminance / composition / QA parity checks against reference captures. |
 | **Performance Benchmarked** | Uncapped offscreen timing, memory, and cook/startup telemetry recorded under disclosed hardware and command-line conditions. |
@@ -35,8 +35,8 @@ This document provides an evidence-backed record of what `ooo-engine` compiles, 
 | Compatibility Dimension | Status | Supported Scope | Explicit Limits / Unsupported Cases |
 | :--- | :--- | :--- | :--- |
 | **Source Compatibility (`include/ue/`)** | **Partial / Scoped** | Clean-room C++20 header surface covering core `UObject`, `AActor`, `UWorld`, `ACharacter`, `UActorComponent`, `UStaticMeshComponent`, `USkeletalMeshComponent`, `UAbilitySystemComponent`, `FVector`/`FTransform`, `FString` (UTF-8), and `ooovio-uht` reflection macros for tested gameplay modules compiled from source. | **Not** full API parity with upstream UE 5.x headers. Legacy UTF-16 `TCHAR` assumptions, editor-only Slate/UnrealEd APIs, and third-party engine plugins expecting upstream internal layouts require source adaptation. |
-| **Asset Compatibility** | **Scoped / Tested** | Clean-room loaders for `.uproject` JSON, `.uasset`/`.umap` (UE 5.x v1018+ / Zen IoStore / OFPA), `.pak` v11 (`ooovio cook`), Wavefront `.obj`/`.mtl`, glTF 2.0 (`.gltf`/`.glb`), OpenUSD ASCII (`.usda`) & Binary Crate (`.usdc`), `.wav`/Ogg Vorbis/Opus, and ACL multi-segment animations. | Pre-v1018 legacy `.uasset` versions, proprietary encrypted `.pak` formats, and undocumented custom serializer versions are unsupported. |
-| **Binary / ABI Compatibility** | **Not Supported for Arbitrary Third-Party Binaries** | Native C++ game modules compiled against matching `ooo-engine` headers and toolchain (`libooovio.dylib` / `libooovio.so` / `ooovio.dll`) with UUIDv7-stamped hot-reload copies. | **No drop-in ABI/binary compatibility** with precompiled third-party engine plugins or binaries built with different compilers/standard libraries. |
+| **Asset Compatibility** | **Scoped / Tested** | Clean-room loaders for `.uproject` JSON, `.uasset`/`.umap` (UE 5.x v1018+ / Zen IoStore / OFPA), `.pak` v11 (`ooo cook`), Wavefront `.obj`/`.mtl`, glTF 2.0 (`.gltf`/`.glb`), OpenUSD ASCII (`.usda`) & Binary Crate (`.usdc`), `.wav`/Ogg Vorbis/Opus, and ACL multi-segment animations. | Pre-v1018 legacy `.uasset` versions, proprietary encrypted `.pak` formats, and undocumented custom serializer versions are unsupported. |
+| **Binary / ABI Compatibility** | **Not Supported for Arbitrary Third-Party Binaries** | Native C++ game modules compiled against matching `ooo-engine` headers and toolchain (`libooo.dylib` / `libooo.so` / `ooo.dll`) with UUIDv7-stamped hot-reload copies. | **No drop-in ABI/binary compatibility** with precompiled third-party engine plugins or binaries built with different compilers/standard libraries. |
 
 ### Supported Compiler & Toolchain Matrix
 
@@ -80,8 +80,8 @@ Use the portable stdlib-only collector `scripts/collect_platform_evidence.py` to
 
 ```sh
 python3 scripts/collect_platform_evidence.py \
-  --test-bin ./build/ooovio-tests \
-  --cli-bin ./build/ooovio \
+  --test-bin ./build/ooo-tests \
+  --cli-bin ./build/ooo \
   --out-json build/platform-evidence.json \
   --out-md build/platform-evidence.md
 ```

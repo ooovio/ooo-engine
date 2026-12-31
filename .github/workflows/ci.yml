@@ -26,17 +26,17 @@ jobs:
           xcrun -sdk macosx metal -std=metal3.0 -Wall -c src/rhi/metal/shaders/ooovio_metal.metal -o build_cmake/ooovio_metal_ci.air
           rm -f build_cmake/ooovio_metal_ci.air
       - name: Run Unit Tests (CMake)
-        run: ./build_cmake/ooovio-tests
+        run: ./build_cmake/ooo-tests
       - name: Build & Test (Makefile)
         run: |
           make -j"$(sysctl -n hw.ncpu)"
-          ./build/ooovio test
+          ./build/ooo test
       - name: MCP Headless Smoke Test (120 Tools)
         run: |
           python3 -c '
           import json, subprocess, sys
           reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]
-          p = subprocess.run(["./build/ooovio", "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True)
+          p = subprocess.run(["./build/ooo", "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True)
           assert p.returncode == 0, p.stderr
           tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]
           print("MCP tools:", len(tools))
@@ -48,8 +48,8 @@ jobs:
           STAGE="dist/$PKG"
           rm -rf dist /tmp/pkg-smoke-macos
           mkdir -p "$STAGE/bin" "$STAGE/Shaders" "$STAGE/docs"
-          cp build_cmake/ooovio "$STAGE/bin/"
-          cp build_cmake/libooovio.dylib "$STAGE/bin/"
+          cp build_cmake/ooo "$STAGE/bin/"
+          cp build_cmake/libooo.dylib "$STAGE/bin/"
           cp src/rhi/metal/shaders/ooovio_metal.metal "$STAGE/Shaders/"
           cp src/rhi/vulkan/shaders/ooovio_vulkan.glsl "$STAGE/Shaders/"
           cp src/rhi/dx12/shaders/ooovio_dx12.hlsl "$STAGE/Shaders/"
@@ -61,7 +61,7 @@ jobs:
           tar -C /tmp/pkg-smoke-macos -xzf "dist/$PKG.tar.gz"
           python3 -c '
           import json, subprocess
-          exe = "/tmp/pkg-smoke-macos/ooo-engine-macos-arm64/bin/ooovio"
+          exe = "/tmp/pkg-smoke-macos/ooo-engine-macos-arm64/bin/ooo"
           reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]
           p = subprocess.run([exe, "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, cwd="/tmp/pkg-smoke-macos")
           assert p.returncode == 0, p.stderr
@@ -116,11 +116,11 @@ jobs:
           cmake --build build_cmake
       - name: Run Unit Tests & MCP Smoke Test (120 Tools)
         run: |
-          ./build_cmake/ooovio-tests
+          ./build_cmake/ooo-tests
           python3 -c '
           import json, subprocess
           reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]
-          p = subprocess.run(["./build_cmake/ooovio", "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True)
+          p = subprocess.run(["./build_cmake/ooo", "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True)
           assert p.returncode == 0, p.stderr
           tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]
           print("MCP tools:", len(tools))
@@ -132,8 +132,8 @@ jobs:
           STAGE="dist/$PKG"
           rm -rf dist /tmp/pkg-smoke-linux
           mkdir -p "$STAGE/bin" "$STAGE/Shaders" "$STAGE/docs"
-          cp build_cmake/ooovio "$STAGE/bin/"
-          cp build_cmake/libooovio.so "$STAGE/bin/"
+          cp build_cmake/ooo "$STAGE/bin/"
+          cp build_cmake/libooo.so "$STAGE/bin/"
           cp src/rhi/metal/shaders/ooovio_metal.metal "$STAGE/Shaders/"
           cp src/rhi/vulkan/shaders/ooovio_vulkan.glsl "$STAGE/Shaders/"
           cp src/rhi/dx12/shaders/ooovio_dx12.hlsl "$STAGE/Shaders/"
@@ -145,7 +145,7 @@ jobs:
           tar -C /tmp/pkg-smoke-linux -xzf "dist/$PKG.tar.gz"
           python3 -c '
           import json, subprocess
-          exe = "/tmp/pkg-smoke-linux/ooo-engine-linux-x64/bin/ooovio"
+          exe = "/tmp/pkg-smoke-linux/ooo-engine-linux-x64/bin/ooo"
           reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]
           p = subprocess.run([exe, "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, cwd="/tmp/pkg-smoke-linux")
           assert p.returncode == 0, p.stderr
@@ -179,12 +179,12 @@ jobs:
       - name: Run Unit Tests & MCP Smoke Test (120 Tools)
         shell: pwsh
         run: |
-          .\build_cmake\Release\ooovio-tests.exe
+          .\build_cmake\Release\ooo-tests.exe
           $reqs = @(
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-win","version":"1"}}}'
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
           ) -join "`n"
-          $out = $reqs | .\build_cmake\Release\ooovio.exe mcp --headless
+          $out = $reqs | .\build_cmake\Release\ooo.exe mcp --headless
           if ($LASTEXITCODE -ne 0) { throw "MCP server exited with $LASTEXITCODE" }
           $toolsLine = $out | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.id -eq 2 } | Select-Object -First 1
           $count = $toolsLine.result.tools.Count
@@ -201,8 +201,8 @@ jobs:
           if (Test-Path "dist") { Remove-Item "dist" -Recurse -Force }
           if (Test-Path $smoke) { Remove-Item $smoke -Recurse -Force }
           New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\Shaders", "$stage\docs" | Out-Null
-          Copy-Item "build_cmake\Release\ooovio.exe" "$stage\bin\"
-          Copy-Item "build_cmake\Release\ooovio.lib" "$stage\bin\"
+          Copy-Item "build_cmake\Release\ooo.exe" "$stage\bin\"
+          Copy-Item "build_cmake\Release\ooo.lib" "$stage\bin\"
           Get-ChildItem "build_cmake\Release" -Filter "*.dll" | Copy-Item -Destination "$stage\bin\"
           if (Test-Path "build_cmake\Release\D3D12") {
             Copy-Item "build_cmake\Release\D3D12" "$stage\bin\D3D12" -Recurse
@@ -216,7 +216,7 @@ jobs:
           Compress-Archive -Path $stage -DestinationPath $zipPath -Force
           New-Item -ItemType Directory -Force -Path $smoke | Out-Null
           Expand-Archive -Path $zipPath -DestinationPath $smoke -Force
-          $exe = Join-Path $smoke "$pkg\bin\ooovio.exe"
+          $exe = Join-Path $smoke "$pkg\bin\ooo.exe"
           $reqs = @(
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-win-pkg","version":"1"}}}'
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'

@@ -21,16 +21,16 @@ jobs:
         include:
           - label: macos-arm64
             os: macos-15
-            test_bin: build_cmake/ooovio-tests
-            cli_bin: build_cmake/ooovio
+            test_bin: build_cmake/ooo-tests
+            cli_bin: build_cmake/ooo
           - label: linux-x64
             os: ubuntu-24.04
-            test_bin: build_cmake/ooovio-tests
-            cli_bin: build_cmake/ooovio
+            test_bin: build_cmake/ooo-tests
+            cli_bin: build_cmake/ooo
           - label: windows-x64
             os: windows-2022
-            test_bin: build_cmake/Release/ooovio-tests.exe
-            cli_bin: build_cmake/Release/ooovio.exe
+            test_bin: build_cmake/Release/ooo-tests.exe
+            cli_bin: build_cmake/Release/ooo.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
 

@@ -22,11 +22,11 @@ namespace {
 
 static std::string ResolveProbeEngineLibDir(const fs::path& engine_dir) {
 #if defined(__APPLE__)
-    const char* lib_name = "libooovio.dylib";
+    const char* lib_name = "libooo.dylib";
 #elif defined(_WIN32)
-    const char* lib_name = "ooovio.lib";
+    const char* lib_name = "ooo.lib";
 #else
-    const char* lib_name = "libooovio.so";
+    const char* lib_name = "libooo.so";
 #endif
     std::error_code ec;
     auto hasLib = [&](const fs::path& d) { return !d.empty() && fs::is_regular_file(d / lib_name, ec); };
@@ -83,7 +83,7 @@ static bool CompileHotReloadProbeLib(const fs::path& src_cpp, const fs::path& ou
     if (!sdk.empty()) cmd << " -isysroot \"" << sdk << "\"";
     cmd << " -I\"" << engine_dir << "/include\" -I\"" << engine_dir << "/include/ue\""
         << " \"" << src_cpp.string() << "\""
-        << " -L\"" << lib_dir << "\" -looovio"
+        << " -L\"" << lib_dir << "\" -looo"
         << " -Wl,-rpath,\"" << lib_dir << "\""
         << " -o \"" << out_lib.string() << "\" 2>&1";
 #elif defined(_WIN32)
@@ -93,7 +93,7 @@ static bool CompileHotReloadProbeLib(const fs::path& src_cpp, const fs::path& ou
     cmd << "clang++ -O2 -std=c++20 -fPIC -shared"
         << " -I\"" << engine_dir << "/include\" -I\"" << engine_dir << "/include/ue\""
         << " \"" << src_cpp.string() << "\""
-        << " -L\"" << lib_dir << "\" -looovio"
+        << " -L\"" << lib_dir << "\" -looo"
         << " -Wl,-rpath,\"" << lib_dir << "\""
         << " -o \"" << out_lib.string() << "\" 2>&1";
 #endif

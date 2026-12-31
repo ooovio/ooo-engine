@@ -323,7 +323,7 @@ OOOVIO_TEST(build_skips_editor_modules) {
     {
         // Would fail compilation if Editor module were not skipped!
         std::ofstream f(dir / "Source" / "TestEditorMod" / "BrokenEditor.cpp");
-        f << "#error Editor module must be skipped by ooovio build\n";
+        f << "#error Editor module must be skipped by ooo build\n";
     }
 
     struct ScopedCwd {

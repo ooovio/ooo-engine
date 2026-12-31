@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ooovio/ooo_namespace.h"
 #include "ooovio/rhi.h"
 #include "ooovio/umap_loader.h"
 #include <string>

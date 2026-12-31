@@ -277,9 +277,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Collect per-commit platform verification evidence for ooo-engine."
     )
-    parser.add_argument("--test-bin", help="Path to built ooovio-tests executable")
-    parser.add_argument("--cli-bin", help="Path to built ooovio CLI executable")
-    parser.add_argument("--filter", default="", help="Optional substring filter passed to ooovio-tests")
+    parser.add_argument("--test-bin", help="Path to built ooo-tests executable")
+    parser.add_argument("--cli-bin", help="Path to built ooo CLI executable")
+    parser.add_argument("--filter", default="", help="Optional substring filter passed to ooo-tests")
     parser.add_argument("--out-json", help="Output path for JSON evidence bundle")
     parser.add_argument("--out-md", help="Output path for Markdown evidence summary")
     parser.add_argument("--run-self-test", action="store_true", help="Run built-in self-tests and exit")

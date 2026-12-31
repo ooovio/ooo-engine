@@ -126,9 +126,9 @@ cmake --build "$BUILD_DIR" --parallel
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
   echo "[docker-linux] Running unit tests..."
   if [[ -n "$FILTER" ]]; then
-    stdbuf -oL -eL "$BUILD_DIR/ooovio-tests" "$FILTER"
+    stdbuf -oL -eL "$BUILD_DIR/ooo-tests" "$FILTER"
   else
-    stdbuf -oL -eL "$BUILD_DIR/ooovio-tests"
+    stdbuf -oL -eL "$BUILD_DIR/ooo-tests"
   fi
 
   echo "[docker-linux] Running headless MCP smoke test (120 tools)..."
@@ -141,7 +141,7 @@ assert p.returncode == 0, p.stderr
 tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]
 print("MCP tools:", len(tools))
 assert len(tools) == 120
-' "$BUILD_DIR/ooovio"
+' "$BUILD_DIR/ooo"
 fi
 echo "[docker-linux] Done."
 EOF

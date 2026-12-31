@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       test_filter:
-        description: "Optional substring filter passed to ooovio-tests (leave empty for full suite)"
+        description: "Optional substring filter passed to ooo-tests (leave empty for full suite)"
         required: false
         default: ""
         type: string
@@ -54,12 +54,12 @@ jobs:
           if command -v cmake >/dev/null 2>&1; then
             cmake -B build_metal3 -DCMAKE_BUILD_TYPE=Release
             cmake --build build_metal3 -j
-            echo "TEST_BIN=build_metal3/ooovio-tests" >> "$GITHUB_ENV"
-            echo "CLI_BIN=build_metal3/ooovio" >> "$GITHUB_ENV"
+            echo "TEST_BIN=build_metal3/ooo-tests" >> "$GITHUB_ENV"
+            echo "CLI_BIN=build_metal3/ooo" >> "$GITHUB_ENV"
           else
             make -j
-            echo "TEST_BIN=build/ooovio-tests" >> "$GITHUB_ENV"
-            echo "CLI_BIN=build/ooovio" >> "$GITHUB_ENV"
+            echo "TEST_BIN=build/ooo-tests" >> "$GITHUB_ENV"
+            echo "CLI_BIN=build/ooo" >> "$GITHUB_ENV"
           fi
 
       - name: Verify repository hygiene

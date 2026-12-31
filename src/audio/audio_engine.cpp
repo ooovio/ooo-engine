@@ -26,6 +26,10 @@
 #ifdef PlaySound
 #undef PlaySound
 #endif
+#elif defined(__linux__)
+#include <dlfcn.h>
+#include <thread>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -1175,7 +1179,17 @@ std::vector<FVioAudioBackendInfo> AudioEngine::QueryAvailableBackends() {
 #else
     out.push_back({EVioAudioBackend::CoreAudio, "CoreAudio (macOS)", kSampleRate, kOutputChannels, false});
     out.push_back({EVioAudioBackend::WASAPI, "WASAPI (Windows)", kSampleRate, kOutputChannels, false});
-    out.push_back({EVioAudioBackend::PipeWireALSA, "PipeWire/ALSA", kSampleRate, kOutputChannels, true});
+    bool linux_audio_lib = false;
+#if defined(__linux__)
+    if (void* pa = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL)) {
+        dlclose(pa);
+        linux_audio_lib = true;
+    } else if (void* alsa = dlopen("libasound.so.2", RTLD_LAZY | RTLD_LOCAL)) {
+        dlclose(alsa);
+        linux_audio_lib = true;
+    }
+#endif
+    out.push_back({EVioAudioBackend::PipeWireALSA, "PipeWire/PulseAudio/ALSA", kSampleRate, kOutputChannels, linux_audio_lib});
 #endif
     return out;
 }
@@ -1366,6 +1380,177 @@ static void WasapiRenderThreadProc(AudioEngine* engine, WasapiOutputState* st) {
     if (com_uninit) CoUninitialize();
 }
 } // namespace
+#elif defined(__linux__)
+namespace {
+
+// Self-contained PulseAudio / PipeWire (pipewire-pulse) simple API ABI (dlopen, zero -dev header deps)
+struct VioPaSampleSpec {
+    int32_t format;   // PA_SAMPLE_FLOAT32LE = 5
+    uint32_t rate;    // 48000
+    uint8_t channels; // 2
+};
+
+struct VioPaBufferAttr {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+};
+
+struct LinuxAudioOutputState {
+    enum class Mode : uint8_t { None = 0, PulseSimple = 1, Alsa = 2 };
+
+    std::atomic<bool> stop_requested{false};
+    std::atomic<bool> init_done{false};
+    std::atomic<bool> init_ok{false};
+    Mode mode = Mode::None;
+
+    void* dl_handle = nullptr;
+    void* pa_stream = nullptr;
+    void* alsa_pcm = nullptr;
+
+    // PulseAudio / PipeWire-Pulse function pointers
+    void* (*pa_simple_new)(const char*, const char*, int, const char*, const char*,
+                           const VioPaSampleSpec*, const void*, const VioPaBufferAttr*, int*) = nullptr;
+    int   (*pa_simple_write)(void*, const void*, size_t, int*) = nullptr;
+    int   (*pa_simple_drain)(void*, int*) = nullptr;
+    void  (*pa_simple_free)(void*) = nullptr;
+
+    // ALSA fallback function pointers
+    int      (*snd_pcm_open)(void**, const char*, int, int) = nullptr;
+    int      (*snd_pcm_set_params)(void*, int, int, unsigned int, unsigned int, int, unsigned int) = nullptr;
+    intptr_t (*snd_pcm_writei)(void*, const void*, uintptr_t) = nullptr;
+    int      (*snd_pcm_recover)(void*, int, int) = nullptr;
+    int      (*snd_pcm_close)(void*) = nullptr;
+
+    std::thread render_thread;
+};
+
+static bool TryInitLinuxPulseSimple(LinuxAudioOutputState* st) {
+    void* lib = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return false;
+    st->pa_simple_new = reinterpret_cast<decltype(st->pa_simple_new)>(dlsym(lib, "pa_simple_new"));
+    st->pa_simple_write = reinterpret_cast<decltype(st->pa_simple_write)>(dlsym(lib, "pa_simple_write"));
+    st->pa_simple_drain = reinterpret_cast<decltype(st->pa_simple_drain)>(dlsym(lib, "pa_simple_drain"));
+    st->pa_simple_free = reinterpret_cast<decltype(st->pa_simple_free)>(dlsym(lib, "pa_simple_free"));
+    if (!st->pa_simple_new || !st->pa_simple_write || !st->pa_simple_free) {
+        dlclose(lib);
+        return false;
+    }
+
+    VioPaSampleSpec ss{};
+    ss.format = 5; // PA_SAMPLE_FLOAT32LE
+    ss.rate = static_cast<uint32_t>(AudioEngine::kSampleRate);
+    ss.channels = static_cast<uint8_t>(AudioEngine::kOutputChannels);
+
+    constexpr uint32_t kFrameBytes = static_cast<uint32_t>(AudioEngine::kOutputChannels * sizeof(float));
+    VioPaBufferAttr attr{};
+    attr.maxlength = ~0u;
+    attr.tlength = 1024u * kFrameBytes;
+    attr.prebuf = ~0u;
+    attr.minreq = 512u * kFrameBytes;
+    attr.fragsize = ~0u;
+
+    int pa_err = 0;
+    void* stream = st->pa_simple_new(
+        nullptr, "ooo-engine", 1 /* PA_STREAM_PLAYBACK */, nullptr, "Game Audio",
+        &ss, nullptr, &attr, &pa_err);
+    if (!stream) {
+        dlclose(lib);
+        return false;
+    }
+
+    st->dl_handle = lib;
+    st->pa_stream = stream;
+    st->mode = LinuxAudioOutputState::Mode::PulseSimple;
+    return true;
+}
+
+static bool TryInitLinuxAlsa(LinuxAudioOutputState* st) {
+    void* lib = dlopen("libasound.so.2", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return false;
+    st->snd_pcm_open = reinterpret_cast<decltype(st->snd_pcm_open)>(dlsym(lib, "snd_pcm_open"));
+    st->snd_pcm_set_params = reinterpret_cast<decltype(st->snd_pcm_set_params)>(dlsym(lib, "snd_pcm_set_params"));
+    st->snd_pcm_writei = reinterpret_cast<decltype(st->snd_pcm_writei)>(dlsym(lib, "snd_pcm_writei"));
+    st->snd_pcm_recover = reinterpret_cast<decltype(st->snd_pcm_recover)>(dlsym(lib, "snd_pcm_recover"));
+    st->snd_pcm_close = reinterpret_cast<decltype(st->snd_pcm_close)>(dlsym(lib, "snd_pcm_close"));
+    if (!st->snd_pcm_open || !st->snd_pcm_set_params || !st->snd_pcm_writei || !st->snd_pcm_close) {
+        dlclose(lib);
+        return false;
+    }
+
+    void* pcm = nullptr;
+    if (st->snd_pcm_open(&pcm, "default", 0 /* SND_PCM_STREAM_PLAYBACK */, 0) < 0 || !pcm) {
+        dlclose(lib);
+        return false;
+    }
+    // SND_PCM_FORMAT_FLOAT_LE = 14, SND_PCM_ACCESS_RW_INTERLEAVED = 3, 30 ms latency
+    if (st->snd_pcm_set_params(pcm, 14, 3,
+                               static_cast<unsigned int>(AudioEngine::kOutputChannels),
+                               static_cast<unsigned int>(AudioEngine::kSampleRate),
+                               1, 30000u) < 0) {
+        st->snd_pcm_close(pcm);
+        dlclose(lib);
+        return false;
+    }
+
+    st->dl_handle = lib;
+    st->alsa_pcm = pcm;
+    st->mode = LinuxAudioOutputState::Mode::Alsa;
+    return true;
+}
+
+static void LinuxAudioRenderThreadProc(AudioEngine* engine, LinuxAudioOutputState* st) {
+    const bool ready = TryInitLinuxPulseSimple(st) || TryInitLinuxAlsa(st);
+    st->init_ok.store(ready, std::memory_order_release);
+    st->init_done.store(true, std::memory_order_release);
+    if (!ready) return;
+
+    constexpr int kBlockFrames = 512;
+    std::vector<float> block(static_cast<size_t>(kBlockFrames * AudioEngine::kOutputChannels), 0.0f);
+
+    while (!st->stop_requested.load(std::memory_order_acquire)) {
+        FVector lpos, lright;
+        engine->GetListenerTransform(lpos, lright);
+        engine->MixBlock(block.data(), kBlockFrames, lpos, lright);
+
+        if (st->mode == LinuxAudioOutputState::Mode::PulseSimple) {
+            int pa_err = 0;
+            if (st->pa_simple_write(st->pa_stream, block.data(),
+                                    block.size() * sizeof(float), &pa_err) < 0) {
+                break;
+            }
+        } else if (st->mode == LinuxAudioOutputState::Mode::Alsa) {
+            intptr_t written = st->snd_pcm_writei(st->alsa_pcm, block.data(),
+                                                  static_cast<uintptr_t>(kBlockFrames));
+            if (written < 0 && st->snd_pcm_recover) {
+                written = st->snd_pcm_recover(st->alsa_pcm, static_cast<int>(written), 1);
+            }
+            if (written < 0) {
+                break;
+            }
+        }
+    }
+
+    if (st->mode == LinuxAudioOutputState::Mode::PulseSimple && st->pa_stream) {
+        if (st->pa_simple_drain) {
+            int err = 0;
+            st->pa_simple_drain(st->pa_stream, &err);
+        }
+        st->pa_simple_free(st->pa_stream);
+        st->pa_stream = nullptr;
+    } else if (st->mode == LinuxAudioOutputState::Mode::Alsa && st->alsa_pcm) {
+        st->snd_pcm_close(st->alsa_pcm);
+        st->alsa_pcm = nullptr;
+    }
+    if (st->dl_handle) {
+        dlclose(st->dl_handle);
+        st->dl_handle = nullptr;
+    }
+}
+
+} // namespace
 #endif
 
 bool AudioEngine::StartOutputDevice() {
@@ -1435,6 +1620,23 @@ bool AudioEngine::StartOutputDevice() {
     active_backend_ = EVioAudioBackend::WASAPI;
     output_running_ = true;
     return true;
+#elif defined(__linux__)
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (output_running_) return true;
+    auto* st = new LinuxAudioOutputState();
+    st->render_thread = std::thread(LinuxAudioRenderThreadProc, this, st);
+    while (!st->init_done.load(std::memory_order_acquire)) {
+        usleep(1000);
+    }
+    if (!st->init_ok.load(std::memory_order_acquire)) {
+        if (st->render_thread.joinable()) st->render_thread.join();
+        delete st;
+        return false;
+    }
+    platform_audio_queue_ = static_cast<void*>(st);
+    active_backend_ = EVioAudioBackend::PipeWireALSA;
+    output_running_ = true;
+    return true;
 #else
     return false;
 #endif
@@ -1466,6 +1668,18 @@ void AudioEngine::StopOutputDevice() {
     if (st->render_thread.joinable()) st->render_thread.join();
     if (st->wake_event) CloseHandle(st->wake_event);
     if (st->stop_event) CloseHandle(st->stop_event);
+    delete st;
+#elif defined(__linux__)
+    LinuxAudioOutputState* st = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (!output_running_ || !platform_audio_queue_) return;
+        st = static_cast<LinuxAudioOutputState*>(platform_audio_queue_);
+        platform_audio_queue_ = nullptr;
+        output_running_ = false;
+    }
+    st->stop_requested.store(true, std::memory_order_release);
+    if (st->render_thread.joinable()) st->render_thread.join();
     delete st;
 #else
     output_running_ = false;

@@ -273,6 +273,8 @@ bool LoadVulkanDispatch(LoadedVulkanLib& out) {
     VIO_LOAD_VK(vkGetInstanceProcAddr);
     VIO_LOAD_VK(vkCreateMetalSurfaceEXT);
     VIO_LOAD_VK(vkCreateWin32SurfaceKHR);
+    VIO_LOAD_VK(vkCreateWaylandSurfaceKHR);
+    VIO_LOAD_VK(vkCreateXlibSurfaceKHR);
     VIO_LOAD_VK(vkGetPhysicalDeviceSurfaceSupportKHR);
     VIO_LOAD_VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     VIO_LOAD_VK(vkDestroySurfaceKHR);
@@ -3883,7 +3885,7 @@ private:
                 ici.ppEnabledExtensionNames = nullptr;
                 ires = fn.vkCreateInstance(&ici, nullptr, &instance_);
             }
-#else
+#elif defined(__APPLE__)
             inst_exts.push_back("VK_KHR_portability_enumeration");
             if (!headless_ && native_layer_) {
                 inst_exts.push_back("VK_KHR_surface");
@@ -3895,6 +3897,28 @@ private:
             ires = fn.vkCreateInstance(&ici, nullptr, &instance_);
             if ((ires != VIO_VK_SUCCESS || !instance_) && inst_exts.size() > 1u) {
                 ici.enabledExtensionCount = 1u;
+                ires = fn.vkCreateInstance(&ici, nullptr, &instance_);
+            }
+#else
+            if (!headless_ && native_layer_) {
+                const auto* lh = static_cast<const LinuxNativeWindowHandle*>(native_layer_);
+                if (lh->magic == LinuxNativeWindowHandle::kMagic) {
+                    if (lh->backend == ELinuxDisplayBackend::Wayland) {
+                        inst_exts.push_back("VK_KHR_surface");
+                        inst_exts.push_back("VK_KHR_wayland_surface");
+                    } else if (lh->backend == ELinuxDisplayBackend::Xlib) {
+                        inst_exts.push_back("VK_KHR_surface");
+                        inst_exts.push_back("VK_KHR_xlib_surface");
+                    }
+                }
+            }
+            ici.flags = 0u;
+            ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
+            ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+            ires = fn.vkCreateInstance(&ici, nullptr, &instance_);
+            if ((ires != VIO_VK_SUCCESS || !instance_) && !inst_exts.empty()) {
+                ici.enabledExtensionCount = 0u;
+                ici.ppEnabledExtensionNames = nullptr;
                 ires = fn.vkCreateInstance(&ici, nullptr, &instance_);
             }
 #endif
@@ -3909,6 +3933,14 @@ private:
             if (!vk_.fn.vkCreateWin32SurfaceKHR) {
                 vk_.fn.vkCreateWin32SurfaceKHR = reinterpret_cast<decltype(vk_.fn.vkCreateWin32SurfaceKHR)>(
                     fn.vkGetInstanceProcAddr(instance_, "vkCreateWin32SurfaceKHR"));
+            }
+            if (!vk_.fn.vkCreateWaylandSurfaceKHR) {
+                vk_.fn.vkCreateWaylandSurfaceKHR = reinterpret_cast<decltype(vk_.fn.vkCreateWaylandSurfaceKHR)>(
+                    fn.vkGetInstanceProcAddr(instance_, "vkCreateWaylandSurfaceKHR"));
+            }
+            if (!vk_.fn.vkCreateXlibSurfaceKHR) {
+                vk_.fn.vkCreateXlibSurfaceKHR = reinterpret_cast<decltype(vk_.fn.vkCreateXlibSurfaceKHR)>(
+                    fn.vkGetInstanceProcAddr(instance_, "vkCreateXlibSurfaceKHR"));
             }
             if (!vk_.fn.vkDestroySurfaceKHR) {
                 vk_.fn.vkDestroySurfaceKHR = reinterpret_cast<decltype(vk_.fn.vkDestroySurfaceKHR)>(
@@ -4887,7 +4919,8 @@ private:
             }
         }
 
-        // Optional windowed swapchain creation via VK_EXT_metal_surface (macOS) or VK_KHR_win32_surface (Windows) + VK_KHR_swapchain
+        // Optional windowed swapchain creation via VK_EXT_metal_surface (macOS),
+        // VK_KHR_win32_surface (Windows), or VK_KHR_wayland_surface / VK_KHR_xlib_surface (Linux)
         if (!headless_ && native_layer_ && !vk_.from_custom_test &&
             fn.vkCreateSwapchainKHR && fn.vkGetSwapchainImagesKHR) {
             VioVkResult surf_res = -1;
@@ -4898,11 +4931,16 @@ private:
                 wsci.hwnd = native_layer_;
                 surf_res = fn.vkCreateWin32SurfaceKHR(instance_, &wsci, nullptr, &surface_);
             }
-#else
+#elif defined(__APPLE__)
             if (fn.vkCreateMetalSurfaceEXT) {
                 VioVkMetalSurfaceCreateInfoEXT msci{};
                 msci.pLayer = native_layer_;
                 surf_res = fn.vkCreateMetalSurfaceEXT(instance_, &msci, nullptr, &surface_);
+            }
+#else
+            const auto* lh = static_cast<const LinuxNativeWindowHandle*>(native_layer_);
+            if (lh->magic == LinuxNativeWindowHandle::kMagic) {
+                surf_res = CreateLinuxVulkanSurface(fn, instance_, *lh, &surface_);
             }
 #endif
             if (surf_res == VIO_VK_SUCCESS && surface_ != VIO_VK_NULL_HANDLE) {
@@ -6290,6 +6328,35 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
     lib.Close();
     return ok;
 #endif
+}
+
+VioVkResult CreateLinuxVulkanSurface(const FVulkanDispatchTable& fn,
+                                     VioVkInstance instance,
+                                     const LinuxNativeWindowHandle& handle,
+                                     VioVkSurfaceKHR* out_surface) {
+    if (!out_surface || !instance || handle.magic != LinuxNativeWindowHandle::kMagic) {
+        return -1;
+    }
+    *out_surface = VIO_VK_NULL_HANDLE;
+    if (handle.backend == ELinuxDisplayBackend::Wayland) {
+        if (!fn.vkCreateWaylandSurfaceKHR || !handle.display || !handle.surface) {
+            return -1;
+        }
+        VioVkWaylandSurfaceCreateInfoKHR wsci{};
+        wsci.display = handle.display;
+        wsci.surface = handle.surface;
+        return fn.vkCreateWaylandSurfaceKHR(instance, &wsci, nullptr, out_surface);
+    }
+    if (handle.backend == ELinuxDisplayBackend::Xlib) {
+        if (!fn.vkCreateXlibSurfaceKHR || !handle.display || handle.x11_window == 0u) {
+            return -1;
+        }
+        VioVkXlibSurfaceCreateInfoKHR xsci{};
+        xsci.dpy = handle.display;
+        xsci.window = static_cast<unsigned long>(handle.x11_window);
+        return fn.vkCreateXlibSurfaceKHR(instance, &xsci, nullptr, out_surface);
+    }
+    return -1;
 }
 
 } // namespace ooovio

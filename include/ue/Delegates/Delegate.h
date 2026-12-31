@@ -70,13 +70,13 @@ public:
         Func = std::forward<Functor>(F);
     }
 
-    template <typename... VarTypes>
-    void BindStatic(RetType (*StaticFn)(Args..., std::decay_t<VarTypes>...), VarTypes&&... Vars) {
+    template <typename... ParamTypes, typename... VarTypes>
+    void BindStatic(RetType (*StaticFn)(Args..., ParamTypes...), VarTypes&&... Vars) {
         BoundObjectId = ooovio::Uuid7::Nil();
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [StaticFn, Captured = std::move(Captured)](Args... args) -> RetType {
-            return std::apply([StaticFn, &args...](const auto&... boundVars) -> RetType {
+            return std::apply([&](const auto&... boundVars) -> RetType {
                 return StaticFn(std::forward<Args>(args)..., boundVars...);
             }, Captured);
         };
@@ -89,7 +89,7 @@ public:
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [Obj, Method, Captured = std::move(Captured)](Args... args) -> RetType {
-            return std::apply([Obj, Method, &args...](const auto&... boundVars) -> RetType {
+            return std::apply([&](const auto&... boundVars) -> RetType {
                 return (Obj->*Method)(std::forward<Args>(args)..., boundVars...);
             }, Captured);
         };
@@ -102,7 +102,7 @@ public:
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [Obj, Method, Captured = std::move(Captured)](Args... args) -> RetType {
-            return std::apply([Obj, Method, &args...](const auto&... boundVars) -> RetType {
+            return std::apply([&](const auto&... boundVars) -> RetType {
                 return (Obj->*Method)(std::forward<Args>(args)..., boundVars...);
             }, Captured);
         };
@@ -115,7 +115,7 @@ public:
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [Obj, Method, Captured = std::move(Captured)](Args... args) -> RetType {
-            return std::apply([Obj, Method, &args...](const auto&... boundVars) -> RetType {
+            return std::apply([&](const auto&... boundVars) -> RetType {
                 return (Obj->*Method)(std::forward<Args>(args)..., boundVars...);
             }, Captured);
         };
@@ -128,7 +128,7 @@ public:
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [Obj, Method, Captured = std::move(Captured)](Args... args) -> RetType {
-            return std::apply([Obj, Method, &args...](const auto&... boundVars) -> RetType {
+            return std::apply([&](const auto&... boundVars) -> RetType {
                 return (Obj->*Method)(std::forward<Args>(args)..., boundVars...);
             }, Captured);
         };
@@ -247,51 +247,54 @@ public:
         return h;
     }
 
-    template <typename... VarTypes>
-    FDelegateHandle AddStatic(void (*StaticFn)(Args..., std::decay_t<VarTypes>...), VarTypes&&... Vars) {
+    template <typename... ParamTypes, typename... VarTypes>
+    FDelegateHandle AddStatic(void (*StaticFn)(Args..., ParamTypes...), VarTypes&&... Vars) {
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         return AddLambda([StaticFn, Captured = std::move(Captured)](Args... args) {
-            std::apply([StaticFn, &args...](const auto&... boundVars) {
+            std::apply([&](const auto&... boundVars) {
                 StaticFn(std::forward<Args>(args)..., boundVars...);
             }, Captured);
         });
     }
 
-    template <typename ObjType, typename... VarTypes>
-    FDelegateHandle AddRaw(ObjType* Obj, void (ObjType::*Method)(Args..., std::decay_t<VarTypes>...), VarTypes&&... Vars) {
+    template <typename ObjType, typename BaseType, typename... ParamTypes, typename... VarTypes,
+              typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
+    FDelegateHandle AddRaw(ObjType* Obj, void (BaseType::*Method)(Args..., ParamTypes...), VarTypes&&... Vars) {
         FDelegateHandle h = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Entries.push_back({h, ooovio::Uuid7::Nil(), static_cast<const void*>(Obj), nullptr,
             [Obj, Method, Captured = std::move(Captured)](Args... args) {
-                std::apply([Obj, Method, &args...](const auto&... boundVars) {
+                std::apply([&](const auto&... boundVars) {
                     (Obj->*Method)(std::forward<Args>(args)..., boundVars...);
                 }, Captured);
             }});
         return h;
     }
 
-    template <typename ObjType, typename... VarTypes>
-    FDelegateHandle AddUObject(ObjType* Obj, void (ObjType::*Method)(Args..., std::decay_t<VarTypes>...), VarTypes&&... Vars) {
+    template <typename ObjType, typename BaseType, typename... ParamTypes, typename... VarTypes,
+              typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
+    FDelegateHandle AddUObject(ObjType* Obj, void (BaseType::*Method)(Args..., ParamTypes...), VarTypes&&... Vars) {
         FDelegateHandle h = FDelegateHandle::GenerateNew();
         ooovio::Uuid7 oid = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Entries.push_back({h, oid, static_cast<const void*>(Obj), nullptr,
             [Obj, Method, Captured = std::move(Captured)](Args... args) {
-                std::apply([Obj, Method, &args...](const auto&... boundVars) {
+                std::apply([&](const auto&... boundVars) {
                     (Obj->*Method)(std::forward<Args>(args)..., boundVars...);
                 }, Captured);
             }});
         return h;
     }
 
-    template <typename ObjType, typename... VarTypes>
-    FDelegateHandle AddUObject(const ObjType* Obj, void (ObjType::*Method)(Args..., std::decay_t<VarTypes>...) const, VarTypes&&... Vars) {
+    template <typename ObjType, typename BaseType, typename... ParamTypes, typename... VarTypes,
+              typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
+    FDelegateHandle AddUObject(const ObjType* Obj, void (BaseType::*Method)(Args..., ParamTypes...) const, VarTypes&&... Vars) {
         FDelegateHandle h = FDelegateHandle::GenerateNew();
         ooovio::Uuid7 oid = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Entries.push_back({h, oid, static_cast<const void*>(Obj), nullptr,
             [Obj, Method, Captured = std::move(Captured)](Args... args) {
-                std::apply([Obj, Method, &args...](const auto&... boundVars) {
+                std::apply([&](const auto&... boundVars) {
                     (Obj->*Method)(std::forward<Args>(args)..., boundVars...);
                 }, Captured);
             }});

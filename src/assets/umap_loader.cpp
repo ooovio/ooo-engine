@@ -369,6 +369,8 @@ void MaterializePackageActorsIntoWorld(UWorld* world,
             auto* pl = NewObject<UPointLightComponent>(actor, FName(exp.object_name.c_str()));
             pl->SetWorldTransform(world_xf);
             if (p.intensity >= 0.0f) pl->SetIntensity(p.intensity);
+            pl->IntensityUnits = p.intensity_units;
+            if (p.has_cast_shadows) pl->SetCastShadows(p.cast_shadows);
             if (p.attenuation_radius > 0.0f) pl->SetAttenuationRadius(p.attenuation_radius);
             if (p.has_light_color) pl->SetLightColor(p.light_color);
             if (!actor->RootComponent) actor->SetRootComponent(pl);
@@ -415,6 +417,27 @@ void MaterializePackageActorsIntoWorld(UWorld* world,
             else fog->SetupAttachment(actor->RootComponent);
             fog->RegisterComponent();
             res.components_created++;
+        } else if (exp.class_name == "PostProcessVolume") {
+            auto* ppv = world->SpawnActor<APostProcessVolume>();
+            ppv->NamePrivate = FName((p.actor_label.empty() ? exp.object_name : p.actor_label).c_str());
+            int32_t root_i = getActorRootIndex(exp_1based);
+            if (root_i > 0) {
+                const auto& rp = props[static_cast<size_t>(root_i - 1)];
+                FTransform wf = computeWorldTransform(root_i, FTransform(rp.rotation, rp.location, rp.scale));
+                ppv->SetActorLocationAndRotation(wf.GetLocation(), wf.Rotator());
+            }
+            ppv->bUnbound = p.pp_unbound;
+            ppv->Priority = p.pp_priority;
+            ppv->BlendRadius = p.pp_blend_radius;
+            ppv->BlendWeight = p.pp_blend_weight;
+            ppv->Settings.bOverrideExposure = p.pp_override_exposure;
+            ppv->Settings.ExposureBias = p.pp_exposure_bias;
+            ppv->Settings.bOverrideBloom = p.pp_override_bloom;
+            ppv->Settings.BloomIntensity = p.pp_bloom_intensity;
+            ppv->Settings.bOverrideVignette = p.pp_override_vignette;
+            ppv->Settings.VignetteIntensity = p.pp_vignette_intensity;
+            res.actors_spawned++;
+            if (out_spawned) out_spawned->push_back(ppv);
         } else if (exp.class_name == "CameraActor") {
             auto* cam = world->SpawnActor<ACameraActor>();
             int32_t root_i = getActorRootIndex(exp_1based);

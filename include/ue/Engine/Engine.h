@@ -54,4 +54,10 @@ public:
     void ResumeGarbageCollection() {}
 };
 
+#if defined(_WIN32) && defined(ooovio_EXPORTS)
+extern __declspec(dllexport) UEngine* GEngine;
+#elif defined(_WIN32)
+extern __declspec(dllimport) UEngine* GEngine;
+#else
 extern UEngine* GEngine;
+#endif

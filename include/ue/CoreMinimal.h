@@ -2722,7 +2722,13 @@ struct FAnimNotifyEventReference;
 struct FActorTickFunction;
 struct FActorComponentTickFunction;
 
+#if defined(_WIN32) && defined(ooovio_EXPORTS)
+extern __declspec(dllexport) UEngine* GEngine;
+#elif defined(_WIN32)
+extern __declspec(dllimport) UEngine* GEngine;
+#else
 extern UEngine* GEngine;
+#endif
 
 #ifndef OOOVIO_ECVF_DEFINED
 #define OOOVIO_ECVF_DEFINED 1

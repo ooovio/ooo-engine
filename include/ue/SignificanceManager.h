@@ -83,7 +83,7 @@ public:
             UnregisterObject(Object);
         }
 
-        auto Info = std::make_unique<FManagedObjectInfo>(
+        auto Info = std::make_shared<FManagedObjectInfo>(
             Object, Tag, std::move(SignificanceFunction), InPostSignificanceType, std::move(InPostSignificanceFunction));
         FManagedObjectInfo* RawPtr = Info.get();
         ManagedObjectsById_[ObjId] = std::move(Info);
@@ -189,6 +189,6 @@ private:
         return Managers;
     }
 
-    std::unordered_map<ooovio::Uuid7, std::unique_ptr<FManagedObjectInfo>> ManagedObjectsById_;
+    std::unordered_map<ooovio::Uuid7, std::shared_ptr<FManagedObjectInfo>> ManagedObjectsById_;
     std::unordered_map<FName, TArray<FManagedObjectInfo*>> ManagedObjectsByTag_;
 };

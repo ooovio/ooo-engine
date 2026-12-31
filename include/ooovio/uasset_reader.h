@@ -163,6 +163,9 @@ struct ParsedExportProps {
     std::string scs_parent_name;
     std::vector<std::string> override_materials;
     float intensity = -1.0f;
+    uint8_t intensity_units = 0; // 0=Unitless, 1=Candelas, 2=Lumens
+    bool has_cast_shadows = false;
+    bool cast_shadows = true;
     float attenuation_radius = -1.0f;
     float temperature = 0.0f;
     bool use_temperature = false;
@@ -173,6 +176,16 @@ struct ParsedExportProps {
     float fog_start_distance = -1.0f;
     bool has_fog_color = false;
     FLinearColor fog_inscattering_color = FLinearColor(0.58f, 0.72f, 0.86f, 1.0f);
+    bool pp_unbound = true;
+    float pp_priority = 0.0f;
+    float pp_blend_radius = 100.0f;
+    float pp_blend_weight = 1.0f;
+    bool pp_override_exposure = false;
+    float pp_exposure_bias = 0.0f;
+    bool pp_override_bloom = false;
+    float pp_bloom_intensity = 0.0f;
+    bool pp_override_vignette = false;
+    float pp_vignette_intensity = 0.0f;
     std::string actor_label;
     // GameMode CDO fields:
     std::string default_pawn_class_path;

@@ -744,7 +744,7 @@ static void ParseMaterialParams(const uint8_t* data, size_t size, size_t start, 
                         std::memcpy(&clip_val, data + bp.value_offset, 4);
                     }
                 }
-                if (ov_bm && !bm_val.empty()) out.blend_mode = bm_val;
+                if (!bm_val.empty() && (ov_bm || bm_val != "BLEND_Opaque")) out.blend_mode = bm_val;
                 if (ov_clip) { out.opacity_mask_clip = clip_val; out.has_opacity_mask_clip = true; }
             } else if (prop.name == "ShadingModel" && prop.size == 8) {
                 BinReader br(data, size, prop.value_offset);
@@ -839,6 +839,21 @@ static void ParseMaterialParams(const uint8_t* data, size_t size, size_t start, 
                     out.referenced_textures.push_back(tpath);
                 }
             }
+        }
+    }
+
+    if (out.blend_mode.empty() && !out.parent_asset_path.empty()) {
+        std::string lp = out.parent_asset_path;
+        for (char& ch : lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (lp.find("mask") != std::string::npos) out.blend_mode = "BLEND_Masked";
+        else if (lp.find("translucent") != std::string::npos) out.blend_mode = "BLEND_Translucent";
+    }
+    if (!out.has_opacity_mask_clip) {
+        auto ac = out.scalar_params.find("AlphaCutoff");
+        if (ac == out.scalar_params.end()) ac = out.scalar_params.find("AlphaMaskClipValue");
+        if (ac != out.scalar_params.end() && ac->second > 0.0f) {
+            out.opacity_mask_clip = ac->second;
+            out.has_opacity_mask_clip = true;
         }
     }
 
@@ -2054,7 +2069,65 @@ static void BindMeshMaterialsToSlots(const uint8_t* data, size_t s0, size_t s1, 
 
     std::unordered_map<std::string, std::string> slot_to_path;
     std::vector<std::string> ordered_paths;
+    bool found_static_mat_array = false;
     bool found_skel_mat_array = false;
+
+    // Primary for UStaticMesh: parse tagged ArrayProperty<StructProperty(StaticMaterial)> "StaticMaterials"
+    if (!out.has_skeletal_mesh && !mat_imp_set.empty() && s1 > s0) {
+        const int32_t pv = out.package_format_version;
+        BinReader sr(data, s1, s0);
+        std::vector<ParsedProp> props;
+        if (ParseTaggedProperties(sr, s1, out.names, props, true, pv)) {
+            for (const auto& prop : props) {
+                if (prop.name == "StaticMaterials" && prop.size >= 4) {
+                    BinReader ar(data, s1, prop.value_offset);
+                    int32_t cnt = ar.Read<int32_t>();
+                    size_t arr_end = prop.value_offset + static_cast<size_t>(prop.size);
+                    if (pv < 1012 && ar.Pos() + 49 <= arr_end) {
+                        (void)ar.ReadFName(out.names); // inner name
+                        (void)ar.ReadFName(out.names); // "StructProperty"
+                        (void)ar.Read<int32_t>();      // total byte size
+                        (void)ar.Read<int32_t>();      // array idx
+                        (void)ar.ReadFName(out.names); // struct type name
+                        ar.Skip(16);                   // struct guid
+                        uint8_t hg = ar.Read<uint8_t>();
+                        if (hg != 0) ar.Skip(16);
+                    }
+                    if (cnt > 0 && cnt <= 256) {
+                        for (int32_t k = 0; k < cnt && ar.Pos() < arr_end; ++k) {
+                            std::vector<ParsedProp> eprops;
+                            if (!ParseTaggedProperties(ar, arr_end, out.names, eprops, false, pv)) break;
+                            std::string mp, slot_name, imp_slot_name;
+                            for (const auto& ep : eprops) {
+                                if (ep.name == "MaterialInterface" && ep.size == 4) {
+                                    int32_t idx = 0;
+                                    std::memcpy(&idx, data + ep.value_offset, 4);
+                                    mp = ResolvePackageIndexPath(idx, out);
+                                } else if (ep.name == "MaterialSlotName" && ep.size >= 8) {
+                                    BinReader nr(data, s1, ep.value_offset);
+                                    slot_name = nr.ReadFName(out.names);
+                                } else if (ep.name == "ImportedMaterialSlotName" && ep.size >= 8) {
+                                    BinReader nr(data, s1, ep.value_offset);
+                                    imp_slot_name = nr.ReadFName(out.names);
+                                }
+                            }
+                            if (!mp.empty()) {
+                                ordered_paths.push_back(mp);
+                                if (!slot_name.empty() && slot_name != "None") {
+                                    slot_to_path[slot_name] = mp;
+                                }
+                                if (!imp_slot_name.empty() && imp_slot_name != "None") {
+                                    slot_to_path[imp_slot_name] = mp;
+                                }
+                            }
+                        }
+                        if (!ordered_paths.empty()) found_static_mat_array = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     // Exact byte-aligned scan for UE5 TArray<FSkeletalMaterial> (which frequently sits at unaligned offsets after UObject properties)
     if (out.has_skeletal_mesh && !mat_imp_set.empty() && s1 >= s0 + 48u) {
@@ -2132,7 +2205,7 @@ static void BindMeshMaterialsToSlots(const uint8_t* data, size_t s0, size_t s1, 
         }
     }
 
-    if (!found_skel_mat_array) {
+    if (!found_static_mat_array && !found_skel_mat_array) {
         std::unordered_set<std::string> seen_ordered;
         for (size_t off = s0; off + 12 <= s1; off += 4) {
             int32_t v = 0;
@@ -2157,6 +2230,15 @@ static void BindMeshMaterialsToSlots(const uint8_t* data, size_t s0, size_t s1, 
         }
     }
 
+    auto assetBaseLower = [&](const std::string& p) {
+        size_t dot = p.rfind('.');
+        size_t sl = p.rfind('/');
+        std::string b = (dot != std::string::npos && (sl == std::string::npos || dot > sl))
+            ? p.substr(dot + 1)
+            : (sl != std::string::npos ? p.substr(sl + 1) : p);
+        return lowerStr(b);
+    };
+
     out.mesh_material_paths.clear();
     if (!out.mesh.material_slots.empty()) {
         out.mesh_material_paths.resize(out.mesh.material_slots.size());
@@ -2167,13 +2249,24 @@ static void BindMeshMaterialsToSlots(const uint8_t* data, size_t s0, size_t s1, 
                 out.mesh_material_paths[k] = it->second;
                 continue;
             }
-            // Secondary: case-insensitive substring match against imported material paths (e.g. MI_<slot>)
+            // Secondary: exact case-insensitive asset basename match (prevents "Stringlights" matching "Paris_StringLights_01_Blue_Color_Emissive")
             std::string lslot = lowerStr(slot);
             std::string matched;
             for (const auto& ip : import_paths) {
-                if (lowerStr(ip).find(lslot) != std::string::npos) {
+                if (assetBaseLower(ip) == lslot) {
                     matched = ip;
                     break;
+                }
+            }
+            // Tertiary: case-insensitive substring match preferring the shortest asset basename
+            if (matched.empty()) {
+                size_t best_len = SIZE_MAX;
+                for (const auto& ip : import_paths) {
+                    std::string base = assetBaseLower(ip);
+                    if (lowerStr(ip).find(lslot) != std::string::npos && base.size() < best_len) {
+                        best_len = base.size();
+                        matched = ip;
+                    }
                 }
             }
             if (!matched.empty()) {
@@ -2184,7 +2277,7 @@ static void BindMeshMaterialsToSlots(const uint8_t* data, size_t s0, size_t s1, 
                 out.mesh_material_paths[k] = import_paths[k];
             }
         }
-    } else if (found_skel_mat_array && !ordered_paths.empty()) {
+    } else if ((found_static_mat_array || found_skel_mat_array) && !ordered_paths.empty()) {
         out.mesh_material_paths = std::move(ordered_paths);
     } else if (!ordered_paths.empty() && ordered_paths.size() >= import_paths.size()) {
         out.mesh_material_paths = std::move(ordered_paths);
@@ -2505,7 +2598,10 @@ static bool ReadColorProp(const uint8_t* data, const ParsedProp& prop, FLinearCo
         uint8_t g = data[prop.value_offset + 1];
         uint8_t r = data[prop.value_offset + 2];
         uint8_t a = data[prop.value_offset + 3];
-        out = FLinearColor(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
+        out = FLinearColor(std::pow(r / 255.0f, 2.2f),
+                           std::pow(g / 255.0f, 2.2f),
+                           std::pow(b / 255.0f, 2.2f),
+                           a / 255.0f);
         return true;
     }
     return false;
@@ -2560,6 +2656,22 @@ static void ExtractExportPropsFromRange(const uint8_t* data, size_t size, size_t
             }
         } else if (p.name == "Intensity" && p.size == 4) {
             std::memcpy(&ep.intensity, data + p.value_offset, 4);
+        } else if (p.name == "IntensityUnits") {
+            if (p.size >= 8) {
+                BinReader nr(data, size, p.value_offset);
+                std::string u = nr.ReadFName(asset.names);
+                if (u.find("Candelas") != std::string::npos) ep.intensity_units = 1;
+                else if (u.find("Lumens") != std::string::npos) ep.intensity_units = 2;
+                else ep.intensity_units = 0;
+            } else if (p.size == 1) {
+                uint8_t b = data[p.value_offset];
+                if (b == 1) ep.intensity_units = 1;
+                else if (b == 2) ep.intensity_units = 2;
+                else ep.intensity_units = 0;
+            }
+        } else if (p.name == "CastShadows") {
+            ep.has_cast_shadows = true;
+            ep.cast_shadows = p.bool_val;
         } else if (p.name == "AttenuationRadius" && p.size == 4) {
             std::memcpy(&ep.attenuation_radius, data + p.value_offset, 4);
         } else if (p.name == "Temperature" && p.size == 4) {
@@ -2576,6 +2688,31 @@ static void ExtractExportPropsFromRange(const uint8_t* data, size_t size, size_t
             std::memcpy(&ep.fog_start_distance, data + p.value_offset, 4);
         } else if (p.name == "FogInscatteringLuminance" || p.name == "FogInscatteringColor") {
             if (ReadColorProp(data, p, ep.fog_inscattering_color)) ep.has_fog_color = true;
+        } else if (p.name == "bUnbound") {
+            ep.pp_unbound = p.bool_val;
+        } else if (p.name == "Priority" && p.size == 4) {
+            std::memcpy(&ep.pp_priority, data + p.value_offset, 4);
+        } else if (p.name == "BlendRadius" && p.size == 4) {
+            std::memcpy(&ep.pp_blend_radius, data + p.value_offset, 4);
+        } else if (p.name == "BlendWeight" && p.size == 4) {
+            std::memcpy(&ep.pp_blend_weight, data + p.value_offset, 4);
+        } else if (p.name == "Settings" && p.size >= 4) {
+            BinReader sr(data, size, p.value_offset);
+            std::vector<ParsedProp> sprops;
+            if (ParseTaggedProperties(sr, p.value_offset + static_cast<size_t>(p.size), asset.names, sprops, false, asset.package_format_version)) {
+                bool has_ae_val = false, has_bl_val = false, has_vg_val = false;
+                for (const auto& sp : sprops) {
+                    if (sp.name == "bOverride_AutoExposureBias") ep.pp_override_exposure = sp.bool_val;
+                    else if (sp.name == "AutoExposureBias" && sp.size == 4) { std::memcpy(&ep.pp_exposure_bias, data + sp.value_offset, 4); has_ae_val = true; }
+                    else if (sp.name == "bOverride_BloomIntensity") ep.pp_override_bloom = sp.bool_val;
+                    else if (sp.name == "BloomIntensity" && sp.size == 4) { std::memcpy(&ep.pp_bloom_intensity, data + sp.value_offset, 4); has_bl_val = true; }
+                    else if (sp.name == "bOverride_VignetteIntensity") ep.pp_override_vignette = sp.bool_val;
+                    else if (sp.name == "VignetteIntensity" && sp.size == 4) { std::memcpy(&ep.pp_vignette_intensity, data + sp.value_offset, 4); has_vg_val = true; }
+                }
+                if (has_ae_val && std::fabs(ep.pp_exposure_bias) > 1e-4f) ep.pp_override_exposure = true;
+                if (has_bl_val && ep.pp_bloom_intensity > 1e-4f) ep.pp_override_bloom = true;
+                if (has_vg_val && ep.pp_vignette_intensity > 1e-4f) ep.pp_override_vignette = true;
+            }
         } else if (p.name == "ActorLabel" && p.size >= 4) {
             BinReader sr(data, size, p.value_offset);
             ep.actor_label = sr.ReadFString();

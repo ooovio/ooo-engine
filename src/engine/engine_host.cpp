@@ -38,6 +38,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -678,6 +680,12 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
 int RunProject(const RunOptions& opts) {
     FPlatformMisc::ResetExitRequest();
 
+    if (opts.capture_rgba_stdout) {
+        Telemetry::Get().SetLogToStderrOnly(true);
+#ifdef _WIN32
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    }
     if (opts.json_log) {
         if (!opts.json_log_path.empty()) Telemetry::Get().SetJsonLogPath(opts.json_log_path);
         else Telemetry::Get().SetJsonLogEnabled(true);
@@ -691,8 +699,11 @@ int RunProject(const RunOptions& opts) {
         GEngine->AddToRoot();
     }
     PlatformWindow window;
+    const int win_w = (opts.window_width > 0) ? opts.window_width : opts.width;
+    const int win_h = (opts.window_height > 0) ? opts.window_height : opts.height;
+    const bool fixed_render_res = (opts.window_width > 0 || opts.window_height > 0);
     std::string win_title = fs::path(opts.uproject_path).stem().string();
-    if (!window.Create(win_title, opts.width, opts.height, opts.headless)) {
+    if (!window.Create(win_title, win_w, win_h, opts.headless)) {
         Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Error, "Failed to create platform window");
         return 3;
     }
@@ -711,6 +722,17 @@ int RunProject(const RunOptions& opts) {
         renderer.Shutdown();
         window.Destroy();
         return 4;
+    }
+
+    for (const auto& [k, v] : opts.cvar_overrides) {
+        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(k.c_str())) {
+            if (v == "True" || v == "true") cv->Set(1, ECVF_SetByCode);
+            else if (v == "False" || v == "false") cv->Set(0, ECVF_SetByCode);
+            else cv->Set(v.c_str(), ECVF_SetByCode);
+            Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Display, "CVar override: " + k + "=" + v);
+        } else {
+            Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Warning, "Unknown CVar override: " + k);
+        }
     }
 
     UWorld* world = boot.world;
@@ -775,15 +797,119 @@ int RunProject(const RunOptions& opts) {
         AudioEngine::Get().StartOutputDevice();
     }
 
+    // Optional JSON cinematic camera path (Catmull-Rom smooth flythrough)
+    struct CamKeyframe {
+        double t = 0.0;
+        double x = 0.0, y = 0.0, z = 0.0;
+        double pitch = 0.0, yaw = 0.0, roll = 0.0;
+        double fov = 65.0;
+    };
+    std::vector<CamKeyframe> cam_kfs;
+    if (!opts.camera_path_json.empty()) {
+        std::ifstream cf(opts.camera_path_json);
+        if (cf) {
+            std::ostringstream css;
+            css << cf.rdbuf();
+            TArray<TSharedPtr<FJsonValue>> jarr;
+            if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FString(css.str())), jarr)) {
+                for (int32 i = 0; i < jarr.Num(); ++i) {
+                    const auto& obj = jarr[i]->AsObject();
+                    if (!obj.IsValid()) continue;
+                    CamKeyframe k;
+                    obj->TryGetNumberField(TEXT("t"), k.t);
+                    obj->TryGetNumberField(TEXT("x"), k.x);
+                    obj->TryGetNumberField(TEXT("y"), k.y);
+                    obj->TryGetNumberField(TEXT("z"), k.z);
+                    obj->TryGetNumberField(TEXT("pitch"), k.pitch);
+                    obj->TryGetNumberField(TEXT("yaw"), k.yaw);
+                    obj->TryGetNumberField(TEXT("roll"), k.roll);
+                    obj->TryGetNumberField(TEXT("fov"), k.fov);
+                    cam_kfs.push_back(k);
+                }
+                // Unwrap yaw continuously across keyframes to prevent 180-deg spins
+                for (size_t i = 1; i < cam_kfs.size(); ++i) {
+                    while (cam_kfs[i].yaw - cam_kfs[i - 1].yaw > 180.0) cam_kfs[i].yaw -= 360.0;
+                    while (cam_kfs[i].yaw - cam_kfs[i - 1].yaw < -180.0) cam_kfs[i].yaw += 360.0;
+                }
+                std::sort(cam_kfs.begin(), cam_kfs.end(),
+                          [](const CamKeyframe& a, const CamKeyframe& b) { return a.t < b.t; });
+                Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Display,
+                    "Loaded camera path with " + std::to_string(cam_kfs.size()) + " keyframes from " + opts.camera_path_json);
+            }
+        }
+    }
+    auto evalCameraPath = [&](double t_sec) {
+        if (cam_kfs.size() < 2u) return;
+        const double t0 = cam_kfs.front().t;
+        const double dur = std::max(1e-4, cam_kfs.back().t - t0);
+        double tc = t0 + std::fmod(std::max(0.0, t_sec), dur);
+        size_t i1 = 1;
+        while (i1 + 1 < cam_kfs.size() && cam_kfs[i1].t < tc) ++i1;
+        const size_t i0 = i1 - 1;
+        const size_t im = (i0 > 0) ? (i0 - 1) : i0;
+        const size_t i2 = (i1 + 1 < cam_kfs.size()) ? (i1 + 1) : i1;
+        const double span = std::max(1e-6, cam_kfs[i1].t - cam_kfs[i0].t);
+        const double u = std::clamp((tc - cam_kfs[i0].t) / span, 0.0, 1.0);
+        const double u2 = u * u, u3 = u2 * u;
+        auto cr = [&](double p0, double p1, double p2, double p3) {
+            return 0.5 * ((2.0 * p1) + (-p0 + p2) * u +
+                          (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2 +
+                          (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3);
+        };
+        const auto& a = cam_kfs[im];
+        const auto& b = cam_kfs[i0];
+        const auto& c = cam_kfs[i1];
+        const auto& d = cam_kfs[i2];
+        ACameraActor* target_cam = boot.main_camera;
+        if (!target_cam) target_cam = Cast<ACameraActor>(pc->GetViewTarget());
+        if (!target_cam) {
+            target_cam = world->SpawnActor<ACameraActor>();
+            pc->SetViewTarget(target_cam);
+            boot.main_camera = target_cam;
+        }
+        target_cam->SetActorLocationAndRotation(
+            FVector(cr(a.x, b.x, c.x, d.x), cr(a.y, b.y, c.y, d.y), cr(a.z, b.z, c.z, d.z)),
+            FRotator(cr(a.pitch, b.pitch, c.pitch, d.pitch),
+                     cr(a.yaw, b.yaw, c.yaw, d.yaw),
+                     cr(a.roll, b.roll, c.roll, d.roll)));
+        if (target_cam->CameraComponent) {
+            target_cam->CameraComponent->SetFieldOfView(static_cast<float>(cr(a.fov, b.fov, c.fov, d.fov)));
+        }
+    };
+
     // Main simulation + render loop
+    const bool rts_overview_cam = (!opts.headless && boot.main_camera && !boot.player_pawn && cam_kfs.empty());
+    FVector cam_target(0.0, 0.0, 100.0);
+    double cam_radius = 2200.0;
+    double cam_yaw = -2.35619449;
+    double cam_pitch = 0.65;
+    if (rts_overview_cam) {
+        pc->bShowMouseCursor = true;
+        const FVector init_eye = boot.main_camera->GetActorLocation();
+        const FVector init_fwd = boot.main_camera->GetActorRotation().Vector();
+        if (init_fwd.Z < -0.05) {
+            const double t_hit = (100.0 - init_eye.Z) / init_fwd.Z;
+            if (t_hit > 50.0 && t_hit < 20000.0) {
+                cam_target = init_eye + init_fwd * t_hit;
+            }
+        }
+        const FVector off = init_eye - cam_target;
+        cam_radius = std::clamp(off.Size(), 700.0, 5200.0);
+        cam_yaw = std::atan2(off.Y, off.X);
+        cam_pitch = std::clamp(std::asin(std::clamp(off.Z / std::max(cam_radius, 1.0), -0.95, 0.95)), 0.25, 1.25);
+    }
+
     uint64_t frame_idx = 0;
-    double last_time = FPlatformTime::Seconds();
+    const double loop_start_s = FPlatformTime::Seconds();
+    double last_time = loop_start_s;
+    std::vector<uint8_t> capture_rgba;
     while (!FPlatformMisc::IsExitRequested() && !window.ShouldClose()) {
         if (opts.max_frames > 0 && static_cast<int>(frame_idx) >= opts.max_frames) break;
+        if (opts.max_duration_s > 0.0 && (FPlatformTime::Seconds() - loop_start_s) >= opts.max_duration_s) break;
 
         window.PumpEvents(pc);
 
-        if (!opts.headless && rhi_ok &&
+        if (!fixed_render_res && !opts.headless && rhi_ok &&
             (window.Width() != renderer.Width() || window.Height() != renderer.Height()) &&
             window.Width() > 0 && window.Height() > 0) {
             renderer.Resize(window.Width(), window.Height());
@@ -796,6 +922,42 @@ int RunProject(const RunOptions& opts) {
         double now = FPlatformTime::Seconds();
         double dt = (opts.fixed_dt > 0.0) ? opts.fixed_dt : FMath::Clamp(now - last_time, 1e-4, 0.05);
         last_time = now;
+
+        if (rts_overview_cam) {
+            const double fwd_in = ((pc->IsInputKeyDown(EKeys::W) || pc->IsInputKeyDown(EKeys::Up)) ? 1.0 : 0.0)
+                                - ((pc->IsInputKeyDown(EKeys::S) || pc->IsInputKeyDown(EKeys::Down)) ? 1.0 : 0.0);
+            const double right_in = ((pc->IsInputKeyDown(EKeys::D) || pc->IsInputKeyDown(EKeys::Right)) ? 1.0 : 0.0)
+                                  - ((pc->IsInputKeyDown(EKeys::A) || pc->IsInputKeyDown(EKeys::Left)) ? 1.0 : 0.0);
+            const double spin_in = (pc->IsInputKeyDown(EKeys::E) ? 1.0 : 0.0)
+                                 - (pc->IsInputKeyDown(EKeys::Q) ? 1.0 : 0.0);
+            const double zoom_key = (pc->IsInputKeyDown(EKeys::Equals) ? 1.0 : 0.0)
+                                  - (pc->IsInputKeyDown(EKeys::Hyphen) ? 1.0 : 0.0);
+
+            cam_yaw += spin_in * 1.05 * dt;
+            if (pc->IsInputKeyDown(EKeys::MouseScrollUp)) cam_radius *= 0.92;
+            if (pc->IsInputKeyDown(EKeys::MouseScrollDown)) cam_radius *= 1.08;
+            if (std::abs(zoom_key) > 0.0) cam_radius *= (1.0 - zoom_key * 0.45 * dt);
+            cam_radius = std::clamp(cam_radius, 750.0, 4800.0);
+            cam_pitch = 0.42 + 0.34 * ((cam_radius - 750.0) / (4800.0 - 750.0));
+
+            const FVector fwd_vec(-std::cos(cam_yaw), -std::sin(cam_yaw), 0.0);
+            const FVector right_vec(std::sin(cam_yaw), -std::cos(cam_yaw), 0.0);
+            const double pan_spd = cam_radius * 0.65 * dt;
+            cam_target += (fwd_vec * fwd_in + right_vec * right_in) * pan_spd;
+            if (pc->IsInputKeyDown(EKeys::LeftMouseButton) &&
+                (std::abs(pc->MouseDeltaX) > 0.01f || std::abs(pc->MouseDeltaY) > 0.01f)) {
+                cam_target += (right_vec * static_cast<double>(-pc->MouseDeltaX) +
+                               fwd_vec * static_cast<double>(pc->MouseDeltaY)) * (cam_radius * 0.0018);
+            }
+            cam_target.X = std::clamp(cam_target.X, -3000.0, 3000.0);
+            cam_target.Y = std::clamp(cam_target.Y, -3000.0, 3000.0);
+
+            const FVector eye = cam_target + FVector(
+                std::cos(cam_pitch) * std::cos(cam_yaw),
+                std::cos(cam_pitch) * std::sin(cam_yaw),
+                std::sin(cam_pitch)) * cam_radius;
+            boot.main_camera->SetActorLocationAndRotation(eye, (cam_target - eye).GetSafeNormal().Rotation());
+        }
 
         double t_cpu0 = FPlatformTime::Seconds();
         if (net_drv) {
@@ -837,7 +999,20 @@ int RunProject(const RunOptions& opts) {
         fm.cpu_tick_ms = (t_cpu1 - t_cpu0) * 1000.0;
 
         if (rhi_ok) {
+            if (!cam_kfs.empty()) {
+                const double cam_t = (opts.fixed_dt > 0.0)
+                    ? (static_cast<double>(frame_idx) * opts.fixed_dt)
+                    : std::max(0.0, static_cast<double>(world->GetTimeSeconds()) - dt);
+                evalCameraPath(cam_t);
+            }
             renderer.RenderWorld(world, hud, window.GetNativeHandle(), fm);
+            if (opts.capture_rgba_stdout) {
+                int rw = 0, rh = 0;
+                if (renderer.ReadbackRGBA8(capture_rgba, rw, rh) && !capture_rgba.empty()) {
+                    std::fwrite(capture_rgba.data(), 1, capture_rgba.size(), stdout);
+                    std::fflush(stdout);
+                }
+            }
         } else {
             fm.raycasts = static_cast<uint32_t>(world->RaycastCountThisFrame);
             fm.overlaps = static_cast<uint32_t>(world->OverlapCountThisFrame);

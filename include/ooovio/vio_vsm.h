@@ -16,6 +16,7 @@ struct FVioVsmClipmap {
     float page_world_size_cm = 0.0f;
     int64_t page_origin_x = 0;
     int64_t page_origin_y = 0;
+    int64_t page_origin_z = 0;
     FVector snapped_center_ws = FVector::ZeroVector;
     GpuMat4 view_proj{};
     GpuMat4 inv_view_proj{};
@@ -102,6 +103,7 @@ public:
     const FVioVsmClipmap& GetClipmap(uint32_t level) const;
     FVioVsmStats GetStats() const;
 
+    GpuMat4 ComputePageViewProj(uint32_t level, uint32_t vx, uint32_t vy) const;
     static constexpr uint32_t FlatPageIndex(uint32_t level, uint32_t vx, uint32_t vy) {
         return level * kPagesPerClipmap + vy * kPagesPerAxis + vx;
     }
@@ -117,7 +119,6 @@ private:
         uint64_t last_used_frame = 0;
     };
 
-    GpuMat4 ComputePageViewProj(uint32_t level, uint32_t vx, uint32_t vy) const;
     void FreeClipmapPages(uint32_t level);
     void ScrollClipmapPages(uint32_t level, int64_t delta_x, int64_t delta_y);
     uint32_t AllocatePhysicalPage(uint32_t level, uint32_t vx, uint32_t vy, uint64_t frame_index);

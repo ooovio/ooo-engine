@@ -175,6 +175,7 @@ void Telemetry::RecordFrame(const FrameMetrics& metrics) {
             << ",\"dt_s\":" << metrics.delta_seconds
             << ",\"cpu_ms\":" << metrics.cpu_tick_ms
             << ",\"render_ms\":" << metrics.render_ms
+            << ",\"gpu_ms\":" << metrics.gpu_ms
             << ",\"draws\":" << metrics.draw_calls
             << ",\"draws_culled\":" << metrics.draws_culled
             << ",\"tris\":" << metrics.triangles

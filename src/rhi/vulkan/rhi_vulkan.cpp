@@ -1236,6 +1236,7 @@ public:
                     ++vsm_culled;
                 }
             }
+            if (d.shadow_only) continue;
             if (d.bound_radius > 0.0f &&
                 !IsSphereInsideFrustumPlanes(cam_planes, d.bound_origin, d.bound_radius)) {
                 ++cam_culled;

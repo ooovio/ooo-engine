@@ -3116,7 +3116,7 @@ public:
                     const float cam_z = frame.camera_pos[2];
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
-                        if (item.translucent || (item.instance_models != nullptr && item.instance_count > 1)) continue;
+                        if (item.shadow_only || item.translucent || (item.instance_models != nullptr && item.instance_count > 1)) continue;
                         auto mit = meshlet_cache_.find(item.mesh_id);
                         if (mit == meshlet_cache_.end() || mit->second.cpu_meshlets.empty() || !mit->second.hw_ibuf) continue;
                         const CachedMeshletMesh& cm = mit->second;
@@ -3238,7 +3238,7 @@ public:
                         pending_entries.reserve(draws.size());
                         for (size_t di = 0; di < draws.size() && pending_entries.size() < 16384u; ++di) {
                             const auto& item = draws[di];
-                            if (item.translucent) continue;
+                            if (item.shadow_only || item.translucent) continue;
                             if (handled_by_visbuf[di]) continue;
                             if (item.instance_models != nullptr && item.instance_count > 1) continue;
                             if (item.use_meshlet_shader && meshlet_pbr_pso_ && meshlet_cache_.find(item.mesh_id) != meshlet_cache_.end()) continue;
@@ -3581,7 +3581,7 @@ public:
                     }
                     for (size_t di = 0; di < draws.size() && compacted_meshlet_draws.size() < 64u; ++di) {
                         const auto& item = draws[di];
-                        if (item.translucent || handled_by_indirect[di] || !item.use_meshlet_shader) continue;
+                        if (item.shadow_only || item.translucent || handled_by_indirect[di] || !item.use_meshlet_shader) continue;
                         auto mit = meshlet_cache_.find(item.mesh_id);
                         if (mit == meshlet_cache_.end() || mit->second.meshlet_count == 0u || !mit->second.vbuf || !mit->second.group_buf) continue;
                         const auto& mc = mit->second;
@@ -3752,7 +3752,7 @@ public:
 
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
-                        if (item.translucent != wantTrans) continue;
+                        if (item.shadow_only || item.translucent != wantTrans) continue;
                         if (!wantTrans && (handled_by_indirect[di] || handled_by_visbuf[di])) continue;
 
                         id<MTLTexture> tex = white_tex_;
@@ -4277,7 +4277,7 @@ public:
                 [vpenc setDepthStencilState:depth_readonly_];
                 [vpenc setVertexBuffer:frame_cb_buf_ offset:0 atIndex:1];
                 for (const auto& item : draws) {
-                    if (item.translucent) continue;
+                    if (item.shadow_only || item.translucent) continue;
                     if (!item.has_prev_model && item.actor_pick_id == 0u) continue;
                     CachedMeshBuffers* mb = ResolveMesh(item);
                     if (!mb || !mb->vbuf || !mb->ibuf) continue;

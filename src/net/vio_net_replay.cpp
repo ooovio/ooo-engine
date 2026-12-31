@@ -1333,7 +1333,9 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
             }
 
             const uint64_t clientNonce = ReadLE64(plain.data() + 2);
-            const uint16_t clientUdpPort = ReadLE16(plain.data() + 10);
+            // Bytes 10..11 carry the wire-format client port field (reserved/ignored for UDP
+            // routing; server strictly replies to observed recvfrom source_host/source_port).
+            (void)ReadLE16(plain.data() + 10);
             std::array<uint8_t, 32> clientEphPub{};
             std::memcpy(clientEphPub.data(), plain.data() + 12, 32);
             FVector initialViewPos = FVector::ZeroVector;
@@ -1360,17 +1362,18 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
             VioNetCrypto::WipeMemory(srvEphSec, sizeof(srvEphSec));
             if (srvChallengeNonce == 0) srvChallengeNonce = 1;
 
-            // Resolve UDP reply endpoint from the observed recvfrom peer address (supports off-host & NAT)
+            // Strictly require observed recvfrom UDP source host & port on ServerUdpDriver_
+            // (zero fallback to loopback or client-advertised body port!).
             std::string replyHost;
             uint16_t replyPort = 0;
             if (SourceDriver == ServerUdpDriver_) {
-                replyHost = !rpc.source_host.empty() ? rpc.source_host : std::string("127.0.0.1");
-                replyPort = (rpc.source_port > 0u) ? rpc.source_port : clientUdpPort;
-                if (replyPort == 0u) {
+                if (rpc.source_host.empty() || rpc.source_port == 0u) {
                     VioNetCrypto::WipeMemory(sharedDh, sizeof(sharedDh));
                     ++RejectedFrameCount_;
                     continue;
                 }
+                replyHost = rpc.source_host;
+                replyPort = rpc.source_port;
             }
 
             // Record authenticated ConnectSalt into non-evicting O(1) anti-replay table

@@ -1,10 +1,24 @@
 #include "ooovio/rhi_cuda.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <unordered_map>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #ifdef OOOVIO_ENABLE_CUDA
 #include <cuda_runtime.h>
@@ -2096,6 +2110,425 @@ bool CudaVerifyGraphCapture(uint32_t particle_count, float* out_max_err) {
     if (out_max_err) *out_max_err = -1.0f;
     return false;
 #endif
+}
+
+// ============================================================================
+// Issue #16: Reusable Per-Frame CUDA Graph Simulation Chain
+// ============================================================================
+
+namespace {
+
+uint64_t ComputeSimChainTopologyHash(const FVioCudaSimChainDesc& d, uint32_t stage_mask) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(stage_mask);
+    mix(d.vertex_count);
+    mix(d.bone_count);
+    mix(d.morph_delta_count);
+    mix(d.index_count);
+    mix(d.bvh_nodes ? d.bvh_nodes->size() : 0u);
+    mix(d.cloth_pos_inv_mass ? d.cloth_pos_inv_mass->size() : 0u);
+    mix(d.cloth_constraints ? d.cloth_constraints->size() : 0u);
+    mix(static_cast<uint64_t>(std::max(0, d.gi_nx)));
+    mix(static_cast<uint64_t>(std::max(0, d.gi_ny)));
+    mix(static_cast<uint64_t>(std::max(0, d.gi_nz)));
+    return h;
+}
+
+void CpuRecomputeVertexNormals(GpuVertex* verts,
+                               uint32_t vertex_count,
+                               const uint32_t* indices,
+                               uint32_t index_count) {
+    if (!verts || vertex_count == 0u || !indices || index_count < 3u) return;
+    std::vector<float> accum(static_cast<size_t>(vertex_count) * 3u, 0.0f);
+    for (uint32_t t = 0; t + 2u < index_count; t += 3u) {
+        const uint32_t i0 = indices[t + 0u];
+        const uint32_t i1 = indices[t + 1u];
+        const uint32_t i2 = indices[t + 2u];
+        if (i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count) continue;
+        const float* p0 = verts[i0].pos;
+        const float* p1 = verts[i1].pos;
+        const float* p2 = verts[i2].pos;
+        const float e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+        const float e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+        const float nx = e1[1] * e2[2] - e1[2] * e2[1];
+        const float ny = e1[2] * e2[0] - e1[0] * e2[2];
+        const float nz = e1[0] * e2[1] - e1[1] * e2[0];
+        const uint32_t tri[3] = {i0, i1, i2};
+        for (uint32_t vi : tri) {
+            accum[vi * 3u + 0u] += nx;
+            accum[vi * 3u + 1u] += ny;
+            accum[vi * 3u + 2u] += nz;
+        }
+    }
+    for (uint32_t v = 0; v < vertex_count; ++v) {
+        float nx = accum[v * 3u + 0u];
+        float ny = accum[v * 3u + 1u];
+        float nz = accum[v * 3u + 2u];
+        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len > 1e-8f) {
+            nx /= len;
+            ny /= len;
+            nz /= len;
+        } else {
+            nx = 0.0f;
+            ny = 0.0f;
+            nz = 1.0f;
+        }
+        verts[v].normal[0] = PackSNorm16(nx);
+        verts[v].normal[1] = PackSNorm16(ny);
+        verts[v].normal[2] = PackSNorm16(nz);
+    }
+}
+
+bool ProbeRuntimeSharedLib(const char* const* names, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+#ifdef _WIN32
+        HMODULE mod = LoadLibraryA(names[i]);
+        if (mod) {
+            FreeLibrary(mod);
+            return true;
+        }
+#else
+        void* mod = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (mod) {
+            dlclose(mod);
+            return true;
+        }
+#endif
+    }
+    return false;
+}
+
+} // namespace
+
+struct FVioCudaSimGraphChain::Impl {
+    uint64_t cached_topo_hash = 0;
+    bool has_captured = false;
+    uint32_t capture_count = 0;
+    uint32_t replay_count = 0;
+    uint32_t active_stage_mask = 0;
+    bool used_cuda_graph_exec = false;
+    double last_exec_ms = 0.0;
+
+#ifdef OOOVIO_ENABLE_CUDA
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    GpuSkinVertex* d_in_verts = nullptr;
+    GpuMat4* d_bones = nullptr;
+    GpuMorphDelta* d_deltas = nullptr;
+    GpuVertex* d_out_verts = nullptr;
+    uint32_t* d_indices = nullptr;
+    float* d_accum_normals = nullptr;
+    float* d_cloth_pos = nullptr;
+    float* d_cloth_vel = nullptr;
+
+    void ReleaseCudaResources() {
+        if (graph_exec) { cudaGraphExecDestroy(graph_exec); graph_exec = nullptr; }
+        if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
+        if (d_cloth_vel) { cudaFree(d_cloth_vel); d_cloth_vel = nullptr; }
+        if (d_cloth_pos) { cudaFree(d_cloth_pos); d_cloth_pos = nullptr; }
+        if (d_accum_normals) { cudaFree(d_accum_normals); d_accum_normals = nullptr; }
+        if (d_indices) { cudaFree(d_indices); d_indices = nullptr; }
+        if (d_out_verts) { cudaFree(d_out_verts); d_out_verts = nullptr; }
+        if (d_deltas) { cudaFree(d_deltas); d_deltas = nullptr; }
+        if (d_bones) { cudaFree(d_bones); d_bones = nullptr; }
+        if (d_in_verts) { cudaFree(d_in_verts); d_in_verts = nullptr; }
+        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+    }
+#endif
+};
+
+FVioCudaSimGraphChain::FVioCudaSimGraphChain()
+    : chain_id_(Uuid7::New()), impl_(new Impl()) {}
+
+FVioCudaSimGraphChain::~FVioCudaSimGraphChain() {
+    Reset();
+    delete impl_;
+    impl_ = nullptr;
+}
+
+void FVioCudaSimGraphChain::Reset() {
+    if (!impl_) return;
+#ifdef OOOVIO_ENABLE_CUDA
+    impl_->ReleaseCudaResources();
+#endif
+    impl_->cached_topo_hash = 0;
+    impl_->has_captured = false;
+    impl_->capture_count = 0;
+    impl_->replay_count = 0;
+    impl_->active_stage_mask = 0;
+    impl_->used_cuda_graph_exec = false;
+    impl_->last_exec_ms = 0.0;
+}
+
+FVioCudaSimGraphStats FVioCudaSimGraphChain::GetStats() const {
+    FVioCudaSimGraphStats s{};
+    s.chain_id = chain_id_;
+    if (impl_) {
+        s.capture_count = impl_->capture_count;
+        s.replay_count = impl_->replay_count;
+        s.active_stage_mask = impl_->active_stage_mask;
+        s.used_cuda_graph_exec = impl_->used_cuda_graph_exec;
+        s.last_exec_ms = impl_->last_exec_ms;
+    }
+    return s;
+}
+
+bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
+    if (!impl_) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    uint32_t mask = VioCudaSimStage_None;
+    const bool has_skin = (desc.in_verts && desc.out_verts && desc.vertex_count > 0u &&
+                           desc.bones && desc.bone_count > 0u);
+    const bool has_normals = (has_skin && desc.indices && desc.index_count >= 3u);
+    const bool has_bvh = (desc.bvh_nodes && !desc.bvh_nodes->empty() &&
+                          desc.bvh_tris && !desc.bvh_tris->empty() &&
+                          desc.bvh_tri_indices && !desc.bvh_tri_indices->empty());
+    const bool has_cloth = (desc.cloth_pos_inv_mass && desc.cloth_vel &&
+                            desc.cloth_pos_inv_mass->size() >= 4u &&
+                            desc.cloth_vel->size() >= (desc.cloth_pos_inv_mass->size() / 4u) * 3u);
+    const bool has_gi = (desc.gi_sdf && desc.gi_frame && desc.out_gi_probes &&
+                         desc.gi_nx > 0 && desc.gi_ny > 0 && desc.gi_nz > 0);
+
+    if (has_skin) mask |= VioCudaSimStage_Skinning;
+    if (has_normals) mask |= VioCudaSimStage_Normals;
+    if (has_bvh) mask |= VioCudaSimStage_BvhRefit;
+    if (has_cloth) mask |= VioCudaSimStage_XpbdCloth;
+    if (has_gi) mask |= VioCudaSimStage_GiProbeUpdate;
+    if (mask == VioCudaSimStage_None) return false;
+
+    const uint64_t topo = ComputeSimChainTopologyHash(desc, mask);
+    const bool need_capture = (!impl_->has_captured || impl_->cached_topo_hash != topo);
+
+    bool executed_on_cuda_graph = false;
+#ifdef OOOVIO_ENABLE_CUDA
+    if (QueryCudaDeviceInfo().available && has_skin) {
+        if (need_capture) {
+            impl_->ReleaseCudaResources();
+            if (cudaStreamCreateWithFlags(&impl_->stream, cudaStreamNonBlocking) == cudaSuccess) {
+                const size_t v_in_bytes = sizeof(GpuSkinVertex) * desc.vertex_count;
+                const size_t b_bytes = sizeof(GpuMat4) * desc.bone_count;
+                const size_t d_bytes = sizeof(GpuMorphDelta) * std::max<uint32_t>(1u, desc.morph_delta_count);
+                const size_t v_out_bytes = sizeof(GpuVertex) * desc.vertex_count;
+                bool alloc_ok =
+                    cudaMalloc(&impl_->d_in_verts, v_in_bytes) == cudaSuccess &&
+                    cudaMalloc(&impl_->d_bones, b_bytes) == cudaSuccess &&
+                    cudaMalloc(&impl_->d_deltas, d_bytes) == cudaSuccess &&
+                    cudaMalloc(&impl_->d_out_verts, v_out_bytes) == cudaSuccess;
+                if (alloc_ok && has_normals) {
+                    alloc_ok = cudaMalloc(&impl_->d_indices, sizeof(uint32_t) * desc.index_count) == cudaSuccess &&
+                               cudaMalloc(&impl_->d_accum_normals, sizeof(float) * 3u * desc.vertex_count) == cudaSuccess;
+                }
+                if (alloc_ok && has_cloth) {
+                    alloc_ok = cudaMalloc(&impl_->d_cloth_pos, sizeof(float) * desc.cloth_pos_inv_mass->size()) == cudaSuccess &&
+                               cudaMalloc(&impl_->d_cloth_vel, sizeof(float) * desc.cloth_vel->size()) == cudaSuccess;
+                }
+                if (alloc_ok && cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                    int rc = ooovio_cuda_skin_and_morph(impl_->d_in_verts, desc.vertex_count,
+                                                        impl_->d_bones, desc.bone_count,
+                                                        desc.morph_delta_count > 0u ? impl_->d_deltas : nullptr,
+                                                        desc.morph_delta_count,
+                                                        impl_->d_out_verts, impl_->stream);
+                    if (rc == 0 && has_normals) {
+                        rc = ooovio_cuda_compute_normals(impl_->d_out_verts, desc.vertex_count,
+                                                         impl_->d_indices, desc.index_count,
+                                                         impl_->d_accum_normals, impl_->d_out_verts, impl_->stream);
+                    }
+                    if (rc == 0 && has_cloth) {
+                        const uint32_t pcnt = static_cast<uint32_t>(desc.cloth_pos_inv_mass->size() / 4u);
+                        rc = ooovio_cuda_xpbd_cloth_step(impl_->d_cloth_pos, impl_->d_cloth_vel, pcnt,
+                                                         desc.cloth_gravity, desc.cloth_wind,
+                                                         desc.cloth_dt, impl_->stream);
+                    }
+                    if (cudaStreamEndCapture(impl_->stream, &impl_->graph) == cudaSuccess && rc == 0 && impl_->graph) {
+                        if (cudaGraphInstantiate(&impl_->graph_exec, impl_->graph, nullptr, nullptr, 0) != cudaSuccess) {
+                            impl_->ReleaseCudaResources();
+                        }
+                    } else {
+                        impl_->ReleaseCudaResources();
+                    }
+                } else {
+                    impl_->ReleaseCudaResources();
+                }
+            }
+        }
+        if (impl_->graph_exec && impl_->stream) {
+            cudaMemcpyAsync(impl_->d_in_verts, desc.in_verts, sizeof(GpuSkinVertex) * desc.vertex_count,
+                            cudaMemcpyHostToDevice, impl_->stream);
+            cudaMemcpyAsync(impl_->d_bones, desc.bones, sizeof(GpuMat4) * desc.bone_count,
+                            cudaMemcpyHostToDevice, impl_->stream);
+            if (desc.morph_deltas && desc.morph_delta_count > 0u) {
+                cudaMemcpyAsync(impl_->d_deltas, desc.morph_deltas, sizeof(GpuMorphDelta) * desc.morph_delta_count,
+                                cudaMemcpyHostToDevice, impl_->stream);
+            }
+            if (has_normals) {
+                cudaMemcpyAsync(impl_->d_indices, desc.indices, sizeof(uint32_t) * desc.index_count,
+                                cudaMemcpyHostToDevice, impl_->stream);
+                cudaMemsetAsync(impl_->d_accum_normals, 0, sizeof(float) * 3u * desc.vertex_count, impl_->stream);
+            }
+            if (has_cloth) {
+                cudaMemcpyAsync(impl_->d_cloth_pos, desc.cloth_pos_inv_mass->data(),
+                                sizeof(float) * desc.cloth_pos_inv_mass->size(), cudaMemcpyHostToDevice, impl_->stream);
+                cudaMemcpyAsync(impl_->d_cloth_vel, desc.cloth_vel->data(),
+                                sizeof(float) * desc.cloth_vel->size(), cudaMemcpyHostToDevice, impl_->stream);
+            }
+            if (cudaGraphLaunch(impl_->graph_exec, impl_->stream) == cudaSuccess &&
+                cudaStreamSynchronize(impl_->stream) == cudaSuccess) {
+                cudaMemcpy(desc.out_verts, impl_->d_out_verts, sizeof(GpuVertex) * desc.vertex_count,
+                           cudaMemcpyDeviceToHost);
+                if (has_cloth) {
+                    cudaMemcpy(desc.cloth_pos_inv_mass->data(), impl_->d_cloth_pos,
+                               sizeof(float) * desc.cloth_pos_inv_mass->size(), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(desc.cloth_vel->data(), impl_->d_cloth_vel,
+                               sizeof(float) * desc.cloth_vel->size(), cudaMemcpyDeviceToHost);
+                }
+                if (has_bvh) {
+                    CudaRefitBvh(*desc.bvh_nodes, *desc.bvh_tris, *desc.bvh_tri_indices);
+                }
+                if (has_gi) {
+                    CudaTraceSdfGIProbes(*desc.gi_sdf, *desc.gi_frame, desc.gi_bounds_min, desc.gi_bounds_max,
+                                         desc.gi_nx, desc.gi_ny, desc.gi_nz, *desc.out_gi_probes);
+                }
+                executed_on_cuda_graph = true;
+            }
+        }
+    }
+#endif
+
+    if (!executed_on_cuda_graph) {
+        if (has_skin) {
+            CpuReferenceSkinAndMorph(desc.in_verts, desc.vertex_count,
+                                     desc.bones, desc.bone_count,
+                                     desc.morph_deltas, desc.morph_delta_count,
+                                     desc.out_verts);
+        }
+        if (has_normals) {
+            CpuRecomputeVertexNormals(desc.out_verts, desc.vertex_count, desc.indices, desc.index_count);
+        }
+        if (has_bvh) {
+            CpuReferenceRefitBvh(*desc.bvh_nodes, *desc.bvh_tris, *desc.bvh_tri_indices);
+        }
+        if (has_cloth) {
+            static const std::vector<FVioCudaClothConstraint> kEmptyConstraints;
+            CpuReferenceStepXpbdCloth(*desc.cloth_pos_inv_mass, *desc.cloth_vel,
+                                      desc.cloth_constraints ? *desc.cloth_constraints : kEmptyConstraints,
+                                      desc.cloth_gravity, desc.cloth_wind,
+                                      desc.cloth_dt, desc.cloth_solver_iterations);
+        }
+        if (has_gi) {
+            CpuReferenceTraceSdfGIProbes(*desc.gi_sdf, *desc.gi_frame,
+                                         desc.gi_bounds_min, desc.gi_bounds_max,
+                                         desc.gi_nx, desc.gi_ny, desc.gi_nz,
+                                         *desc.out_gi_probes);
+        }
+    }
+
+    if (need_capture) {
+        impl_->cached_topo_hash = topo;
+        impl_->has_captured = true;
+        ++impl_->capture_count;
+    } else {
+        ++impl_->replay_count;
+    }
+    impl_->active_stage_mask = mask;
+    impl_->used_cuda_graph_exec = executed_on_cuda_graph;
+    impl_->last_exec_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+// ============================================================================
+// Issue #16: Optional Temporal Upscaler Hook (DLSS/Streamline & AMD FSR 3)
+// ============================================================================
+
+float RecommendedUpscalerRenderScale(EVioUpscalerQualityPreset preset) {
+    switch (preset) {
+        case EVioUpscalerQualityPreset::UltraQuality:     return 0.77f;
+        case EVioUpscalerQualityPreset::Quality:          return 0.67f;
+        case EVioUpscalerQualityPreset::Balanced:         return 0.58f;
+        case EVioUpscalerQualityPreset::Performance:      return 0.50f;
+        case EVioUpscalerQualityPreset::UltraPerformance: return 0.33f;
+    }
+    return 0.67f;
+}
+
+namespace {
+
+struct UpscalerRegistryStore {
+    mutable std::mutex mutex;
+    std::unordered_map<Uuid7, std::shared_ptr<IVioTemporalUpscalerProvider>> providers;
+};
+
+UpscalerRegistryStore& GetUpscalerStore() {
+    static UpscalerRegistryStore store;
+    return store;
+}
+
+} // namespace
+
+FVioTemporalUpscalerRegistry& FVioTemporalUpscalerRegistry::Get() {
+    static FVioTemporalUpscalerRegistry inst;
+    return inst;
+}
+
+Uuid7 FVioTemporalUpscalerRegistry::RegisterProvider(std::shared_ptr<IVioTemporalUpscalerProvider> provider) {
+    if (!provider) return Uuid7::Nil();
+    const Uuid7 id = provider->ProviderId();
+    if (!id.IsValid()) return Uuid7::Nil();
+    auto& st = GetUpscalerStore();
+    std::lock_guard<std::mutex> lk(st.mutex);
+    st.providers[id] = std::move(provider);
+    return id;
+}
+
+bool FVioTemporalUpscalerRegistry::UnregisterProvider(const Uuid7& provider_id) {
+    if (!provider_id.IsValid()) return false;
+    auto& st = GetUpscalerStore();
+    std::lock_guard<std::mutex> lk(st.mutex);
+    return st.providers.erase(provider_id) > 0u;
+}
+
+std::shared_ptr<IVioTemporalUpscalerProvider> FVioTemporalUpscalerRegistry::FindProviderById(
+    const Uuid7& provider_id) const {
+    if (!provider_id.IsValid()) return nullptr;
+    auto& st = GetUpscalerStore();
+    std::lock_guard<std::mutex> lk(st.mutex);
+    auto it = st.providers.find(provider_id);
+    return (it != st.providers.end()) ? it->second : nullptr;
+}
+
+std::vector<FVioTemporalUpscalerInfo> FVioTemporalUpscalerRegistry::QueryAvailableProviders() const {
+    std::vector<FVioTemporalUpscalerInfo> out;
+
+    // Built-in engine upscalers
+    static const Uuid7 kBuiltInTaaId = Uuid7::New();
+    out.push_back({kBuiltInTaaId, EVioTemporalUpscalerKind::BuiltInVioTaa, "VioTAA (Built-In)", true, true});
+
+    static const char* kDlssLibs[] = {"sl.interposer.dll", "libsl_interposer.so", "libnvidia-ngx-dlss.so"};
+    const bool dlss_lib = ProbeRuntimeSharedLib(kDlssLibs, 3u);
+    static const Uuid7 kDlssProbeId = Uuid7::New();
+    out.push_back({kDlssProbeId, EVioTemporalUpscalerKind::NvidiaDlssStreamline,
+                   "NVIDIA DLSS / Streamline (Optional Hook)", dlss_lib, dlss_lib});
+
+    static const char* kFsr3Libs[] = {"ffx_fsr3_x64.dll", "amd_fidelityfx_vk.dll", "libffx_fsr3.so"};
+    const bool fsr3_lib = ProbeRuntimeSharedLib(kFsr3Libs, 3u);
+    static const Uuid7 kFsr3ProbeId = Uuid7::New();
+    out.push_back({kFsr3ProbeId, EVioTemporalUpscalerKind::AmdFsr3,
+                   "AMD FSR 3 (Optional Hook)", fsr3_lib, fsr3_lib});
+
+    auto& st = GetUpscalerStore();
+    std::lock_guard<std::mutex> lk(st.mutex);
+    for (const auto& [id, p] : st.providers) {
+        if (!p) continue;
+        out.push_back({id, p->Kind(), p->Name(), p->IsAvailable(), p->IsAvailable()});
+    }
+    return out;
 }
 
 } // namespace ooovio

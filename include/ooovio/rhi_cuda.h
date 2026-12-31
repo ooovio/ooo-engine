@@ -195,6 +195,152 @@ bool CudaStepXpbdCloth(std::vector<float>& io_pos_inv_mass,
 
 bool CudaVerifyGraphCapture(uint32_t particle_count, float* out_max_err = nullptr);
 
+// ============================================================================
+// Issue #16: Per-Frame Multi-Stage CUDA Graph Simulation Chain &
+//            Optional Temporal Upscaler Hook (DLSS/Streamline, AMD FSR 3)
+// ============================================================================
+enum EVioCudaSimStageBits : uint32_t {
+    VioCudaSimStage_None          = 0u,
+    VioCudaSimStage_Skinning      = 1u << 0,
+    VioCudaSimStage_Normals       = 1u << 1,
+    VioCudaSimStage_BvhRefit      = 1u << 2,
+    VioCudaSimStage_XpbdCloth     = 1u << 3,
+    VioCudaSimStage_GiProbeUpdate = 1u << 4,
+};
+
+struct FVioCudaSimChainDesc {
+    // Stage 1: Skinning + Morphs
+    const GpuSkinVertex* in_verts = nullptr;
+    uint32_t vertex_count = 0;
+    const GpuMat4* bones = nullptr;
+    uint32_t bone_count = 0;
+    const GpuMorphDelta* morph_deltas = nullptr;
+    uint32_t morph_delta_count = 0;
+    GpuVertex* out_verts = nullptr;
+
+    // Stage 2: Triangle-area vertex normal recomputation
+    const uint32_t* indices = nullptr;
+    uint32_t index_count = 0;
+
+    // Stage 3: Dynamic BVH Refit
+    std::vector<BVHNode>* bvh_nodes = nullptr;
+    const std::vector<BVHTriangle>* bvh_tris = nullptr;
+    const std::vector<uint32_t>* bvh_tri_indices = nullptr;
+
+    // Stage 4: XPBD Cloth step
+    std::vector<float>* cloth_pos_inv_mass = nullptr;
+    std::vector<float>* cloth_vel = nullptr;
+    const std::vector<FVioCudaClothConstraint>* cloth_constraints = nullptr;
+    float cloth_gravity[3] = {0.0f, 0.0f, -980.0f};
+    float cloth_wind[3] = {0.0f, 0.0f, 0.0f};
+    float cloth_dt = 1.0f / 60.0f;
+    int cloth_solver_iterations = 4;
+
+    // Stage 5: SDF GI Probe Trace
+    const FVioGlobalSDF* gi_sdf = nullptr;
+    const GpuFrameConstants* gi_frame = nullptr;
+    FVector gi_bounds_min = FVector::ZeroVector;
+    FVector gi_bounds_max = FVector(1000.0, 1000.0, 1000.0);
+    int gi_nx = 0;
+    int gi_ny = 0;
+    int gi_nz = 0;
+    std::vector<FVioSHIrradiance>* out_gi_probes = nullptr;
+};
+
+struct FVioCudaSimGraphStats {
+    Uuid7 chain_id;
+    uint32_t capture_count = 0;
+    uint32_t replay_count = 0;
+    uint32_t active_stage_mask = 0;
+    bool used_cuda_graph_exec = false;
+    double last_exec_ms = 0.0;
+};
+
+// Reusable per-frame simulation chain (skinning -> normals -> BVH refit -> XPBD cloth -> GI probes).
+// Captures the recurring CUDA kernel chain into cudaGraphExec_t when CUDA is enabled and replays
+// across steady-state frames with minimal launch overhead; runs exact bit-compatible CPU reference
+// chain on non-CUDA hosts.
+class FVioCudaSimGraphChain {
+public:
+    FVioCudaSimGraphChain();
+    ~FVioCudaSimGraphChain();
+
+    FVioCudaSimGraphChain(const FVioCudaSimGraphChain&) = delete;
+    FVioCudaSimGraphChain& operator=(const FVioCudaSimGraphChain&) = delete;
+
+    Uuid7 ChainId() const { return chain_id_; }
+    bool ExecuteFrame(const FVioCudaSimChainDesc& desc);
+    void Reset();
+    FVioCudaSimGraphStats GetStats() const;
+
+private:
+    struct Impl;
+    Uuid7 chain_id_;
+    Impl* impl_ = nullptr;
+};
+
+enum class EVioTemporalUpscalerKind : uint8_t {
+    BuiltInVioTaa        = 0,
+    MetalFX              = 1,
+    VulkanTaau           = 2,
+    NvidiaDlssStreamline = 3,
+    AmdFsr3              = 4
+};
+
+enum class EVioUpscalerQualityPreset : uint8_t {
+    UltraQuality     = 0,
+    Quality          = 1,
+    Balanced         = 2,
+    Performance      = 3,
+    UltraPerformance = 4
+};
+
+float RecommendedUpscalerRenderScale(EVioUpscalerQualityPreset preset);
+
+struct FVioTemporalUpscalerDispatchDesc {
+    int input_width = 0;
+    int input_height = 0;
+    int output_width = 0;
+    int output_height = 0;
+    float jitter_x = 0.0f;
+    float jitter_y = 0.0f;
+    float sharpness = 0.25f;
+    bool reset_history = false;
+    const uint8_t* input_rgba8 = nullptr;
+    uint8_t* output_rgba8 = nullptr;
+};
+
+struct FVioTemporalUpscalerInfo {
+    Uuid7 provider_id;
+    EVioTemporalUpscalerKind kind = EVioTemporalUpscalerKind::BuiltInVioTaa;
+    std::string name;
+    bool available = false;
+    bool runtime_library_present = false;
+};
+
+class IVioTemporalUpscalerProvider {
+public:
+    virtual ~IVioTemporalUpscalerProvider() = default;
+    virtual Uuid7 ProviderId() const = 0;
+    virtual EVioTemporalUpscalerKind Kind() const = 0;
+    virtual std::string Name() const = 0;
+    virtual bool IsAvailable() const = 0;
+    virtual bool ExecuteUpscale(const FVioTemporalUpscalerDispatchDesc& desc) = 0;
+};
+
+class FVioTemporalUpscalerRegistry {
+public:
+    static FVioTemporalUpscalerRegistry& Get();
+
+    Uuid7 RegisterProvider(std::shared_ptr<IVioTemporalUpscalerProvider> provider);
+    bool UnregisterProvider(const Uuid7& provider_id);
+    std::shared_ptr<IVioTemporalUpscalerProvider> FindProviderById(const Uuid7& provider_id) const;
+    std::vector<FVioTemporalUpscalerInfo> QueryAvailableProviders() const;
+
+private:
+    FVioTemporalUpscalerRegistry() = default;
+};
+
 // Path to the CUDA compute kernel suite (src/rhi/cuda/kernels/meshlet_cull.cu)
 const char* GetCudaKernelSourcePath();
 

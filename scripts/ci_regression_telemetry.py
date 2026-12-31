@@ -173,7 +173,9 @@ def _mcp_frame(obj: Dict[str, Any]) -> bytes:
 
 def _parse_mcp_responses(raw: bytes) -> Dict[int, Dict[str, Any]]:
     responses: Dict[int, Dict[str, Any]] = {}
-    parts = raw.split(b"Content-Length:")
+    # Normalize Windows text-mode CRLF translation (\r\n -> \r\r\n) on stdout frames.
+    norm_raw = raw.replace(b"\r\r\n", b"\r\n")
+    parts = norm_raw.split(b"Content-Length:")
     for part in parts[1:]:
         if b"\r\n\r\n" not in part:
             continue
@@ -453,7 +455,12 @@ def run_self_test() -> int:
         ok_v, _, _ = compare_telemetry(base, [("bad-vis", bad_vis)], min_ssim=0.95)
         assert not ok_v, "Expected visual SSIM regression to fail"
 
-    print("ci_regression_telemetry.py self-test: PASS (5/5 scenarios verified)")
+        win_body = b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t1"}]}}'
+        win_frame = f"Content-Length: {len(win_body)}\r\r\n\r\r\n".encode("utf-8") + win_body
+        parsed_win = _parse_mcp_responses(win_frame)
+        assert 2 in parsed_win and len(parsed_win[2]["result"]["tools"]) == 1, "Expected Windows CRLF MCP frame to parse"
+
+    print("ci_regression_telemetry.py self-test: PASS (6/6 scenarios verified)")
     return 0
 
 

@@ -134,7 +134,11 @@ IConsoleVariable* IConsoleManager::RegisterConsoleVariable(const TCHAR* Name, fl
     return raw;
 }
 
+#if defined(_WIN32) && defined(ooovio_EXPORTS)
+__declspec(dllexport) UEngine* GEngine = nullptr;
+#else
 UEngine* GEngine = nullptr;
+#endif
 
 UEngine::UEngine() {
     LargeFont = NewObject<UFont>(this, FName(TEXT("DefaultLargeFont")));
@@ -1321,11 +1325,19 @@ void UWorld::Tick(float DeltaSeconds) {
     // Snapshot actors so actors spawned during Tick don't invalidate iteration
     TArray<AActor*> snap = Actors;
     const double t_actors0 = FPlatformTime::Seconds();
+    const bool record_idle_actors = (snap.Num() <= 64);
     for (AActor* Actor : snap) {
         if (!IsValid(Actor)) continue;
         if (Actor->IsActorBeingDestroyed()) continue;
         // Pooled / deactivated actors (hidden with collision disabled via ReleaseToPool) must not tick movement/overlap components
         if (Actor->bHidden && !Actor->bActorEnableCollision) continue;
+        const bool actor_ticks = Actor->PrimaryActorTick.bCanEverTick && Actor->PrimaryActorTick.bStartWithTickEnabled;
+        if (!actor_ticks && !record_idle_actors && Actor->OwnedComponents.Num() == 1) {
+            UActorComponent* c0 = Actor->OwnedComponents[0];
+            if (c0 && !c0->PrimaryComponentTick.bCanEverTick && c0->GetClass() == UStaticMeshComponent::StaticClass()) {
+                continue;
+            }
+        }
         const double t_a0 = FPlatformTime::Seconds();
         for (UActorComponent* Comp : Actor->OwnedComponents) {
             if (!Comp) continue;
@@ -1346,12 +1358,13 @@ void UWorld::Tick(float DeltaSeconds) {
             }
             if (Actor->IsActorBeingDestroyed()) break;
         }
-        if (!Actor->IsActorBeingDestroyed() &&
-            Actor->PrimaryActorTick.bCanEverTick && Actor->PrimaryActorTick.bStartWithTickEnabled) {
+        if (!Actor->IsActorBeingDestroyed() && actor_ticks) {
             Actor->Tick(DeltaSeconds);
         }
         const double a_ms = (FPlatformTime::Seconds() - t_a0) * 1000.0;
-        ooovio::RecordCpuHotspot("Actor", Actor->ObjectId, Actor->GetName().Std(), a_ms);
+        if (record_idle_actors || actor_ticks || a_ms >= 0.01) {
+            ooovio::RecordCpuHotspot("Actor", Actor->ObjectId, Actor->GetName().Std(), a_ms);
+        }
     }
     ooovio::RecordCpuHotspot("Subsystem", ObjectId, "ActorTicksTotal", (FPlatformTime::Seconds() - t_actors0) * 1000.0);
     ooovio::RecordCpuHotspot("Subsystem", ObjectId, "UWorld::Tick", (FPlatformTime::Seconds() - t_tick_start) * 1000.0);

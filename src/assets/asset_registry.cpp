@@ -64,7 +64,7 @@ AssetCacheState& GetCache() {
 }
 
 constexpr uint32_t kDdcTexBcMagic = 0x54424331u; // "TBC1"
-constexpr uint32_t kDdcMeshMagic  = 0x4D534831u; // "MSH1"
+constexpr uint32_t kDdcMeshMagic  = 0x4D534832u; // "MSH2"
 
 std::string ComputeFileMetaKey(const char* prefix, const std::string& disk_path) {
     std::error_code ec;
@@ -462,6 +462,11 @@ bool EndsWithStr(const std::string& s, const char* suffix) {
 
 bool IsNonAlbedoTexturePath(const std::string& low) {
     std::string base = StripAssetObjectSuffix(low);
+    if (base.find("basecolor") != std::string::npos ||
+        base.find("albedo") != std::string::npos ||
+        base.find("diffuse") != std::string::npos) {
+        return false;
+    }
     return base.find("finishmap") != std::string::npos ||
            base.find("guardhair") != std::string::npos ||
            base.find("normal") != std::string::npos ||
@@ -859,7 +864,21 @@ UObject* MaterializeParsedAsset(const ParsedUAsset& parsed, UClass* expected_cla
         if (!parsed.material.parent_asset_path.empty()) {
             mat->ParentMaterial = LoadObject<UMaterialInterface>(nullptr, parsed.material.parent_asset_path.c_str());
         }
+        if (parsed.material.is_instance && !mat->ParentMaterial &&
+            parsed.material.parent_asset_path.rfind("/Interchange", 0) == 0) {
+            mat->UseVertexColorOverride = 0;
+        }
         for (const auto& [k, v] : parsed.material.scalar_params) mat->ScalarParameters.Add(FName(k.c_str()), v);
+        if (parsed.material.is_instance && !mat->ParentMaterial &&
+            parsed.material.parent_asset_path.rfind("/Interchange", 0) == 0 &&
+            LowerKey(parsed.material.parent_asset_path).find("gltf") != std::string::npos) {
+            if (!mat->ScalarParameters.Find(FName(TEXT("MetallicFactor")))) {
+                mat->ScalarParameters.Add(FName(TEXT("MetallicFactor")), 1.0f);
+            }
+            if (!mat->ScalarParameters.Find(FName(TEXT("RoughnessFactor")))) {
+                mat->ScalarParameters.Add(FName(TEXT("RoughnessFactor")), 1.0f);
+            }
+        }
         for (const auto& [k, v] : parsed.material.vector_params) mat->VectorParameters.Add(FName(k.c_str()), v);
         for (const auto& [k, v] : parsed.material.static_switch_params) mat->StaticSwitchParameters.Add(FName(k.c_str()), v);
         for (const auto& [k, tp] : parsed.material.texture_params) {
@@ -886,11 +905,18 @@ UObject* MaterializeParsedAsset(const ParsedUAsset& parsed, UClass* expected_cla
                     mat->NormalTexture = t;
                 } else if (!mat->RoughnessTexture &&
                            (lk.find("rough") != std::string::npos || ltp.find("rough") != std::string::npos ||
+                            lk.find("metallicroughness") != std::string::npos ||
+                            ltp.find("roughnessmetallic") != std::string::npos ||
+                            ltp.find("metallicroughness") != std::string::npos ||
                             lk == "mra" || ltp.find("_mra") != std::string::npos ||
                             ltp.find("_orm") != std::string::npos || EndsWithStr(base_ltp, "_r") ||
                             EndsWithStr(base_ltp, "_rm"))) {
                     mat->RoughnessTexture = t;
-                    if (ltp.find("_orm") != std::string::npos) {
+                    if (lk.find("metallicroughness") != std::string::npos ||
+                        ltp.find("roughnessmetallic") != std::string::npos ||
+                        ltp.find("metallicroughness") != std::string::npos) {
+                        mat->PackedMRAOverride = 4; // glTF 2.0: G=Roughness, B=Metallic, R=unused (AO=1.0)
+                    } else if (ltp.find("_orm") != std::string::npos) {
                         mat->PackedMRAOverride = 2; // R=AO, G=Roughness, B=Metallic
                     } else if (lk == "mra" || ltp.find("_mra") != std::string::npos) {
                         mat->PackedMRAOverride = 1; // R=Metallic, G=Roughness, B=AO
@@ -910,10 +936,15 @@ UObject* MaterializeParsedAsset(const ParsedUAsset& parsed, UClass* expected_cla
                     continue;
                 }
                 if (!mat->RoughnessTexture && (ltp.find("rough") != std::string::npos ||
+                    ltp.find("roughnessmetallic") != std::string::npos ||
+                    ltp.find("metallicroughness") != std::string::npos ||
                     ltp.find("_mra") != std::string::npos || ltp.find("_orm") != std::string::npos ||
                     EndsWithStr(base_ltp, "_r") || EndsWithStr(base_ltp, "_rm"))) {
                     mat->RoughnessTexture = LoadObject<UTexture2D>(nullptr, tp.c_str());
-                    if (ltp.find("_orm") != std::string::npos) {
+                    if (ltp.find("roughnessmetallic") != std::string::npos ||
+                        ltp.find("metallicroughness") != std::string::npos) {
+                        mat->PackedMRAOverride = 4; // glTF 2.0: G=Roughness, B=Metallic, R=unused (AO=1.0)
+                    } else if (ltp.find("_orm") != std::string::npos) {
                         mat->PackedMRAOverride = 2;
                     } else if (ltp.find("_mra") != std::string::npos) {
                         mat->PackedMRAOverride = 1;

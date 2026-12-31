@@ -75,7 +75,7 @@ std::string FormatModuleCompileCommand(const FModuleCompileCommandSpec& spec) {
             ? spec.compiler_path
             : (spec.toolchain == EToolchainKind::MsvcWindows ? "cl.exe" : "clang-cl.exe");
         cmd << WinQuote(cc)
-            << " /nologo /c /O2 /std:c++20 /EHsc /MD /W3 /bigobj /utf-8"
+            << " /nologo /c /O2 /std:c++20 /EHsc /MD /W3 /bigobj /utf-8 /Zc:preprocessor"
             << " /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS";
         if (!spec.api_macro.empty()) cmd << " /D" << spec.api_macro;
         if (spec.standalone_gen_cpp) cmd << " /DOOOVIO_STANDALONE_GEN_CPP=1";
@@ -742,11 +742,34 @@ BuildResult BuildProject(const BuildOptions& opts) {
         for (const auto& u : units) lspec.obj_paths.push_back(u.obj.string());
         lspec.engine_lib_dir = ResolveEngineLibDir(engine_dir).string();
         lspec.out_lib_path = out_lib.string();
-        std::string lcmd_str = FormatModuleLinkCommand(lspec);
+        std::string lcmd_str;
 #ifdef _WIN32
-        if (toolchain == EToolchainKind::MsvcWindows && !vcvars_bat.empty()) {
-            lcmd_str = WrapWithVsEnv(lcmd_str, vcvars_bat);
+        if (toolchain == EToolchainKind::MsvcWindows || toolchain == EToolchainKind::ClangClWindows) {
+            // Use a linker response file (@link.rsp) to avoid Windows cmd.exe's 8,191-char command-line limit
+            fs::path rsp_path = obj_dir / (mod_name + "_link.rsp");
+            std::string lib_path = lspec.engine_lib_dir.empty()
+                ? "ooovio.lib"
+                : (fs::path(lspec.engine_lib_dir) / "ooovio.lib").string();
+            {
+                std::ofstream rf(rsp_path, std::ios::binary | std::ios::trunc);
+                rf << "/nologo\n/DLL\n/OUT:" << WinQuote(lspec.out_lib_path) << "\n";
+                for (const auto& obj : lspec.obj_paths) {
+                    if (!obj.empty()) rf << WinQuote(obj) << "\n";
+                }
+                rf << WinQuote(lib_path) << "\n";
+            }
+            const std::string ld = !lspec.linker_path.empty()
+                ? lspec.linker_path
+                : (toolchain == EToolchainKind::MsvcWindows ? "link.exe" : "lld-link.exe");
+            lcmd_str = WinQuote(ld) + " @" + WinQuote(rsp_path.string());
+            if (toolchain == EToolchainKind::MsvcWindows && !vcvars_bat.empty()) {
+                lcmd_str = WrapWithVsEnv(lcmd_str, vcvars_bat);
+            }
+        } else {
+            lcmd_str = FormatModuleLinkCommand(lspec);
         }
+#else
+        lcmd_str = FormatModuleLinkCommand(lspec);
 #endif
 
         int lrc = std::system(lcmd_str.c_str());

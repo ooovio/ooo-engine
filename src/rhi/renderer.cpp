@@ -48,6 +48,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <zlib.h>
@@ -460,11 +461,16 @@ struct RendererCacheState {
     std::atomic<size_t> pending_async_shaders{0};
     std::atomic<bool> shutting_down{false};
     std::unordered_set<Uuid7> rt_blas_built;
+    std::unordered_map<Uuid7, std::array<float, 3>> tex_mean_albedo;
     uint64_t last_rt_hash = 0;
+    uint32_t last_rt_tlas_instances = 0;
+    bool pt_shadow_slot_used[4] = {false, false, false, false};
+    FVector pt_shadow_slot_pos[4]{};
+    float pt_shadow_slot_rad[4] = {0.f, 0.f, 0.f, 0.f};
     std::unordered_map<Uuid7, GpuMat4> prev_comp_models;
     std::unordered_map<Uuid7, std::vector<GpuMat4>> prev_comp_bones;
     std::unordered_set<Uuid7> prev_comp_bones_moved;
-    std::unordered_map<Uuid7, std::vector<std::pair<uint32_t, Uuid7>>> multi_mat_meshlet_keys;
+    std::unordered_map<Uuid7, std::vector<std::tuple<uint32_t, Uuid7, uint32_t>>> multi_mat_meshlet_keys;
     std::unordered_map<uint32_t, Uuid7> pick_id_to_actor;
     std::unordered_map<Uuid7, uint32_t> actor_to_pick_id;
     FVioTextureStreamingPool streaming_pool{1024};
@@ -705,6 +711,7 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.prev_comp_bones_moved.clear();
     cs.failed_custom_shaders.clear();
     cs.rt_blas_built.clear();
+    cs.tex_mean_albedo.clear();
     cs.last_rt_hash = 0;
     cs.rt_stats = {};
     cs.streaming_pool.Clear();
@@ -782,6 +789,7 @@ void Renderer::Shutdown() {
     cs.prev_comp_bones_moved.clear();
     cs.failed_custom_shaders.clear();
     cs.rt_blas_built.clear();
+    cs.tex_mean_albedo.clear();
     cs.last_rt_hash = 0;
     cs.rt_stats = {};
     cs.streaming_pool.Clear();
@@ -1134,6 +1142,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             }
         } else if (auto* pl = Cast<UPointLightComponent>(sc)) {
             FVector p = pl->GetComponentLocation();
+            constexpr float kInvFourPi = 1.0f / (4.0f * 3.14159265f);
+            const float eff_cd = (pl->IntensityUnits == 1u) ? pl->Intensity : (pl->Intensity * kInvFourPi);
             if (clustered_lights.size() < 1024u) {
                 GpuClusteredLight cl{};
                 cl.pos_radius[0] = static_cast<float>(p.X);
@@ -1143,7 +1153,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cl.color_inten[0] = pl->LightColor.R;
                 cl.color_inten[1] = pl->LightColor.G;
                 cl.color_inten[2] = pl->LightColor.B;
-                cl.color_inten[3] = pl->Intensity;
+                cl.color_inten[3] = eff_cd;
                 cl.type_cos_inner[0] = 0.0f; // point light
                 clustered_lights.push_back(cl);
             }
@@ -1155,7 +1165,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 frame.point_lights[pl_cnt].color_inten[0] = pl->LightColor.R;
                 frame.point_lights[pl_cnt].color_inten[1] = pl->LightColor.G;
                 frame.point_lights[pl_cnt].color_inten[2] = pl->LightColor.B;
-                frame.point_lights[pl_cnt].color_inten[3] = pl->Intensity;
+                frame.point_lights[pl_cnt].color_inten[3] = eff_cd;
                 if (pl->bCastShadows && pl->AttenuationRadius > 15.f) {
                     point_shadow_cands.push_back({pl_cnt, p, pl->AttenuationRadius, (p - cam_pos).SizeSquared()});
                 }
@@ -1165,6 +1175,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     }
 
     // Build omnidirectional point-light shadow cubemap face matrices (up to 4 nearest shadow-casting point lights)
+    struct ActivePtShadowSphere { FVector pos; float radius = 0.f; };
+    ActivePtShadowSphere active_pt_shadow_spheres[4]{};
+    uint32_t active_pt_shadow_count = 0u;
     {
         GpuPointShadowInfo ps_info{};
         GpuPointShadowFaceMatrices ps_mats{};
@@ -1177,7 +1190,36 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             std::sort(point_shadow_cands.begin(), point_shadow_cands.end(),
                       [](const PointShadowCand& a, const PointShadowCand& b) { return a.dist_sq < b.dist_sq; });
             const uint32_t nps = std::min<uint32_t>(static_cast<uint32_t>(point_shadow_cands.size()), 4u);
+            active_pt_shadow_count = nps;
             ps_info.near_far_cnt[2] = static_cast<float>(nps);
+            // Preserve existing slot indices for lights already resident to avoid unnecessary cubemap re-renders
+            int cand_slot[4] = {-1, -1, -1, -1};
+            bool slot_taken[4] = {false, false, false, false};
+            for (uint32_t i = 0; i < nps; ++i) {
+                const auto& c = point_shadow_cands[i];
+                for (uint32_t s = 0; s < nps; ++s) {
+                    if (!slot_taken[s] && cs.pt_shadow_slot_used[s] &&
+                        (c.pos - cs.pt_shadow_slot_pos[s]).SizeSquared() < 1.0 &&
+                        std::fabs(c.radius - cs.pt_shadow_slot_rad[s]) < 1.0f) {
+                        cand_slot[i] = static_cast<int>(s);
+                        slot_taken[s] = true;
+                        break;
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < nps; ++i) {
+                if (cand_slot[i] >= 0) continue;
+                for (uint32_t s = 0; s < nps; ++s) {
+                    if (!slot_taken[s]) {
+                        cand_slot[i] = static_cast<int>(s);
+                        slot_taken[s] = true;
+                        break;
+                    }
+                }
+            }
+            for (uint32_t s = 0; s < 4u; ++s) {
+                cs.pt_shadow_slot_used[s] = false;
+            }
             // Exact right-handed orthonormal bases matching Metal/DX12 cubemap face directions (+X,-X,+Y,-Y,+Z,-Z)
             static const float kFaceRight[6][3] = {
                 { 0, 0,-1}, { 0, 0, 1}, { 1, 0, 0}, { 1, 0, 0}, { 1, 0, 0}, {-1, 0, 0}
@@ -1188,8 +1230,13 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             static const float kFaceFwd[6][3] = {
                 { 1, 0, 0}, {-1, 0, 0}, { 0, 1, 0}, { 0,-1, 0}, { 0, 0, 1}, { 0, 0,-1}
             };
-            for (uint32_t slot = 0; slot < nps; ++slot) {
-                const auto& c = point_shadow_cands[slot];
+            for (uint32_t i = 0; i < nps; ++i) {
+                const uint32_t slot = static_cast<uint32_t>(cand_slot[i]);
+                const auto& c = point_shadow_cands[i];
+                cs.pt_shadow_slot_used[slot] = true;
+                cs.pt_shadow_slot_pos[slot] = c.pos;
+                cs.pt_shadow_slot_rad[slot] = c.radius;
+                active_pt_shadow_spheres[slot] = {c.pos, c.radius};
                 ps_info.pos_radius[slot][0] = static_cast<float>(c.pos.X);
                 ps_info.pos_radius[slot][1] = static_cast<float>(c.pos.Y);
                 ps_info.pos_radius[slot][2] = static_cast<float>(c.pos.Z);
@@ -1210,6 +1257,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     fv.m[15] = 1.0f;
                     ps_mats.face_vp[slot][f] = MultiplyMat4(proj90, fv);
                 }
+            }
+        } else {
+            for (uint32_t s = 0; s < 4u; ++s) {
+                cs.pt_shadow_slot_used[s] = false;
             }
         }
         device_->UploadPointShadowInfo(ps_info, ps_mats);
@@ -1307,6 +1358,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     // Texel-snapped 3-Cascade 2048x2048 Directional Sun Shadow Maps (near 22m, mid 95m, far 400m)
     const float kCascadeHalfExtents[3] = {2200.f, 9500.f, 40000.f};
     const double kCascadeFwdOffsets[3] = {1100.0, 4800.0, 18000.0};
+    const double kCascadeDepthHalf[3] = {8000.0, 18000.0, 40000.0};
+    const bool static_csm_cache = (world->PrimitiveComponents.Num() > 64);
     const FVector sun_unit = sun_dir.GetSafeNormal();
     const FVector light_ref_up = (std::fabs(FVector::DotProduct(-sun_unit, FVector::UpVector)) > 0.99)
         ? FVector(0.0, 1.0, 0.0) : FVector::UpVector;
@@ -1315,17 +1368,20 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     for (int ci = 0; ci < 3; ++ci) {
         FVector c_center = cam_pos + cam_fwd * kCascadeFwdOffsets[ci];
         const double texel_world = (2.0 * static_cast<double>(kCascadeHalfExtents[ci])) / 2048.0;
-        if (texel_world > 1e-4) {
+        const double snap_texels = static_csm_cache ? 256.0 : 1.0;
+        const double tile_world = texel_world * snap_texels;
+        if (tile_world > 1e-4) {
             double rx = FVector::DotProduct(c_center, light_right);
             double ry = FVector::DotProduct(c_center, light_up);
             double rz = FVector::DotProduct(c_center, -sun_unit);
-            rx = std::floor(rx / texel_world) * texel_world;
-            ry = std::floor(ry / texel_world) * texel_world;
+            rx = std::floor(rx / tile_world) * tile_world;
+            ry = std::floor(ry / tile_world) * tile_world;
+            if (static_csm_cache) rz = std::floor(rz / tile_world) * tile_world;
             c_center = light_right * rx + light_up * ry + (-sun_unit) * rz;
         }
-        const FVector c_eye = c_center + sun_unit * 40000.0;
+        const FVector c_eye = c_center + sun_unit * kCascadeDepthHalf[ci];
         GpuMat4 lv = MakeLookAtMatrixZUp(c_eye, c_center, FVector::UpVector);
-        GpuMat4 lp = MakeOrthoMatrixZUp(kCascadeHalfExtents[ci], 100.f, 95000.f);
+        GpuMat4 lp = MakeOrthoMatrixZUp(kCascadeHalfExtents[ci], 100.f, static_cast<float>(kCascadeDepthHalf[ci] * 2.0 + 1000.0));
         frame.cascade_view_proj[ci] = MultiplyMat4(lp, lv);
     }
     frame.cascade_splits[0] = kCascadeHalfExtents[0];
@@ -1375,8 +1431,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     uint32_t draws_culled = 0;
     uint32_t skinned_culled = 0;
 
-    static const FName kRoughnessNames[4] = {FName(TEXT("Roughness")), FName(TEXT("Rough")), FName(TEXT("Microroughness")), FName(TEXT("BaseRoughness"))};
-    static const FName kMetalnessNames[2] = {FName(TEXT("Metalness")), FName(TEXT("MetalFraction"))};
+    static const FName kRoughnessNames[5] = {FName(TEXT("Roughness")), FName(TEXT("Rough")), FName(TEXT("Microroughness")), FName(TEXT("BaseRoughness")), FName(TEXT("RoughnessFactor"))};
+    static const FName kMetalnessNames[4] = {FName(TEXT("Metalness")), FName(TEXT("MetalFraction")), FName(TEXT("MetallicFactor")), FName(TEXT("Metallic"))};
     static const FName kOpacityNames[2]   = {FName(TEXT("Opacity")), FName(TEXT("FaceOpacity"))};
     static const FName kWet(TEXT("Wet"));
     static const FName kWarmBalance(TEXT("WarmBalance"));
@@ -1567,6 +1623,31 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 uploaded = device_->UploadTextureRGBA8(tex->GpuTextureId, tex->SizeX, tex->SizeY, tex->RGBA8Pixels.data());
             }
             if (uploaded) {
+                if (tex->SizeX > 0 && tex->SizeY > 0 &&
+                    tex->RGBA8Pixels.size() >= static_cast<size_t>(tex->SizeX) * static_cast<size_t>(tex->SizeY) * 4u) {
+                    const int sx = std::max(1, tex->SizeX / 16);
+                    const int sy = std::max(1, tex->SizeY / 16);
+                    double sr = 0.0, sg = 0.0, sb = 0.0, sw = 0.0;
+                    double ur = 0.0, ug = 0.0, ub = 0.0, uw = 0.0;
+                    for (int y = 0; y < tex->SizeY; y += sy) {
+                        for (int x = 0; x < tex->SizeX; x += sx) {
+                            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(tex->SizeX) + static_cast<size_t>(x)) * 4u;
+                            const float r = std::pow(tex->RGBA8Pixels[idx + 0] * (1.0f / 255.0f), 2.2f);
+                            const float g = std::pow(tex->RGBA8Pixels[idx + 1] * (1.0f / 255.0f), 2.2f);
+                            const float b = std::pow(tex->RGBA8Pixels[idx + 2] * (1.0f / 255.0f), 2.2f);
+                            const uint8_t a = tex->RGBA8Pixels[idx + 3];
+                            ur += r; ug += g; ub += b; uw += 1.0;
+                            if (a >= 64u) { sr += r; sg += g; sb += b; sw += 1.0; }
+                        }
+                    }
+                    if (sw > 0.0) {
+                        cs.tex_mean_albedo[tex->GpuTextureId] = {
+                            static_cast<float>(sr / sw), static_cast<float>(sg / sw), static_cast<float>(sb / sw)};
+                    } else if (uw > 0.0) {
+                        cs.tex_mean_albedo[tex->GpuTextureId] = {
+                            static_cast<float>(ur / uw), static_cast<float>(ug / uw), static_cast<float>(ub / uw)};
+                    }
+                }
                 cs.streaming_pool.RegisterTexture(tex->GpuTextureId, gpu_bytes,
                                                   tex->SizeX, tex->SizeY, mip_count,
                                                   cs.frame_counter, is_compressed);
@@ -1615,6 +1696,56 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         item.uniforms.base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
         item.uniforms.base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
 
+        static const FName kEmissiveNames[3] = {
+            FName(TEXT("EmissiveColor")),
+            FName(TEXT("EmissiveFactor")),
+            FName(TEXT("Emissive")),
+        };
+        FLinearColor em(0.f, 0.f, 0.f, 0.f);
+        for (int ei = 0; ei < 3; ++ei) {
+            FLinearColor cand = mat->GetEffectiveVector(kEmissiveNames[ei], FLinearColor(0.f, 0.f, 0.f, 0.f));
+            if ((cand.R + cand.G + cand.B) > 0.02f) {
+                em = cand;
+                break;
+            }
+        }
+        std::string mat_name_low = mat->GetName().Std();
+        for (char& ch : mat_name_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const bool is_emissive_name = (mat_name_low.find("emissive") != std::string::npos) &&
+                                      (mat_name_low.find("wire") == std::string::npos) &&
+                                      (mat_name_low.find("cable") == std::string::npos) &&
+                                      (mat_name_low.find("cord") == std::string::npos);
+        const bool has_bc_tex = (mat->GetEffectiveBaseColorTexture() != nullptr);
+        if ((em.R + em.G + em.B) > 0.02f) {
+            const float em_str = std::clamp(mat->GetEffectiveScalar(FName(TEXT("EmissiveStrength")), 1.0f), 0.25f, 12.0f);
+            const float max_c = std::max({em.R, em.G, em.B, 1e-4f});
+            if (!has_bc_tex) {
+                item.uniforms.base_color[0] = std::clamp(em.R, 0.f, 3.5f);
+                item.uniforms.base_color[1] = std::clamp(em.G, 0.f, 3.5f);
+                item.uniforms.base_color[2] = std::clamp(em.B, 0.f, 3.5f);
+                const float core_boost = (max_c > 0.5f) ? 3.0f : 1.4f;
+                item.uniforms.extra_params[2] = std::max(core_boost, em_str * core_boost);
+            } else {
+                const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
+                std::memcpy(&item.uniforms.extra_params[3], &packed, 4);
+                item.uniforms.extra_params[2] = std::max(1.0f, max_c * em_str * 1.4f);
+            }
+        } else if (is_emissive_name && !has_bc_tex) {
+            if (item.uniforms.base_color[0] >= 0.95f &&
+                item.uniforms.base_color[1] >= 0.95f &&
+                item.uniforms.base_color[2] >= 0.95f) {
+                item.uniforms.base_color[0] = 1.0f;
+                item.uniforms.base_color[1] = 0.78f;
+                item.uniforms.base_color[2] = 0.42f;
+                item.uniforms.extra_params[2] = 1.6f;
+            } else {
+                item.uniforms.extra_params[2] = 1.4f;
+            }
+        }
+
         bool is_water = IsWaterMaterial(mat);
         const EBlendMode eff_blend = mat->GetEffectiveBlendMode();
         item.translucent = (eff_blend == BLEND_Translucent);
@@ -1622,13 +1753,14 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         item.opacity_mask_clip = mat->GetEffectiveOpacityMaskClipValue();
         if (item.masked) {
             item.uniforms.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
+            item.uniforms.base_color[3] = std::clamp(tint.A, 0.f, 1.f);
         }
         if (item.translucent) {
             float min_op = is_water ? 0.04f : 0.02f;
             item.uniforms.base_color[3] = std::clamp(mat->GetEffectiveScalarAny(kOpacityNames, 2, 0.10f), min_op, 0.90f);
         }
-        item.uniforms.material_params[0] = mat->GetEffectiveScalarAny(kRoughnessNames, 4, 0.65f);
-        item.uniforms.material_params[1] = mat->GetEffectiveScalarAny(kMetalnessNames, 2, 0.0f);
+        item.uniforms.material_params[0] = mat->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
+        item.uniforms.material_params[1] = mat->GetEffectiveScalarAny(kMetalnessNames, 4, 0.0f);
         item.uniforms.material_params[2] = mat->GetEffectiveScalar(kWet, 0.0f);
 
         Uuid7 albedo_id = uploadTexIfNeeded(mat->GetEffectiveBaseColorTexture());
@@ -1645,7 +1777,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         if (rough_id.IsValid()) {
             item.roughness_texture_id = rough_id;
             int mra_mode = mat->GetEffectivePackedMRA();
-            item.uniforms.material_flags[1] = (mra_mode >= 3) ? 4.f : ((mra_mode == 2) ? 3.f : (mra_mode == 1 ? 2.f : 1.f));
+            item.uniforms.material_flags[1] = (mra_mode >= 4) ? 5.f : ((mra_mode == 3) ? 4.f : ((mra_mode == 2) ? 3.f : (mra_mode == 1 ? 2.f : 1.f)));
         }
         if (is_water) {
             item.uniforms.material_flags[2] = 1.f;
@@ -1776,8 +1908,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     cs.pick_id_to_actor.clear();
     cs.actor_to_pick_id.clear();
     uint32_t next_pick_id = 1u;
-    std::unordered_map<Uuid7, GpuMat4> curr_comp_models;
-    curr_comp_models.reserve(world->PrimitiveComponents.Num());
+    if (cs.prev_comp_models.size() > 8192u) cs.prev_comp_models.clear();
 
     for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
         if (!pc || !pc->IsVisible()) continue;
@@ -2053,17 +2184,37 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             }
 
             case EPrimitiveKind::StaticMesh: {
-                if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 &&
-                    (!IsBoundsInFrustum(frustum, pc->Bounds) || isTooSmallOnScreen(pc->Bounds))) {
+                const bool in_view = !(pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 &&
+                                       (!IsBoundsInFrustum(frustum, pc->Bounds) || isTooSmallOnScreen(pc->Bounds)));
+                if (!in_view) {
                     draws_culled++;
-                    break;
+                    const double srad = static_cast<double>(kCascadeHalfExtents[2]) + pc->Bounds.SphereRadius;
+                    bool in_pt_shadow = false;
+                    if (pc->bCastShadow && pc->bBoundsValid && pc->Bounds.SphereRadius >= 15.0) {
+                        for (uint32_t psi = 0; psi < active_pt_shadow_count; ++psi) {
+                            const double prad = static_cast<double>(active_pt_shadow_spheres[psi].radius) + pc->Bounds.SphereRadius;
+                            if ((pc->Bounds.Origin - active_pt_shadow_spheres[psi].pos).SizeSquared() <= prad * prad) {
+                                in_pt_shadow = true;
+                                break;
+                            }
+                        }
+                    }
+                    const bool cast_offscreen_shadow = (frame.shadow_params[0] > 0.5f) &&
+                                                       pc->bCastShadow &&
+                                                       pc->bBoundsValid &&
+                                                       ((pc->Bounds.SphereRadius >= 120.0 &&
+                                                         ((pc->Bounds.Origin - far_shadow_center).SizeSquared() <= srad * srad)) ||
+                                                        in_pt_shadow);
+                    if (!cast_offscreen_shadow) {
+                        break;
+                    }
                 }
                 auto* smc = static_cast<UStaticMeshComponent*>(pc);
                 UStaticMesh* sm = smc->GetStaticMesh();
                 if (!sm || !sm->GetRenderData() || sm->GetRenderData()->LODResources.IsEmpty()) break;
 
                 // Auto-build & DDC-cache Meshlet LOD DAG for dense static meshes (single & multi-material seam-stitched)
-                if (cvarEnabled(TEXT("r.VioMeshlet")) && cvarInt(TEXT("r.VioMeshlet.AutoBuild"), 1) != 0 &&
+                if (in_view && cvarEnabled(TEXT("r.VioMeshlet")) && cvarInt(TEXT("r.VioMeshlet.AutoBuild"), 1) != 0 &&
                     device_->SupportsMeshShaders()) {
                     auto& lod0_auto = sm->GetRenderData()->LODResources[0];
                     const uint32_t auto_tris = static_cast<uint32_t>(lod0_auto.GetNumTriangles());
@@ -2103,8 +2254,15 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             // Upload seam-stitched meshlets partitioned cleanly by material slot so every section keeps its exact PBR material
                             std::unordered_map<uint32_t, std::vector<FVioMeshlet>> by_slot;
                             for (const auto& ml : hier.gpu_mesh.meshlets) by_slot[ml.material_index].push_back(ml);
-                            std::vector<std::pair<uint32_t, Uuid7>> slot_keys;
+                            std::vector<std::tuple<uint32_t, Uuid7, uint32_t>> slot_keys;
                             for (auto& [slot_idx, slot_mls] : by_slot) {
+                                uint32_t slot_lod0_tris = 0u;
+                                uint32_t slot_all_tris = 0u;
+                                for (const auto& ml : slot_mls) {
+                                    slot_all_tris += ml.triangle_count;
+                                    if (ml.lod_level == 0u) slot_lod0_tris += ml.triangle_count;
+                                }
+                                const uint32_t slot_idx_cnt = (slot_lod0_tris > 0u ? slot_lod0_tris : slot_all_tris) * 3u;
                                 FVioMeshletMesh sub;
                                 sub.lod_positions = hier.gpu_mesh.lod_positions;
                                 sub.lod_normals = hier.gpu_mesh.lod_normals;
@@ -2116,7 +2274,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                 sub.lod_count = hier.lod_count;
                                 Uuid7 skey = Uuid7::New();
                                 if (device_->UploadMeshletMesh(skey, sub)) {
-                                    slot_keys.emplace_back(slot_idx, skey);
+                                    slot_keys.emplace_back(slot_idx, skey, slot_idx_cnt);
                                 }
                             }
                             if (!slot_keys.empty()) cs.multi_mat_meshlet_keys[sm->ObjectId] = std::move(slot_keys);
@@ -2126,20 +2284,18 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         auto mmit = cs.multi_mat_meshlet_keys.find(sm->ObjectId);
                         if (mmit != cs.multi_mat_meshlet_keys.end() && !mmit->second.empty()) {
                             const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
-                            const uint32_t sec_tris = std::max(1u, static_cast<uint32_t>(lod0_auto.GetNumTriangles()) /
-                                                                   static_cast<uint32_t>(mmit->second.size()));
-                            for (const auto& [slot_idx, skey] : mmit->second) {
+                            for (const auto& [slot_idx, skey, slot_idx_cnt] : mmit->second) {
                                 RenderDrawItem item{};
                                 item.mesh_id = skey;
                                 item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
                                 item.first_index = 0;
-                                item.index_count = sec_tris * 3u;
+                                item.index_count = slot_idx_cnt;
                                 item.uniforms.model = model;
                                 item.geometry_revision = 1u;
                                 item.use_meshlet_shader = true;
                                 bindMaterial(smc->GetMaterial(static_cast<int32>(slot_idx)), item);
                                 computeDistAndShadow(pc, item);
-                                total_tris += sec_tris;
+                                total_tris += slot_idx_cnt / 3u;
                                 draws.push_back(item);
                             }
                             break;
@@ -2230,7 +2386,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 }
 
                 // Live VioMeshlet Clustered LOD DAG Rendering Path (Metal 3 Hardware Mesh Shaders + CPU fallback)
-                if (sm->MeshletData && !sm->MeshletData->meshlets.empty() && cvarEnabled(TEXT("r.VioMeshlet"))) {
+                if (in_view && sm->MeshletData && !sm->MeshletData->meshlets.empty() && cvarEnabled(TEXT("r.VioMeshlet"))) {
                     if (device_->SupportsMeshShaders()) {
                         // Ensure LOD0 static mesh is uploaded so ShadowCSM casts accurate shadows
                         auto& lod0 = sm->GetRenderData()->LODResources[0];
@@ -2413,6 +2569,36 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 smc->bRenderStateDirty = false;
 
                 const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
+                if (!in_view) {
+                    UMaterialInterface* m0 = smc->GetMaterial(0);
+                    if (m0 && m0->GetEffectiveBlendMode() == BLEND_Translucent) {
+                        break;
+                    }
+                    RenderDrawItem item{};
+                    item.mesh_id = key;
+                    item.vertex_count = lod_vcount;
+                    item.first_index = 0;
+                    item.index_count = lod_icount;
+                    item.uniforms.model = model;
+                    item.geometry_revision = rev;
+                    item.shadow_only = true;
+                    item.translucent = false;
+                    item.uniforms.base_color[3] = 1.f;
+                    if (m0 && m0->GetEffectiveBlendMode() == BLEND_Masked) {
+                        item.masked = true;
+                        item.opacity_mask_clip = m0->GetEffectiveOpacityMaskClipValue();
+                        item.uniforms.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
+                        item.uniforms.base_color[3] = std::clamp(m0->GetEffectiveBaseColorTint().A, 0.f, 1.f);
+                        Uuid7 albedo_id = uploadTexIfNeeded(m0->GetEffectiveBaseColorTexture());
+                        if (albedo_id.IsValid()) {
+                            item.texture_id = albedo_id;
+                            item.uniforms.material_params[3] = 1.f;
+                        }
+                    }
+                    computeDistAndShadow(pc, item);
+                    draws.push_back(item);
+                    break;
+                }
                 if (!lod.Sections.IsEmpty()) {
                     for (const auto& sec : lod.Sections) {
                         if (sec.IndexCount < 3) continue;
@@ -3216,15 +3402,19 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         if (draws.size() > draw_start_idx) {
             auto prev_it = cs.prev_comp_models.find(pc->ObjectId);
             const bool had_prev = (prev_it != cs.prev_comp_models.end());
+            const GpuMat4 prev_m = had_prev ? prev_it->second : draws[draw_start_idx].uniforms.model;
             for (size_t di = draw_start_idx; di < draws.size(); ++di) {
                 draws[di].actor_pick_id = actor_pick;
-                draws[di].prev_model = had_prev ? prev_it->second : draws[di].uniforms.model;
+                draws[di].prev_model = had_prev ? prev_m : draws[di].uniforms.model;
                 draws[di].has_prev_model = true;
             }
-            curr_comp_models[pc->ObjectId] = draws[draw_start_idx].uniforms.model;
+            if (had_prev) {
+                prev_it->second = draws[draw_start_idx].uniforms.model;
+            } else {
+                cs.prev_comp_models.emplace(pc->ObjectId, draws[draw_start_idx].uniforms.model);
+            }
         }
     }
-    cs.prev_comp_models = std::move(curr_comp_models);
 
     // Bind final stable pointers from frame-scoped staging pools
     for (const auto& r : pending_inst_refs) {
@@ -3354,14 +3544,20 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         const double t_bl0 = FPlatformTime::Seconds();
         const bool high_poly_scene = (cs.prev_frame_tris > 2000000u);
         const uint32_t cfg_max_new_blas = static_cast<uint32_t>(std::max(1, cvarInt(TEXT("r.RayTracing.MaxNewBlasPerFrame"), 8)));
+        const bool throttle_rt_stream = (!profile_frame1 && draws.size() > 64u && skin_dispatches.empty() && rt_mode < 2);
         const uint32_t max_new_blas = (rt_mode >= 2) ? 4096u
-            : (high_poly_scene ? std::min<uint32_t>(cfg_max_new_blas, 4u) : cfg_max_new_blas);
+            : (profile_frame1 ? 1024u
+            : (throttle_rt_stream ? (((cs.frame_counter % 45u) == 0u) ? 1u : 0u)
+            : (high_poly_scene ? std::min<uint32_t>(cfg_max_new_blas, 4u) : cfg_max_new_blas)));
         const uint32_t max_new_blas_tris = (rt_mode >= 2) ? UINT32_MAX
-            : static_cast<uint32_t>(std::max(10000, cvarInt(TEXT("r.RayTracing.MaxNewBlasTrisPerFrame"), 120000)));
+            : (profile_frame1 ? 3000000u
+            : static_cast<uint32_t>(std::max(10000, cvarInt(TEXT("r.RayTracing.MaxNewBlasTrisPerFrame"), 120000))));
         const double max_blas_ms = (rt_mode >= 2) ? 1000.0
-            : static_cast<double>(std::max(0.25f, cvarFloat(TEXT("r.RayTracing.MaxBlasBuildMs"), 4.0f)));
+            : (profile_frame1 ? 250.0
+            : (throttle_rt_stream ? 1.5
+            : static_cast<double>(std::max(0.25f, cvarFloat(TEXT("r.RayTracing.MaxBlasBuildMs"), 4.0f)))));
         const uint32_t max_tlas_insts = (rt_mode >= 2) ? 4096u
-            : static_cast<uint32_t>(std::clamp(cvarInt(TEXT("r.RayTracing.MaxTlasInstances"), 256), 16, 4096));
+            : static_cast<uint32_t>(std::clamp(cvarInt(TEXT("r.RayTracing.MaxTlasInstances"), 1536), 16, 4096));
         const float max_blas_dist_cm = (rt_mode >= 2) ? 1.0e9f
             : std::max(500.0f, cvarFloat(TEXT("r.RayTracing.MaxBlasDistCm"), 18000.0f));
 
@@ -3369,54 +3565,98 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             const RenderDrawItem* draw = nullptr;
             float dist_cm = 0.0f;
         };
-        std::vector<RtDrawCandidate> rt_cands;
-        rt_cands.reserve(draws.size());
-        for (const auto& d : draws) {
-            if (d.translucent || !d.mesh_id.IsValid()) continue;
-            const float dx = d.bound_origin[0] - frame.camera_pos[0];
-            const float dy = d.bound_origin[1] - frame.camera_pos[1];
-            const float dz = d.bound_origin[2] - frame.camera_pos[2];
-            const float dist = std::max(0.0f, std::sqrt(dx * dx + dy * dy + dz * dz) - d.bound_radius);
-            if (dist <= max_blas_dist_cm) {
-                rt_cands.push_back({&d, dist});
-            }
-        }
-        std::stable_sort(rt_cands.begin(), rt_cands.end(),
-                         [](const RtDrawCandidate& a, const RtDrawCandidate& b) { return a.dist_cm < b.dist_cm; });
-
+        const bool skip_rt_rebuild = device_->HasRayTracingTLAS() && throttle_rt_stream &&
+                                     max_new_blas == 0u && skin_dispatches.empty() &&
+                                     ((cs.frame_counter % 240u) != 0u);
         uint32_t new_blas_this_frame = 0u;
         uint32_t new_blas_tris = 0u;
-        std::vector<RtInstanceDesc> rt_instances;
-        rt_instances.reserve(std::min<size_t>(rt_cands.size(), max_tlas_insts));
-        uint64_t rt_hash = 14695981039346656037ULL;
-        for (const auto& cand : rt_cands) {
-            const RenderDrawItem& d = *cand.draw;
-            if (rt_instances.size() >= max_tlas_insts) break;
-            if (cs.rt_blas_built.find(d.mesh_id) == cs.rt_blas_built.end()) {
-                const double elapsed_ms = (FPlatformTime::Seconds() - t_bl0) * 1000.0;
-                const bool within_budget = (new_blas_this_frame == 0u) ||
-                    (new_blas_this_frame < max_new_blas &&
-                     new_blas_tris < max_new_blas_tris &&
-                     elapsed_ms < max_blas_ms);
-                if (within_budget && device_->BuildRayTracingBLAS(d.mesh_id)) {
-                    cs.rt_blas_built.insert(d.mesh_id);
-                    new_blas_this_frame++;
-                    new_blas_tris += d.index_count / 3u;
+        if (skip_rt_rebuild) {
+            cs.rt_stats.blas_built_total = static_cast<uint32_t>(cs.rt_blas_built.size());
+            cs.rt_stats.blas_built_this_frame = 0u;
+            cs.rt_stats.tlas_instances = cs.last_rt_tlas_instances;
+            cs.rt_stats.rt_active = device_->HasRayTracingTLAS() && (cs.last_rt_tlas_instances > 0u);
+        } else {
+            std::vector<RtDrawCandidate> rt_cands;
+            rt_cands.reserve(draws.size());
+            for (const auto& d : draws) {
+                if (d.translucent || !d.mesh_id.IsValid()) continue;
+                const float dx = d.bound_origin[0] - frame.camera_pos[0];
+                const float dy = d.bound_origin[1] - frame.camera_pos[1];
+                const float dz = d.bound_origin[2] - frame.camera_pos[2];
+                const float dist = std::max(0.0f, std::sqrt(dx * dx + dy * dy + dz * dz) - d.bound_radius);
+                if (dist <= max_blas_dist_cm) {
+                    rt_cands.push_back({&d, dist});
                 }
             }
-            if (cs.rt_blas_built.find(d.mesh_id) == cs.rt_blas_built.end()) continue;
-            const float ar = std::clamp(d.uniforms.base_color[0], 0.0f, 1.0f);
-            const float ag = std::clamp(d.uniforms.base_color[1], 0.0f, 1.0f);
-            const float ab = std::clamp(d.uniforms.base_color[2], 0.0f, 1.0f);
-            const float er = std::max(0.0f, d.uniforms.base_color[0] - 1.0f);
-            const float eg = std::max(0.0f, d.uniforms.base_color[1] - 1.0f);
-            const float eb = std::max(0.0f, d.uniforms.base_color[2] - 1.0f);
-            if (d.instance_models && d.instance_count > 0) {
-                const uint32_t lim = std::min<uint32_t>(d.instance_count, max_tlas_insts - static_cast<uint32_t>(rt_instances.size()));
-                for (uint32_t ii = 0; ii < lim; ++ii) {
+            std::stable_sort(rt_cands.begin(), rt_cands.end(),
+                             [](const RtDrawCandidate& a, const RtDrawCandidate& b) { return a.dist_cm < b.dist_cm; });
+
+            std::vector<RtInstanceDesc> rt_instances;
+            rt_instances.reserve(std::min<size_t>(rt_cands.size(), max_tlas_insts));
+            uint64_t rt_hash = 14695981039346656037ULL;
+            for (const auto& cand : rt_cands) {
+                const RenderDrawItem& d = *cand.draw;
+                if (rt_instances.size() >= max_tlas_insts) break;
+                if (cs.rt_blas_built.find(d.mesh_id) == cs.rt_blas_built.end()) {
+                    const double elapsed_ms = (FPlatformTime::Seconds() - t_bl0) * 1000.0;
+                    const bool within_budget = (max_new_blas > 0u) && (
+                        (new_blas_this_frame == 0u) ||
+                        (new_blas_this_frame < max_new_blas &&
+                         new_blas_tris < max_new_blas_tris &&
+                         elapsed_ms < max_blas_ms));
+                    if (within_budget && device_->BuildRayTracingBLAS(d.mesh_id)) {
+                        cs.rt_blas_built.insert(d.mesh_id);
+                        new_blas_this_frame++;
+                        new_blas_tris += d.index_count / 3u;
+                    }
+                }
+                if (cs.rt_blas_built.find(d.mesh_id) == cs.rt_blas_built.end()) continue;
+                float ar = std::clamp(d.uniforms.base_color[0], 0.0f, 1.0f);
+                float ag = std::clamp(d.uniforms.base_color[1], 0.0f, 1.0f);
+                float ab = std::clamp(d.uniforms.base_color[2], 0.0f, 1.0f);
+                const Uuid7 rt_tex_id = d.custom_texture_ids[0].IsValid() ? d.custom_texture_ids[0] : d.texture_id;
+                if (rt_tex_id.IsValid()) {
+                    auto ait = cs.tex_mean_albedo.find(rt_tex_id);
+                    if (ait != cs.tex_mean_albedo.end()) {
+                        ar *= ait->second[0];
+                        ag *= ait->second[1];
+                        ab *= ait->second[2];
+                    }
+                }
+                float er = std::max(0.0f, d.uniforms.base_color[0] - 1.0f);
+                float eg = std::max(0.0f, d.uniforms.base_color[1] - 1.0f);
+                float eb = std::max(0.0f, d.uniforms.base_color[2] - 1.0f);
+                if (d.uniforms.extra_params[2] > 0.01f) {
+                    uint32_t em_pk = 0u;
+                    std::memcpy(&em_pk, &d.uniforms.extra_params[3], 4u);
+                    if ((em_pk >> 24u) == 0x3Fu) {
+                        er = static_cast<float>((em_pk >> 16u) & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
+                        eg = static_cast<float>((em_pk >> 8u) & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
+                        eb = static_cast<float>(em_pk & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
+                    } else {
+                        er = ar * d.uniforms.extra_params[2];
+                        eg = ag * d.uniforms.extra_params[2];
+                        eb = ab * d.uniforms.extra_params[2];
+                    }
+                }
+                if (d.instance_models && d.instance_count > 0) {
+                    const uint32_t lim = std::min<uint32_t>(d.instance_count, max_tlas_insts - static_cast<uint32_t>(rt_instances.size()));
+                    for (uint32_t ii = 0; ii < lim; ++ii) {
+                        RtInstanceDesc desc{};
+                        desc.mesh_id = d.mesh_id;
+                        desc.transform = d.instance_models[ii];
+                        desc.mask = 0xFFu;
+                        desc.albedo[0] = ar; desc.albedo[1] = ag; desc.albedo[2] = ab;
+                        desc.roughness = d.uniforms.material_params[0];
+                        desc.emissive[0] = er; desc.emissive[1] = eg; desc.emissive[2] = eb;
+                        rt_instances.push_back(desc);
+                        rt_hash ^= static_cast<uint64_t>(std::hash<Uuid7>{}(d.mesh_id));
+                        rt_hash *= 1099511628211ULL;
+                    }
+                } else {
                     RtInstanceDesc desc{};
                     desc.mesh_id = d.mesh_id;
-                    desc.transform = d.instance_models[ii];
+                    desc.transform = d.uniforms.model;
                     desc.mask = 0xFFu;
                     desc.albedo[0] = ar; desc.albedo[1] = ag; desc.albedo[2] = ab;
                     desc.roughness = d.uniforms.material_params[0];
@@ -3425,35 +3665,30 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     rt_hash ^= static_cast<uint64_t>(std::hash<Uuid7>{}(d.mesh_id));
                     rt_hash *= 1099511628211ULL;
                 }
-            } else {
-                RtInstanceDesc desc{};
-                desc.mesh_id = d.mesh_id;
-                desc.transform = d.uniforms.model;
-                desc.mask = 0xFFu;
-                desc.albedo[0] = ar; desc.albedo[1] = ag; desc.albedo[2] = ab;
-                desc.roughness = d.uniforms.material_params[0];
-                desc.emissive[0] = er; desc.emissive[1] = eg; desc.emissive[2] = eb;
-                rt_instances.push_back(desc);
-                rt_hash ^= static_cast<uint64_t>(std::hash<Uuid7>{}(d.mesh_id));
-                rt_hash *= 1099511628211ULL;
             }
-        }
-        // Refit dynamic skinned mesh BLASes when already built so RT tracks skeletal poses
-        for (const auto& sd : skin_dispatches) {
-            if (cs.rt_blas_built.find(sd.instance_mesh_id) != cs.rt_blas_built.end()) {
-                device_->RefitRayTracingBLAS(sd.instance_mesh_id);
-                rt_hash ^= 0x9E3779B97F4A7C15ULL;
+            // Refit dynamic skinned mesh BLASes when already built so RT tracks skeletal poses
+            for (const auto& sd : skin_dispatches) {
+                if (cs.rt_blas_built.find(sd.instance_mesh_id) != cs.rt_blas_built.end()) {
+                    device_->RefitRayTracingBLAS(sd.instance_mesh_id);
+                    rt_hash ^= 0x9E3779B97F4A7C15ULL;
+                }
             }
-        }
-        if (!rt_instances.empty() && (!device_->HasRayTracingTLAS() || cs.last_rt_hash != rt_hash)) {
-            if (device_->BuildRayTracingTLAS(rt_instances)) {
-                cs.last_rt_hash = rt_hash;
+            const bool tlas_needed = !device_->HasRayTracingTLAS()
+                || new_blas_this_frame > 0u
+                || !skin_dispatches.empty()
+                || (draws.size() <= 64u && cs.last_rt_hash != rt_hash)
+                || ((cs.frame_counter % 240u) == 0u && cs.last_rt_hash != rt_hash);
+            if (!rt_instances.empty() && tlas_needed) {
+                if (device_->BuildRayTracingTLAS(rt_instances)) {
+                    cs.last_rt_hash = rt_hash;
+                    cs.last_rt_tlas_instances = static_cast<uint32_t>(rt_instances.size());
+                }
             }
+            cs.rt_stats.blas_built_total = static_cast<uint32_t>(cs.rt_blas_built.size());
+            cs.rt_stats.blas_built_this_frame = new_blas_this_frame;
+            cs.rt_stats.tlas_instances = static_cast<uint32_t>(rt_instances.size());
+            cs.rt_stats.rt_active = device_->HasRayTracingTLAS() && !rt_instances.empty();
         }
-        cs.rt_stats.blas_built_total = static_cast<uint32_t>(cs.rt_blas_built.size());
-        cs.rt_stats.blas_built_this_frame = new_blas_this_frame;
-        cs.rt_stats.tlas_instances = static_cast<uint32_t>(rt_instances.size());
-        cs.rt_stats.rt_active = device_->HasRayTracingTLAS() && !rt_instances.empty();
         if (profile_frame1) pf_blas_ms += (FPlatformTime::Seconds() - t_bl0) * 1000.0;
     }
 
@@ -3750,7 +3985,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     double t1 = FPlatformTime::Seconds();
     out_metrics.render_ms = (t1 - t0) * 1000.0;
     out_metrics.gpu_ms = device_->LastFrameGpuMs();
-    out_metrics.draw_calls = static_cast<uint32_t>(draws.size());
+    uint32_t visible_draws = 0;
+    for (const auto& d : draws) {
+        if (!d.shadow_only) ++visible_draws;
+    }
+    out_metrics.draw_calls = visible_draws;
     out_metrics.draws_culled = draws_culled;
     out_metrics.triangles = total_tris;
     out_metrics.skinned_meshes = skinned_cnt;

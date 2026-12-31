@@ -106,6 +106,9 @@ public:
         for (const FName& n : kTintNames) {
             if (const FLinearColor* V = VectorParameters.Find(n)) return *V;
         }
+        if (const FLinearColor* V = VectorParameters.Find(FName(TEXT("BaseColorFactor")))) {
+            return *V;
+        }
         if (ParentMaterial) return ParentMaterial->GetEffectiveBaseColorTint();
         return FLinearColor::White;
     }

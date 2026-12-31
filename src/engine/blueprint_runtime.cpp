@@ -845,6 +845,10 @@ static const char* VillagerStateName(EVioVillagerState st) {
 
 static void TickCropoutVillagerTasks(UWorld* world, float delta_seconds) {
     if (!world || delta_seconds <= 0.0f) return;
+    if (world->Actors.Num() > 64 && ActiveRuntimesByActorId().empty()) {
+        std::lock_guard<std::mutex> lk(VillagerTaskMutex());
+        if (ActiveVillagerTasksByActorId().empty()) return;
+    }
 
     // 1. Discover any BP_Villager actors with dynamic TargetResource/TargetBuilding/TargetActor assignments
     AActor* gm = ResolveGameModeActor(world);
@@ -880,6 +884,50 @@ static void TickCropoutVillagerTasks(UWorld* world, float delta_seconds) {
                 }
                 task.action_timer = 0.0f;
             }
+        }
+    }
+
+    // 1b. Autonomous idle villager harvesting/patrol after startup settle
+    if (world->GetTimeSeconds() >= 0.35) {
+        std::vector<AActor*> res_nodes;
+        for (AActor* r : world->Actors) {
+            if (!::IsValid(r) || r->bHidden) continue;
+            if (IsResourceNodeActor(r)) res_nodes.push_back(r);
+        }
+        size_t vil_idx = 0;
+        for (AActor* a : world->Actors) {
+            if (!IsVillagerActor(a)) continue;
+            std::lock_guard<std::mutex> lk(VillagerTaskMutex());
+            auto& existing = ActiveVillagerTasksByActorId();
+            auto it = existing.find(a->ObjectId);
+            if (it == existing.end()) {
+                FVioVillagerTaskState task;
+                task.villager_id = a->ObjectId;
+                task.game_mode_id = gm ? gm->ObjectId : Uuid7::Nil();
+                if (AActor* tc = FindNearestActorMatching(world, a->GetActorLocation(), "BPC_TownCenter", a)) {
+                    task.dropoff_actor_id = tc->ObjectId;
+                }
+                if (!res_nodes.empty()) {
+                    AActor* res = res_nodes[vil_idx % res_nodes.size()];
+                    task.target_actor_id = res->ObjectId;
+                    task.resource_type = InferResourceTypeFromActor(res);
+                    task.state = EVioVillagerState::MovingToResource;
+                    task.move_speed = 240.0f;
+                } else {
+                    const double ang = static_cast<double>(vil_idx) * 2.0943951;
+                    task.state = EVioVillagerState::Idle;
+                    task.has_move_destination = true;
+                    task.move_destination = FVector(std::cos(ang) * 900.0, std::sin(ang) * 900.0, a->GetActorLocation().Z);
+                    task.move_speed = 240.0f;
+                }
+                existing[a->ObjectId] = std::move(task);
+            } else if (it->second.state == EVioVillagerState::Idle && !it->second.has_move_destination && res_nodes.empty()) {
+                const double ang = world->GetTimeSeconds() * 0.45 + static_cast<double>(vil_idx) * 2.0943951;
+                it->second.has_move_destination = true;
+                it->second.move_destination = FVector(std::cos(ang) * 950.0, std::sin(ang) * 950.0, a->GetActorLocation().Z);
+                it->second.move_speed = 240.0f;
+            }
+            ++vil_idx;
         }
     }
 
@@ -5792,22 +5840,26 @@ void TickWorldBlueprintRuntimes(UWorld* world, float delta_seconds) {
     // Tick per-world UUIDv7 latent actions (Delay / RetriggerableDelay / AsyncLoadAsset)
     FVioLatentActionManager::Get().TickWorld(world, delta_seconds);
     // Snapshot actors so Blueprint BeginPlay/Tick spawning new actors never invalidates iteration
-    TArray<AActor*> snap = world->Actors;
-    for (AActor* actor : snap) {
-        if (!actor || actor->bHidden) continue;
-        auto it = ActiveRuntimesByActorId().find(actor->ObjectId);
-        if (it == ActiveRuntimesByActorId().end() || !it->second) continue;
-        auto* rt = it->second;
-        if (!rt->bBeginPlayExecuted) rt->ExecuteBeginPlay();
-        rt->ExecuteTick(delta_seconds);
+    if (!ActiveRuntimesByActorId().empty()) {
+        TArray<AActor*> snap = world->Actors;
+        for (AActor* actor : snap) {
+            if (!actor || actor->bHidden) continue;
+            auto it = ActiveRuntimesByActorId().find(actor->ObjectId);
+            if (it == ActiveRuntimesByActorId().end() || !it->second) continue;
+            auto* rt = it->second;
+            if (!rt->bBeginPlayExecuted) rt->ExecuteBeginPlay();
+            rt->ExecuteTick(delta_seconds);
+        }
     }
     // Tick active Cropout villager harvest, town-center deposit, and building construction cycles
     TickCropoutVillagerTasks(world, delta_seconds);
 
     // Ensure any runtime-generated island has welded terrain, stylized M_Island bindings, surrounding ocean, and seated props
-    for (AActor* actor : world->Actors) {
+    for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
+        if (!pc || pc->PrimitiveKind != EPrimitiveKind::ProceduralMesh) continue;
+        AActor* actor = pc->GetOwner();
         if (!::IsValid(actor) || actor->bHidden) continue;
-        if (auto* dm = actor->FindComponentByClass<UVioDynamicMeshComponent>(); dm && IsIslandDynamicMesh(dm)) {
+        if (auto* dm = Cast<UVioDynamicMeshComponent>(pc); dm && IsIslandDynamicMesh(dm)) {
             if (!dm->bIslandWelded || dm->WeldedGridSize == 0) dm->WeldAndRemeshIsland();
             EnsureIslandMaterialBindings(dm);
             EnsureStylizedOceanForIsland(world, dm);

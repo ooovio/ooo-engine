@@ -151,23 +151,40 @@ void FVioVirtualShadowMap::UpdateClipmaps(const FVector& camera_pos, const FVect
         const int64_t new_origin_x = static_cast<int64_t>(std::floor(cam_x / page_size_ws));
         const int64_t new_origin_y = static_cast<int64_t>(std::floor(cam_y / page_size_ws));
 
+        const double depth_half = std::max(static_cast<double>(cm.half_extent_cm) * 1.5, 4500.0);
+        const double z_snap = depth_half * 0.5;
+        int64_t new_origin_z = cm.page_origin_z;
+        if (!initialized_) {
+            new_origin_z = static_cast<int64_t>(std::llround(cam_z / z_snap));
+        } else {
+            const double cur_snapped_z = static_cast<double>(cm.page_origin_z) * z_snap;
+            if (std::fabs(cam_z - cur_snapped_z) > depth_half * 0.45) {
+                new_origin_z = static_cast<int64_t>(std::llround(cam_z / z_snap));
+            }
+        }
+
         if (initialized_) {
-            const int64_t dx = new_origin_x - cm.page_origin_x;
-            const int64_t dy = new_origin_y - cm.page_origin_y;
-            if (dx != 0 || dy != 0) {
-                ScrollClipmapPages(lvl, dx, dy);
+            if (new_origin_z != cm.page_origin_z) {
+                FreeClipmapPages(lvl);
+            } else {
+                const int64_t dx = new_origin_x - cm.page_origin_x;
+                const int64_t dy = new_origin_y - cm.page_origin_y;
+                if (dx != 0 || dy != 0) {
+                    ScrollClipmapPages(lvl, dx, dy);
+                }
             }
         }
 
         cm.page_origin_x = new_origin_x;
         cm.page_origin_y = new_origin_y;
+        cm.page_origin_z = new_origin_z;
 
-        // Snap clipmap center to exact virtual page boundaries (guarantees zero texel shimmer!)
+        // Snap clipmap center to exact virtual page boundaries (guarantees zero texel shimmer and zero Z-drift!)
         const double snapped_x = static_cast<double>(new_origin_x) * page_size_ws;
         const double snapped_y = static_cast<double>(new_origin_y) * page_size_ws;
-        cm.snapped_center_ws = light_right * snapped_x + light_up * snapped_y + fwd * cam_z;
+        const double snapped_z = static_cast<double>(new_origin_z) * z_snap;
+        cm.snapped_center_ws = light_right * snapped_x + light_up * snapped_y + fwd * snapped_z;
 
-        const double depth_half = std::max(static_cast<double>(cm.half_extent_cm) * 2.5, 10000.0);
         const FVector light_eye = cm.snapped_center_ws + sun * depth_half;
         const GpuMat4 view = MakeLookAtMatrixZUp(light_eye, cm.snapped_center_ws, FVector::UpVector);
         const GpuMat4 proj = MakeOrthoMatrixZUp(cm.half_extent_cm, 10.0f, static_cast<float>(depth_half * 2.0));

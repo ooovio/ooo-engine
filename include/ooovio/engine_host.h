@@ -3,6 +3,7 @@
 #include "ooovio/rhi.h"
 #include "ooovio/umap_loader.h"
 #include <string>
+#include <utility>
 #include <vector>
 
 class UWorld;
@@ -27,7 +28,13 @@ struct RunOptions {
     RHIBackendPreference rhi_backend = RHIBackendPreference::Auto;
     int width = 1280;
     int height = 720;
-    int max_frames = 0;       // 0 = run until RequestExit() or window close
+    int window_width = 0;     // 0 = match render width; >0 = fixed internal render res scaled to window
+    int window_height = 0;    // 0 = match render height
+    std::vector<std::pair<std::string, std::string>> cvar_overrides;
+    std::string camera_path_json;
+    double max_duration_s = 0.0;      // 0 = unlimited; >0 = stop loop after wall-clock seconds
+    bool capture_rgba_stdout = false; // stream raw RGBA8 frames to binary stdout (logs -> stderr)
+    int max_frames = 0;               // 0 = run until RequestExit() or window close
     double fixed_dt = 0.0;    // 0 = real-time (clamped); >0 = deterministic fixed delta
     bool dedicated_server = false;
     uint16_t listen_port = 0;

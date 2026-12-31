@@ -35,7 +35,7 @@ static void PrintUsage() {
         "  ooovio build <project.uproject> [--out-dir <dir>] [--clean] [--verbose]\n"
         "  ooovio run <project.uproject> [--map <path>] [--module-dir <dir>] [--headless] [--rhi auto|metal|vulkan|dx12|cuda] [--dedicated-server] [--port <P>] [--connect <host:port>] [--net-key <64-hex>] [--json-log] [--json-log-file <path>]\n"
         "             [--dump-scene <path.json>] [--screenshot <path.png>]\n"
-        "             [--frames <N>] [--fixed-dt <sec>] [--width <W>] [--height <H>] [project args...]\n"
+        "             [--frames <N>] [--duration <sec>] [--fixed-dt <sec>] [--width <W>] [--height <H>] [--window-width <W>] [--window-height <H>] [--cvar <k=v>] [--camera-path <path.json>] [--capture-rgba-stdout] [project args...]\n"
         "  ooovio inspect <file.uasset|project.uproject> [--header-only]\n"
         "  ooovio import <mesh.glb|mesh.gltf|mesh.obj|mesh.usda|mesh.usdc>\n"
         "  ooovio cook <src_dir> <out.pak>\n"
@@ -182,9 +182,21 @@ int main(int argc, char** argv) {
             else if (a == "--dump-scene" && i + 1 < argc) ro.dump_scene_path = argv[++i];
             else if (a == "--screenshot" && i + 1 < argc) ro.screenshot_path = argv[++i];
             else if (a == "--frames" && i + 1 < argc) ro.max_frames = std::atoi(argv[++i]);
+            else if (a == "--duration" && i + 1 < argc) ro.max_duration_s = std::atof(argv[++i]);
+            else if (a == "--camera-path" && i + 1 < argc) ro.camera_path_json = argv[++i];
+            else if (a == "--capture-rgba-stdout") ro.capture_rgba_stdout = true;
             else if (a == "--fixed-dt" && i + 1 < argc) ro.fixed_dt = std::atof(argv[++i]);
             else if (a == "--width" && i + 1 < argc) ro.width = std::atoi(argv[++i]);
             else if (a == "--height" && i + 1 < argc) ro.height = std::atoi(argv[++i]);
+            else if (a == "--window-width" && i + 1 < argc) ro.window_width = std::atoi(argv[++i]);
+            else if (a == "--window-height" && i + 1 < argc) ro.window_height = std::atoi(argv[++i]);
+            else if (a == "--cvar" && i + 1 < argc) {
+                std::string kv = argv[++i];
+                size_t eq = kv.find('=');
+                if (eq != std::string::npos && eq > 0) {
+                    ro.cvar_overrides.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+                }
+            }
             else if (a == "--dedicated-server") { ro.dedicated_server = true; ro.headless = true; }
             else if (a == "--port" && i + 1 < argc) ro.listen_port = static_cast<uint16_t>(std::atoi(argv[++i]));
             else if (a == "--connect" && i + 1 < argc) {

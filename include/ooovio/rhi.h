@@ -348,6 +348,7 @@ struct RenderDrawItem {
     bool             masked = false;
     float            opacity_mask_clip = 0.3333f;
     bool             cast_shadow = true;
+    bool             shadow_only = false;
     bool             in_shadow_range = true;
     bool             use_meshlet_shader = false;
     float            camera_dist_sq = 0.f;

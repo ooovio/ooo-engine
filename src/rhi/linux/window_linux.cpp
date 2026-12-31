@@ -58,6 +58,10 @@ int PlatformWindow::Height() const {
     return impl_ ? impl_->height : 0;
 }
 
+PlatformInputDiagnostics PlatformWindow::GetInputDiagnostics() const {
+    return {};
+}
+
 void* CreateOffscreenMetalLayer(int /*width*/, int /*height*/) {
     return nullptr;
 }

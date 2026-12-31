@@ -55,6 +55,16 @@ void ApplyGamepadStateToPlayerController(APlayerController* pc,
                                          GamepadPrevState& prev,
                                          float deadzone = 0.15f);
 
+struct PlatformInputDiagnostics {
+    bool raw_mouse_registered = false;
+    bool raw_keyboard_registered = false;
+    bool raw_gamepad_registered = false;
+    bool xinput_loaded = false;
+    bool wgi_available = false;
+    uint32_t connected_gamepads = 0;
+    uint32_t hotplug_events = 0;
+};
+
 class PlatformWindow {
 public:
     PlatformWindow();
@@ -67,6 +77,7 @@ public:
     void* GetNativeHandle() const;
     int Width() const;
     int Height() const;
+    PlatformInputDiagnostics GetInputDiagnostics() const;
 
 #ifdef _WIN32
     struct Impl;

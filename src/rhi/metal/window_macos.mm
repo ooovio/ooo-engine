@@ -304,6 +304,10 @@ void* PlatformWindow::GetNativeHandle() const { return (__bridge void*)impl_->me
 int PlatformWindow::Width() const { return impl_->width; }
 int PlatformWindow::Height() const { return impl_->height; }
 
+PlatformInputDiagnostics PlatformWindow::GetInputDiagnostics() const {
+    return {};
+}
+
 void* CreateOffscreenMetalLayer(int width, int height) {
     @autoreleasepool {
         CAMetalLayer* layer = [CAMetalLayer layer];

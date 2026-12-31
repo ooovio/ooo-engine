@@ -10,6 +10,7 @@ import csv
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -329,11 +330,27 @@ class ProcMonitor:
             self.stop_evt.wait(self.interval)
 
 
+def _host_os_label() -> str:
+    if platform.system() == "Linux":
+        try:
+            for line in Path("/etc/os-release").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    val = line.split("=", 1)[1].strip().strip('"')
+                    if val:
+                        return val
+        except OSError:
+            pass
+    return f"{platform.system()} {platform.release()}"
+
+
 def ensure_bistro_project(work_dir: Path, ue_cmd: Path, ue_ver: str, skip_download: bool, skip_map_build: bool) -> None:
     src_dir = work_dir / "SourceAssets"
     src_dir.mkdir(parents=True, exist_ok=True)
     glb = src_dir / "lumberyard_bistro.glb"
     lic = src_dir / "LICENSE_CC_BY_4_0.txt"
+    map_file = work_dir / "Content" / "Maps" / "BistroPlaza.umap"
+    cam_json = work_dir / "camera_path.json"
+    need_map_build = not skip_map_build and (not map_file.is_file() or not cam_json.is_file())
     if not skip_download:
         if not glb.is_file() or glb.stat().st_size < 10_000_000:
             log(f"Downloading Amazon Lumberyard Bistro GLB -> {glb}")
@@ -343,7 +360,7 @@ def ensure_bistro_project(work_dir: Path, ue_cmd: Path, ue_ver: str, skip_downlo
                 urllib.request.urlretrieve(CC_BY_4_0_URL, lic)
             except Exception:
                 urllib.request.urlretrieve(BISTRO_LICENSE_URL, lic)
-    if not glb.is_file():
+    if need_map_build and not glb.is_file():
         raise FileNotFoundError(f"Missing Bistro GLB at {glb}")
 
     uproject = work_dir / "BistroShowcase.uproject"
@@ -388,9 +405,7 @@ def ensure_bistro_project(work_dir: Path, ue_cmd: Path, ue_ver: str, skip_downlo
             encoding="utf-8",
         )
 
-    map_file = work_dir / "Content" / "Maps" / "BistroPlaza.umap"
-    cam_json = work_dir / "camera_path.json"
-    if not skip_map_build and (not map_file.is_file() or not cam_json.is_file()):
+    if need_map_build:
         log("Building BistroPlaza.umap and BistroFlythrough sequence via UnrealEditor-Cmd")
         env = os.environ.copy()
         env["BISTRO_PROJECT_DIR"] = str(work_dir)
@@ -411,16 +426,48 @@ def measure_build_cook(work_dir: Path, ue_cmd: Path, ue_root: Path, ooo: Path, t
     if cooked_dir.exists():
         shutil.rmtree(cooked_dir, ignore_errors=True)
     log(f"Stage 2a: Measuring UE fresh cook ({target_plat})")
-    t0 = time.perf_counter()
-    rc_ue = subprocess.run([
-        str(ue_cmd), str(uproject), "-run=Cook", f"-TargetPlatform={target_plat}",
-        "-Map=/Game/Maps/BistroPlaza", "-Unattended", "-NoP4", "-NoSplash",
-        "-notraceserver", "-notracestore", "-Log=bistro_cook.log",
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-    ue_cook_s = round(time.perf_counter() - t0, 2)
-    ue_cooked_mb = round(dir_size_bytes(cooked_dir) / (1024 * 1024), 2)
-    if rc_ue != 0:
-        log(f"WARNING: UE cook exited rc={rc_ue}; recorded wall time {ue_cook_s}s")
+    if platform.system() == "Linux":
+        def _run_linux_cook(use_nullrhi: bool) -> tuple[int, float, float]:
+            if cooked_dir.exists():
+                shutil.rmtree(cooked_dir, ignore_errors=True)
+            env = os.environ.copy()
+            cmd = [
+                str(ue_cmd), str(uproject), "-run=Cook", f"-TargetPlatform={target_plat}",
+                "-Map=/Game/Maps/BistroPlaza", "-unattended", "-nop4", "-nosplash", "-NoSound",
+                "-notraceserver", "-notracestore", "-Log=bistro_cook.log",
+            ]
+            if use_nullrhi:
+                env.pop("DISPLAY", None)
+                cmd.append("-nullrhi")
+            t_start = time.perf_counter()
+            rc = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            elapsed = round(time.perf_counter() - t_start, 2)
+            mb = round(dir_size_bytes(cooked_dir) / (1024 * 1024), 2) if cooked_dir.exists() else 0.0
+            return rc, elapsed, mb
+
+        rc_ue, ue_cook_s, ue_cooked_mb = _run_linux_cook(True)
+        if rc_ue != 0 or ue_cooked_mb <= 1.0:
+            log(f"Linux -nullrhi cook returned rc={rc_ue} ({ue_cooked_mb} MB); retrying without -nullrhi")
+            rc_ue, ue_cook_s, ue_cooked_mb = _run_linux_cook(False)
+        if rc_ue != 0 or ue_cooked_mb <= 1.0:
+            log(
+                f"WARNING: UE cook failed (rc={rc_ue}, {ue_cooked_mb} MB). "
+                "On headless Linux, ensure libnspr4 and libnss3 are installed for libUnrealEditor-MainFrame.so; "
+                "recording 0.0s / 0.0 MB."
+            )
+            ue_cook_s = 0.0
+            ue_cooked_mb = 0.0
+    else:
+        t0 = time.perf_counter()
+        rc_ue = subprocess.run([
+            str(ue_cmd), str(uproject), "-run=Cook", f"-TargetPlatform={target_plat}",
+            "-Map=/Game/Maps/BistroPlaza", "-Unattended", "-NoP4", "-NoSplash",
+            "-notraceserver", "-notracestore", "-Log=bistro_cook.log",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        ue_cook_s = round(time.perf_counter() - t0, 2)
+        ue_cooked_mb = round(dir_size_bytes(cooked_dir) / (1024 * 1024), 2)
+        if rc_ue != 0:
+            log(f"WARNING: UE cook exited rc={rc_ue}; recorded wall time {ue_cook_s}s")
 
     pkg_dir = work_dir / "Saved" / "OooPackageBench"
     if pkg_dir.exists():
@@ -689,19 +736,55 @@ def capture_ue_mrq(work_dir: Path, ue_exe: Path, ffmpeg: Path, ffprobe: Path,
         env["MRQ_START_FRAME"] = "0"
         env["MRQ_END_FRAME"] = str(n_frames)
         mrq_py = (SCRIPT_DIR / "render_ue_mrq.py").as_posix()
-        log(f"Stage 4: Capturing UE5 MRQ {n_frames} frames ({width}x{height} @{fps}fps)")
+        log(f"Stage 4: Capturing UE5 {n_frames} frames ({width}x{height} @{fps}fps)")
         t0 = time.perf_counter()
-        rc = subprocess.run([
-            str(ue_exe), str(work_dir / "BistroShowcase.uproject"),
-            f"-ExecCmds=py {mrq_py}",
-            "-RenderOffScreen", "-NoSound", "-NoSplash", "-unattended",
-            "-nop4", "-notraceserver", "-notracestore",
-            "-Log=ue_mrq_full.log",
-        ], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if platform.system() == "Linux":
+            # UE 5.9.0 Linux MovieRenderPipeline hits an upstream timing bug (frozen/inverted frames);
+            # AutomatedLevelSequenceCapture renders crisp, moving, right-side-up 1080p60 frames on Linux Vulkan.
+            exec_cmds = (
+                "r.Lumen.HardwareRayTracing 1,"
+                "r.RayTracing.Shadows 1,"
+                "r.RayTracing.Skylight 1,"
+                "r.MotionBlurQuality 0,"
+                "sg.ViewDistanceQuality 3,"
+                "sg.ShadowQuality 3,"
+                "sg.GlobalIlluminationQuality 3,"
+                "sg.ReflectionQuality 3,"
+                "sg.PostProcessQuality 3,"
+                "sg.TextureQuality 3,"
+                "sg.EffectsQuality 3,"
+                "sg.FoliageQuality 3,"
+                "sg.ShadingQuality 3"
+            )
+            rc = subprocess.run([
+                str(ue_exe), str(work_dir / "BistroShowcase.uproject"), "/Game/Maps/BistroPlaza",
+                "-game", "-RenderOffScreen", f"-ResX={width}", f"-ResY={height}", "-ForceRes", "-Windowed",
+                "-LevelSequence=/Game/Maps/BistroFlythrough",
+                "-MovieSceneCaptureType=/Script/MovieSceneCapture.AutomatedLevelSequenceCapture",
+                f"-MovieFolder={tmp_dir}", "-MovieName=frame_{frame}", "-MovieFormat=JPG",
+                f"-MovieFrameRate={fps}", "-MovieQuality=95",
+                "-MovieStartFrame=0", f"-MovieEndFrame={n_frames}",
+                "-MovieWarmUpFrames=8", "-NoScreenMessages", "-NoLoadingScreen",
+                "-NoSound", "-NoSplash", "-NoVSync", "-unattended",
+                "-nop4", "-notraceserver", "-notracestore",
+                f"-ExecCmds={exec_cmds}",
+                "-Log=ue_mrq_full.log",
+            ], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        else:
+            rc = subprocess.run([
+                str(ue_exe), str(work_dir / "BistroShowcase.uproject"),
+                f"-ExecCmds=py {mrq_py}",
+                "-RenderOffScreen", "-NoSound", "-NoSplash", "-unattended",
+                "-nop4", "-notraceserver", "-notracestore",
+                "-Log=ue_mrq_full.log",
+            ], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
         elapsed = round(time.perf_counter() - t0, 1)
         jpegs = sorted(tmp_dir.glob("frame_*.jpeg"))
         if len(jpegs) < n_frames:
             jpegs = sorted(tmp_dir.glob("frame_*.jpg"))
+        # AutomatedLevelSequenceCapture outputs 4-digit padding (frame_0000.jpg) vs MRQ 5-digit padding
+        m_pad = re.match(r"frame_(\d+)\.", jpegs[0].name) if jpegs else None
+        pad_n = len(m_pad.group(1)) if m_pad else 5
         if rc != 0:
             if len(jpegs) >= n_frames:
                 log(f"WARNING: UE5 MRQ exited rc={rc} during shutdown after writing {len(jpegs)}/{n_frames} frames; continuing")
@@ -714,7 +797,7 @@ def capture_ue_mrq(work_dir: Path, ue_exe: Path, ffmpeg: Path, ffprobe: Path,
         with ff_log.open("w", encoding="utf-8") as ferr:
             enc_rc = subprocess.run([
                 str(ffmpeg), "-y", "-loglevel", "warning", "-nostats",
-                "-framerate", str(fps), "-i", str(tmp_dir / f"frame_%05d{ext}"),
+                "-framerate", str(fps), "-i", str(tmp_dir / f"frame_%0{pad_n}d{ext}"),
                 "-frames:v", str(n_frames),
                 "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p",
                 str(out_mp4),
@@ -1305,7 +1388,7 @@ def main() -> None:
             "mode": "Offscreen Uncapped Benchmark + Synchronized 60fps Capture",
         },
         "host": {
-            "os": f"{platform.system()} {platform.release()}",
+            "os": _host_os_label(),
             "cpu": cpu_name,
             "cores_physical": psutil.cpu_count(logical=False) or 0,
             "cores_logical": psutil.cpu_count(logical=True) or 0,

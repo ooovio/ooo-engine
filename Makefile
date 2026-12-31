@@ -81,6 +81,7 @@ ifeq ($(UNAME_S),Darwin)
   OBJCPP_SRCS := $(wildcard src/rhi/metal/*.mm) $(wildcard src/engine/*.mm)
 else
   OBJCPP_SRCS :=
+  CORE_CPP_SRCS += src/rhi/linux/window_linux.cpp
 endif
 
 ifeq ($(USE_CUDA),1)

@@ -31,6 +31,9 @@ bool HasLiveHardwareGpu();
 // Returns true when QueryVulkanDeviceInfo() reports an available Vulkan device.
 bool HasLiveVulkanHardware();
 
+// Returns the absolute path to the running `ooovio-tests` binary.
+std::string CurrentTestBinaryPath();
+
 // Returns the absolute path to the sibling `ooovio` / `ooovio.exe` CLI binary.
 std::string EngineCliBinaryPath();
 

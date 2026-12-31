@@ -67,6 +67,10 @@ elseif(WIN32)
     set(OOOVIO_PLATFORM_SRCS
         "src/rhi/dx12/window_win32.cpp"
     )
+else()
+    set(OOOVIO_PLATFORM_SRCS
+        "src/rhi/linux/window_linux.cpp"
+    )
 endif()
 
 add_library(ooovio SHARED

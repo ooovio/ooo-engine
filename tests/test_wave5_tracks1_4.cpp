@@ -263,7 +263,25 @@ struct ChildMcpProcW5 {
         ::close(p_in[0]); ::close(p_out[1]);
         to_child = p_in[1]; from_child = p_out[0];
         in_stream = ::fdopen(from_child, "r");
-        return in_stream != nullptr;
+        if (!in_stream) return false;
+        const char* init_msg = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}\n";
+        const size_t init_len = std::strlen(init_msg);
+        size_t sent = 0;
+        while (sent < init_len) {
+            ssize_t n = ::write(to_child, init_msg + sent, init_len - sent);
+            if (n <= 0) { Stop(); return false; }
+            sent += static_cast<size_t>(n);
+        }
+        char buf[4096];
+        std::string resp_line;
+        while (::fgets(buf, sizeof(buf), in_stream)) {
+            resp_line.append(buf);
+            if (!resp_line.empty() && resp_line.back() != '\n') continue;
+            if (resp_line.find("\"jsonrpc\"") != std::string::npos) return true;
+            resp_line.clear();
+        }
+        Stop();
+        return false;
     }
 
     TSharedPtr<FJsonObject> CallTool(const std::string& tool, const std::string& args_json = "{}") {

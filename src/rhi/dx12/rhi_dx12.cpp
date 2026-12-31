@@ -1,4 +1,5 @@
 #include "ooovio/rhi_dx12.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/rhi_cuda.h"
 #include "ooovio/rhi_metal.h"
 #include "ooovio/vio_font.h"
@@ -113,12 +114,10 @@ const char* GetDX12ShaderSourcePath() {
         fs::path c2 = exe_dir / "Shaders" / "ooovio_dx12.hlsl";
         if (fs::is_regular_file(c2, ec)) { s_path = c2.string(); return s_path.c_str(); }
     }
-#ifdef OOOVIO_SOURCE_DIR
     {
-        fs::path c3 = fs::path(OOOVIO_SOURCE_DIR) / "src" / "rhi" / "dx12" / "shaders" / "ooovio_dx12.hlsl";
+        fs::path c3(ResolveEngineFilePath("src/rhi/dx12/shaders/ooovio_dx12.hlsl"));
         if (fs::is_regular_file(c3, ec)) { s_path = c3.string(); return s_path.c_str(); }
     }
-#endif
     s_path = "src/rhi/dx12/shaders/ooovio_dx12.hlsl";
     return s_path.c_str();
 }

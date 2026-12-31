@@ -18,7 +18,7 @@ ifeq ($(UNAME_S),Darwin)
   PLATFORM_LDFLAGS := -framework Metal -weak_framework MetalFX -weak_framework GameController -framework QuartzCore -framework Cocoa -framework CoreGraphics -framework ImageIO -framework Foundation -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -lsqlite3 -lz
   SHLIB_EXT := dylib
   SHLIB_FLAGS := -dynamiclib -install_name @rpath/libooo.dylib
-  RPATH_FLAGS := -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/build
+  RPATH_FLAGS := -Wl,-rpath,@executable_path
 else
   CC  := clang
   CXX := clang++
@@ -36,9 +36,10 @@ NVCC       ?= nvcc
 BUILD_DIR := build
 OBJ_DIR   := $(BUILD_DIR)/obj
 
-INCLUDES  := -Iinclude -Iinclude/ue -DOOOVIO_SOURCE_DIR=\"$(CURDIR)\"
-CFLAGS    := -O2 -std=c11 -MMD -MP -Wall -Wextra -Wno-unused-parameter -fPIC $(SYSROOT_FLAGS) $(INCLUDES)
-CXXFLAGS  := -O2 -std=c++20 -MMD -MP -Wall -Wextra -Wno-unused-parameter -fPIC $(SYSROOT_FLAGS) $(INCLUDES)
+INCLUDES         := -Iinclude -Iinclude/ue
+PREFIX_MAP_FLAGS := -ffile-prefix-map=$(CURDIR)=.
+CFLAGS           := -O2 -std=c11 -MMD -MP -Wall -Wextra -Wno-unused-parameter -fPIC $(SYSROOT_FLAGS) $(PREFIX_MAP_FLAGS) $(INCLUDES)
+CXXFLAGS         := -O2 -std=c++20 -MMD -MP -Wall -Wextra -Wno-unused-parameter -fPIC $(SYSROOT_FLAGS) $(PREFIX_MAP_FLAGS) $(INCLUDES)
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 
 ifeq ($(USE_CUDA),1)
@@ -134,8 +135,8 @@ endif
 	fi
 
 check-hygiene:
-	@! grep -rnE "\b(Nanite|Lumen|Chaos|MetaHuman|WorldPartition|World Partition|Unreal Engine|Epic Games|VoxZoo|voxzoo)\b" include/ooovio/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md CMakeLists.txt Dockerfile.linux
-	@! grep -rnE "/Users/|/home/|antigravity-cli" include/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md CMakeLists.txt Dockerfile.linux
+	python3 scripts/check_public_hygiene.py --run-self-test
+	python3 scripts/check_public_hygiene.py --scan-repo
 	@echo "Hygiene check passed: 0 trademark matches, 0 hardcoded user paths."
 
 $(OBJ_DIR)/%.o: src/%.c

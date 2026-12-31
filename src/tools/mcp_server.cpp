@@ -1,4 +1,5 @@
 #include "ooovio/mcp_server.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/vio_streaming.h"
 #include "ooovio/asset_importer.h"
 #include "ooovio/vio_usd.h"
@@ -5346,19 +5347,20 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
                     if (fs::is_regular_file(p, ec_v)) validator = p.string();
                 }
                 if (validator.empty()) {
-#ifdef OOOVIO_SOURCE_DIR
-                    if (fs::is_regular_file(OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslangValidator.exe", ec_v)) {
-                        validator = OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslangValidator.exe";
-                    } else
-#endif
-                    if (fs::is_regular_file("third_party/vulkan/bin/glslangValidator.exe", ec_v)) {
+                    const std::string bundled = ResolveEngineFilePath("third_party/vulkan/bin/glslangValidator.exe");
+                    if (fs::is_regular_file(bundled, ec_v)) {
+                        validator = bundled;
+                    } else if (fs::is_regular_file("third_party/vulkan/bin/glslangValidator.exe", ec_v)) {
                         validator = "third_party/vulkan/bin/glslangValidator.exe";
                     } else if (fs::is_regular_file("./third_party/vulkan/bin/glslangValidator.exe", ec_v)) {
                         validator = "./third_party/vulkan/bin/glslangValidator.exe";
                     }
                 }
 #else
-                if (fs::is_regular_file("third_party/vulkan/bin/glslangValidator", ec_v)) {
+                const std::string bundled = ResolveEngineFilePath("third_party/vulkan/bin/glslangValidator");
+                if (fs::is_regular_file(bundled, ec_v)) {
+                    validator = bundled;
+                } else if (fs::is_regular_file("third_party/vulkan/bin/glslangValidator", ec_v)) {
                     validator = "third_party/vulkan/bin/glslangValidator";
                 } else if (fs::is_regular_file("./third_party/vulkan/bin/glslangValidator", ec_v)) {
                     validator = "./third_party/vulkan/bin/glslangValidator";

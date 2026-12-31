@@ -1,6 +1,7 @@
 #include "test_framework.h"
 #include "ooovio/builder.h"
 #include "ooovio/engine_host.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/pak_vfs.h"
 #include "ooovio/renderer.h"
 #include "ooovio/rhi_vulkan.h"
@@ -732,7 +733,7 @@ OOOVIO_TEST(Parity7_VioArena4thProjectGameFeatureGasCookedZenShowcase) {
 
     BuildOptions bo;
     bo.uproject_path = uproj.string();
-    bo.engine_root = OOOVIO_SOURCE_DIR;
+    bo.engine_root = ooovio::ResolveEngineRootPath().string();
     bo.output_dir = out_dir.string();
     BuildResult br = BuildProject(bo);
     CHECK(br.ok);

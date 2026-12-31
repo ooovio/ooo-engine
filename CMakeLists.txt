@@ -13,6 +13,8 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+set(CMAKE_MACOSX_RPATH ON)
 
 option(OOOVIO_ENABLE_CUDA "Enable CUDA compute RHI backend" OFF)
 option(OOOVIO_ENABLE_VULKAN "Enable direct Vulkan SDK link" OFF)
@@ -86,10 +88,6 @@ target_include_directories(ooo PUBLIC
     "${CMAKE_SOURCE_DIR}/include/ue"
 )
 
-target_compile_definitions(ooo PUBLIC
-    OOOVIO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-)
-
 if(MSVC)
     target_compile_options(ooo PRIVATE
         $<$<COMPILE_LANGUAGE:C,CXX>:/W3>
@@ -106,7 +104,11 @@ if(MSVC)
         COMMENT "Generate filtered Win64 DLL export table (<65,535 COFF limit)"
     )
 else()
-    target_compile_options(ooo PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(ooo PRIVATE
+        -O2 -Wall -Wextra -Wno-unused-parameter
+        "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build_cmake"
+    )
 endif()
 
 # Platform libraries & GPU backends
@@ -227,13 +229,14 @@ endif()
 
 # CLI executable (`ooo`)
 add_executable(ooo-cli src/tools/ooovio_cli.cpp)
-set_target_properties(ooo-cli PROPERTIES
-    OUTPUT_NAME "ooo"
-    BUILD_RPATH "$ORIGIN;${CMAKE_BINARY_DIR}"
-)
+set_target_properties(ooo-cli PROPERTIES OUTPUT_NAME "ooo")
 if(APPLE)
+    set_target_properties(ooo-cli PROPERTIES SKIP_BUILD_RPATH ON)
+    target_link_options(ooo-cli PRIVATE "-Wl,-rpath,@executable_path")
+elseif(UNIX)
     set_target_properties(ooo-cli PROPERTIES
-        BUILD_RPATH "@executable_path;${CMAKE_BINARY_DIR}"
+        BUILD_RPATH "$ORIGIN"
+        BUILD_RPATH_USE_ORIGIN ON
     )
 endif()
 if(MSVC)
@@ -246,7 +249,11 @@ target_link_libraries(ooo-cli PRIVATE ooo)
 if(MSVC)
     target_compile_options(ooo-cli PRIVATE /MP /EHsc /utf-8)
 else()
-    target_compile_options(ooo-cli PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(ooo-cli PRIVATE
+        -O2 -Wall -Wextra -Wno-unused-parameter
+        "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build_cmake"
+    )
 endif()
 
 # Unit test suite (`ooo-tests`)
@@ -254,19 +261,23 @@ if(OOOVIO_BUILD_TESTS)
     file(GLOB OOOVIO_TEST_SRCS CONFIGURE_DEPENDS "tests/*.cpp")
     add_executable(ooo-tests ${OOOVIO_TEST_SRCS})
     if(APPLE)
+        set_target_properties(ooo-tests PROPERTIES SKIP_BUILD_RPATH ON)
+        target_link_options(ooo-tests PRIVATE "-Wl,-rpath,@executable_path")
+    elseif(UNIX)
         set_target_properties(ooo-tests PROPERTIES
-            BUILD_RPATH "@executable_path;${CMAKE_BINARY_DIR}"
-        )
-    else()
-        set_target_properties(ooo-tests PROPERTIES
-            BUILD_RPATH "$ORIGIN;${CMAKE_BINARY_DIR}"
+            BUILD_RPATH "$ORIGIN"
+            BUILD_RPATH_USE_ORIGIN ON
         )
     endif()
     target_link_libraries(ooo-tests PRIVATE ooo)
     if(MSVC)
         target_compile_options(ooo-tests PRIVATE /MP /EHsc /bigobj /utf-8)
     else()
-        target_compile_options(ooo-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+        target_compile_options(ooo-tests PRIVATE
+            -O2 -Wall -Wextra -Wno-unused-parameter
+            "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
+            "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build_cmake"
+        )
     endif()
 
     enable_testing()

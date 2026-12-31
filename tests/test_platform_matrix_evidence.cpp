@@ -2,6 +2,7 @@
 
 #include "ooovio/asset_importer.h"
 #include "ooovio/engine_host.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/uuid7.h"
 #include "ooovio/vio_usd.h"
 #include "ue/Engine/World.h"
@@ -26,12 +27,10 @@ fs::path ResolveRepoRootForFixtures() {
         if (!cur.has_parent_path() || cur.parent_path() == cur) break;
         cur = cur.parent_path();
     }
-#ifdef OOOVIO_SOURCE_DIR
-    fs::path fallback(OOOVIO_SOURCE_DIR);
+    fs::path fallback = ooovio::ResolveEngineRootPath();
     if (fs::is_directory(fallback / "fixtures", ec)) {
         return fallback;
     }
-#endif
     return fs::current_path(ec);
 }
 

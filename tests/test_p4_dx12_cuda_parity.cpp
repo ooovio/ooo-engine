@@ -1,5 +1,6 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/rhi_dx12.h"
 #include "ooovio/rhi_cuda.h"
 #include "ooovio/rhi_metal.h"
@@ -36,11 +37,7 @@ OOOVIO_TEST(P4_Dx12AndCudaStructuralAndKernelParityValidation) {
     CHECK(cuda_report.find("foreign_leak=NONE") != std::string::npos);
 
     // Verify cross-platform CI build scripts exist
-#ifdef OOOVIO_SOURCE_DIR
-    fs::path root(OOOVIO_SOURCE_DIR);
-#else
-    fs::path root = fs::current_path();
-#endif
+    const fs::path root = ooovio::ResolveEngineRootPath();
     CHECK(fs::is_regular_file(root / "scripts" / "build_dx12_win64.ps1"));
     CHECK(fs::is_regular_file(root / "scripts" / "build_cuda_linux.sh"));
     CHECK(fs::file_size(root / "scripts" / "build_dx12_win64.ps1") > 200u);

@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/engine_host.h"
 #include "ooovio/telemetry.h"
 #include "ooovio/uuid7.h"
@@ -61,7 +62,7 @@ static std::string ResolveProbeEngineLibDir(const fs::path& engine_dir) {
 }
 
 static bool CompileHotReloadProbeLib(const fs::path& src_cpp, const fs::path& out_lib) {
-    const std::string engine_dir = OOOVIO_SOURCE_DIR;
+    const std::string engine_dir = ooovio::ResolveEngineRootPath().string();
     const std::string lib_dir = ResolveProbeEngineLibDir(engine_dir);
     std::ostringstream cmd;
 #if defined(__APPLE__)

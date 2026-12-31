@@ -1,4 +1,5 @@
 #include "ooovio/rhi_metal.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/vio_font.h"
 #include "ooovio/vio_meshlet.h"
 #include "ooovio/vio_sdf_gi.h"
@@ -352,9 +353,7 @@ static std::string LoadMetalShaderSource() {
             }
         }
     }
-#ifdef OOOVIO_SOURCE_DIR
-    candidates.push_back(std::string(OOOVIO_SOURCE_DIR) + "/src/rhi/metal/shaders/ooovio_metal.metal");
-#endif
+    candidates.push_back(ResolveEngineFilePath("src/rhi/metal/shaders/ooovio_metal.metal"));
     candidates.push_back("src/rhi/metal/shaders/ooovio_metal.metal");
     for (const auto& p : candidates) {
         std::ifstream f(p);

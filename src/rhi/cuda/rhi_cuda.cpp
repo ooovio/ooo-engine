@@ -1,4 +1,5 @@
 #include "ooovio/rhi_cuda.h"
+#include "ooovio/engine_paths.h"
 #include <zlib.h>
 #include <algorithm>
 #include <chrono>
@@ -1754,11 +1755,9 @@ bool CudaBakeSurfaceCacheProbes(const std::vector<FVioSHIrradiance>& in_probes,
 }
 
 const char* GetCudaKernelSourcePath() {
-#ifdef OOOVIO_SOURCE_DIR
-    return OOOVIO_SOURCE_DIR "/src/rhi/cuda/kernels/meshlet_cull.cu";
-#else
-    return "src/rhi/cuda/kernels/meshlet_cull.cu";
-#endif
+    static thread_local std::string s_path;
+    s_path = ResolveEngineFilePath("src/rhi/cuda/kernels/meshlet_cull.cu");
+    return s_path.c_str();
 }
 
 bool ValidateCudaKernelParity(std::string* out_report) {

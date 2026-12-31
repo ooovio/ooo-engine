@@ -1321,7 +1321,7 @@ def main() -> None:
             **ue_stats,
             "capture": ue_cap,
             "features": [
-                "DX12 SM6" if rhi == "dx12" else ("Vulkan 1.3 SM6" if rhi == "vulkan" else f"{rhi.upper()}"),
+                "DX12 SM6" if platform.system() == "Windows" else ("Metal 3" if platform.system() == "Darwin" else "Vulkan 1.3 SM6"),
                 "Lumen GI & Refl (HW RT)",
                 "RT Shadows & Skylight",
                 "Virtual Shadow Maps",
@@ -1369,11 +1369,15 @@ def main() -> None:
     if not args.skip_render:
         render_sh = video_dir / "render.sh"
         if render_sh.is_file():
-            bash_extra = []
-            prog_files = os.environ.get("ProgramFiles")
-            if prog_files:
-                bash_extra.append(Path(prog_files) / "Git" / "bin" / "bash.exe")
-            bash_bin = find_executable("bash", bash_extra)
+            bash_bin = None
+            if platform.system() == "Windows":
+                prog_files = os.environ.get("ProgramFiles")
+                if prog_files:
+                    git_bash = Path(prog_files) / "Git" / "bin" / "bash.exe"
+                    if git_bash.is_file():
+                        bash_bin = git_bash
+            if bash_bin is None:
+                bash_bin = find_executable("bash", [])
             if bash_bin:
                 log(f"Running {render_sh} via {bash_bin}")
                 subprocess.run([str(bash_bin), str(render_sh)], check=True)

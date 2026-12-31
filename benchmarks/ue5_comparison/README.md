@@ -52,42 +52,35 @@ bash <video_output_dir>/render.sh
 # Output: <video_output_dir>/out/ooo_vs_ue5_bistro.mp4
 ```
 
-Pre-rendered Windows RTX 4070 SUPER comparison video artifact: [`videos/ooo_vs_ue5_bistro.mp4`](../../videos/ooo_vs_ue5_bistro.mp4).
+Pre-rendered Windows RTX 4070 SUPER comparison video artifacts:
+- DX12 + CUDA: [`videos/ooo_vs_ue5_bistro_4070_super_dx12.mp4`](../../videos/ooo_vs_ue5_bistro_4070_super_dx12.mp4)
+- Vulkan 1.3: [`videos/ooo_vs_ue5_bistro_4070_super_vulkan.mp4`](../../videos/ooo_vs_ue5_bistro_4070_super_vulkan.mp4)
 
 ## Reference Results (Windows 11, RTX 4070 SUPER)
 
 Host: `Intel(R) Core(TM) i9-14900F` (`24C / 32T`), `31.85 GB` RAM, `NVIDIA GeForce RTX 4070 SUPER` (`12282 MB`, driver `621.47`), `Unreal Engine 5.9.0`, `1920x1080` offscreen uncapped.
 
-| Metric | Unreal Engine 5.9.0 | ooo-engine (DX12 + CUDA) | Advantage |
-|---|---:|---:|---:|
-| **Uncapped Avg FPS** | `141.5` | **`146.4`** | **1.03x faster** |
-| **Median FPS** | `140.7` | **`150.4`** | **1.07x faster** |
-| **1% Low FPS** | `39.3` | **`104.4`** | **2.66x smoother** |
-| **Frame Time (Avg / P95)** | `7.07 / 7.69 ms` | **`6.83 / 8.85 ms`** | **1.04x lower avg** |
-| **GPU Time (Avg)** | `6.77 ms` | **`4.57 ms`** | **1.48x faster** |
-| **Peak RAM RSS** | `6,814.0 MB` | **`852.1 MB`** | **8.00x less RAM** |
-| **Peak GPU VRAM** | `3,788.0 MB` | **`1,431.0 MB`** | **2.65x less VRAM** |
-| **CPU % (Avg)** | `387.0%` | **`42.5%`** | **9.11x lower CPU** |
-| **GPU Power / Temp (Avg)** | `152.3 W / 60.6 C` | **`119.8 W / 55.3 C`** | **1.27x less power** |
-| **Threads (Avg)** | `267` | **`42`** | **6.36x fewer** |
-| **Fresh Cook / Package Time** | `14.43 s` (`400.53 MB`) | **`2.75 s` (`152.00 MB`)** | **5.25x faster** |
-| **Launch to Frame 1** | `10.04 s` | **`3.64 s`** | **2.76x faster** |
-| **Engine Disk Footprint** | `31.39 GB` | **`73.09 MB`** | **439.8x smaller** |
-| **2160-Frame 1080p60 Capture** | `61.4 s` | **`29.4 s`** | **2.09x faster** |
+| Metric | Unreal Engine 5.9.0 | ooo-engine (DX12 + CUDA) | ooo-engine (Vulkan 1.3) | Vulkan vs UE5 |
+|---|---:|---:|---:|---:|
+| **Uncapped Avg FPS** | `141.5` *(DX12 run)* / `140.8` *(VK run)* | `146.4` | **`247.6`** | **1.76x faster** |
+| **1% Low FPS** | `39.3` / `46.6` | `104.4` | **`199.9`** | **4.29x smoother** |
+| **Frame Time (Avg / P95)** | `7.10 / 8.0 ms` | `6.83 / 8.85 ms` | **`4.04 / 4.7 ms`** | **1.76x lower avg** |
+| **Per-Second Wins vs UE5** | — | `22/36` | **`35/36`** *(sec 19: -0.5 FPS)* | — |
+| **Peak RAM RSS** | `6,739.0 MB` | `852.1 MB` | **`404.3 MB`** | **16.7x less RAM** |
+| **Peak GPU VRAM** | `3,835.0 MB` | `1,431.0 MB` | **`1,205.0 MB`** | **3.18x less VRAM** |
+| **Fresh Cook / Package Time** | `32.5 s` (`401 MB`) | `2.75 s` (`152 MB`) | **`2.90 s` (`153 MB`)** | **11.2x faster** |
+| **Launch to Frame 1** | `11.04 s` | `3.64 s` | **`6.67 s`** | **1.66x faster** |
+| **Engine Disk Footprint** | `31.43 GB` | `73.09 MB` | **`74.0 MB`** | **434.9x smaller** |
+| **2160-Frame 1080p60 Capture** | `61.4 s` | `29.4 s` | **`24.8 s`** | **2.48x faster** |
 
-*Note: UE5 CSV profiler did not emit per-frame draw/triangle columns (`n/a`); `ooo-engine` averaged `499` visible draw calls and `1,180,272` visible triangles/frame (plus Z-quantized 16K VSM, cached CSM, and point-light cubemap shadows).*
+*Note: UE5 CSV profiler did not emit per-frame draw/triangle columns (`n/a`); `ooo-engine` averaged `499` visible draw calls and `1,180,272` visible triangles/frame (DX12) / `1,178,882` visible triangles/frame (Vulkan). On Vulkan 1.3, moving from uncached inline readback + 1024px uncached shadows (`23.2 FPS`) to matrix-cached 2048px CSM, cached/sphere-culled point-light shadow cubemaps, cached host readback memory, lazy offscreen color readback, skipped large-scene pick/velocity passes, and draw-state deduplication delivered a **10.7x** uncapped FPS speedup (`23.2 -> 247.6 FPS`) and **4.1x** faster 2160-frame capture (`102.2 s -> 24.8 s`).*
 
 ### Strict Localized Visual Parity Gate (Matched 4s / 14s / 24s / 34s Frames)
 
-- **Status**: **PASS** (`numpy+pil` backend; OpenCV used automatically when installed; 4×3 diff heatmap sheet saved to `visual_parity_sheet.jpg`)
-- **Mean Luminance Delta**: `4.92 / 255` (threshold `<= 6.0`; `1.9` at `t=34s`, `5.4` at `t=4s`)
-- **R/B Warmth Ratio Delta**: `0.040` (threshold `<= 0.055`; `0.006` at `t=24s`, `0.043` at `t=34s`)
-- **Mean SSIM**: `0.717` (threshold `>= 0.69`; `0.751` at `t=34s`, `0.745` at `t=4s`)
-- **Edge Correlation (Sobel)**: `0.786` (threshold `>= 0.74`; `0.812` at `t=14s`, `0.801` at `t=24s`)
-- **Max 8×8 Tile RGB Error**: `82.9` (threshold `<= 84.0`)
-- **Max P95 8×8 Tile RGB Error**: `70.6` (threshold `<= 73.0`)
-- **Max Chroma Outlier %**: `1.43%` (threshold `<= 1.50%`; `0.30%` at `t=34s`, `0.47%` at `t=4s`)
-- **Max Purple/Blue Outlier %**: `0.000%` (threshold `<= 0.02%`; catches mis-bound emissive cord/material bugs such as the former `1.31%` purple string-light cord defect)
+- **DX12 + CUDA Status**: **PASS** (`numpy+pil`; `avg_dL=4.92`, `avg_dRB=0.040`, `avg_ssim=0.717`, `avg_edge=0.786`, `maxT=82.9`, `maxP95T=70.6`, `maxChroma=1.43%`, `maxPurp=0.000%`)
+- **Vulkan 1.3 Status**: **PASS** (`numpy+pil`; `avg_dL=4.15 <= 6.0`, `avg_dRB=0.020 <= 0.055`, `avg_ssim=0.690 >= 0.69`, `avg_edge=0.750 >= 0.74`, `maxT=83.3 <= 84.0`, `maxP95T=71.5 <= 73.0`, `maxChroma=1.099% <= 1.50%`, `maxPurp=0.000% <= 0.02%`)
+  - Per-timestamp Vulkan breakdown: `t=4s` (`dL=3.7, dRB=0.026, ssim=0.735, edge=0.758`), `t=14s` (`dL=2.4, dRB=0.002, ssim=0.587, edge=0.710`), `t=24s` (`dL=7.4, dRB=0.036, ssim=0.698, edge=0.770`), `t=34s` (`dL=3.1, dRB=0.016, ssim=0.741, edge=0.760`).
+- **Key Vulkan Parity Fixes**: 2048px matrix-cached 3-cascade CSM with 5-plane orthographic caster culling (retaining casters between sun and cascade near plane), 16-tap Poisson PCF with cascade fallback, translucent alpha preservation (`srcAlpha=ZERO, dstAlpha=ONE`) for accurate opaque `amb_ratio`, pre-fog `direct_col` / `amb_col` split with froxel-gated aerial perspective (`flags & 128u`), 2-ring GTAO + 8-step screen-space contact micro-shadows + `surf_proxy`-gated SSGI, 64-bin GPU Auto-Exposure (`ae_hist_buf_` / `ae_state_buf_`), `MultiBounceAO`, and roughness-attenuated specular IBL.
 
 *Known subtle visual differences vs UE 5.9.0 Lumen HW RT: (1) DXR window/glass reflections shade off-screen hits with per-instance mean albedo rather than full textured surface cache cards, so reflected cobbles/foliage appear smoother; (2) recessed doorways and under-awning valances have slightly deeper shadow contrast; (3) the shaded vertical red awning valance shows a minor saturation/coral shift (`1.43%` chroma outlier peak at `t=14s`); and (4) distant sunlit archway haze is slightly softer in UE 5.9.*
 

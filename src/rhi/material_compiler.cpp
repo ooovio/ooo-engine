@@ -1,10 +1,12 @@
 #include "ooo/material_compiler.h"
+#include "ooo/engine_paths.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
@@ -1931,13 +1933,19 @@ private:
         ss << "    float  second_layer_roughness;\n";
         ss << "    float  second_layer_weight;\n";
         ss << "};\n\n";
+        ss << "#ifndef OOO_GPU_MPC_UNIFORMS_DEFINED\n";
+        ss << "#define OOO_GPU_MPC_UNIFORMS_DEFINED 1\n";
         ss << "struct GpuMpcUniforms {\n";
         ss << "    float4 slots[64];\n";
-        ss << "};\n\n";
+        ss << "};\n";
+        ss << "#endif\n\n";
+        ss << "#ifndef OOO_CUSTOM_RVT_UNIFORMS_DEFINED\n";
+        ss << "#define OOO_CUSTOM_RVT_UNIFORMS_DEFINED 1\n";
         ss << "struct CustomGpuRvtUniforms {\n";
         ss << "    float4 world_min_inv_size;\n";
         ss << "    uint4  dims_enabled;\n";
-        ss << "};\n\n";
+        ss << "};\n";
+        ss << "#endif\n\n";
         ss << "static inline float3 SampleRvtVirtual(float2 world_xy,\n";
         ss << "                                      CustomGpuRvtUniforms rvt_u,\n";
         ss << "                                      texture2d<uint> pt_tex,\n";
@@ -2260,6 +2268,36 @@ FCompiledMaterialShader CompileMaterialGraph(
     return ctx.Compile();
 }
 
+static const std::string& LoadSharedMetalCommonSource() {
+    static std::string s_common = []() -> std::string {
+        const std::string candidates[2] = {
+            ResolveEngineFilePath("src/rhi/metal/shaders/ooo_metal_common.metal"),
+            "src/rhi/metal/shaders/ooo_metal_common.metal",
+        };
+        for (const auto& p : candidates) {
+            std::ifstream f(p);
+            if (f) {
+                std::ostringstream ss;
+                ss << f.rdbuf();
+                std::string raw = ss.str();
+                // Strip duplicate #include <metal_stdlib> / using namespace metal; already emitted by EmitMSLHeader
+                auto stripLine = [&](const std::string& needle) {
+                    size_t pos = raw.find(needle);
+                    if (pos != std::string::npos) {
+                        size_t eol = raw.find('\n', pos);
+                        raw.erase(pos, (eol == std::string::npos) ? raw.size() - pos : (eol - pos + 1));
+                    }
+                };
+                stripLine("#include <metal_stdlib>");
+                stripLine("using namespace metal;");
+                return raw;
+            }
+        }
+        return {};
+    }();
+    return s_common;
+}
+
 FCompiledMaterialShader CompileMaterialGraphFullPbrMsl(
     const UMaterialGraph& graph,
     const std::unordered_map<std::string, float>* scalar_overrides,
@@ -2269,11 +2307,17 @@ FCompiledMaterialShader CompileMaterialGraphFullPbrMsl(
     FCompiledMaterialShader core = ctx.Compile();
     if (!core.ok) return core;
 
+    const std::string& shared_msl = LoadSharedMetalCommonSource();
+    if (shared_msl.empty()) {
+        core.ok = false;
+        core.error = "Failed to load shared Metal header src/rhi/metal/shaders/ooo_metal_common.metal";
+        return core;
+    }
+
     std::ostringstream ss;
     ss << core.source << "\n";
-    ss << "struct CustomMatParamBlock {\n"
-       << "    float4 slots[32];\n"
-       << "};\n";
+    ss << shared_msl << "\n";
+    ss << "using CustomMatParamBlock = GpuCustomMatParamBlock;\n";
     ss << "constant FMaterialParams kDefaultMatParams = {\n";
     const auto& plist = ctx.Params();
     core.param_slots.clear();
@@ -2326,127 +2370,23 @@ FCompiledMaterialShader CompileMaterialGraphFullPbrMsl(
        << "    return mp;\n"
        << "}\n";
 
-    ss << R"(
-struct CustomPbrVSOut {
-    float4 position [[position]];
-    float3 world_pos;
-    float3 world_normal;
-    float4 world_tangent;
-    float2 uv;
-    float4 color;
-};
-
-struct CustomPbrMRTOut {
-    float4 hdr_color     [[color(0)]];
-    float4 normal_rough  [[color(1)]];
-};
-
-struct CustomGpuPointLight {
-    float4 pos_radius;
-    float4 color_inten;
-};
-
-struct CustomGpuSpotLight {
-    float4 pos_radius;
-    float4 dir_cos_outer;
-    float4 color_inten;
-    float4 cos_inner_pad;
-};
-
-struct CustomGpuRectLight {
-    float4 pos_radius;
-    float4 right_width;
-    float4 up_height;
-    float4 color_inten;
-};
-
-struct CustomGpuFrameConstants {
-    float4x4 view_proj;
-    float4x4 inv_view_proj;
-    float4x4 prev_view_proj;
-    float4x4 cascade_view_proj[3];
-    float4 cascade_splits;
-    float4 camera_pos;
-    float4 sun_dir;
-    float4 sun_color;
-    float4 sky_color;
-    float4 post_params;
-    float4 scene_tint;
-    float4 shadow_params;
-    float4 jitter_params;
-    CustomGpuPointLight point_lights[16];
-    CustomGpuSpotLight  spot_lights[8];
-    CustomGpuRectLight  rect_lights[4];
-    float4x4            spot_shadow_vp[4];
-    float4              fog_params;
-    float4              fog_color;
-    float4              pp_dof_mb;
-    float4              pp_grade;
-    float4              pp_fade_sss;
-    float4              pp_fade_color;
-    float4              reflection_probe;
-    float4              gi_sh[4];
-};
-
-struct CustomGpuDrawUniforms {
-    float4x4 model;
-    float4 base_color;
-    float4 material_params;
-    float4 material_flags;
-    float4 extra_params;
-};
-
-struct CustomPointShadowUniforms {
-    float4 pos_radius[4];
-    float4 near_far_cnt;
-    int4   light_to_slot[4];
-};
-
-struct CustomSurfaceCacheUniforms {
-    float4 bounds_min; // w = enabled (0/1)
-    float4 bounds_max; // w = sky_occ_strength
-    uint4  grid_dims;
-};
-)";
     if (!graph.WorldPositionOffset.IsNil()) {
         ss << R"(
-struct CustomGpuVertex {
-    packed_float3 pos;
-    float u;
-    short4 normal;
-    float v;
-    uchar4 color;
-};
-
-static inline float3 CustomUnpackNormal(short4 n) {
-    return float3(n.xyz) * (1.0f / 32767.0f);
-}
-
-static inline float4 CustomUnpackTangent(float3 N, short packed_t) {
-    ushort code = as_type<ushort>(packed_t);
-    if (code == 0u) return float4(0.0f);
-    float3 up = (abs(N.z) < 0.999f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-    float3 T0 = normalize(cross(up, N));
-    float3 B0 = cross(N, T0);
-    float sign = ((code & 1u) != 0u) ? -1.0f : 1.0f;
-    uint q = uint(code >> 1u);
-    float ang = (float(q - 1u) * (1.0f / 32765.0f) - 0.5f) * 6.2831853f;
-    return float4(T0 * cos(ang) + B0 * sin(ang), sign);
-}
-
-vertex CustomPbrVSOut custom_pbr_vs(device const CustomGpuVertex* verts [[buffer(0)]],
-                                    constant CustomGpuFrameConstants& frame [[buffer(1)]],
-                                    constant CustomGpuDrawUniforms& draw [[buffer(2)]],
-                                    constant GpuMpcUniforms& mpc [[buffer(10)]],
-                                    constant CustomMatParamBlock& inst_p [[buffer(11)]],
-                                    uint vid [[vertex_id]]) {
-    CustomGpuVertex v = verts[vid];
+vertex PbrVSOut custom_pbr_vs(device const GpuVertex* verts [[buffer(0)]],
+                              constant GpuFrameConstants& frame [[buffer(1)]],
+                              constant GpuDrawUniforms& draw [[buffer(2)]],
+                              constant GpuMpcUniforms& mpc [[buffer(10)]],
+                              constant CustomMatParamBlock& inst_p [[buffer(11)]],
+                              uint vid [[vertex_id]]) {
+    GpuVertex v = verts[vid];
     float4 wp = draw.model * float4(float3(v.pos), 1.0f);
-    float3x3 nmat = float3x3(draw.model[0].xyz, draw.model[1].xyz, draw.model[2].xyz);
-    float3 local_n = normalize(CustomUnpackNormal(v.normal));
+    float det_sign = 1.0f;
+    float3x3 nmat = ComputeNormalMatrix(draw.model, det_sign);
+    float3x3 tmat = float3x3(draw.model[0].xyz, draw.model[1].xyz, draw.model[2].xyz);
+    float3 local_n = normalize(UnpackNormal(v.normal));
     float3 wn = normalize(nmat * local_n);
-    float4 lt = CustomUnpackTangent(local_n, v.normal.w);
-    float4 wt = (abs(lt.w) > 0.5f) ? float4(normalize(nmat * lt.xyz), lt.w) : float4(0.0f);
+    float4 lt = UnpackTangentFromNormal(local_n, v.normal.w);
+    float4 wt = (abs(lt.w) > 0.5f) ? float4(normalize(tmat * lt.xyz), lt.w * det_sign) : float4(0.0f);
     float2 uv = float2(v.u, v.v);
     float4 col = float4(v.color) * (1.0f / 255.0f);
 
@@ -2467,7 +2407,7 @@ vertex CustomPbrVSOut custom_pbr_vs(device const CustomGpuVertex* verts [[buffer
     wp.xyz += wpo;
 
     float4 clip = frame.view_proj * wp;
-    CustomPbrVSOut o;
+    PbrVSOut o;
     o.position = clip;
     o.position.xy += frame.jitter_params.xy * clip.w;
     o.world_pos = wp.xyz;
@@ -2480,15 +2420,6 @@ vertex CustomPbrVSOut custom_pbr_vs(device const CustomGpuVertex* verts [[buffer
 )";
         core.has_vertex_wpo = true;
     }
-    ss << R"(
-
-static inline float CustomD_GGX(float ndh, float rough) {
-    float a = rough * rough;
-    float a2 = a * a;
-    float d = ndh * ndh * (a2 - 1.0f) + 1.0f;
-    return a2 / max(3.14159265f * d * d, 1e-5f);
-}
-)";
     if (graph.shading_model == EMaterialShadingModel::Anisotropic) {
         ss << R"(
 static inline float CustomD_GGX_Aniso(float ndh, float tdh, float bdh, float ax, float ay) {
@@ -2501,161 +2432,55 @@ static inline float CustomD_GGX_Aniso(float ndh, float tdh, float bdh, float ax,
 )";
     }
     ss << R"(
-
-static inline float CustomG_Smith(float ndv, float ndl, float rough) {
-    float r = rough + 1.0f;
-    float k = (r * r) * 0.125f;
-    float gv = ndv / max(ndv * (1.0f - k) + k, 1e-5f);
-    float gl = ndl / max(ndl * (1.0f - k) + k, 1e-5f);
-    return gv * gl;
-}
-
-static inline float3 CustomPerturbNormal(float3 N, float3 wp, float2 uv, float3 map_n) {
-    float3 dp1 = dfdx(wp);
-    float3 dp2 = dfdy(wp);
-    float2 duv1 = dfdx(uv);
-    float2 duv2 = dfdy(uv);
-    float3 dp2perp = cross(dp2, N);
-    float3 dp1perp = cross(N, dp1);
-    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
-    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-    float max_tb = max(dot(T, T), dot(B, B));
-    if (max_tb < 1e-10f) return N;
-    float invmax = rsqrt(max_tb);
-    float3x3 TBN = float3x3(T * invmax, B * invmax, N);
-    float3 res = TBN * map_n;
-    float rlen = dot(res, res);
-    return (rlen > 1e-8f) ? (res * rsqrt(rlen)) : N;
-}
-
-static inline float CustomSampleCascadeShadow(depth2d_array<float> shadow_arr,
-                                              constant CustomGpuFrameConstants& frame,
-                                              float3 world_pos, float3 world_normal, float dist_cm, float ndl, float2 frag_xy) {
-    if (frame.shadow_params.x < 0.5f) return 1.0f;
-    uint cidx = 2u;
-    if (dist_cm < frame.cascade_splits.x) cidx = 0u;
-    else if (dist_cm < frame.cascade_splits.y) cidx = 1u;
-
-    float texel_cm = (cidx == 0u) ? 2.5f : ((cidx == 1u) ? 9.5f : 32.0f);
-    float slope_n = 0.75f + 1.5f * (1.0f - clamp(ndl, 0.0f, 1.0f));
-    float3 biased_wp = world_pos + world_normal * (texel_cm * slope_n);
-    float4 sc = frame.cascade_view_proj[cidx] * float4(biased_wp, 1.0f);
-    float3 ndc = sc.xyz / max(abs(sc.w), 1e-5f);
-    float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-    if (uv.x <= 0.01f || uv.x >= 0.99f || uv.y <= 0.01f || uv.y >= 0.99f || ndc.z <= 0.0f || ndc.z >= 1.0f) {
-        if (cidx < 2u) {
-            cidx++;
-            texel_cm = (cidx == 1u) ? 9.5f : 32.0f;
-            biased_wp = world_pos + world_normal * (texel_cm * slope_n);
-            sc = frame.cascade_view_proj[cidx] * float4(biased_wp, 1.0f);
-            ndc = sc.xyz / max(abs(sc.w), 1e-5f);
-            uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-            if (uv.x <= 0.01f || uv.x >= 0.99f || uv.y <= 0.01f || uv.y >= 0.99f || ndc.z <= 0.0f || ndc.z >= 1.0f) {
-                return 1.0f;
-            }
-        } else {
-            return 1.0f;
+static inline float3 ApplyCustomTangentNormal(float3 N, float3 wp, float2 uv, float4 world_tangent, float3 nm) {
+    if (dot(nm, nm) <= 1e-4f) return N;
+    nm = normalize(nm);
+    if (abs(world_tangent.w) > 0.5f) {
+        float3 T = world_tangent.xyz - N * dot(world_tangent.xyz, N);
+        float tlen = dot(T, T);
+        if (tlen > 1e-8f) {
+            T *= rsqrt(tlen);
+            float3 B = cross(N, T) * world_tangent.w;
+            return normalize(T * nm.x + B * nm.y + N * nm.z);
         }
     }
-    constexpr sampler shadow_samp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
-    float cascade_bias_scale = (cidx == 0u) ? 0.55f : ((cidx == 1u) ? 0.85f : 1.35f);
-    float bias = (frame.shadow_params.y + (1.0f - clamp(ndl, 0.0f, 1.0f)) * frame.shadow_params.y * 1.8f) * cascade_bias_scale;
-    float z = ndc.z - bias;
-    float radius = frame.shadow_params.z * ((cidx == 0u) ? 2.4f : ((cidx == 1u) ? 2.0f : 1.6f));
-    float ang = fract(52.9829189f * fract(dot(floor(frag_xy), float2(0.06711056f, 0.00583715f)))) * 6.2831853f;
-    float ca = cos(ang), sa = sin(ang);
-    const float2 poisson[16] = {
-        float2(-0.94201624f, -0.39906216f), float2( 0.94558609f, -0.76890725f),
-        float2(-0.09418410f, -0.92938870f), float2( 0.34495938f,  0.29387760f),
-        float2(-0.91588581f,  0.45771432f), float2(-0.81544232f, -0.87912464f),
-        float2(-0.38277543f,  0.27676845f), float2( 0.97484398f,  0.75648379f),
-        float2( 0.44323325f, -0.97511554f), float2( 0.53742981f, -0.47373420f),
-        float2(-0.26496911f, -0.41893023f), float2( 0.79197514f,  0.19090188f),
-        float2(-0.24188840f,  0.99706507f), float2(-0.81409955f,  0.91437590f),
-        float2( 0.19984126f,  0.78641367f), float2( 0.14383161f, -0.14100790f)
-    };
-    float vis = 0.0f;
-    for (int i = 0; i < 16; ++i) {
-        float2 p = poisson[i];
-        float2 rot = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
-        vis += shadow_arr.sample_compare(shadow_samp, uv + rot * radius, cidx, z);
-    }
-    return vis * (1.0f / 16.0f);
+    return PerturbNormalScreenSpace(N, wp, uv, nm);
 }
 
-static inline float CustomSampleLocalSpotShadow(depth2d_array<float> local_shadow_arr,
-                                                constant CustomGpuFrameConstants& frame,
-                                                uint slot, float3 world_pos, float ndl) {
-    if (slot >= 4u) return 1.0f;
-    float4 sc = frame.spot_shadow_vp[slot] * float4(world_pos, 1.0f);
-    if (sc.w <= 1e-4f) return 1.0f;
-    float3 ndc = sc.xyz / sc.w;
-    float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-    if (uv.x <= 0.01f || uv.x >= 0.99f || uv.y <= 0.01f || uv.y >= 0.99f || ndc.z <= 0.0f || ndc.z >= 1.0f) return 1.0f;
-    constexpr sampler lsamp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
-    float z = ndc.z - (0.0012f + (1.0f - clamp(ndl, 0.0f, 1.0f)) * 0.0025f);
-    float texel = 1.0f / 512.0f;
-    float vis = 0.0f;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            vis += local_shadow_arr.sample_compare(lsamp, uv + float2(dx, dy) * texel, slot, z);
-        }
-    }
-    return vis * (1.0f / 9.0f);
-}
-
-static inline float CustomSamplePointShadowPCF(depthcube_array<float> point_shadow_arr,
-                                               CustomPointShadowUniforms psu,
-                                               uint slot, float3 world_pos, float3 light_pos, float radius) {
-    if (slot >= 4u) return 1.0f;
-    float3 dvec = world_pos - light_pos;
-    float3 ad = abs(dvec);
-    float z_eye = max(ad.x, max(ad.y, ad.z));
-    float near_z = max(psu.near_far_cnt.x, 1.0f);
-    float far_z = max(radius, near_z + 1.0f);
-    if (z_eye <= near_z || z_eye >= far_z) return 1.0f;
-    float z_ndc = (far_z / (far_z - near_z)) - (far_z * near_z / (far_z - near_z)) / z_eye;
-    float z_cmp = clamp(z_ndc - psu.near_far_cnt.y, 0.0f, 1.0f);
-    constexpr sampler psamp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
-    float spread = z_eye * 0.008f;
-    const float3 offs[8] = {
-        float3( 1, 1, 1), float3(-1, 1, 1), float3( 1,-1, 1), float3(-1,-1, 1),
-        float3( 1, 1,-1), float3(-1, 1,-1), float3( 1,-1,-1), float3(-1,-1,-1)
-    };
-    float vis = 0.0f;
-    for (int i = 0; i < 8; ++i) {
-        vis += point_shadow_arr.sample_compare(psamp, dvec + offs[i] * spread, slot, z_cmp);
-    }
-    return vis * 0.125f;
-}
-
-static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
-                                                 constant CustomGpuFrameConstants& frame,
-                                                 constant CustomGpuDrawUniforms& draw,
-                                                 CustomPointShadowUniforms point_shadow_u,
-                                                 CustomSurfaceCacheUniforms surface_cache_u,
-                                                 constant GpuMpcUniforms& mpc,
-                                                 constant CustomMatParamBlock& inst_p,
-                                                 CustomGpuRvtUniforms rvt_u,
-                                                 texture2d<uint> rvt_page_table_tex,
-                                                 texture2d<float> rvt_physical_atlas_tex,
-                                                 texture2d<float> albedo_tex,
-                                                 depth2d_array<float> shadow_arr,
-                                                 texture2d<float> normal_tex,
-                                                 texture2d<float> rough_tex,
-                                                 depth2d_array<float> local_shadow_arr,
-                                                 texturecube<float> sky_ibl_cubemap,
-                                                 texture2d<float> brdf_lut,)";
+static inline PbrMRTOut CustomShadeFullPbr(PbrVSOut in,
+                                           constant GpuFrameConstants& frame,
+                                           constant GpuDrawUniforms& draw,
+                                           device const GpuClusteredLight* clustered_lights,
+                                           device const uint2* cluster_grid,
+                                           device const uint* cluster_indices,
+                                           uint4 cluster_info,
+                                           device const uint* vsm_page_table,
+                                           VsmGpuUniforms vsm_u,
+                                           PointShadowGpuUniforms point_shadow_u,
+                                           SurfaceCacheGpuUniforms surface_cache_u,
+                                           constant GpuMpcUniforms& mpc,
+                                           constant CustomMatParamBlock& inst_p,
+                                           CustomGpuRvtUniforms rvt_u,
+                                           texture2d<uint> rvt_page_table_tex,
+                                           texture2d<float> rvt_physical_atlas_tex,
+                                           texture2d<float> albedo_tex,
+                                           depth2d_array<float> shadow_arr,
+                                           texture2d<float> normal_tex,
+                                           texture2d<float> rough_tex,
+                                           depth2d_array<float> local_shadow_arr,
+                                           depth2d<float> vsm_atlas_tex,
+                                           texturecube<float> sky_ibl_cubemap,
+                                           texture2d<float> brdf_lut,)";
     for (size_t s = 1; s < core.texture_slots.size(); ++s) {
-        ss << "\n                                                 texture2d<float> mat_tex_" << s << ",";
+        ss << "\n                                           texture2d<float> mat_tex_" << s << ",";
     }
     ss << R"(
-                                                 depthcube_array<float> point_shadow_arr,
-                                                 texture3d<float> probe_sh0_tex,
-                                                 texture3d<float> probe_sh1_tex,
-                                                 texture3d<float> probe_sh2_tex,
-                                                 texture3d<float> probe_sh3_tex,
-                                                 sampler linear_samp) {
+                                           depthcube_array<float> point_shadow_arr,
+                                           texture3d<float> probe_sh0_tex,
+                                           texture3d<float> probe_sh1_tex,
+                                           texture3d<float> probe_sh2_tex,
+                                           texture3d<float> probe_sh3_tex,
+                                           sampler linear_samp) {
     float3 to_cam = frame.camera_pos.xyz - in.world_pos;
     float dist_cm = length(to_cam);
     float3 V = to_cam / max(dist_cm, 1e-4f);
@@ -2665,21 +2490,7 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
 
     if (draw.material_flags.x > 0.5f) {
         float3 nm = normal_tex.sample(linear_samp, in.uv).xyz * 2.0f - 1.0f;
-        if (dot(nm, nm) > 1e-4f) {
-            if (abs(in.world_tangent.w) > 0.5f) {
-                float3 T = in.world_tangent.xyz - N * dot(in.world_tangent.xyz, N);
-                float tlen = dot(T, T);
-                if (tlen > 1e-8f) {
-                    T *= rsqrt(tlen);
-                    float3 B = cross(N, T) * in.world_tangent.w;
-                    N = normalize(T * nm.x + B * nm.y + N * nm.z);
-                } else {
-                    N = CustomPerturbNormal(N, in.world_pos, in.uv, nm);
-                }
-            } else {
-                N = CustomPerturbNormal(N, in.world_pos, in.uv, nm);
-            }
-        }
+        N = ApplyCustomTangentNormal(N, in.world_pos, in.uv, in.world_tangent, nm);
     }
 
     FMaterialInput mi;
@@ -2702,6 +2513,12 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
     ss << R"(, linear_samp);
 
     if (draw.extra_params.x > 0.0f && mo.opacity < draw.extra_params.x) discard_fragment();
+
+    // Apply tangent-space Normal output pin from MaterialExpression graph (Issue #65)
+    float3 delta_n = mo.normal_ts - float3(0.0f, 0.0f, 1.0f);
+    if (dot(delta_n, delta_n) > 1e-4f) {
+        N = ApplyCustomTangentNormal(N, in.world_pos, in.uv, in.world_tangent, mo.normal_ts);
+    }
 
     float3 albedo = clamp(mo.base_color, 0.0f, 4.0f);
     float rough = clamp(mo.roughness, 0.18f, 0.98f);
@@ -2736,18 +2553,34 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
     float dielectric_f0 = 0.08f * saturate(mo.specular);
     float3 F0 = mix(float3(dielectric_f0), albedo, metallic);
 
+    constexpr sampler ibl_cube_samp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    constexpr sampler brdf_samp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 brdf = brdf_lut.sample(brdf_samp, float2(clamp(ndv, 0.01f, 0.99f), clamp(rough, 0.02f, 0.99f))).rg;
+    float Ess = clamp(brdf.x + brdf.y, 0.05f, 1.0f);
+    float Ems = max(1.0f - Ess, 0.0f);
+    float3 Favg = F0 + (1.0f - F0) / 21.0f;
+    float3 FmsEms = (Ems * Favg) / max(float3(1.0f) - Favg * Ems, float3(0.05f));
+
     float3 L = normalize(frame.sun_dir.xyz);
     float3 H = normalize(V + L);
     float ndl = max(dot(N, L), 0.0f);
     float ndh = max(dot(N, H), 0.0f);
     float vdh = max(dot(V, H), 0.0f);
     float3 F = F0 + (1.0f - F0) * pow(1.0f - vdh, 5.0f);
-    float D = CustomD_GGX(ndh, rough);
-    float G = CustomG_Smith(ndv, ndl, rough);
-    float3 spec = (D * G * F) / max(4.0f * ndv * ndl, 0.001f);
+    float D = D_GGX(ndh, rough);
+    float G = G_Smith(ndv, ndl, rough);
+    float3 spec = ((D * G * F) / max(4.0f * ndv * ndl, 0.001f)) * (1.0f + FmsEms);
     float3 kD = (1.0f - F) * (1.0f - metallic);
     float3 radiance = frame.sun_color.rgb * frame.sun_dir.w * 1.35f;
-    float shadow = CustomSampleCascadeShadow(shadow_arr, frame, in.world_pos, N, dist_cm, ndl, in.position.xy);
+    float shadow = 1.0f;
+    bool vsm_hit = false;
+    if (vsm_u.params.x != 0u && frame.shadow_params.x > 0.5f) {
+        shadow = SampleVirtualShadowMap(vsm_atlas_tex, vsm_page_table, vsm_u, in.world_pos, ndl, in.position.xy, vsm_hit);
+    }
+    if (!vsm_hit) {
+        uint min_c = ((vsm_u.params.w & 1u) != 0u) ? 2u : 0u;
+        shadow = SampleCascadeShadowPCF(shadow_arr, frame, in.world_pos, N, dist_cm, ndl, in.position.xy, min_c);
+    }
     float3 color = (kD * albedo / 3.14159265f + spec) * radiance * ndl * shadow;
 )";
     if (graph.shading_model == EMaterialShadingModel::Anisotropic) {
@@ -2761,7 +2594,7 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
         float ax = max(a_base * (1.0f + mo.anisotropy), 0.02f);
         float ay = max(a_base * (1.0f - mo.anisotropy), 0.02f);
         float D_aniso = CustomD_GGX_Aniso(ndh, dot(T_aniso, H), dot(B_aniso, H), ax, ay);
-        float3 aniso_spec = (D_aniso * G * F) / max(4.0f * ndv * ndl, 0.001f);
+        float3 aniso_spec = ((D_aniso * G * F) / max(4.0f * ndv * ndl, 0.001f)) * (1.0f + FmsEms);
         color = (kD * albedo / 3.14159265f + aniso_spec) * radiance * ndl * mix(0.08f, 1.0f, shadow);
     }
 )";
@@ -2772,8 +2605,8 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
         float cc = max(mo.clear_coat, 0.0f);
         float cc_r = clamp(mo.clear_coat_roughness, 0.04f, 0.95f);
         float F_cc = (0.04f + 0.96f * pow(1.0f - vdh, 5.0f)) * cc;
-        float D_cc = CustomD_GGX(ndh, cc_r);
-        float G_cc = CustomG_Smith(ndv, ndl, cc_r);
+        float D_cc = D_GGX(ndh, cc_r);
+        float G_cc = G_Smith(ndv, ndl, cc_r);
         float3 cc_spec = float3((D_cc * G_cc * F_cc) / max(4.0f * ndv * ndl, 0.001f));
         color = color * (1.0f - F_cc * 0.65f) + cc_spec * radiance * ndl * mix(0.08f, 1.0f, shadow);
     }
@@ -2797,8 +2630,8 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
         float3 c2 = clamp(mo.second_layer_base_color, 0.0f, 4.0f);
         float3 F0_top = mix(float3(0.04f), c2, metallic * 0.5f);
         float3 F_top = F0_top + (1.0f - F0_top) * pow(1.0f - vdh, 5.0f);
-        float D_top = CustomD_GGX(ndh, r2);
-        float G_top = CustomG_Smith(ndv, ndl, r2);
+        float D_top = D_GGX(ndh, r2);
+        float G_top = G_Smith(ndv, ndl, r2);
         float3 spec_top = (D_top * G_top * F_top) / max(4.0f * ndv * ndl, 0.001f);
         float3 top_diff = (1.0f - F_top) * c2 / 3.14159265f;
         float3 top_slab = (top_diff + spec_top) * radiance * ndl * mix(0.08f, 1.0f, shadow);
@@ -2858,8 +2691,8 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
     }
     ss << R"(
 
-    // Point Lights (with optional 512x512x6 omnidirectional shadow cubemaps)
-    uint pl_cnt = min(uint(frame.post_params.w), 16u);
+    // Point Lights (disabled when Clustered Forward+ handles point/spot lights)
+    uint pl_cnt = (cluster_info.x == 0u) ? min(uint(frame.post_params.w), 16u) : 0u;
     uint pt_shadow_cnt = min(uint(point_shadow_u.near_far_cnt.z), 4u);
     for (uint i = 0; i < pl_cnt; ++i) {
         float3 to_l = frame.point_lights[i].pos_radius.xyz - in.world_pos;
@@ -2875,8 +2708,8 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
                 int4 sv = point_shadow_u.light_to_slot[i >> 2u];
                 int pslot = (i & 3u) == 0u ? sv.x : ((i & 3u) == 1u ? sv.y : ((i & 3u) == 2u ? sv.z : sv.w));
                 if (pslot >= 0 && uint(pslot) < pt_shadow_cnt) {
-                    p_vis = CustomSamplePointShadowPCF(point_shadow_arr, point_shadow_u, uint(pslot),
-                                                       in.world_pos, frame.point_lights[i].pos_radius.xyz, radius);
+                    p_vis = SamplePointShadowPCF(point_shadow_arr, point_shadow_u, uint(pslot),
+                                                 in.world_pos, frame.point_lights[i].pos_radius.xyz, radius);
                 }
             }
             color += (albedo / 3.14159265f) * frame.point_lights[i].color_inten.rgb * (frame.point_lights[i].color_inten.w * 0.0005f * att) * p_ndl * p_vis;
@@ -2903,16 +2736,56 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
                 float s_vis = 1.0f;
                 int shadow_slot = int(round(frame.spot_lights[i].cos_inner_pad.y));
                 if (shadow_slot >= 0 && uint(shadow_slot) < local_shadow_cnt) {
-                    s_vis = CustomSampleLocalSpotShadow(local_shadow_arr, frame, uint(shadow_slot), in.world_pos, s_ndl);
+                    s_vis = SampleLocalSpotShadowPCF(local_shadow_arr, frame, uint(shadow_slot), in.world_pos, s_ndl);
                 }
                 color += (albedo / 3.14159265f) * frame.spot_lights[i].color_inten.rgb * (frame.spot_lights[i].color_inten.w * 0.0008f * att) * s_ndl * s_vis;
             }
         }
     }
 
+    // Rect Area Lights (LTC)
+    uint rl_cnt = min(uint(frame.fog_color.w), 4u);
+    for (uint i = 0; i < rl_cnt; ++i) {
+        color += EvaluateRectLightLTC(in.world_pos, N, V, rough, albedo, F0, metallic, frame.rect_lights[i]);
+    }
+
+    // 3D Clustered Forward+ Dynamic Lights (parity with EvaluatePbrShading, Issue #65)
+    if (cluster_info.x > 0u) {
+        uint cx = min(15u, uint(in.position.x / max(float(cluster_info.y) / 16.0f, 1.0f)));
+        uint cy = min(8u,  uint(in.position.y / max(float(cluster_info.z) / 9.0f,  1.0f)));
+        float z_norm = clamp(log2(max(dist_cm * 0.01f, 0.5f) / 0.5f) / log2(500.0f / 0.5f), 0.0f, 0.999f);
+        uint cz = min(23u, uint(z_norm * 24.0f));
+        uint cidx = (cz * 9u + cy) * 16u + cx;
+        uint2 span = cluster_grid[cidx];
+        uint lcnt = min(span.y, 32u);
+        for (uint ci = 0u; ci < lcnt; ++ci) {
+            uint li = cluster_indices[span.x + ci];
+            if (li >= cluster_info.x) continue;
+            GpuClusteredLight cl = clustered_lights[li];
+            float3 to_l = cl.pos_radius.xyz - in.world_pos;
+            float dist = length(to_l);
+            float radius = max(cl.pos_radius.w, 1.0f);
+            if (dist < radius) {
+                float3 ldir = to_l / max(dist, 1e-4f);
+                float att = clamp(1.0f - dist / radius, 0.0f, 1.0f);
+                att *= att;
+                if (cl.type_cos_inner.x > 0.5f) {
+                    float ct = dot(-ldir, normalize(cl.dir_cos_outer.xyz));
+                    float cone = clamp((ct - cl.dir_cos_outer.w) / max(cl.type_cos_inner.y - cl.dir_cos_outer.w, 1e-3f), 0.0f, 1.0f);
+                    att *= cone * cone;
+                }
+                float lndl = max(dot(N, ldir), 0.0f);
+                if (lndl > 0.0f && att > 1e-5f) {
+                    float3 cH = normalize(V + ldir);
+                    float cspec = D_GGX(max(dot(N, cH), 0.0f), max(rough, 0.12f)) * 0.25f;
+                    float3 crad = cl.color_inten.rgb * (cl.color_inten.w * 0.0005f * att);
+                    color += (kD * albedo / 3.14159265f + F0 * cspec) * crad * lndl;
+                }
+            }
+        }
+    }
+
     // Physically-Based Split-Sum HDR Sky Cubemap IBL + 3D World-Space Surface-Cache GI & Indoor Sky Occlusion
-    constexpr sampler ibl_cube_samp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
-    constexpr sampler brdf_samp(coord::normalized, address::clamp_to_edge, filter::linear);
     float sky_occ = 1.0f;
     float3 sc_bounce = float3(0.0f);
     if (surface_cache_u.bounds_min.w > 0.5f) {
@@ -2937,8 +2810,7 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
     if (frame.reflection_probe.w > 0.001f) {
         spec_env = mix(spec_env, frame.reflection_probe.rgb * frame.pp_fade_color.w, clamp(frame.reflection_probe.w, 0.0f, 1.0f));
     }
-    float2 brdf = brdf_lut.sample(brdf_samp, float2(clamp(ndv, 0.01f, 0.99f), clamp(rough, 0.02f, 0.99f))).rg;
-    float3 F_ibl = F0 + (max(float3(1.0f - rough), F0) - F0) * pow(clamp(1.0f - ndv, 0.0f, 1.0f), 5.0f);
+    float3 F_ibl = float3(FresnelSchlickRoughness(half(ndv), half3(F0), half(rough)));
     float3 kD_ibl = (1.0f - F_ibl) * (1.0f - metallic);
     float3 F90_ibl = mix(float3(saturate(50.0f * F0.g)), max(F0 * 1.5f, float3(0.08f)), metallic * saturate(rough * 1.4f));
     float rough_spec_occ = mix(1.0f, 0.14f, rough * rough);
@@ -2952,7 +2824,6 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
         color += albedo * (1.0f - metallic * 0.65f) * sh_irrad * frame.pp_fade_sss.z;
     }
 
-    // Dielectric IOR refraction environment transmission when Refraction > 1.0
     if (mo.refraction > 1.001f) {
         float inv_ior = 1.0f / clamp(mo.refraction, 1.0f, 2.5f);
         float3 R_refr = refract(-V, N, inv_ior);
@@ -2962,7 +2833,6 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
         color = mix(color, refr_env * mix(float3(1.0f), albedo, 0.35f), trans_w);
     }
 
-    // Volumetric Height Fog
     if ((uint(frame.jitter_params.w) & 16u) != 0u) {
         float start_dist_cm = frame.fog_params.w;
         float eff_dist_m = max(dist_cm - start_dist_cm, 0.0f) * 0.01f;
@@ -2977,7 +2847,7 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
         color = mix(color, fog_col, clamp(fog, 0.0f, fog_max_op));
     }
 
-    CustomPbrMRTOut o;
+    PbrMRTOut o;
 )";
     if (graph.shading_model == EMaterialShadingModel::Unlit) {
         ss << "    color = albedo + mo.emissive;\n";
@@ -2987,116 +2857,73 @@ static inline CustomPbrMRTOut CustomShadeFullPbr(CustomPbrVSOut in,
     return o;
 }
 
-fragment CustomPbrMRTOut custom_pbr_fs(CustomPbrVSOut in [[stage_in]],
-                                       constant CustomGpuFrameConstants& frame [[buffer(0)]],
-                                       constant CustomGpuDrawUniforms& draw [[buffer(1)]],
-                                       constant CustomPointShadowUniforms& point_shadow_u [[buffer(8)]],
-                                       constant CustomSurfaceCacheUniforms& surface_cache_u [[buffer(9)]],
-                                       constant GpuMpcUniforms& mpc [[buffer(10)]],
-                                       constant CustomMatParamBlock& inst_p [[buffer(11)]],
-                                       constant CustomGpuRvtUniforms& rvt_u [[buffer(12)]],
-                                       texture2d<float> albedo_tex [[texture(0)]],
-                                       depth2d_array<float> shadow_arr [[texture(1)]],
-                                       texture2d<float> normal_tex [[texture(2)]],
-                                       texture2d<float> rough_tex [[texture(3)]],
-                                       depth2d_array<float> local_shadow_arr [[texture(4)]],
-                                       texturecube<float> sky_ibl_cubemap [[texture(8)]],
-                                       texture2d<float> brdf_lut [[texture(9)]],)";
+fragment PbrMRTOut custom_pbr_fs(PbrVSOut in [[stage_in]],
+                                 constant GpuFrameConstants& frame [[buffer(0)]],
+                                 constant GpuDrawUniforms& draw [[buffer(1)]],
+                                 device const GpuClusteredLight* clustered_lights [[buffer(2)]],
+                                 device const uint2* cluster_grid [[buffer(3)]],
+                                 device const uint* cluster_indices [[buffer(4)]],
+                                 constant uint4& cluster_info [[buffer(5)]],
+                                 device const uint* vsm_page_table [[buffer(6)]],
+                                 constant VsmGpuUniforms& vsm_u [[buffer(7)]],
+                                 constant PointShadowGpuUniforms& point_shadow_u [[buffer(8)]],
+                                 constant SurfaceCacheGpuUniforms& surface_cache_u [[buffer(9)]],
+                                 constant GpuMpcUniforms& mpc [[buffer(10)]],
+                                 constant CustomMatParamBlock& inst_p [[buffer(11)]],
+                                 constant CustomGpuRvtUniforms& rvt_u [[buffer(12)]],
+                                 texture2d<float> albedo_tex [[texture(0)]],
+                                 depth2d_array<float> shadow_arr [[texture(1)]],
+                                 texture2d<float> normal_tex [[texture(2)]],
+                                 texture2d<float> rough_tex [[texture(3)]],
+                                 depth2d_array<float> local_shadow_arr [[texture(4)]],
+                                 depth2d<float> vsm_atlas_tex [[texture(7)]],
+                                 texturecube<float> sky_ibl_cubemap [[texture(8)]],
+                                 texture2d<float> brdf_lut [[texture(9)]],)";
     for (size_t s = 1; s < core.texture_slots.size(); ++s) {
-        ss << "\n                                       texture2d<float> mat_tex_" << s << " [[texture(" << (9 + s) << ")]],";
+        ss << "\n                                 texture2d<float> mat_tex_" << s << " [[texture(" << (9 + s) << ")]],";
     }
     ss << R"(
-                                       depthcube_array<float> point_shadow_arr [[texture(17)]],
-                                       texture3d<float> probe_sh0_tex [[texture(18)]],
-                                       texture3d<float> probe_sh1_tex [[texture(19)]],
-                                       texture3d<float> probe_sh2_tex [[texture(20)]],
-                                       texture3d<float> probe_sh3_tex [[texture(21)]],
-                                       texture2d<uint> rvt_page_table_tex [[texture(22)]],
-                                       texture2d<float> rvt_physical_atlas_tex [[texture(23)]],
-                                       sampler linear_samp [[sampler(0)]]) {
-    return CustomShadeFullPbr(in, frame, draw, point_shadow_u, surface_cache_u, mpc, inst_p,
+                                 depthcube_array<float> point_shadow_arr [[texture(17)]],
+                                 texture3d<float> probe_sh0_tex [[texture(18)]],
+                                 texture3d<float> probe_sh1_tex [[texture(19)]],
+                                 texture3d<float> probe_sh2_tex [[texture(20)]],
+                                 texture3d<float> probe_sh3_tex [[texture(21)]],
+                                 texture2d<uint> rvt_page_table_tex [[texture(22)]],
+                                 texture2d<float> rvt_physical_atlas_tex [[texture(23)]],
+                                 sampler linear_samp [[sampler(0)]]) {
+    return CustomShadeFullPbr(in, frame, draw,
+                              clustered_lights, cluster_grid, cluster_indices, cluster_info,
+                              vsm_page_table, vsm_u, point_shadow_u, surface_cache_u, mpc, inst_p,
                               rvt_u, rvt_page_table_tex, rvt_physical_atlas_tex,
                               albedo_tex, shadow_arr, normal_tex, rough_tex, local_shadow_arr,
-                              sky_ibl_cubemap, brdf_lut)";
+                              vsm_atlas_tex, sky_ibl_cubemap, brdf_lut)";
     for (size_t s = 1; s < core.texture_slots.size(); ++s) {
         ss << ", mat_tex_" << s;
     }
     ss << R"(, point_shadow_arr, probe_sh0_tex, probe_sh1_tex, probe_sh2_tex, probe_sh3_tex, linear_samp);
 }
 
-// Metal 3 Bindless Indirect-Compatible Fragment Entry Point (supportIndirectCommandBuffers = YES)
-struct CustomIndirectTexRef {
-    texture2d<float> tex;
-};
-struct CustomIndirectTexIndices {
-    uint albedo_idx;
-    uint normal_idx;
-    uint rough_idx;
-    uint flags;
-    uint custom_tex[8];
-};
-struct CustomVsmGpuUniforms {
-    float4x4 clipmap_vp[4];
-    float4   clipmap_extents;
-    uint4    params;
-};
-struct CustomIndirectSceneArgs {
-    device const uint*                   clustered_lights;
-    device const uint2*                  cluster_grid;
-    device const uint*                   cluster_indices;
-    device const uint*                   vsm_page_table;
-    device const CustomIndirectTexRef*   bindless_tex;
-    device const CustomIndirectTexIndices* tex_indices;
-    constant CustomMatParamBlock*        custom_params;
-    constant GpuMpcUniforms*             mpc_ptr;
-    depth2d_array<float>                 shadow_arr;
-    depth2d_array<float>                 local_shadow_arr;
-    texture2d<float>                     scene_color_tex;
-    depth2d<float>                       scene_depth_tex;
-    depth2d<float>                       vsm_atlas_tex;
-    texturecube<float>                   sky_ibl_cubemap;
-    texture2d<float>                     brdf_lut;
-    depthcube_array<float>               point_shadow_arr;
-    texture3d<float>                     probe_sh0_tex;
-    texture3d<float>                     probe_sh1_tex;
-    texture3d<float>                     probe_sh2_tex;
-    texture3d<float>                     probe_sh3_tex;
-    texture2d<uint>                      rvt_page_table_tex;
-    texture2d<float>                     rvt_physical_atlas_tex;
-    uint4                                cluster_info;
-    CustomVsmGpuUniforms                 vsm_u;
-    CustomPointShadowUniforms            point_shadow_u;
-    CustomSurfaceCacheUniforms           surface_cache_u;
-    CustomGpuRvtUniforms                 rvt_u;
-};
-struct CustomPbrIndirectVSOut {
-    float4 position [[position]];
-    float3 world_pos;
-    float3 world_normal;
-    float4 world_tangent;
-    float2 uv;
-    float4 color;
-    uint   draw_id [[flat]];
-};
-fragment CustomPbrMRTOut custom_pbr_indirect_fs(CustomPbrIndirectVSOut in [[stage_in]],
-                                                constant CustomGpuFrameConstants& frame [[buffer(0)]],
-                                                constant CustomGpuDrawUniforms& draw [[buffer(1)]],
-                                                constant CustomIndirectSceneArgs& scene [[buffer(2)]]) {
+fragment PbrMRTOut custom_pbr_indirect_fs(PbrIndirectVSOut in [[stage_in]],
+                                          constant GpuFrameConstants& frame [[buffer(0)]],
+                                          constant GpuDrawUniforms& draw [[buffer(1)]],
+                                          constant IndirectSceneArgs& scene [[buffer(2)]]) {
     constexpr sampler linear_samp(filter::linear, mip_filter::linear, max_anisotropy(4), address::repeat);
-    CustomIndirectTexIndices ti = scene.tex_indices[in.draw_id];
-    CustomPbrVSOut base_in;
+    GpuIndirectTexIndices ti = scene.tex_indices[in.draw_id];
+    PbrVSOut base_in;
     base_in.position = in.position;
     base_in.world_pos = in.world_pos;
     base_in.world_normal = in.world_normal;
     base_in.world_tangent = in.world_tangent;
     base_in.uv = in.uv;
     base_in.color = in.color;
-    return CustomShadeFullPbr(base_in, frame, draw, scene.point_shadow_u, scene.surface_cache_u,
+    return CustomShadeFullPbr(base_in, frame, draw,
+                              scene.clustered_lights, scene.cluster_grid, scene.cluster_indices, scene.cluster_info,
+                              scene.vsm_page_table, scene.vsm_u, scene.point_shadow_u, scene.surface_cache_u,
                               *scene.mpc_ptr, scene.custom_params[in.draw_id],
                               scene.rvt_u, scene.rvt_page_table_tex, scene.rvt_physical_atlas_tex,
                               scene.bindless_tex[ti.albedo_idx].tex, scene.shadow_arr,
                               scene.bindless_tex[ti.normal_idx].tex, scene.bindless_tex[ti.rough_idx].tex,
-                              scene.local_shadow_arr, scene.sky_ibl_cubemap, scene.brdf_lut)";
+                              scene.local_shadow_arr, scene.vsm_atlas_tex, scene.sky_ibl_cubemap, scene.brdf_lut)";
     for (size_t s = 1; s < core.texture_slots.size(); ++s) {
         size_t cidx = std::min<size_t>(s, 7u);
         ss << ", scene.bindless_tex[ti.custom_tex[" << cidx << "]].tex";

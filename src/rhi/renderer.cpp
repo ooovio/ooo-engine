@@ -3,7 +3,6 @@
 #include "ooo/rhi_dx12.h"
 #include "ooo/rhi_cuda.h"
 #include "ooo/rhi_vulkan.h"
-#include "ooo/rdg.h"
 #include "ooo/vio_font.h"
 #include "ooo/vio_meshlet.h"
 #include "ooo/vio_sdf_gi.h"
@@ -906,8 +905,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     } else {
         frame.prev_view_proj = cs.prev_view_proj;
         uint32_t hidx = static_cast<uint32_t>((cs.frame_counter % 16u) + 1u);
-        float jx = (halton(hidx, 2u) - 0.5f) * (2.f / std::max(1.f, static_cast<float>(width_)));
-        float jy = (halton(hidx, 3u) - 0.5f) * (2.f / std::max(1.f, static_cast<float>(height_)));
+        const float rscale = device_ ? std::clamp(device_->GetRenderScale(), 0.25f, 1.0f) : 1.0f;
+        const float rw = std::max(1.f, std::floor(static_cast<float>(width_) * rscale + 0.5f));
+        const float rh = std::max(1.f, std::floor(static_cast<float>(height_) * rscale + 0.5f));
+        float jx = (halton(hidx, 2u) - 0.5f) * (2.f / rw);
+        float jy = (halton(hidx, 3u) - 0.5f) * (2.f / rh);
         frame.jitter_params[0] = jx;
         frame.jitter_params[1] = jy;
         frame.jitter_params[2] = 0.78f;
@@ -1454,7 +1456,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     double pf_tex_ms = 0.0, pf_mat_ms = 0.0, pf_proc_ms = 0.0, pf_static_ms = 0.0, pf_skin_ms = 0.0, pf_blas_ms = 0.0, pf_aaa_ms = 0.0;
     uint32_t pf_tex_hits = 0u, pf_tex_misses = 0u, pf_mat_compiled = 0u;
 
-    auto uploadTexIfNeeded = [&](UTexture2D* tex) -> Uuid7 {
+    auto uploadTexWithFormat = [&](UTexture2D* tex, bool is_srgb) -> Uuid7 {
         if (!tex) return Uuid7::Nil();
         if (tex->GpuTextureId.IsValid()) {
             cs.streaming_pool.TouchTexture(tex->GpuTextureId, cs.frame_counter);
@@ -1492,9 +1494,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     }
                     if (ok_p && off == blob.size() && !mips.empty()) {
                         tex->GpuTextureId = tex->ObjectId;
-                        if (device_->UploadTextureCompressed(tex->GpuTextureId, fmt,
-                                                             static_cast<int>(hdr[1]),
-                                                             static_cast<int>(hdr[2]), mips)) {
+                        if (device_->UploadTextureCompressedEx(tex->GpuTextureId, fmt,
+                                                               static_cast<int>(hdr[1]),
+                                                               static_cast<int>(hdr[2]), mips, is_srgb)) {
                             // Populate linear mean albedo from a compact compressed mip so DXR TLAS hits carry real surface color (not white!)
                             if (fmt == ECompressedTexFormat::BC1_DXT1 || fmt == ECompressedTexFormat::BC3_DXT5) {
                                 const CompressedMipLevel* smip = &mips.back();
@@ -1696,7 +1698,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     }
                 }
                 if (mips_ready &&
-                    device_->UploadTextureCompressed(tex->GpuTextureId, fmt, tex->SizeX, tex->SizeY, mips)) {
+                    device_->UploadTextureCompressedEx(tex->GpuTextureId, fmt, tex->SizeX, tex->SizeY, mips, is_srgb)) {
                     uploaded = true;
                     is_compressed = true;
                     mip_count = static_cast<int>(mips.size());
@@ -1705,7 +1707,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 }
             }
             if (!uploaded) {
-                uploaded = device_->UploadTextureRGBA8(tex->GpuTextureId, tex->SizeX, tex->SizeY, tex->RGBA8Pixels.data());
+                uploaded = device_->UploadTextureRGBA8Ex(tex->GpuTextureId, tex->SizeX, tex->SizeY,
+                                                         tex->RGBA8Pixels.data(), is_srgb);
             }
             if (uploaded) {
                 if (tex->SizeX > 0 && tex->SizeY > 0 &&
@@ -1744,6 +1747,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             if (profile_frame1) pf_tex_ms += (FPlatformTime::Seconds() - t_tx0) * 1000.0;
         }
         return tex->GpuTextureId;
+    };
+    auto uploadTexIfNeeded = [&](UTexture2D* tex) -> Uuid7 {
+        return uploadTexWithFormat(tex, false);
     };
 
     auto bindMaterial = [&](UMaterialInterface* mat, RenderDrawItem& item) {
@@ -1841,7 +1847,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         item.uniforms.material_params[1] = mat->GetEffectiveScalarAny(kMetalnessNames, 4, 0.0f);
         item.uniforms.material_params[2] = mat->GetEffectiveScalar(kWet, 0.0f);
 
-        Uuid7 albedo_id = uploadTexIfNeeded(mat->GetEffectiveBaseColorTexture());
+        Uuid7 albedo_id = uploadTexWithFormat(mat->GetEffectiveBaseColorTexture(), true);
         if (albedo_id.IsValid()) {
             item.texture_id = albedo_id;
             item.uniforms.material_params[3] = 1.f;
@@ -2675,7 +2681,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         item.uniforms.base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
                         item.uniforms.base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
                         item.uniforms.material_params[0] = m0->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
-                        Uuid7 albedo_id = uploadTexIfNeeded(m0->GetEffectiveBaseColorTexture());
+                        Uuid7 albedo_id = uploadTexWithFormat(m0->GetEffectiveBaseColorTexture(), true);
                         if (albedo_id.IsValid()) {
                             item.texture_id = albedo_id;
                             item.uniforms.material_params[3] = 1.f;

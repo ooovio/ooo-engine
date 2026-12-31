@@ -132,6 +132,27 @@ if(APPLE)
         sqlite3
         z
     )
+    execute_process(
+        COMMAND xcrun -sdk macosx metal --version
+        RESULT_VARIABLE OOO_METAL_CLI_RC
+        OUTPUT_QUIET ERROR_QUIET
+    )
+    if(OOO_METAL_CLI_RC EQUAL 0)
+        set(OOO_METAL_SRC "${CMAKE_SOURCE_DIR}/src/rhi/metal/shaders/ooo_metal.metal")
+        set(OOO_METAL_COMMON "${CMAKE_SOURCE_DIR}/src/rhi/metal/shaders/ooo_metal_common.metal")
+        set(OOO_METAL_AIR "${CMAKE_BINARY_DIR}/ooo_metal.air")
+        set(OOO_METAL_LIB "${CMAKE_BINARY_DIR}/ooo_metal.metallib")
+        add_custom_command(
+            OUTPUT "${OOO_METAL_LIB}"
+            COMMAND xcrun -sdk macosx metal -std=metal3.0 -O2 -ffast-math -I "${CMAKE_SOURCE_DIR}/src/rhi/metal/shaders" -c "${OOO_METAL_SRC}" -o "${OOO_METAL_AIR}"
+            COMMAND xcrun -sdk macosx metallib "${OOO_METAL_AIR}" -o "${OOO_METAL_LIB}"
+            COMMAND "${CMAKE_COMMAND}" -E remove -f "${OOO_METAL_AIR}"
+            DEPENDS "${OOO_METAL_SRC}" "${OOO_METAL_COMMON}"
+            COMMENT "Compile Metal 3 shader library (ooo_metal.metallib)"
+        )
+        add_custom_target(ooo_metal_lib ALL DEPENDS "${OOO_METAL_LIB}")
+        add_dependencies(ooo ooo_metal_lib)
+    endif()
 elseif(WIN32)
     target_link_libraries(ooo PUBLIC
         d3d12

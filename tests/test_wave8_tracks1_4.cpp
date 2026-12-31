@@ -480,9 +480,10 @@ OOO_TEST(Wave8_Track3_MetalUberVisBufTexturesShadowsDepth) {
         d.texture_id = tid;
         d.uniforms.model = MakeModelMatrix(FTransform(p));
         d.uniforms.base_color[0] = 1.f; d.uniforms.base_color[1] = 1.f; d.uniforms.base_color[2] = 1.f; d.uniforms.base_color[3] = 1.f;
-        d.uniforms.material_params[0] = metal;
-        d.uniforms.material_params[1] = rough;
-        d.uniforms.material_params[2] = emissive;
+        d.uniforms.material_params[0] = rough;
+        d.uniforms.material_params[1] = metal;
+        d.uniforms.material_params[2] = 0.0f;
+        d.uniforms.extra_params[2]    = emissive;
         d.cast_shadow = true;
         draws.push_back(d);
     };

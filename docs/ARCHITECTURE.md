@@ -46,20 +46,22 @@ ooo-engine/
 3. **Geometry & Uber-Material Visibility Buffer**: GPU-driven indirect draw culling / two-phase Hi-Z occlusion + `VioVisBuf` hybrid HW/SW micro-triangle rasterization, 16×16 tile classification, deferred bindless shading, and HW+SW depth resolve.
 4. **Lighting, GI & Post-Processing**: Half-res GTAO + bilateral blur, Spatial-Hashed Sparse Brick SDF GI + 5×5 À-Trous bilateral denoiser, HWRT / ReSTIR / SVGF, volumetric fog froxels, SSR, auto-exposure, 5-pass Dual-Kawase bloom, `VioTAA` / ACES tonemapping, and SDF `VioUI` HUD overlay.
 
-## RHI Backend Parity Matrix
+## RHI Backend Capability & Verification Matrix
 
-| Capability | Metal 3 | Vulkan 1.3 | Direct3D 12 | CUDA |
+> For exact per-OS CI vs. real-device runtime verification status, see [docs/PLATFORM_MATRIX.md](PLATFORM_MATRIX.md). In the table below, **Device-Verified** indicates execution confirmed on bare-metal GPU hardware; **Shader-Validated** indicates offline shader/compiler validation passes while native device coverage is tracked in open bring-up issues (`#13`, `#15`, `#20`, `#24`).
+
+| Capability | Metal 3 (macOS ARM64) | Vulkan 1.3 (Linux / MoltenVK) | Direct3D 12 (Windows x64) | CUDA (Optional Compute) |
 | :--- | :---: | :---: | :---: | :---: |
-| Compute Skinning & Morphs | Live | Live | Live (SM 6.5) | Live (`.cu`) |
-| PBR Hybrid MRT + CSM + Clustered Lights | Live | Live (46 stages) | Live (SM 6.5, 74 entries) | Cluster Cull (`.cu`) |
-| Omnidirectional Cubemap Point Shadows | Live | Live | Live (SM 6.5) | — |
-| Uber-Material `VioVisBuf` (SW+HW) | Live | Live | Live (SM 6.5) | — |
-| Spatial-Hashed Sparse Brick SDF GI & Surface Cache | Live | Live | Live (SM 6.5) | Probe Trace + Bake (`.cu`) |
-| Meshlet / Hi-Z Cull, VSM, Particles & SVGF Denoise | Live | Live | Live (SM 6.5) | Live (`.cu` + Graphs) |
-| Pure-GPU 3D Fluid & FFT Ocean | Live | Live | Live (SM 6.5) | — |
-| GPU XPBD Cloth & Groom Hair | Live | Live | Live (SM 6.5) | XPBD Cloth (`.cu`) |
-| Hardware Ray Tracing / BVH Queries & Refit | Metal 3 RT | Ray Query GLSL | DXR 1.1 / SM 6.5 | BVH Raycast + Refit (`.cu`) |
-| Zero-Copy Graphics ↔ CUDA Interop | — | ExtMem + Timeline Sem | SharedHandle + Fence | Live (DX12 & Vulkan 1.3) |
+| Compute Skinning & Morphs | Device-Verified | Shader-Validated / MoltenVK | Device-Verified (SM 6.5) | Device-Verified (`.cu`, opt-in) |
+| PBR Hybrid MRT + CSM + Clustered Lights | Device-Verified | Shader-Validated (`46` stages) | Device-Verified (SM 6.5, `74` entries) | Cluster Cull (`.cu`, opt-in) |
+| Omnidirectional Cubemap Point Shadows | Device-Verified | Shader-Validated | Device-Verified (SM 6.5) | — |
+| Uber-Material `VioVisBuf` (SW+HW) | Device-Verified | Shader-Validated | Device-Verified (SM 6.5) | — |
+| Spatial-Hashed Sparse Brick SDF GI & Surface Cache | Device-Verified | Shader-Validated | Device-Verified (SM 6.5) | Probe Trace + Bake (`.cu`, opt-in) |
+| Meshlet / Hi-Z Cull, VSM, Particles & SVGF Denoise | Device-Verified | Shader-Validated | Device-Verified (SM 6.5) | Device-Verified (`.cu`, opt-in) |
+| Pure-GPU 3D Fluid & FFT Ocean | Device-Verified | Shader-Validated | Device-Verified (SM 6.5) | — |
+| GPU XPBD Cloth & Groom Hair | Device-Verified | Shader-Validated | Device-Verified (SM 6.5) | XPBD Cloth (`.cu`, opt-in) |
+| Hardware Ray Tracing / BVH Queries & Refit | Metal 3 RT (Device-Verified) | Ray Query GLSL (Shader-Validated) | DXR 1.1 / SM 6.5 (Device-Verified) | BVH Raycast + Refit (`.cu`, opt-in) |
+| Zero-Copy Graphics ↔ CUDA Interop | — | ExtMem + Timeline Sem (Linux `#20`) | SharedHandle + Fence (RTX Verified) | Opt-in (`OOOVIO_ENABLE_CUDA=ON`) |
 
 > **Why are rasterization rows `—` in the CUDA column?**  
 > CUDA is a general-purpose GPU compute and simulation companion RHI (`15` `.cu` kernels across `skinning_morph.cu`, `mesh_normals.cu`, `bvh_query.cu`, and `meshlet_cull.cu`), not a fixed-function rasterization or swapchain presentation API. It intentionally pairs zero-copy with Direct3D 12 (`SharedHandle` + `ID3D12Fence`) or Vulkan 1.3 (`VK_KHR_external_memory_*` + timeline semaphores) rather than re-implementing a software rasterizer.

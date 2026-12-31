@@ -1,6 +1,8 @@
 # ooo-engine
 
-A clean-room, high-performance **C11 / C++20** 3D game engine (**420+ files, ~209K LOC**) engineered for **Apple Silicon Metal 3**, **Vulkan 1.3**, **Direct3D 12**, **NVIDIA CUDA**, and **AI-agent workflows**. It delivers drop-in `.uproject` / `.uasset` / `UObject` C++ source and binary compatibility, full interactive desktop playability, and a native **Model Context Protocol (MCP) server (`ooovio mcp`)** exposing **120 live engine tools** that replace a legacy GUI editor with full programmatic control and autonomous QA playtesting.
+A clean-room, high-performance **C11 / C++20** 3D game engine engineered for **Apple Silicon Metal 3**, **Vulkan 1.3**, **Direct3D 12**, **NVIDIA CUDA compute interop**, and **AI-agent workflows**. It provides clean-room `.uproject` / `.uasset` / `.pak` / OpenUSD / glTF asset loaders, a scoped source-level `UObject` C++20 compatibility header surface (`include/ue/`), interactive desktop runtime support on verified host tiers, and a native **Model Context Protocol (MCP) server (`ooovio mcp`)** exposing **120 live engine tools** for programmatic control and autonomous QA playtesting.
+
+> **Compatibility & Verification Scope**: See **[docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md)** for the evidence-backed matrix separating compile-only/shader-validated, headless/CPU fallback, real-device GPU runtime, visual parity, performance benchmarks, and source vs. asset vs. binary/ABI compatibility boundaries (arbitrary third-party binary plugin ABI drop-in is not supported).
 
 Legacy engine baggage (UTF-16 `TCHAR`, legacy DX9/10/11, OpenGL, and pre-v1018 shims) is intentionally omitted in favor of UTF-8 strings, double-precision world coordinates, compact cache-line GPU structures, and RFC 9562 time-sorted **UUIDv7** internal identifiers everywhere.
 
@@ -11,8 +13,8 @@ Legacy engine baggage (UTF-16 `TCHAR`, legacy DX9/10/11, OpenGL, and pre-v1018 s
 | Subsystem | Original Tech | Location | Highlights |
 | :--- | :--- | :--- | :--- |
 | **Native MCP Server & AI QA** | **ooovio MCP** | `src/tools/mcp_server.cpp` | JSON-RPC 2.0 stdio server (`Content-Length` & newline framing, stderr-isolated logs) exposing **120 live engine tools**, **8 resources**, and **2 prompts** — headless & interactive windowed modes (`--headless` / `--windowed`), live `.uproject` loading, input injection, composition & lighting telemetry (`scene_analyze_composition_and_lighting`), autonomous multi-world playtest QA swarm (`qa_run_autonomous_playtest_swarm`), GPU scene SoA inspector, JIT benchmarking, rollback determinism tests, and uber-material visibility buffer controls |
-| **Hybrid AAA Rendering & Uber-VisBuf** | **Metal 3 / Vulkan 1.3 / D3D12 / CUDA** | `src/rhi/` | **Zero-Stutter Uber-Material `VioVisBuf`** (16×16 tile classification, 32-slot bindless textures, 9-tap CSM shadows, clustered lights, 128-tri SW micro-triangle rasterizer + HW+SW depth resolve across Metal 3 & live Vulkan 1.3), **Spatial-Hashed Sparse Brick SDF GI** (O(1) 2048-bucket GPU probe hash, C1 cubic falloff, soft SDF penumbra, 5×5 À-Trous bilateral denoiser), **Persistent GPU-Resident Scene SoA** (100k+ instances, dirty-bit range coalescing), 3-cascade 2048×2048×3 PCF CSM, 4-slot local spot & 24-face omnidirectional cubemap point shadows, 1,024 Clustered Forward+ lights, Pure-GPU 3D Fluid & Stockham FFT Ocean, HWRT BLAS/TLAS + ReSTIR + SVGF, VSM, RVT, Half-Res GTAO, Dual-Kawase Bloom, and `VioTAA` / `MetalFX` / Vulkan TAAU |
-| **Cross-Platform RHI Parity** | **4 GPU Backends** | `src/rhi/{metal,vulkan,dx12,cuda}/` | Bit-identical compact GPU PODs (`32B GpuVertex`, `64B GpuSkinVertex`, `64B FVioMeshlet`, `32B BVHNode`, `128B FVioGpuSceneInstance`); **Metal 3** (`-std=metal3.0 -Wall`, 0 warnings), **Vulkan 1.3** (**46 live SPIR-V GLSL stages** validated by `glslangValidator`), **Direct3D 12** (SM 6.5 HLSL), and **NVIDIA CUDA** (skinning, meshlet cull, GI probe trace, BVH raycast kernels) |
+| **Hybrid AAA Rendering & Uber-VisBuf** | **Metal 3 / Vulkan 1.3 / D3D12 / CUDA** | `src/rhi/` | **Uber-Material `VioVisBuf`** (16×16 tile classification, 32-slot bindless textures, 9-tap CSM shadows, clustered lights, 128-tri SW micro-triangle rasterizer + HW+SW depth resolve), **Spatial-Hashed Sparse Brick SDF GI** (O(1) 2048-bucket GPU probe hash, C1 cubic falloff, soft SDF penumbra, 5×5 À-Trous bilateral denoiser), **Persistent GPU-Resident Scene SoA** (100k+ instances, dirty-bit range coalescing), 3-cascade 2048×2048×3 PCF CSM, 4-slot local spot & 24-face omnidirectional cubemap point shadows, 1,024 Clustered Forward+ lights, Pure-GPU 3D Fluid & Stockham FFT Ocean, HWRT BLAS/TLAS + ReSTIR + SVGF, VSM, RVT, Half-Res GTAO, Dual-Kawase Bloom, and `VioTAA` / `MetalFX` / Vulkan TAAU (per-OS runtime tier tracked in [docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md)) |
+| **Cross-Platform RHI Architecture** | **4 GPU Backends** | `src/rhi/{metal,vulkan,dx12,cuda}/` | Bit-identical compact GPU PODs (`32B GpuVertex`, `64B GpuSkinVertex`, `64B FVioMeshlet`, `32B BVHNode`, `128B FVioGpuSceneInstance`); **Metal 3** (`-std=metal3.0 -Wall`, bare-metal Apple Silicon verified), **Vulkan 1.3** (`46` GLSL stages validated by `glslangValidator`; native Linux GPU validation tracked in `#15`), **Direct3D 12** (SM 6.5 HLSL `dxc`-validated + RTX 4070 SUPER verified), and **NVIDIA CUDA** (optional compute companion, `OOOVIO_ENABLE_CUDA=OFF` by default) |
 | **ARM64 NEON JIT & VioScript VM** | **VioScript / VioJIT** | `src/engine/vio_script_*.cpp`, `src/engine/vio_pcg.cpp` | Native ARM64 & NEON SIMD machine-code JIT compiler for register-VM scripts and PCG batch graphs (`PcgHashNoiseBatch`, `PcgDensityFilterAndTransformBatch`), sub-millisecond hot-reloadable `FVioArm64JitHotCache`, and ~7× verified speedup over scalar PCG evaluation |
 | **Physics, Live GPU Cloth/Groom & Sim** | **VioPhysics / VioSim / VioGroom** | `src/physics/`, `src/engine/vio_groom.cpp` | 32B binned-SAH BVH, 3D GJK+EPA, swept CCD, 6-type joint solver, Featherstone ABA articulated bodies, XPBD tetrahedral soft bodies, **live GPU XPBD cloth & GPU groom hair stepping** integrated into `Renderer::RenderWorld` (`r.Physics.GpuClothHair`), 3D Voronoi destruction, Gerstner/FFT water + multi-pontoon buoyancy, Pacejka 4-wheel vehicles, and cubic Hermite splines |
 | **Procedural Geometry, PCG & Streaming** | **VioDynamicMesh / VioPCG / VioStream** | `src/engine/vio_dynamic_mesh.cpp`, `src/engine/vio_pcg.cpp`, `src/engine/vio_framework_ext.cpp` | Watertight `48×48` procedural island welding & stylized coastal heightfields, 9-node `UVioPCGGraph` DAG with NEON JIT execution, Streaming Data Layers & HLOD proxies (`FVioDataLayerManager`, `FVioHLODProxy`), async `UVioAssetManager`, `UVioGameFeatureSubsystem`, localization, and BLAKE3-verified save games |
@@ -28,13 +30,13 @@ Legacy engine baggage (UTF-16 `TCHAR`, legacy DX9/10/11, OpenGL, and pre-v1018 s
 ### Quick Start (macOS / Linux Makefile)
 
 ```sh
-# Build engine library, CLI (build/ooovio), and 305-test suite (build/ooovio-tests)
+# Build engine library, CLI (build/ooovio), and unit test suite (build/ooovio-tests)
 make -j
 
 # Validate Metal 3 & all 46 live Vulkan 1.3 GLSL stages
 make validate-shaders
 
-# Run all 305 unit tests
+# Run unit tests (or pass --json-out build/test-report.json for structured output)
 ./build/ooovio test
 
 # Verify repository hygiene (zero trademarked terms or hardcoded local paths)
@@ -112,9 +114,9 @@ docker build -f Dockerfile.linux -t ooo-engine-linux .
 
 ---
 
-## Portable Test Configuration
+## Portable Test Configuration & Redistributable Fixtures
 
-All 305 unit tests are self-contained and pass cleanly on CI without external sample projects. Optional environment variables let you customize artifact output or point integration tests at local sample projects:
+The unit test suite is self-contained and includes clean-room CC0-1.0 redistributable fixtures under [fixtures/](fixtures/README.md) (`.obj`, OpenUSD `.usda`, and a minimal `.uproject`), so verification runs cleanly without private external sample projects. Tests that require hardware unavailable on a host (such as bare-metal Metal 3 on paravirtual VMs) emit explicit `SKIP` outcomes with `skip_reason`. Optional environment variables point integration tests at local sample projects when available:
 
 | Environment Variable | Purpose | Default |
 | :--- | :--- | :--- |
@@ -127,19 +129,29 @@ All 305 unit tests are self-contained and pass cleanly on CI without external sa
 
 ## Documentation & Governance
 
+- [docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md) — Evidence-backed OS/backend/ABI compatibility matrix, unsupported cases, fixture provenance, and benchmark conditions
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Subsystem layout, GPU POD invariants, and RHI pipeline architecture
+- [docs/MACOS_METAL3_CI.md](docs/MACOS_METAL3_CI.md) — Bare-metal Apple Silicon Metal 3 CI runner setup and explicit `SKIP` verification
+- [fixtures/README.md](fixtures/README.md) — Clean-room CC0-1.0 redistributable test fixtures
 - [GitHub Issues](https://github.com/ooovio/ooo-engine/issues) — Tracked bugs, platform bring-up, and engineering roadmap
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Subsystem layout, GPU POD invariants, and RHI backend matrix
 - [CONTRIBUTING.md](CONTRIBUTING.md) — SDLC workflow, coding standards, shader validation, and verification checklist
-- [.github/workflows/ci.yml](.github/workflows/ci.yml) — Multi-platform CI (macOS Apple Silicon Metal 3, Linux Clang + Vulkan 1.3 GLSL validation, Windows MSVC + Direct3D 12 HLSL validation)
+- [.github/workflows/ci.yml](.github/workflows/ci.yml) — Multi-platform CI (macOS Apple Silicon, Linux Clang + Vulkan 1.3 GLSL validation, Windows MSVC + Direct3D 12 HLSL validation)
 
 ---
 
-## Verification Status
+## Per-Commit Verification Evidence
 
-- **Build (`Makefile` & `CMake`)**: `0` warnings, `0` errors (`-O2 -std=c++20 -Wall -Wextra -Wno-unused-parameter`).
-- **Metal 3 Shaders**: `xcrun -sdk macosx metal -std=metal3.0 -Wall` — `0` warnings, `0` errors.
-- **Vulkan 1.3 Shaders**: `glslangValidator -V --target-env vulkan1.3` — **46 / 46** live stages pass.
-- **Unit Test Suite**: **305 / 305 passed, 0 failed**.
+Rather than relying on static README test counts, generate live commit-stamped JSON and Markdown verification evidence on any host or CI runner:
+
+```sh
+python3 scripts/collect_platform_evidence.py \
+  --test-bin ./build/ooovio-tests \
+  --cli-bin ./build/ooovio \
+  --out-json build/platform-evidence.json \
+  --out-md build/platform-evidence.md
+```
+
+See [docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md) for current verification tiers across macOS ARM64, Linux x64, and Windows x64.
 - **Live MCP Server**: `./build/ooovio mcp --headless` — exit `0`, **120 live tools** registered.
 - **Hygiene**: `0` trademarked names, `0` hardcoded machine/user paths, `0` secrets.
 

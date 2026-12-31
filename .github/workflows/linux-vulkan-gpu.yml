@@ -9,7 +9,7 @@ on:
         default: false
         type: boolean
       test_filter:
-        description: "Optional substring filter passed to ooovio-tests (empty = full suite)"
+        description: "Optional substring filter passed to ooo-tests (empty = full suite)"
         required: false
         default: ""
         type: string
@@ -62,9 +62,9 @@ jobs:
           mkdir -p build
           FILTER="${{ inputs.test_filter }}"
           if [ -n "${FILTER}" ]; then
-            ./build_vk/ooovio-tests --json-out build/linux-vulkan-report.json "${FILTER}"
+            ./build_vk/ooo-tests --json-out build/linux-vulkan-report.json "${FILTER}"
           else
-            ./build_vk/ooovio-tests --json-out build/linux-vulkan-report.json
+            ./build_vk/ooo-tests --json-out build/linux-vulkan-report.json
           fi
 
       - name: Verify hardware Vulkan 1.3 GPU test coverage
@@ -86,7 +86,7 @@ jobs:
         run: |
           python3 -c '
           import json, subprocess
-          p = subprocess.Popen(["./build_vk/ooovio", "mcp", "--headless"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          p = subprocess.Popen(["./build_vk/ooo", "mcp", "--headless"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
           def frame(obj):
               b = json.dumps(obj).encode()
               return f"Content-Length: {len(b)}\r\n\r\n".encode() + b

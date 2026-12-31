@@ -1,6 +1,6 @@
 # ooo-engine
 
-A clean-room, high-performance **C11 / C++20** 3D game engine engineered for **Apple Silicon Metal 3**, **Vulkan 1.3**, **Direct3D 12**, **NVIDIA CUDA compute interop**, and **AI-agent workflows**. It provides clean-room `.uproject` / `.uasset` / `.pak` / OpenUSD / glTF asset loaders, a scoped source-level `UObject` C++20 compatibility header surface (`include/ue/`), interactive desktop runtime support on verified host tiers, and a native **Model Context Protocol (MCP) server (`ooovio mcp`)** exposing **120 live engine tools** for programmatic control and autonomous QA playtesting.
+A clean-room, high-performance **C11 / C++20** 3D game engine engineered for **Apple Silicon Metal 3**, **Vulkan 1.3**, **Direct3D 12**, **NVIDIA CUDA compute interop**, and **AI-agent workflows**. It provides clean-room `.uproject` / `.uasset` / `.pak` / OpenUSD / glTF asset loaders, a scoped source-level `UObject` C++20 compatibility header surface (`include/ue/`), interactive desktop runtime support on verified host tiers, and a native **Model Context Protocol (MCP) server (`ooo mcp`)** exposing **120 live engine tools** for programmatic control and autonomous QA playtesting.
 
 > **Compatibility & Verification Scope**: See **[docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md)** for the evidence-backed matrix separating compile-only/shader-validated, headless/CPU fallback, real-device GPU runtime, visual parity, performance benchmarks, and source vs. asset vs. binary/ABI compatibility boundaries (arbitrary third-party binary plugin ABI drop-in is not supported).
 
@@ -12,7 +12,7 @@ Legacy engine baggage (UTF-16 `TCHAR`, legacy DX9/10/11, OpenGL, and pre-v1018 s
 
 | Subsystem | Tech | Source |
 | :--- | :--- | :--- |
-| **Native MCP Server & AI QA** | `ooovio MCP` | `src/tools/mcp_server.cpp` |
+| **Native MCP Server & AI QA** | `ooo MCP` | `src/tools/mcp_server.cpp` |
 | **Hybrid AAA Rendering & Uber-VisBuf** | Metal 3 / Vulkan 1.3 / D3D12 / CUDA | `src/rhi/` |
 | **Cross-Platform RHI Backends** | 4 GPU Backends | `src/rhi/{metal,vulkan,dx12,cuda}/` |
 | **ARM64 NEON JIT & VioScript VM** | `VioScript` / `VioJIT` | `src/engine/vio_script_*.cpp` |
@@ -25,7 +25,7 @@ Legacy engine baggage (UTF-16 `TCHAR`, legacy DX9/10/11, OpenGL, and pre-v1018 s
 
 ### Subsystem Highlights
 
-- **Native MCP Server & AI QA (`ooovio MCP`):** JSON-RPC 2.0 stdio server (`Content-Length` and newline framing, stderr-isolated logs) exposing **120 live engine tools**, **8 resources**, and **2 prompts** — headless & interactive windowed modes (`--headless` / `--windowed`), live `.uproject` loading, input injection, composition & lighting telemetry (`scene_analyze_composition_and_lighting`), autonomous multi-world playtest QA swarm (`qa_run_autonomous_playtest_swarm`), GPU scene SoA inspector, JIT benchmarking, rollback determinism tests, and uber-material visibility buffer controls.
+- **Native MCP Server & AI QA (`ooo MCP`):** JSON-RPC 2.0 stdio server (`Content-Length` and newline framing, stderr-isolated logs) exposing **120 live engine tools**, **8 resources**, and **2 prompts** — headless & interactive windowed modes (`--headless` / `--windowed`), live `.uproject` loading, input injection, composition & lighting telemetry (`scene_analyze_composition_and_lighting`), autonomous multi-world playtest QA swarm (`qa_run_autonomous_playtest_swarm`), GPU scene SoA inspector, JIT benchmarking, rollback determinism tests, and uber-material visibility buffer controls.
 - **Hybrid AAA Rendering & Uber-VisBuf:** **Uber-Material `VioVisBuf`** (16×16 tile classification, 32-slot bindless textures, 9-tap CSM shadows, clustered lights, 128-tri SW micro-triangle rasterizer + HW+SW depth resolve), **Spatial-Hashed Sparse Brick SDF GI** (O(1) 2048-bucket GPU probe hash, C1 cubic falloff, soft SDF penumbra, 5×5 À-Trous bilateral denoiser), **Persistent GPU-Resident Scene SoA** (100k+ instances, dirty-bit range coalescing), 3-cascade 2048×2048×3 PCF CSM, 4-slot local spot & 24-face omnidirectional cubemap point shadows, 1,024 Clustered Forward+ lights, Pure-GPU 3D Fluid & Stockham FFT Ocean, HWRT BLAS/TLAS + ReSTIR + SVGF, VSM, RVT, Half-Res GTAO, Dual-Kawase Bloom, and `VioTAA` / `MetalFX` / Vulkan TAAU (per-OS runtime tier tracked in [docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md)).
 - **Cross-Platform RHI Backends:** Bit-identical compact GPU PODs (`32B GpuVertex`, `64B GpuSkinVertex`, `64B FVioMeshlet`, `32B BVHNode`, `128B FVioGpuSceneInstance`); **Metal 3** (`-std=metal3.0 -Wall`, bare-metal Apple Silicon verified), **Vulkan 1.3** (`46` GLSL stages validated by `glslangValidator`, Wayland/Xlib WSI dispatch), **Direct3D 12** (SM 6.5/6.6 HLSL `dxc`-validated + RTX 4070 SUPER verified), and **NVIDIA CUDA** (optional compute companion with reusable CUDA Graphs & upscaler hook, `OOOVIO_ENABLE_CUDA=OFF` by default).
 - **ARM64 NEON JIT & VioScript VM:** Native ARM64 & NEON SIMD machine-code JIT compiler for register-VM scripts and PCG batch graphs (`PcgHashNoiseBatch`, `PcgDensityFilterAndTransformBatch`), sub-millisecond hot-reloadable `FVioArm64JitHotCache`, and ~7× verified speedup over scalar PCG evaluation.
@@ -43,14 +43,14 @@ Legacy engine baggage (UTF-16 `TCHAR`, legacy DX9/10/11, OpenGL, and pre-v1018 s
 ### Quick Start (macOS / Linux Makefile)
 
 ```sh
-# Build engine library, CLI (build/ooovio), and unit test suite (build/ooovio-tests)
+# Build engine library, CLI (build/ooo), and unit test suite (build/ooo-tests)
 make -j
 
 # Validate Metal 3 & all 46 live Vulkan 1.3 GLSL stages
 make validate-shaders
 
 # Run unit tests (or pass --json-out build/test-report.json for structured output)
-./build/ooovio test
+./build/ooo test
 
 # Verify repository hygiene (zero trademarked terms or hardcoded local paths)
 make check-hygiene
@@ -62,7 +62,7 @@ make check-hygiene
 # Standard cross-platform CMake build
 cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
 cmake --build build_cmake -j
-./build_cmake/ooovio-tests
+./build_cmake/ooo-tests
 
 # Optional macOS local Vulkan 1.3 (MoltenVK + glslangValidator) setup
 ./scripts/setup_vulkan_macos.sh
@@ -99,13 +99,13 @@ docker build -f Dockerfile.linux -t ooo-engine-linux .
 .\scripts\build_linux_docker.ps1 -Cleanup          # removes cached toolchain image on exit
 ```
 
-### Native MCP Server (`ooovio mcp`)
+### Native MCP Server (`ooo mcp`)
 
 ```json
 {
   "mcpServers": {
     "ooo-engine": {
-      "command": "/path/to/ooo-engine/build/ooovio",
+      "command": "/path/to/ooo-engine/build/ooo",
       "args": ["mcp", "--headless", "--width", "1280", "--height", "720"]
     }
   }
@@ -114,15 +114,15 @@ docker build -f Dockerfile.linux -t ooo-engine-linux .
 
 ```sh
 # Headless or windowed desktop MCP session on a .uproject
-./build/ooovio mcp --project /path/to/Project.uproject --headless --width 1280 --height 720
-./build/ooovio mcp --project /path/to/Project.uproject --windowed --width 1280 --height 720
+./build/ooo mcp --project /path/to/Project.uproject --headless --width 1280 --height 720
+./build/ooo mcp --project /path/to/Project.uproject --windowed --width 1280 --height 720
 
 # Interactive desktop play or CLI asset utilities
-./build/ooovio run /path/to/Project.uproject --width 1280 --height 720
-./build/ooovio build /path/to/Project.uproject
-./build/ooovio inspect /path/to/Asset.uasset
-./build/ooovio import /path/to/Model.glb
-./build/ooovio cook /path/to/ContentDir /path/to/Game.pak
+./build/ooo run /path/to/Project.uproject --width 1280 --height 720
+./build/ooo build /path/to/Project.uproject
+./build/ooo inspect /path/to/Asset.uasset
+./build/ooo import /path/to/Model.glb
+./build/ooo cook /path/to/ContentDir /path/to/Game.pak
 ```
 
 ---
@@ -158,14 +158,14 @@ Rather than relying on static README test counts, generate live commit-stamped J
 
 ```sh
 python3 scripts/collect_platform_evidence.py \
-  --test-bin ./build/ooovio-tests \
-  --cli-bin ./build/ooovio \
+  --test-bin ./build/ooo-tests \
+  --cli-bin ./build/ooo \
   --out-json build/platform-evidence.json \
   --out-md build/platform-evidence.md
 ```
 
 See [docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md) for current verification tiers across macOS ARM64, Linux x64, and Windows x64.
-- **Live MCP Server**: `./build/ooovio mcp --headless` — exit `0`, **120 live tools** registered.
+- **Live MCP Server**: `./build/ooo mcp --headless` — exit `0`, **120 live tools** registered.
 - **Hygiene**: `0` trademarked names, `0` hardcoded machine/user paths, `0` secrets.
 
 ---

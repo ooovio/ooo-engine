@@ -39,7 +39,7 @@ This guide documents `ooo-engine`'s Linux WSI Vulkan 1.3 surface dispatch, zero-
 make validate-vulkan-shaders
 cmake -B build_vk -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
 cmake --build build_vk -j
-./build_vk/ooovio-tests --json-out build/linux-vulkan-report.json
+./build_vk/ooo-tests --json-out build/linux-vulkan-report.json
 python3 scripts/verify_linux_vulkan_lane.py \
   --json build/linux-vulkan-report.json \
   --require-hardware-vulkan

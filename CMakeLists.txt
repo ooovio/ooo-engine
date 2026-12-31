@@ -16,7 +16,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(OOOVIO_ENABLE_CUDA "Enable CUDA compute RHI backend" OFF)
 option(OOOVIO_ENABLE_VULKAN "Enable direct Vulkan SDK link" OFF)
-option(OOOVIO_BUILD_TESTS "Build ooovio-tests unit test suite" ON)
+option(OOOVIO_BUILD_TESTS "Build ooo-tests unit test suite" ON)
 
 # Core C sources
 set(OOOVIO_C_SRCS
@@ -74,44 +74,44 @@ else()
     )
 endif()
 
-add_library(ooovio SHARED
+add_library(ooo SHARED
     ${OOOVIO_C_SRCS}
     ${OOOVIO_CPP_SRCS}
     ${OOOVIO_OBJCXX_SRCS}
     ${OOOVIO_PLATFORM_SRCS}
 )
 
-target_include_directories(ooovio PUBLIC
+target_include_directories(ooo PUBLIC
     "${CMAKE_SOURCE_DIR}/include"
     "${CMAKE_SOURCE_DIR}/include/ue"
 )
 
-target_compile_definitions(ooovio PUBLIC
+target_compile_definitions(ooo PUBLIC
     OOOVIO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
 if(MSVC)
-    target_compile_options(ooovio PRIVATE
+    target_compile_options(ooo PRIVATE
         $<$<COMPILE_LANGUAGE:C,CXX>:/W3>
         $<$<COMPILE_LANGUAGE:C,CXX>:/EHsc>
         $<$<COMPILE_LANGUAGE:C,CXX>:/bigobj>
         $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
         $<$<COMPILE_LANGUAGE:C,CXX>:/MP>
     )
-    target_compile_definitions(ooovio PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-    set(OOOVIO_DEF_FILE "${CMAKE_BINARY_DIR}/ooovio.dir/$<CONFIG>/ooovio_exports.def")
-    target_link_options(ooovio PRIVATE "/DEF:${OOOVIO_DEF_FILE}")
-    add_custom_command(TARGET ooovio PRE_LINK
-        COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/scripts/gen_win64_exports.ps1" -CmakeExe "${CMAKE_COMMAND}" -ObjDir "${CMAKE_BINARY_DIR}/ooovio.dir/$<CONFIG>" -DefFile "${OOOVIO_DEF_FILE}"
+    target_compile_definitions(ooo PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    set(OOO_DEF_FILE "${CMAKE_BINARY_DIR}/ooo.dir/$<CONFIG>/ooo_exports.def")
+    target_link_options(ooo PRIVATE "/DEF:${OOO_DEF_FILE}")
+    add_custom_command(TARGET ooo PRE_LINK
+        COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/scripts/gen_win64_exports.ps1" -CmakeExe "${CMAKE_COMMAND}" -ObjDir "${CMAKE_BINARY_DIR}/ooo.dir/$<CONFIG>" -DefFile "${OOO_DEF_FILE}"
         COMMENT "Generate filtered Win64 DLL export table (<65,535 COFF limit)"
     )
 else()
-    target_compile_options(ooovio PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(ooo PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 endif()
 
 # Platform libraries & GPU backends
 if(APPLE)
-    target_link_libraries(ooovio PUBLIC
+    target_link_libraries(ooo PUBLIC
         "-framework Metal"
         "-weak_framework MetalFX"
         "-weak_framework GameController"
@@ -128,7 +128,7 @@ if(APPLE)
         z
     )
 elseif(WIN32)
-    target_link_libraries(ooovio PUBLIC
+    target_link_libraries(ooo PUBLIC
         d3d12
         dxgi
         d3dcompiler
@@ -144,14 +144,14 @@ elseif(WIN32)
     )
     find_package(ZLIB QUIET)
     if(ZLIB_FOUND)
-        target_link_libraries(ooovio PUBLIC ZLIB::ZLIB)
+        target_link_libraries(ooo PUBLIC ZLIB::ZLIB)
     endif()
     find_package(SQLite3 QUIET)
     if(SQLite3_FOUND)
         if(TARGET SQLite3::SQLite3)
-            target_link_libraries(ooovio PUBLIC SQLite3::SQLite3)
+            target_link_libraries(ooo PUBLIC SQLite3::SQLite3)
         else()
-            target_link_libraries(ooovio PUBLIC SQLite::SQLite3)
+            target_link_libraries(ooo PUBLIC SQLite::SQLite3)
         endif()
     endif()
 
@@ -190,7 +190,7 @@ elseif(WIN32)
     endif()
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(ooovio PUBLIC
+    target_link_libraries(ooo PUBLIC
         Threads::Threads
         ${CMAKE_DL_LIBS}
         sqlite3
@@ -207,70 +207,70 @@ if(OOOVIO_ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     find_package(CUDAToolkit REQUIRED)
     file(GLOB OOOVIO_CUDA_KERNELS CONFIGURE_DEPENDS "src/rhi/cuda/kernels/*.cu")
-    target_sources(ooovio PRIVATE ${OOOVIO_CUDA_KERNELS})
-    target_compile_definitions(ooovio PUBLIC OOOVIO_ENABLE_CUDA=1)
-    target_compile_options(ooovio PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v>)
+    target_sources(ooo PRIVATE ${OOOVIO_CUDA_KERNELS})
+    target_compile_definitions(ooo PUBLIC OOOVIO_ENABLE_CUDA=1)
+    target_compile_options(ooo PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v>)
     if(MSVC)
-        target_compile_options(ooovio PRIVATE
+        target_compile_options(ooo PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
             $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>
         )
     endif()
-    target_link_libraries(ooovio PUBLIC CUDA::cudart CUDA::cuda_driver)
+    target_link_libraries(ooo PUBLIC CUDA::cudart CUDA::cuda_driver)
 endif()
 
 if(OOOVIO_ENABLE_VULKAN)
     find_package(Vulkan REQUIRED)
-    target_compile_definitions(ooovio PUBLIC OOOVIO_ENABLE_VULKAN=1)
-    target_link_libraries(ooovio PUBLIC Vulkan::Vulkan)
+    target_compile_definitions(ooo PUBLIC OOOVIO_ENABLE_VULKAN=1)
+    target_link_libraries(ooo PUBLIC Vulkan::Vulkan)
 endif()
 
-# CLI executable (`ooovio`)
-add_executable(ooovio-cli src/tools/ooovio_cli.cpp)
-set_target_properties(ooovio-cli PROPERTIES
-    OUTPUT_NAME "ooovio"
+# CLI executable (`ooo`)
+add_executable(ooo-cli src/tools/ooovio_cli.cpp)
+set_target_properties(ooo-cli PROPERTIES
+    OUTPUT_NAME "ooo"
     BUILD_RPATH "$ORIGIN;${CMAKE_BINARY_DIR}"
 )
 if(APPLE)
-    set_target_properties(ooovio-cli PROPERTIES
+    set_target_properties(ooo-cli PROPERTIES
         BUILD_RPATH "@executable_path;${CMAKE_BINARY_DIR}"
     )
 endif()
 if(MSVC)
-    set_target_properties(ooovio-cli PROPERTIES
-        ARCHIVE_OUTPUT_NAME "ooovio-cli"
+    set_target_properties(ooo-cli PROPERTIES
+        ARCHIVE_OUTPUT_NAME "ooo-cli"
     )
-    target_link_options(ooovio-cli PRIVATE "/IMPLIB:${CMAKE_CURRENT_BINARY_DIR}/ooovio-cli.lib")
+    target_link_options(ooo-cli PRIVATE "/IMPLIB:${CMAKE_CURRENT_BINARY_DIR}/ooo-cli.lib")
 endif()
-target_link_libraries(ooovio-cli PRIVATE ooovio)
+target_link_libraries(ooo-cli PRIVATE ooo)
 if(MSVC)
-    target_compile_options(ooovio-cli PRIVATE /MP /EHsc /utf-8)
+    target_compile_options(ooo-cli PRIVATE /MP /EHsc /utf-8)
 else()
-    target_compile_options(ooovio-cli PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(ooo-cli PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 endif()
 
-# Unit test suite (`ooovio-tests`)
+# Unit test suite (`ooo-tests`)
 if(OOOVIO_BUILD_TESTS)
     file(GLOB OOOVIO_TEST_SRCS CONFIGURE_DEPENDS "tests/*.cpp")
-    add_executable(ooovio-tests ${OOOVIO_TEST_SRCS})
+    add_executable(ooo-tests ${OOOVIO_TEST_SRCS})
     if(APPLE)
-        set_target_properties(ooovio-tests PROPERTIES
+        set_target_properties(ooo-tests PROPERTIES
             BUILD_RPATH "@executable_path;${CMAKE_BINARY_DIR}"
         )
     else()
-        set_target_properties(ooovio-tests PROPERTIES
+        set_target_properties(ooo-tests PROPERTIES
             BUILD_RPATH "$ORIGIN;${CMAKE_BINARY_DIR}"
         )
     endif()
-    target_link_libraries(ooovio-tests PRIVATE ooovio)
+    target_link_libraries(ooo-tests PRIVATE ooo)
     if(MSVC)
-        target_compile_options(ooovio-tests PRIVATE /MP /EHsc /bigobj /utf-8)
+        target_compile_options(ooo-tests PRIVATE /MP /EHsc /bigobj /utf-8)
     else()
-        target_compile_options(ooovio-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+        target_compile_options(ooo-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
     endif()
 
     enable_testing()
-    add_test(NAME ooovio_unit_tests COMMAND ooovio-tests)
+    add_test(NAME ooo_unit_tests COMMAND ooo-tests)
 endif()
 
 # Optional DirectX 12 Agility SDK bundling (provides D3D12Core.dll + d3d12SDKLayers.dll for live Debug/GBV validation)
@@ -284,19 +284,19 @@ if(WIN32)
     find_package(directx12-agility CONFIG QUIET)
     if(TARGET Microsoft::DirectX12-Agility)
         set(OOOVIO_AGILITY_SDK_VERSION 621)
-        target_compile_definitions(ooovio-cli PRIVATE OOOVIO_D3D12_AGILITY_SDK_VERSION=${OOOVIO_AGILITY_SDK_VERSION})
-        add_custom_command(TARGET ooovio-cli POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ooovio-cli>/D3D12"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Core,IMPORTED_LOCATION_RELEASE>" "$<TARGET_FILE_DIR:ooovio-cli>/D3D12/D3D12Core.dll"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Layers,IMPORTED_LOCATION_DEBUG>" "$<TARGET_FILE_DIR:ooovio-cli>/D3D12/d3d12SDKLayers.dll"
+        target_compile_definitions(ooo-cli PRIVATE OOOVIO_D3D12_AGILITY_SDK_VERSION=${OOOVIO_AGILITY_SDK_VERSION})
+        add_custom_command(TARGET ooo-cli POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ooo-cli>/D3D12"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Core,IMPORTED_LOCATION_RELEASE>" "$<TARGET_FILE_DIR:ooo-cli>/D3D12/D3D12Core.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Layers,IMPORTED_LOCATION_DEBUG>" "$<TARGET_FILE_DIR:ooo-cli>/D3D12/d3d12SDKLayers.dll"
             COMMAND_EXPAND_LISTS
         )
-        if(TARGET ooovio-tests)
-            target_compile_definitions(ooovio-tests PRIVATE OOOVIO_D3D12_AGILITY_SDK_VERSION=${OOOVIO_AGILITY_SDK_VERSION})
-            add_custom_command(TARGET ooovio-tests POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ooovio-tests>/D3D12"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Core,IMPORTED_LOCATION_RELEASE>" "$<TARGET_FILE_DIR:ooovio-tests>/D3D12/D3D12Core.dll"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Layers,IMPORTED_LOCATION_DEBUG>" "$<TARGET_FILE_DIR:ooovio-tests>/D3D12/d3d12SDKLayers.dll"
+        if(TARGET ooo-tests)
+            target_compile_definitions(ooo-tests PRIVATE OOOVIO_D3D12_AGILITY_SDK_VERSION=${OOOVIO_AGILITY_SDK_VERSION})
+            add_custom_command(TARGET ooo-tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ooo-tests>/D3D12"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Core,IMPORTED_LOCATION_RELEASE>" "$<TARGET_FILE_DIR:ooo-tests>/D3D12/D3D12Core.dll"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PROPERTY:Microsoft::DirectX12-Layers,IMPORTED_LOCATION_DEBUG>" "$<TARGET_FILE_DIR:ooo-tests>/D3D12/d3d12SDKLayers.dll"
                 COMMAND_EXPAND_LISTS
             )
         endif()

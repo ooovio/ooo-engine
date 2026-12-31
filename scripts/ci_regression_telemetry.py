@@ -470,8 +470,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd")
 
     p_cap = sub.add_parser("capture", help="Capture rollback determinism and MCP perf/visual telemetry")
-    p_cap.add_argument("--test-bin", required=True, help="Path to ooovio-tests binary")
-    p_cap.add_argument("--cli-bin", required=True, help="Path to ooovio CLI binary")
+    p_cap.add_argument("--test-bin", required=True, help="Path to ooo-tests binary")
+    p_cap.add_argument("--cli-bin", required=True, help="Path to ooo CLI binary")
     p_cap.add_argument("--out", required=True, help="Output JSON telemetry file")
     p_cap.add_argument("--save-png", default="", help="Optional PNG output path for visual SSIM tracking")
 

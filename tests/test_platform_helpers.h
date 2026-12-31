@@ -31,13 +31,13 @@ bool HasLiveHardwareGpu();
 // Returns true when QueryVulkanDeviceInfo() reports an available Vulkan device.
 bool HasLiveVulkanHardware();
 
-// Returns the absolute path to the running `ooovio-tests` binary.
+// Returns the absolute path to the running `ooo-tests` binary.
 std::string CurrentTestBinaryPath();
 
-// Returns the absolute path to the sibling `ooovio` / `ooovio.exe` CLI binary.
+// Returns the absolute path to the sibling `ooo` / `ooo.exe` CLI binary.
 std::string EngineCliBinaryPath();
 
-// Launches sibling `ooovio` CLI in MCP headless mode and exchanges JSON-RPC lines.
+// Launches sibling `ooo` CLI in MCP headless mode and exchanges JSON-RPC lines.
 // Uses CreateProcessA + anonymous pipes on Windows and fork/pipe/execl on POSIX.
 bool RunMcpSubprocess(const std::vector<std::string>& requests,
                       std::vector<std::string>& out_lines,

@@ -43,15 +43,15 @@ RUN cmake -B build_linux -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build_linux --parallel
 
-RUN stdbuf -oL -eL ./build_linux/ooovio-tests \
+RUN stdbuf -oL -eL ./build_linux/ooo-tests \
     && python3 -c '\
 import json, subprocess; \
 reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"docker-linux","version":"1"}}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]; \
-p = subprocess.run(["./build_linux/ooovio", "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True); \
+p = subprocess.run(["./build_linux/ooo", "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True); \
 assert p.returncode == 0, p.stderr; \
 tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]; \
 print("MCP tools:", len(tools)); \
 assert len(tools) == 120'
 
-ENTRYPOINT ["./build_linux/ooovio"]
+ENTRYPOINT ["./build_linux/ooo"]
 CMD ["test"]

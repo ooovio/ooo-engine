@@ -122,13 +122,15 @@ std::string EngineCliBinaryPath() {
     char exe_buf[MAX_PATH] = {};
     DWORD exe_len = GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
     if (exe_len > 0 && exe_len < MAX_PATH) {
-        tryPath(fs::path(std::string(exe_buf, exe_len)).parent_path() / "ooovio.exe");
+        tryPath(fs::path(std::string(exe_buf, exe_len)).parent_path() / "ooo.exe");
     }
-    tryPath("./build_cmake/Release/ooovio.exe");
-    tryPath("./build_dx12/Release/ooovio.exe");
+    tryPath("./build_cmake/Release/ooo.exe");
+    tryPath("./build_dx12/Release/ooo.exe");
+    tryPath("./build_dx12_cuda/Release/ooo.exe");
 #ifdef OOOVIO_SOURCE_DIR
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "Release" / "ooovio.exe");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_dx12" / "Release" / "ooovio.exe");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "Release" / "ooo.exe");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_dx12" / "Release" / "ooo.exe");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_dx12_cuda" / "Release" / "ooo.exe");
 #endif
 #elif defined(__APPLE__)
     {
@@ -138,15 +140,15 @@ std::string EngineCliBinaryPath() {
             std::string buf(sz, '\0');
             if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
                 std::error_code ec;
-                tryPath(fs::canonical(fs::path(buf.c_str()), ec).parent_path() / "ooovio");
+                tryPath(fs::canonical(fs::path(buf.c_str()), ec).parent_path() / "ooo");
             }
         }
     }
-    tryPath("./build_cmake/ooovio");
-    tryPath("./build/ooovio");
+    tryPath("./build_cmake/ooo");
+    tryPath("./build/ooo");
 #ifdef OOOVIO_SOURCE_DIR
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooovio");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooovio");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooo");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooo");
 #endif
 #else
     {
@@ -154,14 +156,14 @@ std::string EngineCliBinaryPath() {
         ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
         if (len > 0) {
             buf[len] = '\0';
-            tryPath(fs::path(buf).parent_path() / "ooovio");
+            tryPath(fs::path(buf).parent_path() / "ooo");
         }
     }
-    tryPath("./build_cmake/ooovio");
-    tryPath("./build/ooovio");
+    tryPath("./build_cmake/ooo");
+    tryPath("./build/ooo");
 #ifdef OOOVIO_SOURCE_DIR
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooovio");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooovio");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooo");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooo");
 #endif
 #endif
     return cli;
@@ -272,7 +274,7 @@ bool RunMcpSubprocess(const std::vector<std::string>& requests,
             std::string buf(sz, '\0');
             if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
                 std::error_code ec;
-                tryPath(fs::canonical(fs::path(buf.c_str()), ec).parent_path() / "ooovio");
+                tryPath(fs::canonical(fs::path(buf.c_str()), ec).parent_path() / "ooo");
             }
         }
     }
@@ -282,15 +284,15 @@ bool RunMcpSubprocess(const std::vector<std::string>& requests,
         ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
         if (len > 0) {
             buf[len] = '\0';
-            tryPath(fs::path(buf).parent_path() / "ooovio");
+            tryPath(fs::path(buf).parent_path() / "ooo");
         }
     }
 #endif
-    tryPath("./build_cmake/ooovio");
-    tryPath("./build/ooovio");
+    tryPath("./build_cmake/ooo");
+    tryPath("./build/ooo");
 #ifdef OOOVIO_SOURCE_DIR
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooovio");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooovio");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooo");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooo");
 #endif
     if (cli.empty()) return false;
 

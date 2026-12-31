@@ -342,7 +342,7 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
         if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooovio_module_abi_signature"))) {
             const char* got = abi_fn();
             if (!got || expected_abi != got) {
-                out.error = "ABI signature mismatch in " + lib_path.string() + " (rebuild with ooovio build)";
+                out.error = "ABI signature mismatch in " + lib_path.string() + " (rebuild with ooo build)";
                 return false;
             }
         }
@@ -359,7 +359,7 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
         if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooovio_module_abi_signature"))) {
             const char* got = abi_fn();
             if (!got || expected_abi != got) {
-                out.error = "ABI signature mismatch in " + lib_path.string() + " (rebuild with ooovio build)";
+                out.error = "ABI signature mismatch in " + lib_path.string() + " (rebuild with ooo build)";
                 return false;
             }
         }

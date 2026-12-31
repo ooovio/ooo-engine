@@ -112,8 +112,8 @@ std::string FormatModuleLinkCommand(const FModuleLinkCommandSpec& spec) {
             if (!obj.empty()) cmd << " " << WinQuote(obj);
         }
         std::string lib_path = spec.engine_lib_dir.empty()
-            ? "ooovio.lib"
-            : (fs::path(spec.engine_lib_dir) / "ooovio.lib").string();
+            ? "ooo.lib"
+            : (fs::path(spec.engine_lib_dir) / "ooo.lib").string();
         cmd << " " << WinQuote(lib_path);
         return cmd.str();
     }
@@ -130,7 +130,7 @@ std::string FormatModuleLinkCommand(const FModuleLinkCommandSpec& spec) {
         if (!obj.empty()) cmd << " " << ShellQuote(obj);
     }
     cmd << " -L" << ShellQuote(spec.engine_lib_dir)
-        << " -looovio"
+        << " -looo"
         << " -Wl,-rpath," << ShellQuote(spec.engine_lib_dir)
         << " -o " << ShellQuote(spec.out_lib_path);
     return cmd.str();
@@ -192,11 +192,11 @@ static fs::path GetCurrentExecutableDir() {
 
 static fs::path ResolveEngineLibDir(const fs::path& engine_dir) {
 #if defined(_WIN32)
-    const char* lib_name = "ooovio.lib";
+    const char* lib_name = "ooo.lib";
 #elif defined(__APPLE__)
-    const char* lib_name = "libooovio.dylib";
+    const char* lib_name = "libooo.dylib";
 #else
-    const char* lib_name = "libooovio.so";
+    const char* lib_name = "libooo.so";
 #endif
     std::error_code ec;
     auto hasLib = [&](const fs::path& dir) -> bool {
@@ -758,7 +758,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
             return res;
         }
 
-        // 3. Link module shared library against libooovio / ooovio.lib
+        // 3. Link module shared library against libooo / ooo.lib
         fs::path out_lib = bin_dir / (shlib_prefix + mod_name + shlib_ext);
         FModuleLinkCommandSpec lspec;
         lspec.toolchain = toolchain;
@@ -785,8 +785,8 @@ BuildResult BuildProject(const BuildOptions& opts) {
             // Use a linker response file (@link.rsp) to avoid Windows cmd.exe's 8,191-char command-line limit
             fs::path rsp_path = obj_dir / (mod_name + "_link.rsp");
             std::string lib_path = lspec.engine_lib_dir.empty()
-                ? "ooovio.lib"
-                : (fs::path(lspec.engine_lib_dir) / "ooovio.lib").string();
+                ? "ooo.lib"
+                : (fs::path(lspec.engine_lib_dir) / "ooo.lib").string();
             {
                 std::ofstream rf(rsp_path, std::ios::binary | std::ios::trunc);
                 rf << "/nologo\n/DLL\n/DEBUG\n/PDB:" << WinQuote(unique_pdb.string()) << "\n/OUT:" << WinQuote(lspec.out_lib_path) << "\n";
@@ -939,12 +939,12 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
         }
     }
     const fs::path eng_lib_dir = ResolveEngineLibDir(engine_dir);
-    copyAndRecord(eng_lib_dir / "ooovio", bin_out / "ooovio");
-    copyAndRecord(eng_lib_dir / "libooovio.dylib", bin_out / "libooovio.dylib");
-    copyAndRecord(eng_lib_dir / "libooovio.so", bin_out / "libooovio.so");
-    copyAndRecord(eng_lib_dir / "ooovio.exe", bin_out / "ooovio.exe");
-    copyAndRecord(eng_lib_dir / "ooovio.dll", bin_out / "ooovio.dll");
-    copyAndRecord(eng_lib_dir / "ooovio.lib", bin_out / "ooovio.lib");
+    copyAndRecord(eng_lib_dir / "ooo", bin_out / "ooo");
+    copyAndRecord(eng_lib_dir / "libooo.dylib", bin_out / "libooo.dylib");
+    copyAndRecord(eng_lib_dir / "libooo.so", bin_out / "libooo.so");
+    copyAndRecord(eng_lib_dir / "ooo.exe", bin_out / "ooo.exe");
+    copyAndRecord(eng_lib_dir / "ooo.dll", bin_out / "ooo.dll");
+    copyAndRecord(eng_lib_dir / "ooo.lib", bin_out / "ooo.lib");
 #ifdef _WIN32
     if (fs::is_directory(eng_lib_dir, ec)) {
         for (const auto& ent : fs::directory_iterator(eng_lib_dir, ec)) {
@@ -1019,7 +1019,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
                << "export DYLD_LIBRARY_PATH=\"$DIR/Binaries:${DYLD_LIBRARY_PATH:-}\"\n"
                << "export LD_LIBRARY_PATH=\"$DIR/Binaries:${LD_LIBRARY_PATH:-}\"\n"
                << "export OOOVIO_SHADER_DIR=\"$DIR/Shaders\"\n"
-               << "exec \"$DIR/Binaries/ooovio\" run \"$DIR/" << uproj.filename().string()
+               << "exec \"$DIR/Binaries/ooo\" run \"$DIR/" << uproj.filename().string()
                << "\" --module-dir \"$DIR/Binaries\" \"$@\"\n";
         }
         fs::permissions(run_sh, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
@@ -1040,7 +1040,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
                << "set \"DIR=%~dp0\"\r\n"
                << "set \"PATH=%DIR%Binaries;%PATH%\"\r\n"
                << "set \"OOOVIO_SHADER_DIR=%DIR%Shaders\"\r\n"
-               << "\"%DIR%Binaries\\ooovio.exe\" run \"%DIR%" << uproj.filename().string()
+               << "\"%DIR%Binaries\\ooo.exe\" run \"%DIR%" << uproj.filename().string()
                << "\" --module-dir \"%DIR%Binaries\" %*\r\n";
         }
         if (fs::is_regular_file(run_bat, ec)) {

@@ -38,7 +38,7 @@ std::string ResolveCliBinaryPathForInteractiveTest() {
         std::string buf(sz, '\0');
         if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
             fs::path exe_dir = fs::path(buf.c_str()).parent_path();
-            candidates.push_back(exe_dir / "ooovio");
+            candidates.push_back(exe_dir / "ooo");
         }
     }
 #else
@@ -47,14 +47,14 @@ std::string ResolveCliBinaryPathForInteractiveTest() {
     if (n > 0) {
         buf[n] = '\0';
         fs::path exe_dir = fs::path(buf).parent_path();
-        candidates.push_back(exe_dir / "ooovio");
+        candidates.push_back(exe_dir / "ooo");
     }
 #endif
-    candidates.push_back(fs::current_path(ec) / "build" / "ooovio");
-    candidates.push_back(fs::current_path(ec) / "build_cmake" / "ooovio");
+    candidates.push_back(fs::current_path(ec) / "build" / "ooo");
+    candidates.push_back(fs::current_path(ec) / "build_cmake" / "ooo");
 #ifdef OOOVIO_SOURCE_DIR
-    candidates.push_back(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooovio");
-    candidates.push_back(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooovio");
+    candidates.push_back(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooo");
+    candidates.push_back(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooo");
 #endif
 
     for (const auto& c : candidates) {

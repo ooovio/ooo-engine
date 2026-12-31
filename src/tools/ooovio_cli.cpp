@@ -33,18 +33,18 @@ static void PrintUsage() {
     std::printf(
         "ooo-engine CLI (High-Performance C11/C++20 3D Engine â€” Metal 3, DirectX 12 & CUDA, AI-Agent Optimized)\n"
         "Usage:\n"
-        "  ooovio build <project.uproject> [--out-dir <dir>] [--clean] [--verbose]\n"
-        "  ooovio run <project.uproject> [--map <path>] [--module-dir <dir>] [--headless] [--rhi auto|metal|vulkan|dx12|cuda] [--dedicated-server] [--port <P>] [--connect <host:port>] [--net-key <64-hex>] [--json-log] [--json-log-file <path>]\n"
+        "  ooo build <project.uproject> [--out-dir <dir>] [--clean] [--verbose]\n"
+        "  ooo run <project.uproject> [--map <path>] [--module-dir <dir>] [--headless] [--rhi auto|metal|vulkan|dx12|cuda] [--dedicated-server] [--port <P>] [--connect <host:port>] [--net-key <64-hex>] [--json-log] [--json-log-file <path>]\n"
         "             [--dump-scene <path.json>] [--screenshot <path.png>]\n"
         "             [--frames <N>] [--duration <sec>] [--fixed-dt <sec>] [--width <W>] [--height <H>] [--window-width <W>] [--window-height <H>] [--cvar <k=v>] [--camera-path <path.json>] [--capture-rgba-stdout] [project args...]\n"
-        "  ooovio inspect <file.uasset|project.uproject> [--header-only]\n"
-        "  ooovio import <mesh.glb|mesh.gltf|mesh.obj|mesh.usda|mesh.usdc>\n"
-        "  ooovio cook <src_dir> <out.pak>\n"
-        "  ooovio package <project.uproject> [--out-dir <dir>|<out_dir>] [--module-dir <dir>] [--no-iostore] [--app-bundle]\n"
-        "  ooovio mcp [--project <project.uproject>] [--map <path>] [--module-dir <dir>] [--headless|--windowed] [--width <W>] [--height <H>] [--rhi auto|metal|vulkan|dx12|cuda]\n"
-        "  ooovio bench --projects <p1.uproject[:/Game/Map],p2.uproject,...> [--frames <N>] [--width <W>] [--height <H>] [--rhi auto|metal|vulkan] [--golden-dir <dir>] [--min-ssim <0.90>] [--save-frames <dir>] [--out-json <path>]\n"
-        "  ooovio uht <header.h> <out.generated.h> <module_name>\n"
-        "  ooovio test [filter]\n"
+        "  ooo inspect <file.uasset|project.uproject> [--header-only]\n"
+        "  ooo import <mesh.glb|mesh.gltf|mesh.obj|mesh.usda|mesh.usdc>\n"
+        "  ooo cook <src_dir> <out.pak>\n"
+        "  ooo package <project.uproject> [--out-dir <dir>|<out_dir>] [--module-dir <dir>] [--no-iostore] [--app-bundle]\n"
+        "  ooo mcp [--project <project.uproject>] [--map <path>] [--module-dir <dir>] [--headless|--windowed] [--width <W>] [--height <H>] [--rhi auto|metal|vulkan|dx12|cuda]\n"
+        "  ooo bench --projects <p1.uproject[:/Game/Map],p2.uproject,...> [--frames <N>] [--width <W>] [--height <H>] [--rhi auto|metal|vulkan] [--golden-dir <dir>] [--min-ssim <0.90>] [--save-frames <dir>] [--out-json <path>]\n"
+        "  ooo uht <header.h> <out.generated.h> <module_name>\n"
+        "  ooo test [filter]\n"
     );
 }
 
@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "build") {
         if (argc < 3) {
-            std::fprintf(stderr, "Usage: ooovio build <project.uproject> [--out-dir <dir>] [--clean] [--verbose]\n");
+            std::fprintf(stderr, "Usage: ooo build <project.uproject> [--out-dir <dir>] [--clean] [--verbose]\n");
             return 1;
         }
         ooovio::BuildOptions bo;
@@ -160,7 +160,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "run") {
         if (argc < 3) {
-            std::fprintf(stderr, "Usage: ooovio run <project.uproject> [options...] [project args...]\n");
+            std::fprintf(stderr, "Usage: ooo run <project.uproject> [options...] [project args...]\n");
             return 1;
         }
         ooovio::RunOptions ro;
@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "cook-iostore") {
         if (argc < 4) {
-            std::fprintf(stderr, "Usage: ooovio cook-iostore <src_dir> <out.utoc> [--codec none|zlib|violz]\n");
+            std::fprintf(stderr, "Usage: ooo cook-iostore <src_dir> <out.utoc> [--codec none|zlib|violz]\n");
             return 1;
         }
         uint32_t codec = 2u; // default VioLZ
@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "cook") {
         if (argc < 4) {
-            std::fprintf(stderr, "Usage: ooovio cook <src_dir> <out.pak>\n");
+            std::fprintf(stderr, "Usage: ooo cook <src_dir> <out.pak>\n");
             return 1;
         }
         ooovio::FCookPakStats stats;
@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "package") {
         if (argc < 4) {
-            std::fprintf(stderr, "Usage: ooovio package <project.uproject> [--out-dir <dir>|<out_dir>] [--module-dir <dir>] [--no-iostore] [--app-bundle]\n");
+            std::fprintf(stderr, "Usage: ooo package <project.uproject> [--out-dir <dir>|<out_dir>] [--module-dir <dir>] [--no-iostore] [--app-bundle]\n");
             return 1;
         }
         ooovio::FPackageOptions popts;
@@ -293,7 +293,7 @@ int main(int argc, char** argv) {
             else if (popts.output_dir.empty() && !a.empty() && a[0] != '-') popts.output_dir = a;
         }
         if (popts.output_dir.empty()) {
-            std::fprintf(stderr, "Usage: ooovio package <project.uproject> --out-dir <dir>\n");
+            std::fprintf(stderr, "Usage: ooo package <project.uproject> --out-dir <dir>\n");
             return 1;
         }
         ooovio::FPackageResult pres = ooovio::PackageProject(popts);
@@ -503,10 +503,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "test") {
         fs::path exe_dir = fs::weakly_canonical(fs::path(argv[0])).parent_path();
-        fs::path test_path = exe_dir / "ooovio-tests";
+        fs::path test_path = exe_dir / "ooo-tests";
 #ifdef _WIN32
-        if (!fs::exists(test_path) && fs::exists(exe_dir / "ooovio-tests.exe")) {
-            test_path = exe_dir / "ooovio-tests.exe";
+        if (!fs::exists(test_path) && fs::exists(exe_dir / "ooo-tests.exe")) {
+            test_path = exe_dir / "ooo-tests.exe";
         }
 #endif
         std::string test_bin = "\"" + test_path.string() + "\"";

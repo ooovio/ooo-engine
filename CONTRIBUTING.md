@@ -24,10 +24,10 @@ cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release && cmake --build build_cmake -j 
 make validate-shaders
 
 # 3. Run the full unit test suite (305+ tests)
-./build/ooovio test
+./build/ooo test
 
 # 4. Verify live MCP server startup and tool registry
-printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | ./build/ooovio mcp --headless
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | ./build/ooo mcp --headless
 
 # 5. Verify zero trademark terms and zero hardcoded local paths
 make check-hygiene

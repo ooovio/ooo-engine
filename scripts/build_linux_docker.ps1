@@ -5,7 +5,7 @@
     Builds the public Ubuntu 24.04 toolchain stage from Dockerfile.linux, mounts the
     repository read/write into /workspace inside an ephemeral (--rm --init) container,
     validates all 46 live Vulkan 1.3 GLSL stages, compiles Release with CMake+Clang+Ninja,
-    runs ooovio-tests, and runs the 120-tool headless MCP smoke test.
+    runs ooo-tests, and runs the 120-tool headless MCP smoke test.
 #>
 [CmdletBinding()]
 param(
@@ -99,9 +99,9 @@ try {
         'if [ "$SKIP_TESTS" -eq 0 ]; then'
         '  echo "[docker-linux] Running unit tests..."'
         '  if [ -n "$FILTER" ]; then'
-        '    stdbuf -oL -eL "$BUILD_DIR/ooovio-tests" "$FILTER"'
+        '    stdbuf -oL -eL "$BUILD_DIR/ooo-tests" "$FILTER"'
         '  else'
-        '    stdbuf -oL -eL "$BUILD_DIR/ooovio-tests"'
+        '    stdbuf -oL -eL "$BUILD_DIR/ooo-tests"'
         '  fi'
         '  echo "[docker-linux] Running headless MCP smoke test (120 tools)..."'
         '  python3 -u -c ''import json, subprocess, sys'
@@ -111,7 +111,7 @@ try {
         'assert p.returncode == 0, p.stderr'
         'tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]'
         'print("MCP tools:", len(tools))'
-        'assert len(tools) == 120'' "$BUILD_DIR/ooovio"'
+        'assert len(tools) == 120'' "$BUILD_DIR/ooo"'
         'fi'
         'echo "[docker-linux] Done."'
     )

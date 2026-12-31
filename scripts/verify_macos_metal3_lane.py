@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify macOS Metal 3 CI test reports (bare-metal PASS vs paravirtual SKIP).
 
-Parses the JSON output produced by `ooovio-tests --json-out <file>` and enforces:
+Parses the JSON output produced by `ooo-tests --json-out <file>` and enforces:
   - Zero failed tests and no unmatched test filter.
   - Under `--require-baremetal-metal3`: required Metal 3 GPU tests MUST have
     executed with outcome `PASS` (never missing, `SKIP`, or `FAIL`).
@@ -32,7 +32,7 @@ def validate_report(
     allow_paravirtual_skip: bool = False,
     required_pass: Sequence[str] = (),
 ) -> Tuple[bool, List[str], List[str]]:
-    """Return (ok, info_lines, error_lines) for a parsed ooovio-tests JSON report."""
+    """Return (ok, info_lines, error_lines) for a parsed ooo-tests JSON report."""
     errors: List[str] = []
     info: List[str] = []
 
@@ -174,9 +174,9 @@ def run_self_test() -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify ooovio-tests JSON output for macOS Metal 3 CI lanes."
+        description="Verify ooo-tests JSON output for macOS Metal 3 CI lanes."
     )
-    parser.add_argument("--json", dest="json_path", help="Path to ooovio-tests --json-out file")
+    parser.add_argument("--json", dest="json_path", help="Path to ooo-tests --json-out file")
     parser.add_argument(
         "--require-baremetal-metal3",
         action="store_true",

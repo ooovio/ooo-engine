@@ -806,7 +806,7 @@ OOO_TEST(material_triplanar_grid_and_editor_only_pins) {
     CHECK(msl.source.find("0.5781f") != std::string::npos);
     CHECK(msl.source.find("0.2823f") != std::string::npos);
     CHECK(msl.source.find("fwidth(") != std::string::npos);
-    CHECK(msl.source.find("CustomSampleCascadeShadow") != std::string::npos);
+    CHECK(msl.source.find("SampleCascadeShadow") != std::string::npos);
 
     auto hlsl = ooo::CompileMaterialGraph(grid_graph, ooo::EShaderTargetLang::DirectX12HLSL);
     CHECK(hlsl.ok);

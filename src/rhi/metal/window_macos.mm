@@ -82,8 +82,12 @@ struct PlatformWindow::Impl {
     GamepadPrevState gp_prev{};
     int width = 1280;
     int height = 720;
+    CGFloat contents_scale = 1.0;
+    uint32_t hotplug_events = 0u;
     NSWindow* window = nil;
     CAMetalLayer* metal_layer = nil;
+    id<NSObject> gp_connect_observer = nil;
+    id<NSObject> gp_disconnect_observer = nil;
 
     void SetCursorCaptured(bool capture) {
         if (headless || cursor_captured == capture) return;
@@ -112,6 +116,27 @@ bool PlatformWindow::Create(const std::string& title, int width, int height, boo
     impl_->cursor_captured = false;
     impl_->escape_released_cursor = false;
     impl_->prev_shift_down = false;
+    impl_->contents_scale = 1.0;
+
+    @autoreleasepool {
+        if (NSClassFromString(@"GCController") != nil && !impl_->gp_connect_observer) {
+            Impl* raw_impl = impl_;
+            impl_->gp_connect_observer = [[NSNotificationCenter defaultCenter]
+                addObserverForName:GCControllerDidConnectNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification*) {
+                            if (raw_impl) raw_impl->hotplug_events++;
+                        }];
+            impl_->gp_disconnect_observer = [[NSNotificationCenter defaultCenter]
+                addObserverForName:GCControllerDidDisconnectNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification*) {
+                            if (raw_impl) raw_impl->hotplug_events++;
+                        }];
+        }
+    }
     if (headless) return true;
 
     @autoreleasepool {
@@ -131,16 +156,19 @@ bool PlatformWindow::Create(const std::string& title, int width, int height, boo
         [impl_->window setTitle:[NSString stringWithUTF8String:title.c_str()]];
 
         NSView* view = [impl_->window contentView];
-        [view setWantsLayer:YES];
         impl_->metal_layer = [CAMetalLayer layer];
         CGFloat scale = [impl_->window backingScaleFactor];
         if (scale < 1.0) scale = 1.0;
+        impl_->contents_scale = scale;
         impl_->metal_layer.contentsScale = scale;
+        impl_->metal_layer.framebufferOnly = YES;
         NSRect backing = [view convertRectToBacking:[view bounds]];
         impl_->width = std::max(1, static_cast<int>(std::llround(backing.size.width)));
         impl_->height = std::max(1, static_cast<int>(std::llround(backing.size.height)));
         impl_->metal_layer.drawableSize = CGSizeMake(impl_->width, impl_->height);
+        // AppKit layer-hosting contract: setLayer: MUST precede setWantsLayer:YES (Issue #65)
         [view setLayer:impl_->metal_layer];
+        [view setWantsLayer:YES];
 
         [impl_->window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
@@ -150,7 +178,17 @@ bool PlatformWindow::Create(const std::string& title, int width, int height, boo
 
 void PlatformWindow::Destroy() {
     @autoreleasepool {
-        if (impl_) impl_->SetCursorCaptured(false);
+        if (impl_) {
+            impl_->SetCursorCaptured(false);
+            if (impl_->gp_connect_observer) {
+                [[NSNotificationCenter defaultCenter] removeObserver:impl_->gp_connect_observer];
+                impl_->gp_connect_observer = nil;
+            }
+            if (impl_->gp_disconnect_observer) {
+                [[NSNotificationCenter defaultCenter] removeObserver:impl_->gp_disconnect_observer];
+                impl_->gp_disconnect_observer = nil;
+            }
+        }
         if (impl_->window) {
             [impl_->window close];
             impl_->window = nil;
@@ -183,9 +221,10 @@ void PlatformWindow::PumpEvents(APlayerController* pc) {
         NSRect backing = [view convertRectToBacking:bounds];
         int bw = std::max(1, static_cast<int>(std::llround(backing.size.width)));
         int bh = std::max(1, static_cast<int>(std::llround(backing.size.height)));
-        if (bw != impl_->width || bh != impl_->height) {
+        if (bw != impl_->width || bh != impl_->height || std::fabs(scale - impl_->contents_scale) > 0.001) {
             impl_->width = bw;
             impl_->height = bh;
+            impl_->contents_scale = scale;
             impl_->metal_layer.contentsScale = scale;
             impl_->metal_layer.drawableSize = CGSizeMake(bw, bh);
         }
@@ -305,7 +344,20 @@ int PlatformWindow::Width() const { return impl_->width; }
 int PlatformWindow::Height() const { return impl_->height; }
 
 PlatformInputDiagnostics PlatformWindow::GetInputDiagnostics() const {
-    return {};
+    PlatformInputDiagnostics d{};
+    if (!impl_) return d;
+    @autoreleasepool {
+        const bool live_window = (!impl_->headless && impl_->window != nil);
+        d.raw_mouse_registered = live_window;
+        d.raw_keyboard_registered = live_window;
+        const bool has_gc = (NSClassFromString(@"GCController") != nil);
+        d.raw_gamepad_registered = has_gc;
+        d.xinput_loaded = false;
+        d.wgi_available = false;
+        d.connected_gamepads = has_gc ? static_cast<uint32_t>([[GCController controllers] count]) : 0u;
+        d.hotplug_events = impl_->hotplug_events;
+    }
+    return d;
 }
 
 void* CreateOffscreenMetalLayer(int width, int height) {
@@ -313,7 +365,7 @@ void* CreateOffscreenMetalLayer(int width, int height) {
         CAMetalLayer* layer = [CAMetalLayer layer];
         layer.device = MTLCreateSystemDefaultDevice();
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        layer.framebufferOnly = NO;
+        layer.framebufferOnly = YES;
         layer.contentsScale = 1.0;
         layer.drawableSize = CGSizeMake(std::max(1, width), std::max(1, height));
         layer.bounds = CGRectMake(0, 0, std::max(1, width), std::max(1, height));

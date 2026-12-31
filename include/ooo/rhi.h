@@ -610,10 +610,19 @@ public:
 
     // Upload or update RGBA8 or GPU block-compressed texture keyed by UUIDv7
     virtual bool UploadTextureRGBA8(const Uuid7& texture_id, int width, int height, const uint8_t* rgba8) = 0;
+    virtual bool UploadTextureRGBA8Ex(const Uuid7& texture_id, int width, int height, const uint8_t* rgba8, bool is_srgb) {
+        (void)is_srgb;
+        return UploadTextureRGBA8(texture_id, width, height, rgba8);
+    }
     virtual bool UploadTextureCompressed(const Uuid7& texture_id, ECompressedTexFormat fmt,
                                          int width, int height, const std::vector<CompressedMipLevel>& mips) {
         (void)texture_id; (void)fmt; (void)width; (void)height; (void)mips;
         return false;
+    }
+    virtual bool UploadTextureCompressedEx(const Uuid7& texture_id, ECompressedTexFormat fmt,
+                                           int width, int height, const std::vector<CompressedMipLevel>& mips, bool is_srgb) {
+        (void)is_srgb;
+        return UploadTextureCompressed(texture_id, fmt, width, height, mips);
     }
     virtual void ReleaseTexture(const Uuid7& texture_id) { (void)texture_id; }
 

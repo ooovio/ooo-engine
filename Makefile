@@ -108,11 +108,18 @@ LIB_TARGET  := $(BUILD_DIR)/libooo.$(SHLIB_EXT)
 CLI_TARGET  := $(BUILD_DIR)/ooo
 TEST_TARGET := $(BUILD_DIR)/ooo-tests
 
+ifeq ($(UNAME_S),Darwin)
+  HAS_METAL_TOOLCHAIN := $(shell xcrun -sdk macosx --find metal >/dev/null 2>&1 && xcrun -sdk macosx metal --version >/dev/null 2>&1 && echo 1 || echo 0)
+  ifeq ($(HAS_METAL_TOOLCHAIN),1)
+    METALLIB_TARGET := $(BUILD_DIR)/ooo_metal.metallib
+  endif
+endif
+
 .PHONY: all lib cli tests run-tests validate-shaders check-hygiene clean
 
-all: $(LIB_TARGET) $(TEST_TARGET) $(if $(CLI_SRCS),$(CLI_TARGET))
+all: $(LIB_TARGET) $(METALLIB_TARGET) $(TEST_TARGET) $(if $(CLI_SRCS),$(CLI_TARGET))
 
-lib: $(LIB_TARGET)
+lib: $(LIB_TARGET) $(METALLIB_TARGET)
 
 cli: $(CLI_TARGET)
 
@@ -123,7 +130,7 @@ run-tests: $(TEST_TARGET)
 
 validate-shaders:
 ifeq ($(UNAME_S),Darwin)
-	xcrun -sdk macosx metal -std=metal3.0 -Wall -c src/rhi/metal/shaders/ooo_metal.metal -o $(BUILD_DIR)/ooo_metal_check.air && rm -f $(BUILD_DIR)/ooo_metal_check.air
+	xcrun -sdk macosx metal -std=metal3.0 -Wall -I src/rhi/metal/shaders -c src/rhi/metal/shaders/ooo_metal.metal -o $(BUILD_DIR)/ooo_metal_check.air && rm -f $(BUILD_DIR)/ooo_metal_check.air
 endif
 	@VALIDATOR=""; \
 	if [ -x third_party/vulkan/bin/glslangValidator ]; then VALIDATOR="third_party/vulkan/bin/glslangValidator"; \
@@ -158,6 +165,12 @@ $(OBJ_DIR)/%.cu.o: src/%.cu
 $(OBJ_DIR)/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/ooo_metal.metallib: src/rhi/metal/shaders/ooo_metal.metal src/rhi/metal/shaders/ooo_metal_common.metal
+	@mkdir -p $(dir $@)
+	xcrun -sdk macosx metal -std=metal3.0 -O2 -ffast-math -I src/rhi/metal/shaders -c src/rhi/metal/shaders/ooo_metal.metal -o $(BUILD_DIR)/ooo_metal.air
+	xcrun -sdk macosx metallib $(BUILD_DIR)/ooo_metal.air -o $@
+	@rm -f $(BUILD_DIR)/ooo_metal.air
 
 $(LIB_TARGET): $(LIB_OBJS)
 	@mkdir -p $(dir $@)

@@ -41,15 +41,39 @@ static inline void VioEnsureSocketsInit() {}
 namespace {
 
 constexpr uint16_t kPacketMagic = 0x564Eu;      // 'VN' plaintext wire frame
-constexpr uint16_t kEncryptedMagicV2 = 0xEE02u; // v2 authenticated directional wire frame
-constexpr uint8_t kDriverProtocolVersion = 2u;
-constexpr size_t kDriverEncryptedHeaderBytes = 8u; // [2B magic][1B ver][1B dir][4B salt]
+constexpr uint16_t kEncryptedMagicV3 = 0xEE03u; // v3 authenticated directional wire frame (128-bit salt)
+constexpr uint8_t kDriverProtocolVersion = 3u;
+constexpr size_t kDriverEncryptedHeaderBytes = 4u + UVioNetDriver::kDriverSaltBytes; // [2B magic][1B ver][1B dir][16B salt]
 
-inline uint32_t GenerateNonZeroSalt() {
-    uint32_t salt = 0;
-    (void)ooo::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&salt), sizeof(salt));
-    if (salt == 0) salt = 1u;
-    return salt;
+inline bool IsAllZeroSalt(const std::array<uint8_t, UVioNetDriver::kDriverSaltBytes>& salt) {
+    uint8_t acc = 0;
+    for (uint8_t b : salt) acc |= b;
+    return acc == 0;
+}
+
+inline bool GenerateDriverSalt(std::array<uint8_t, UVioNetDriver::kDriverSaltBytes>& out_salt) {
+    out_salt.fill(0);
+    if (!ooo::FillCryptoRandomBytes(out_salt.data(), out_salt.size())) {
+        return false;
+    }
+    return !IsAllZeroSalt(out_salt);
+}
+
+inline std::string SaltToKey(const std::array<uint8_t, UVioNetDriver::kDriverSaltBytes>& salt) {
+    return std::string(reinterpret_cast<const char*>(salt.data()), salt.size());
+}
+
+inline void RecordRetiredSalt(const std::array<uint8_t, UVioNetDriver::kDriverSaltBytes>& salt,
+                              std::unordered_set<std::string>& set_out,
+                              std::deque<std::string>& order_out) {
+    const std::string k = SaltToKey(salt);
+    if (set_out.insert(k).second) {
+        order_out.push_back(k);
+        if (order_out.size() > UVioNetDriver::kMaxRetiredSalts) {
+            set_out.erase(order_out.front());
+            order_out.pop_front();
+        }
+    }
 }
 
 inline EVioNetCryptoDirection EffectiveSendDirForRole(EVioNetDriverRole role, bool is_multi_server) {
@@ -65,20 +89,15 @@ inline EVioNetCryptoDirection EffectiveRecvDirForRole(EVioNetDriverRole role, bo
         : EVioNetCryptoDirection::ClientToServer;
 }
 
-inline std::unique_ptr<VioNetCrypto> CreateDirectionalDriverCrypto(const uint8_t master_key[32],
-                                                                   EVioNetCryptoDirection dir,
-                                                                   uint32_t salt) {
-    uint8_t salt_le[4] = {
-        static_cast<uint8_t>(salt & 0xFFu),
-        static_cast<uint8_t>((salt >> 8u) & 0xFFu),
-        static_cast<uint8_t>((salt >> 16u) & 0xFFu),
-        static_cast<uint8_t>((salt >> 24u) & 0xFFu)
-    };
+inline std::unique_ptr<VioNetCrypto> CreateDirectionalDriverCrypto(
+    const uint8_t master_key[32],
+    EVioNetCryptoDirection dir,
+    const std::array<uint8_t, UVioNetDriver::kDriverSaltBytes>& salt) {
     const char* domain = (dir == EVioNetCryptoDirection::ClientToServer)
-        ? "ooo-drv-c2s-v2"
-        : "ooo-drv-s2c-v2";
+        ? "ooo-drv-c2s-v3"
+        : "ooo-drv-s2c-v3";
     uint8_t subkey[VioNetCrypto::kKeyBytes]{};
-    (void)VioNetCrypto::DeriveSubkey(master_key, domain, salt_le, sizeof(salt_le), subkey);
+    (void)VioNetCrypto::DeriveSubkey(master_key, domain, salt.data(), salt.size(), subkey);
     auto ctx = std::make_unique<VioNetCrypto>(subkey, dir, 1u);
     VioNetCrypto::WipeMemory(subkey, sizeof(subkey));
     return ctx;
@@ -853,6 +872,9 @@ void UVioNetDriver::DisconnectLoopback() {
 }
 
 bool UVioNetDriver::BindUdp(uint16_t port) {
+    if (bRequireProductionApprovedTransport_ && !VioNetCrypto::IsProductionTransportApproved()) {
+        return false;
+    }
     VioEnsureSocketsInit();
     CloseUdp();
 
@@ -936,33 +958,73 @@ void UVioNetDriver::RebuildDriverCryptoContexts() {
     if (!bEncryptionEnabled_) {
         SendCrypto_.reset();
         RecvCrypto_.reset();
-        TxSalt_ = 0;
-        RecvSalt_ = 0;
+        TxSalt_.fill(0);
+        bHasTxSalt_ = false;
+        RecvSalt_.fill(0);
         bHasRecvSalt_ = false;
+        RetiredRecvSalts_.clear();
+        RetiredRecvSaltOrder_.clear();
         for (auto& kv : Clients_) {
             kv.second.send_crypto.reset();
             kv.second.recv_crypto.reset();
-            kv.second.tx_salt = 0;
-            kv.second.recv_salt = 0;
+            kv.second.tx_salt.fill(0);
+            kv.second.has_tx_salt = false;
+            kv.second.recv_salt.fill(0);
             kv.second.has_recv_salt = false;
+            kv.second.retired_recv_salts.clear();
+            kv.second.retired_recv_salt_order.clear();
         }
         return;
     }
 
     const EVioNetCryptoDirection send_dir = EffectiveSendDirForRole(TransportRole_, bMultiClientServer_);
-    TxSalt_ = GenerateNonZeroSalt();
-    SendCrypto_ = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, TxSalt_);
+    if (GenerateDriverSalt(TxSalt_)) {
+        bHasTxSalt_ = true;
+        SendCrypto_ = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, TxSalt_);
+    } else {
+        bHasTxSalt_ = false;
+        SendCrypto_.reset();
+    }
+    if (bHasRecvSalt_) {
+        RecordRetiredSalt(RecvSalt_, RetiredRecvSalts_, RetiredRecvSaltOrder_);
+    }
     RecvCrypto_.reset();
-    RecvSalt_ = 0;
+    RecvSalt_.fill(0);
     bHasRecvSalt_ = false;
 
     for (auto& kv : Clients_) {
-        kv.second.tx_salt = GenerateNonZeroSalt();
-        kv.second.send_crypto = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, kv.second.tx_salt);
+        if (GenerateDriverSalt(kv.second.tx_salt)) {
+            kv.second.has_tx_salt = true;
+            kv.second.send_crypto = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, kv.second.tx_salt);
+        } else {
+            kv.second.has_tx_salt = false;
+            kv.second.send_crypto.reset();
+        }
+        if (kv.second.has_recv_salt) {
+            RecordRetiredSalt(kv.second.recv_salt, kv.second.retired_recv_salts, kv.second.retired_recv_salt_order);
+        }
         kv.second.recv_crypto.reset();
-        kv.second.recv_salt = 0;
+        kv.second.recv_salt.fill(0);
         kv.second.has_recv_salt = false;
     }
+}
+
+bool UVioNetDriver::Rekey() {
+    if (!bEncryptionEnabled_) return false;
+    const EVioNetCryptoDirection send_dir = EffectiveSendDirForRole(TransportRole_, bMultiClientServer_);
+    std::array<uint8_t, kDriverSaltBytes> fresh_salt{};
+    if (!GenerateDriverSalt(fresh_salt)) return false;
+    TxSalt_ = fresh_salt;
+    bHasTxSalt_ = true;
+    SendCrypto_ = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, TxSalt_);
+    for (auto& kv : Clients_) {
+        std::array<uint8_t, kDriverSaltBytes> peer_salt{};
+        if (!GenerateDriverSalt(peer_salt)) return false;
+        kv.second.tx_salt = peer_salt;
+        kv.second.has_tx_salt = true;
+        kv.second.send_crypto = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, kv.second.tx_salt);
+    }
+    return true;
 }
 
 void UVioNetDriver::SetEncryptionKey(const uint8_t key[32]) {
@@ -1021,8 +1083,10 @@ ooo::Uuid7 UVioNetDriver::RegisterClientPeer(const std::string& host, uint16_t p
     peer.udp_port = port;
     if (bEncryptionEnabled_) {
         const EVioNetCryptoDirection send_dir = EffectiveSendDirForRole(TransportRole_, bMultiClientServer_);
-        peer.tx_salt = GenerateNonZeroSalt();
-        peer.send_crypto = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, peer.tx_salt);
+        if (GenerateDriverSalt(peer.tx_salt)) {
+            peer.has_tx_salt = true;
+            peer.send_crypto = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, peer.tx_salt);
+        }
     }
 
     const ooo::Uuid7 cid = peer.client_id;
@@ -2072,7 +2136,8 @@ bool UVioNetDriver::ShouldDropOrDelay(double& out_delay_seconds) {
 
 bool UVioNetDriver::EncodeWireBytes(const FVioNetPacket& packet,
                                     VioNetCrypto* send_crypto,
-                                    uint32_t tx_salt,
+                                    const std::array<uint8_t, kDriverSaltBytes>& tx_salt,
+                                    bool has_tx_salt,
                                     std::vector<uint8_t>& out_wire) {
     FNetBitWriter plain;
     plain.WriteBits(kPacketMagic, 16);
@@ -2089,17 +2154,13 @@ bool UVioNetDriver::EncodeWireBytes(const FVioNetPacket& packet,
         return true;
     }
 
-    if (!send_crypto || tx_salt == 0) return false;
-    const uint8_t outer_hdr[kDriverEncryptedHeaderBytes] = {
-        static_cast<uint8_t>(kEncryptedMagicV2 & 0xFFu),
-        static_cast<uint8_t>((kEncryptedMagicV2 >> 8u) & 0xFFu),
-        kDriverProtocolVersion,
-        static_cast<uint8_t>(send_crypto->GetDirection()),
-        static_cast<uint8_t>(tx_salt & 0xFFu),
-        static_cast<uint8_t>((tx_salt >> 8u) & 0xFFu),
-        static_cast<uint8_t>((tx_salt >> 16u) & 0xFFu),
-        static_cast<uint8_t>((tx_salt >> 24u) & 0xFFu)
-    };
+    if (!send_crypto || !has_tx_salt || IsAllZeroSalt(tx_salt)) return false;
+    uint8_t outer_hdr[kDriverEncryptedHeaderBytes]{};
+    outer_hdr[0] = static_cast<uint8_t>(kEncryptedMagicV3 & 0xFFu);
+    outer_hdr[1] = static_cast<uint8_t>((kEncryptedMagicV3 >> 8u) & 0xFFu);
+    outer_hdr[2] = kDriverProtocolVersion;
+    outer_hdr[3] = static_cast<uint8_t>(send_crypto->GetDirection());
+    std::memcpy(outer_hdr + 4, tx_salt.data(), kDriverSaltBytes);
 
     std::vector<uint8_t> encrypted;
     if (!send_crypto->EncryptPacket(plain.GetBuffer().data(),
@@ -2120,8 +2181,10 @@ bool UVioNetDriver::EncodeWireBytes(const FVioNetPacket& packet,
 bool UVioNetDriver::DecodeWireBytes(const uint8_t* wire,
                                     size_t len,
                                     std::unique_ptr<VioNetCrypto>& io_recv_crypto,
-                                    uint32_t& io_recv_salt,
+                                    std::array<uint8_t, kDriverSaltBytes>& io_recv_salt,
                                     bool& io_has_recv_salt,
+                                    std::unordered_set<std::string>& io_retired_salts,
+                                    std::deque<std::string>& io_retired_order,
                                     FVioNetPacket& out_pkt) {
     if (!wire || len < 2u) return false;
 
@@ -2137,15 +2200,13 @@ bool UVioNetDriver::DecodeWireBytes(const uint8_t* wire,
         const uint16_t magic = static_cast<uint16_t>(wire[0]) | (static_cast<uint16_t>(wire[1]) << 8u);
         const uint8_t proto_ver = wire[2];
         const uint8_t sender_dir = wire[3];
-        const uint32_t pkt_salt = static_cast<uint32_t>(wire[4]) |
-                                  (static_cast<uint32_t>(wire[5]) << 8u) |
-                                  (static_cast<uint32_t>(wire[6]) << 16u) |
-                                  (static_cast<uint32_t>(wire[7]) << 24u);
+        std::array<uint8_t, kDriverSaltBytes> pkt_salt{};
+        std::memcpy(pkt_salt.data(), wire + 4, kDriverSaltBytes);
         const EVioNetCryptoDirection expected_dir = EffectiveRecvDirForRole(TransportRole_, bMultiClientServer_);
-        if (magic != kEncryptedMagicV2 ||
+        if (magic != kEncryptedMagicV3 ||
             proto_ver != kDriverProtocolVersion ||
             sender_dir != static_cast<uint8_t>(expected_dir) ||
-            pkt_salt == 0) {
+            IsAllZeroSalt(pkt_salt)) {
             ++DecryptionFailureCount_;
             return false;
         }
@@ -2159,13 +2220,22 @@ bool UVioNetDriver::DecodeWireBytes(const uint8_t* wire,
                 return false;
             }
         } else {
+            // Permanently reject any previously retired salt (eliminates salt-oscillation replay!)
+            if (io_retired_salts.find(SaltToKey(pkt_salt)) != io_retired_salts.end()) {
+                ++DecryptionFailureCount_;
+                return false;
+            }
             auto candidate = CreateDirectionalDriverCrypto(EncryptionKey_, expected_dir, pkt_salt);
             if (!candidate->DecryptAndVerifyPacket(cipher_ptr, cipher_len, decrypted, nullptr,
                                                    wire, kDriverEncryptedHeaderBytes)) {
                 ++DecryptionFailureCount_;
                 return false;
             }
-            // Commit newly authenticated peer salt only after AEAD verification succeeds
+            // Commit newly authenticated peer salt only after AEAD verification succeeds,
+            // and permanently retire the previous salt so replayed old-salt frames can never revert it.
+            if (io_has_recv_salt) {
+                RecordRetiredSalt(io_recv_salt, io_retired_salts, io_retired_order);
+            }
             io_recv_crypto = std::move(candidate);
             io_recv_salt = pkt_salt;
             io_has_recv_salt = true;
@@ -2198,7 +2268,8 @@ void UVioNetDriver::EnqueueIncoming(FVioNetPacket&& packet) {
 
 void UVioNetDriver::EnqueueIncomingWire(const uint8_t* wire, size_t len) {
     FVioNetPacket pkt;
-    if (DecodeWireBytes(wire, len, RecvCrypto_, RecvSalt_, bHasRecvSalt_, pkt)) {
+    if (DecodeWireBytes(wire, len, RecvCrypto_, RecvSalt_, bHasRecvSalt_,
+                        RetiredRecvSalts_, RetiredRecvSaltOrder_, pkt)) {
         IncomingQueue_.push_back(std::move(pkt));
     }
 }
@@ -2268,7 +2339,7 @@ void UVioNetDriver::TransmitPacketImmediate(const FVioNetPacket& packet) {
     if (LoopbackPeer_) {
         if (bEncryptionEnabled_ || LoopbackPeer_->bEncryptionEnabled_) {
             std::vector<uint8_t> wire;
-            if (EncodeWireBytes(packet, SendCrypto_.get(), TxSalt_, wire)) {
+            if (EncodeWireBytes(packet, SendCrypto_.get(), TxSalt_, bHasTxSalt_, wire)) {
                 LoopbackPeer_->EnqueueIncomingWire(wire.data(), wire.size());
             }
         } else {
@@ -2279,7 +2350,7 @@ void UVioNetDriver::TransmitPacketImmediate(const FVioNetPacket& packet) {
 
     if (UdpFd_ >= 0 && bHasRemoteUdp_) {
         std::vector<uint8_t> wire;
-        if (!EncodeWireBytes(packet, SendCrypto_.get(), TxSalt_, wire)) return;
+        if (!EncodeWireBytes(packet, SendCrypto_.get(), TxSalt_, bHasTxSalt_, wire)) return;
 
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
@@ -2299,7 +2370,7 @@ void UVioNetDriver::TransmitPacketToClientImmediate(const ooo::Uuid7& client_id,
     FClientPeer& peer = it->second;
 
     std::vector<uint8_t> wire;
-    if (!EncodeWireBytes(packet, peer.send_crypto.get(), peer.tx_salt, wire)) return;
+    if (!EncodeWireBytes(packet, peer.send_crypto.get(), peer.tx_salt, peer.has_tx_salt, wire)) return;
 
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
@@ -2331,7 +2402,9 @@ void UVioNetDriver::DrainUdpSocket() {
 
         if (!bMultiClientServer_) {
             FVioNetPacket pkt;
-            if (DecodeWireBytes(rx_buf.data(), static_cast<size_t>(n), RecvCrypto_, RecvSalt_, bHasRecvSalt_, pkt)) {
+            if (DecodeWireBytes(rx_buf.data(), static_cast<size_t>(n),
+                                RecvCrypto_, RecvSalt_, bHasRecvSalt_,
+                                RetiredRecvSalts_, RetiredRecvSaltOrder_, pkt)) {
                 IncomingQueue_.push_back(std::move(pkt));
             }
             continue;
@@ -2347,6 +2420,8 @@ void UVioNetDriver::DrainUdpSocket() {
                                     peer_it->second.recv_crypto,
                                     peer_it->second.recv_salt,
                                     peer_it->second.has_recv_salt,
+                                    peer_it->second.retired_recv_salts,
+                                    peer_it->second.retired_recv_salt_order,
                                     pkt)) {
                     pkt.source_client_id = peer_it->first;
                     IncomingQueue_.push_back(std::move(pkt));
@@ -2355,13 +2430,15 @@ void UVioNetDriver::DrainUdpSocket() {
             continue;
         }
 
-        // First datagram from a new remote UDP endpoint: verify authenticity before auto-registering!
+        // First datagram from a new remote UDP endpoint: verify authenticity and reject
+        // any previously retired salt before auto-registering!
         std::unique_ptr<VioNetCrypto> candidate_recv_crypto;
-        uint32_t candidate_recv_salt = 0;
+        std::array<uint8_t, kDriverSaltBytes> candidate_recv_salt{};
         bool candidate_has_salt = false;
         FVioNetPacket pkt;
         if (!DecodeWireBytes(rx_buf.data(), static_cast<size_t>(n),
-                             candidate_recv_crypto, candidate_recv_salt, candidate_has_salt, pkt)) {
+                             candidate_recv_crypto, candidate_recv_salt, candidate_has_salt,
+                             RetiredRecvSalts_, RetiredRecvSaltOrder_, pkt)) {
             continue;
         }
 
@@ -2374,8 +2451,10 @@ void UVioNetDriver::DrainUdpSocket() {
         peer.has_recv_salt = candidate_has_salt;
         if (bEncryptionEnabled_) {
             const EVioNetCryptoDirection send_dir = EffectiveSendDirForRole(TransportRole_, bMultiClientServer_);
-            peer.tx_salt = GenerateNonZeroSalt();
-            peer.send_crypto = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, peer.tx_salt);
+            if (GenerateDriverSalt(peer.tx_salt)) {
+                peer.has_tx_salt = true;
+                peer.send_crypto = CreateDirectionalDriverCrypto(EncryptionKey_, send_dir, peer.tx_salt);
+            }
         }
 
         const ooo::Uuid7 new_cid = peer.client_id;

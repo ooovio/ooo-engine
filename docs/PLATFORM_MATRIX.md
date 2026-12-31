@@ -50,7 +50,7 @@ This document provides an evidence-backed record of what `ooo-engine` compiles, 
 
 ## 4. Explicitly Unsupported & Pending Production Gates
 
-- **Production Internet Multiplayer**: Authenticated transport hardening (`Monocypher 4.0.3` RFC 8439 ChaCha20-Poly1305 AEAD, X25519 forward-secret handshake, directional keys, AAD, rekeying) is tracked under `#1`; `VioNetCrypto::IsProductionTransportApproved()` remains `false` until an independent external security audit of the protocol integration completes.
+- **Production Internet Multiplayer**: Authenticated transport v3 hardening (`Monocypher 4.0.3` RFC 8439 ChaCha20-Poly1305 AEAD, move-only `VioNetCrypto`, X25519 forward-secret handshake with mutual `Accept` proof and nonce-safe retries, 128-bit salts with retired-salt anti-replay protection, confirmed `Rekey`/`RekeyAck`, and fail-closed production policy gate) is documented in [`docs/SECURITY_TRANSPORT_AUDIT.md`](SECURITY_TRANSPORT_AUDIT.md) and tracked under `#1`; `VioNetCrypto::IsProductionTransportApproved()` remains `false` until an independent external security audit of the protocol integration completes.
 - **Legacy Graphics & Character Encodings**: DirectX 9/10/11, OpenGL, OpenGL ES, WebGL, and UTF-16 `TCHAR` paths are intentionally omitted.
 - **Virtualized macOS GPU Execution**: GitHub-hosted `macos-15` VMs cannot execute bare-metal Metal 3 hardware pipelines (`#12`).
 - **Desktop Linux Windowing & Audio**: Native Wayland/X11 swapchains and PulseAudio/PipeWire audio output are not yet complete (`#15`).

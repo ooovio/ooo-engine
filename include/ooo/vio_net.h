@@ -3,6 +3,7 @@
 #include "Engine/World.h"
 #include "ooo/uuid7.h"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -153,12 +154,17 @@ public:
     bool IsUdpBound() const { return UdpFd_ >= 0; }
     uint16_t GetBoundUdpPort() const { return BoundUdpPort_; }
 
-    // Authenticated datagram encryption (directional per-peer VioNetCrypto with anti-replay window)
+    // Authenticated datagram encryption (directional per-peer VioNetCrypto with 128-bit salts & anti-replay)
+    static constexpr size_t kDriverSaltBytes = 16;
+    static constexpr size_t kMaxRetiredSalts = 4096;
     void SetEncryptionKey(const uint8_t key[32]);
     void ClearEncryptionKey();
+    bool Rekey();
     bool IsEncryptionEnabled() const { return bEncryptionEnabled_; }
     void SetTransportRole(EVioNetDriverRole role);
     EVioNetDriverRole GetTransportRole() const { return TransportRole_; }
+    void SetRequireProductionApprovedTransport(bool bRequire) { bRequireProductionApprovedTransport_ = bRequire; }
+    bool GetRequireProductionApprovedTransport() const { return bRequireProductionApprovedTransport_; }
 
     // Deterministic simulated packet loss / jitter / reordering
     void SetImpairmentConfig(const FVioNetImpairmentConfig& cfg);
@@ -276,9 +282,12 @@ private:
         std::unordered_map<ooo::Uuid7, FActorBaseline> baselines;
         std::unique_ptr<VioNetCrypto> send_crypto;
         std::unique_ptr<VioNetCrypto> recv_crypto;
-        uint32_t tx_salt = 0;
-        uint32_t recv_salt = 0;
+        std::array<uint8_t, kDriverSaltBytes> tx_salt{};
+        bool has_tx_salt = false;
+        std::array<uint8_t, kDriverSaltBytes> recv_salt{};
         bool has_recv_salt = false;
+        std::unordered_set<std::string> retired_recv_salts;
+        std::deque<std::string> retired_recv_salt_order;
     };
 
     struct FDelayedOutbound {
@@ -300,13 +309,16 @@ private:
     void RebuildDriverCryptoContexts();
     bool EncodeWireBytes(const FVioNetPacket& packet,
                          VioNetCrypto* send_crypto,
-                         uint32_t tx_salt,
+                         const std::array<uint8_t, kDriverSaltBytes>& tx_salt,
+                         bool has_tx_salt,
                          std::vector<uint8_t>& out_wire);
     bool DecodeWireBytes(const uint8_t* wire,
                          size_t len,
                          std::unique_ptr<VioNetCrypto>& io_recv_crypto,
-                         uint32_t& io_recv_salt,
+                         std::array<uint8_t, kDriverSaltBytes>& io_recv_salt,
                          bool& io_has_recv_salt,
+                         std::unordered_set<std::string>& io_retired_salts,
+                         std::deque<std::string>& io_retired_order,
                          FVioNetPacket& out_pkt);
 
     void EnqueueIncoming(FVioNetPacket&& packet);
@@ -328,11 +340,15 @@ private:
 
     bool bMultiClientServer_ = false;
     bool bEncryptionEnabled_ = false;
+    bool bRequireProductionApprovedTransport_ = false;
     EVioNetDriverRole TransportRole_ = EVioNetDriverRole::Auto;
     uint8_t EncryptionKey_[32]{};
-    uint32_t TxSalt_ = 0;
-    uint32_t RecvSalt_ = 0;
+    std::array<uint8_t, kDriverSaltBytes> TxSalt_{};
+    bool bHasTxSalt_ = false;
+    std::array<uint8_t, kDriverSaltBytes> RecvSalt_{};
     bool bHasRecvSalt_ = false;
+    std::unordered_set<std::string> RetiredRecvSalts_;
+    std::deque<std::string> RetiredRecvSaltOrder_;
     std::unique_ptr<VioNetCrypto> SendCrypto_;
     std::unique_ptr<VioNetCrypto> RecvCrypto_;
 

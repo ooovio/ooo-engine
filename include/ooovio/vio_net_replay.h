@@ -141,6 +141,8 @@ struct FVioNetCustomMessage {
 class UVioNetSession : public UObject {
     OOOVIO_DECLARE_CLASS(UVioNetSession, UObject, VioNet)
 public:
+    static constexpr uint8_t kSessionProtocolVersion = 2;
+
     ooovio::Uuid7 SessionId;
 
     double HeartbeatIntervalSeconds = 1.0;
@@ -159,6 +161,12 @@ public:
     bool ConnectLoopbackToServer(UVioNetSession* Server, const uint8_t SharedKey[VioNetCrypto::kKeyBytes]);
     bool ConnectUdp(const std::string& Host, uint16_t ServerPort, const uint8_t SharedKey[VioNetCrypto::kKeyBytes]);
     void Disconnect();
+
+    // Key rotation & protocol security diagnostics
+    bool RekeyClientSession(const ooovio::Uuid7& ClientId);
+    uint32_t GetClientKeyEpoch(const ooovio::Uuid7& ClientId) const;
+    uint32_t GetLocalKeyEpoch() const { return ClientSessionSendCrypto_.GetKeyEpoch(); }
+    uint64_t GetRejectedFrameCount() const { return RejectedFrameCount_; }
 
     EVioNetSessionRole GetRole() const { return Role_; }
     EVioHandshakeState GetClientHandshakeState() const { return ClientHandshakeState_; }
@@ -206,7 +214,8 @@ private:
         Accept = 4,
         Heartbeat = 5,
         HeartbeatAck = 6,
-        FragmentedData = 7
+        FragmentedData = 7,
+        Rekey = 8
     };
 
     enum class DataChannelType : uint8_t {
@@ -221,7 +230,10 @@ private:
         EVioHandshakeState State = EVioHandshakeState::Disconnected;
         uint64_t ClientNonce = 0;
         uint64_t ServerChallengeNonce = 0;
-        std::array<uint8_t, VioNetCrypto::kKeyBytes> SessionKey{};
+        std::array<uint8_t, 16> ConnectSalt{};
+        std::array<uint8_t, 32> ClientEphPublic{};
+        std::array<uint8_t, 32> ServerEphPublic{};
+        std::array<uint8_t, 32> ExpectedChallengeProof{};
         VioNetCrypto SendCrypto;
         VioNetCrypto RecvCrypto;
         FVioPacketFragmenter Fragmenter;
@@ -233,21 +245,37 @@ private:
         std::unordered_set<ooovio::Uuid7> PendingDormancyFlush;
     };
 
-    static void DeriveSessionKey(const uint8_t SharedKey[VioNetCrypto::kKeyBytes],
-                                 const ooovio::Uuid7& ClientId,
-                                 uint64_t ClientNonce,
-                                 uint64_t ServerNonce,
-                                 uint8_t OutSessionKey[VioNetCrypto::kKeyBytes]);
+    static void DeriveHandshakeKey(const uint8_t SharedKey[VioNetCrypto::kKeyBytes],
+                                   const ooovio::Uuid7& ClientId,
+                                   const uint8_t ConnectSalt[16],
+                                   bool bServerToClient,
+                                   uint8_t OutKey[VioNetCrypto::kKeyBytes]);
 
-    static FBlake3Hash ComputeChallengeProof(uint64_t ServerNonce,
+    static void DeriveDirectionalSessionKeys(const uint8_t SharedKey[VioNetCrypto::kKeyBytes],
+                                             const uint8_t SharedDh[32],
+                                             const ooovio::Uuid7& ServerSessionId,
                                              const ooovio::Uuid7& ClientId,
-                                             const uint8_t SessionKey[VioNetCrypto::kKeyBytes]);
+                                             const uint8_t ClientEphPublic[32],
+                                             const uint8_t ServerEphPublic[32],
+                                             uint64_t ClientNonce,
+                                             uint64_t ServerNonce,
+                                             uint8_t OutClientToServerKey[VioNetCrypto::kKeyBytes],
+                                             uint8_t OutServerToClientKey[VioNetCrypto::kKeyBytes]);
+
+    static void ComputeChallengeProof(uint64_t ServerNonce,
+                                      const ooovio::Uuid7& ServerSessionId,
+                                      const ooovio::Uuid7& ClientId,
+                                      const uint8_t ClientEphPublic[32],
+                                      const uint8_t ServerEphPublic[32],
+                                      const uint8_t ClientToServerKey[VioNetCrypto::kKeyBytes],
+                                      uint8_t OutProof[32]);
 
     void SendEncryptedFrame(UVioNetDriver* Driver,
                             VioNetCrypto& Crypto,
                             ControlMsgType Type,
                             const ooovio::Uuid7& ClientId,
-                            const std::vector<uint8_t>& Body);
+                            const std::vector<uint8_t>& Body,
+                            const uint8_t* HandshakeSalt = nullptr);
 
     bool SendFragmentedEncrypted(UVioNetDriver* Driver,
                                  VioNetCrypto& Crypto,
@@ -269,14 +297,14 @@ private:
     EVioNetSessionRole Role_ = EVioNetSessionRole::None;
     std::array<uint8_t, VioNetCrypto::kKeyBytes> SharedKey_{};
     bool bHasSharedKey_ = false;
+    uint64_t RejectedFrameCount_ = 0;
 
     // Server-side state
     UVioNetDriver* ServerUdpDriver_ = nullptr;
     std::vector<UVioNetDriver*> ServerLoopbackDrivers_;
     std::unordered_map<ooovio::Uuid7, ServerClientPeer> Clients_;
     std::unordered_set<ooovio::Uuid7> TimedOutClientIds_;
-    VioNetCrypto ServerHandshakeSendCrypto_;
-    VioNetCrypto ServerHandshakeRecvCrypto_;
+    std::deque<std::array<uint8_t, 16>> RecentConnectSalts_;
     FVioReplicationGraph ReplicationGraph_;
     uint64_t ServerFrame_ = 0;
     std::unordered_map<ooovio::Uuid7, EVioNetDormancy> ActorDormancy_;
@@ -289,6 +317,9 @@ private:
     ooovio::Uuid7 RemoteServerSessionId_;
     EVioHandshakeState ClientHandshakeState_ = EVioHandshakeState::Disconnected;
     uint64_t ClientNonce_ = 0;
+    std::array<uint8_t, 16> ClientConnectSalt_{};
+    std::array<uint8_t, 32> ClientEphSecret_{};
+    std::array<uint8_t, 32> ClientEphPublic_{};
     VioNetCrypto ClientHandshakeSendCrypto_;
     VioNetCrypto ClientHandshakeRecvCrypto_;
     VioNetCrypto ClientSessionSendCrypto_;

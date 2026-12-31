@@ -1,0 +1,97 @@
+name: Cross-OS Rollback Determinism & Regression Telemetry
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: rollback-telemetry-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture-os:
+    name: telemetry-${{ matrix.label }}
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_CROSS_OS_TELEMETRY == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-arm64
+            os: macos-15
+            test_bin: build_cmake/ooovio-tests
+            cli_bin: build_cmake/ooovio
+          - label: linux-x64
+            os: ubuntu-24.04
+            test_bin: build_cmake/ooovio-tests
+            cli_bin: build_cmake/ooovio
+          - label: windows-x64
+            os: windows-latest
+            test_bin: build_cmake/Release/ooovio-tests.exe
+            cli_bin: build_cmake/Release/ooovio.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure and build (CMake Release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.label }}" = "linux-x64" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang libsqlite3-dev zlib1g-dev
+            cmake -B build_cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+            cmake --build build_cmake -j
+          elif [ "${{ matrix.label }}" = "windows-x64" ]; then
+            cmake -B build_cmake -A x64
+            cmake --build build_cmake --config Release -j
+          else
+            cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
+            cmake --build build_cmake -j
+          fi
+
+      - name: Capture cross-OS rollback and MCP perf telemetry
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p telemetry_out
+          python3 scripts/ci_regression_telemetry.py --run-self-test
+          python3 scripts/ci_regression_telemetry.py capture \
+            --test-bin "${{ matrix.test_bin }}" \
+            --cli-bin "${{ matrix.cli_bin }}" \
+            --out "telemetry_out/${{ matrix.label }}.json"
+
+      - name: Upload per-OS telemetry artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: telemetry-${{ matrix.label }}
+          path: telemetry_out/${{ matrix.label }}.json
+
+  verify-cross-os-determinism:
+    name: verify-cross-os-bit-exact-rollback
+    needs: capture-os
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download per-OS telemetry artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: telemetry_artifacts
+          merge-multiple: true
+
+      - name: Verify bit-identical BLAKE3 rollback checksums across ARM64, Linux x64, and Windows x64
+        run: |
+          set -euo pipefail
+          python3 scripts/ci_regression_telemetry.py compare \
+            --baseline telemetry_artifacts/macos-arm64.json \
+            --candidate telemetry_artifacts/linux-x64.json \
+            --candidate telemetry_artifacts/windows-x64.json \
+            --out-md telemetry_summary.md
+          cat telemetry_summary.md >> "$GITHUB_STEP_SUMMARY"

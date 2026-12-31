@@ -19,6 +19,7 @@
 #include "ue/Materials/MaterialInterface.h"
 #include "ue/Misc/Paths.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -298,7 +299,7 @@ OOOVIO_TEST(uht_interface_rpc_struct_and_gen_cpp) {
     fs::remove_all(dir, ec);
 }
 OOOVIO_TEST(build_skips_editor_modules) {
-    fs::path dir = fs::temp_directory_path() / ("ooovio_bld_ed_" + ooovio::Uuid7::New().ToString());
+    fs::path dir = fs::temp_directory_path() / ("ooovio bld ed " + ooovio::Uuid7::New().ToString());
     fs::create_directories(dir / "Source" / "TestRuntimeMod");
     fs::create_directories(dir / "Source" / "TestEditorMod");
     fs::path uproj = dir / "EditorSkipTest.uproject";
@@ -324,6 +325,21 @@ OOOVIO_TEST(build_skips_editor_modules) {
         std::ofstream f(dir / "Source" / "TestEditorMod" / "BrokenEditor.cpp");
         f << "#error Editor module must be skipped by ooovio build\n";
     }
+
+    struct ScopedCwd {
+        fs::path prev;
+        explicit ScopedCwd(const fs::path& next) {
+            std::error_code cwe;
+            prev = fs::current_path(cwe);
+            fs::current_path(next, cwe);
+        }
+        ~ScopedCwd() {
+            if (!prev.empty()) {
+                std::error_code cwe;
+                fs::current_path(prev, cwe);
+            }
+        }
+    } cwd_guard(fs::temp_directory_path());
 
     ooovio::BuildOptions bo;
     bo.uproject_path = uproj.string();

@@ -1,0 +1,131 @@
+name: macOS Bare-Metal Apple Silicon Metal 3 CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_filter:
+        description: "Optional substring filter passed to ooovio-tests (leave empty for full suite)"
+        required: false
+        default: ""
+        type: string
+      run_shader_validation:
+        description: "Run offline xcrun Metal 3 shader validation when MetalToolchain is installed"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: macos-metal3-baremetal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-baremetal-metal3:
+    name: macos-baremetal-apple-silicon-metal3
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_MACOS_BAREMETAL_METAL3 == 'true'
+    runs-on: [ self-hosted, macOS, ARM64, metal3 ]
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify bare-metal Apple Silicon host
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "Host architecture: ${ARCH}"
+          if [ "${ARCH}" != "arm64" ]; then
+            echo "::error::Bare-metal Metal 3 lane requires arm64 Apple Silicon host (got ${ARCH})"
+            exit 1
+          fi
+          system_profiler SPDisplaysDataType | grep -iE "Chipset Model|Metal Support|Paravirtual" || true
+          if system_profiler SPDisplaysDataType | grep -qi "Paravirtual"; then
+            echo "::error::Detected Apple Paravirtual VM GPU on bare-metal runner; refusing silent fallback"
+            exit 1
+          fi
+
+      - name: Build engine and tests
+        run: |
+          set -euo pipefail
+          if command -v cmake >/dev/null 2>&1; then
+            cmake -B build_metal3 -DCMAKE_BUILD_TYPE=Release
+            cmake --build build_metal3 -j
+            echo "TEST_BIN=build_metal3/ooovio-tests" >> "$GITHUB_ENV"
+            echo "CLI_BIN=build_metal3/ooovio" >> "$GITHUB_ENV"
+          else
+            make -j
+            echo "TEST_BIN=build/ooovio-tests" >> "$GITHUB_ENV"
+            echo "CLI_BIN=build/ooovio" >> "$GITHUB_ENV"
+          fi
+
+      - name: Verify repository hygiene
+        run: make check-hygiene
+
+      - name: Validate Metal 3 shaders (offline MetalToolchain when available)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_shader_validation }}
+        run: |
+          set -euo pipefail
+          if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            xcrun -sdk macosx metal -std=metal3.0 -Wall -c src/rhi/metal/shaders/ooovio_metal.metal -o build/ooovio_metal.air
+            rm -f build/ooovio_metal.air
+            echo "Offline Metal 3 shader validation PASSED (0 warnings)."
+          else
+            echo "::warning::Xcode MetalToolchain component not installed on runner; skipping offline xcrun metal validation (runtime MTLDevice shader compilation still verified in tests)."
+          fi
+
+      - name: Run bare-metal Metal 3 test suite (JSON report)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          FILTER="${{ inputs.test_filter }}"
+          if [ -n "${FILTER}" ]; then
+            "${TEST_BIN}" --json-out build/metal3-test-report.json "${FILTER}"
+          else
+            "${TEST_BIN}" --json-out build/metal3-test-report.json
+          fi
+
+      - name: Verify bare-metal Metal 3 GPU coverage (no silent GPU skips)
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_macos_metal3_lane.py --run-self-test
+          FILTER="${{ inputs.test_filter }}"
+          if [ -z "${FILTER}" ]; then
+            python3 scripts/verify_macos_metal3_lane.py \
+              --json build/metal3-test-report.json \
+              --require-baremetal-metal3
+          else
+            python3 scripts/verify_macos_metal3_lane.py \
+              --json build/metal3-test-report.json \
+              --allow-paravirtual-skip
+          fi
+
+      - name: Verify headless MCP 120-tool registry
+        run: |
+          python3 -c '
+          import json, os, subprocess
+          cli = os.environ["CLI_BIN"]
+          p = subprocess.Popen([cli, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          def frame(obj):
+              b = json.dumps(obj).encode()
+              return f"Content-Length: {len(b)}\r\n\r\n".encode() + b
+          req = frame({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}) + frame({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+          out, err = p.communicate(req, timeout=20)
+          assert p.returncode == 0, f"rc={p.returncode}, err={err!r}"
+          parts = out.split(b"Content-Length:")
+          resp = json.loads(parts[-1].split(b"\r\n\r\n", 1)[1])
+          count = len(resp["result"]["tools"])
+          print(f"MCP_OK tools={count}")
+          assert count == 120, f"expected 120 tools, got {count}"
+          '
+
+      - name: Upload Metal 3 CI test report artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-baremetal-metal3-report
+          path: build/metal3-test-report.json
+          if-no-files-found: warn

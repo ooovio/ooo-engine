@@ -134,6 +134,7 @@ OOOVIO_TEST(Bucket1_GpuBlockCompressionEncodersAndStreamingPool) {
 }
 
 OOOVIO_TEST(Bucket1_ClusteredLightsIndirectCullAndPrewarm) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_ClusteredLightsIndirectCullAndPrewarm");
     ooovio::Renderer renderer;
     CHECK(renderer.Initialize(256, 144, true, nullptr));
 

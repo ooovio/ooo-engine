@@ -442,6 +442,7 @@ OOOVIO_TEST(TracksAll5_Track3_Vulkan13HardwareLifecycleAndGlslParity) {
 
     SetCustomVulkanDispatchForTest(&tbl);
 
+    OOOVIO_SKIP_IF_NO_VULKAN_GPU("TracksAll5_Track3_Vulkan13HardwareLifecycleAndGlslParity");
     VulkanDeviceInfo info = QueryVulkanDeviceInfo();
     CHECK(info.available);
     CHECK_EQ(info.api_version_major, 1u);

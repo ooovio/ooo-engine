@@ -59,9 +59,31 @@ pwsh ./scripts/build_dx12_win64.ps1
 
 # Linux x86_64 / aarch64 CUDA compute build
 ./scripts/build_cuda_linux.sh
+```
 
-# Linux container CI verification
-docker build -f Dockerfile.linux -t ooo-engine-ci .
+### Alternative: Ephemeral Docker Linux Build (macOS / Windows Hosts)
+
+When developing on macOS or Windows, you can run the full Linux Clang/Ninja build, 46-stage Vulkan 1.3 GLSL validation, unit test suite, and 120-tool headless MCP smoke test inside an ephemeral, zero-password Ubuntu 24.04 container (`docker run --rm --init`, no registry login or `sudo` required). By default builds live in container-ephemeral `/tmp/build_linux` so your host working tree stays clean.
+
+```sh
+# macOS / Linux / Git Bash
+./scripts/build_linux_docker.sh
+./scripts/build_linux_docker.sh --filter core
+./scripts/build_linux_docker.sh --keep-artifacts   # writes to build_linux_docker/
+./scripts/build_linux_docker.sh --shell            # ephemeral interactive bash in /workspace
+./scripts/build_linux_docker.sh --cleanup          # removes cached toolchain image on exit
+
+# Standalone full-image build & test
+docker build -f Dockerfile.linux -t ooo-engine-linux .
+```
+
+```powershell
+# Windows PowerShell 5.1 / PowerShell 7+
+.\scripts\build_linux_docker.ps1
+.\scripts\build_linux_docker.ps1 -Filter core
+.\scripts\build_linux_docker.ps1 -KeepArtifacts    # writes to build_linux_docker\
+.\scripts\build_linux_docker.ps1 -Shell            # ephemeral interactive bash in /workspace
+.\scripts\build_linux_docker.ps1 -Cleanup          # removes cached toolchain image on exit
 ```
 
 ### Native MCP Server (`ooovio mcp`)

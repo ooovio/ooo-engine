@@ -232,7 +232,25 @@ struct ChildMcpProcW4 {
         to_child = p_in[1];
         from_child = p_out[0];
         in_stream = ::fdopen(from_child, "r");
-        return in_stream != nullptr;
+        if (!in_stream) return false;
+        const char* init_msg = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}\n";
+        const size_t init_len = std::strlen(init_msg);
+        size_t sent = 0;
+        while (sent < init_len) {
+            ssize_t n = ::write(to_child, init_msg + sent, init_len - sent);
+            if (n <= 0) { Stop(); return false; }
+            sent += static_cast<size_t>(n);
+        }
+        char buf[4096];
+        std::string resp_line;
+        while (::fgets(buf, sizeof(buf), in_stream)) {
+            resp_line.append(buf);
+            if (!resp_line.empty() && resp_line.back() != '\n') continue;
+            if (resp_line.find("\"jsonrpc\"") != std::string::npos) return true;
+            resp_line.clear();
+        }
+        Stop();
+        return false;
     }
 
     TSharedPtr<FJsonObject> CallTool(const std::string& tool, const std::string& args_json = "{}") {
@@ -298,7 +316,7 @@ OOOVIO_TEST(Wave4_Track1_CropoutPopulatedVillageAndArCombatLoop) {
     fs::create_directories(art_dir, ec);
 
 #ifndef _WIN32
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
     const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
 
@@ -1067,6 +1085,10 @@ OOOVIO_TEST(Wave4_Track5_ConcurrentModuleBuildLockStress) {
           << "IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, LockTestMod, \"LockTestMod\");\n";
     }
 
+    const std::string self_bin = ooovio_test::CurrentTestBinaryPath();
+    CHECK(fs::is_regular_file(self_bin, ec));
+    const std::string uproj_str = uproj.string();
+
     constexpr int kWorkers = 3;
     pid_t pids[kWorkers]{-1, -1, -1};
     int pipes[kWorkers][2]{{-1, -1}, {-1, -1}, {-1, -1}};
@@ -1077,13 +1099,16 @@ OOOVIO_TEST(Wave4_Track5_ConcurrentModuleBuildLockStress) {
         CHECK(pids[i] >= 0);
         if (pids[i] == 0) {
             ::close(pipes[i][0]);
-            std::string err;
-            bool rebuilt = false;
-            std::string bins = ResolveOrBuildProjectModules(uproj.string(), "", &err, &rebuilt);
-            std::string msg = (rebuilt ? "1|" : "0|") + bins + "|" + err;
-            (void)::write(pipes[i][1], msg.data(), msg.size());
+            ::dup2(pipes[i][1], STDOUT_FILENO);
             ::close(pipes[i][1]);
-            ::_exit(bins.empty() ? 2 : 0);
+            char* argv_c[] = {
+                const_cast<char*>(self_bin.c_str()),
+                const_cast<char*>("--internal-resolve-modules"),
+                const_cast<char*>(uproj_str.c_str()),
+                nullptr
+            };
+            ::execv(self_bin.c_str(), argv_c);
+            ::_exit(127);
         }
         ::close(pipes[i][1]);
     }
@@ -1091,16 +1116,27 @@ OOOVIO_TEST(Wave4_Track5_ConcurrentModuleBuildLockStress) {
     std::string shared_bins;
     int rebuilt_count = 0;
     for (int i = 0; i < kWorkers; ++i) {
+        std::string raw;
         char buf[2048]{};
-        ssize_t n = ::read(pipes[i][0], buf, sizeof(buf) - 1);
+        ssize_t n = 0;
+        while ((n = ::read(pipes[i][0], buf, sizeof(buf) - 1)) > 0) {
+            raw.append(buf, static_cast<size_t>(n));
+        }
         ::close(pipes[i][0]);
         int st = 0;
         CHECK_EQ(::waitpid(pids[i], &st, 0), pids[i]);
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
-        std::string msg(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+        std::string msg;
+        std::istringstream iss(raw);
+        std::string ln;
+        while (std::getline(iss, ln)) {
+            while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+            if (ln.find('|') != std::string::npos) msg = ln;
+        }
         auto p1 = msg.find('|');
         auto p2 = (p1 != std::string::npos) ? msg.find('|', p1 + 1) : std::string::npos;
         CHECK(p1 != std::string::npos && p2 != std::string::npos);
+        if (p1 == std::string::npos || p2 == std::string::npos) continue;
         if (msg.substr(0, p1) == "1") ++rebuilt_count;
         std::string bins = msg.substr(p1 + 1, p2 - p1 - 1);
         std::string err = msg.substr(p2 + 1);
@@ -1111,7 +1147,11 @@ OOOVIO_TEST(Wave4_Track5_ConcurrentModuleBuildLockStress) {
     }
 
     CHECK(rebuilt_count >= 1);
+#ifdef __APPLE__
     const fs::path dylib_path = fs::path(shared_bins) / "libLockTestMod.dylib";
+#else
+    const fs::path dylib_path = fs::path(shared_bins) / "libLockTestMod.so";
+#endif
     CHECK(fs::is_regular_file(dylib_path, ec) && fs::file_size(dylib_path) > 4096u);
     std::printf("  [Wave4 Track 5] 3-way concurrent module build flock() stress OK (rebuilt=%d/3, dylib=%zuB)\n",
                 rebuilt_count, static_cast<size_t>(fs::file_size(dylib_path)));

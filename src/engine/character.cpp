@@ -1,6 +1,7 @@
 #include "GameFramework/Character.h"
 #include "ooovio/vio_sim_ext.h"
 #include "ooovio/vio_net_advanced.h"
+#include <cstring>
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>

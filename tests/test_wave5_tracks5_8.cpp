@@ -163,6 +163,7 @@ void BuildBoxW5B(std::vector<GpuVertex>& v, std::vector<uint32_t>& idx, float hx
 // Wave 5 Track 5a: GPU R32Uint Semantic Actor-UUID Pick Buffer & 2D BBoxes MCP
 // ============================================================================
 OOOVIO_TEST(Wave5_Track5a_SemanticActorUuidPickBufferAnd2dBboxesMcp) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track5a_SemanticActorUuidPickBufferAnd2dBboxesMcp");
     McpServer srv;
     McpServerConfig cfg;
     cfg.headless = true; cfg.width = 960; cfg.height = 540;
@@ -557,8 +558,10 @@ OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
     auto res = hr.WaitForEvents(2000, nullptr);
     writer.join();
     CHECK(res.events.size() == 1u);
-    CHECK(res.events[0].kind == EHotReloadFileKind::Shader);
-    CHECK(!res.events[0].blake3_hex.empty());
+    if (!res.events.empty()) {
+        CHECK(res.events[0].kind == EHotReloadFileKind::Shader);
+        CHECK(!res.events[0].blake3_hex.empty());
+    }
     hr.Clear();
 
     // Test atomic rollback when a project module fails to compile

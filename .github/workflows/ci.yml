@@ -12,7 +12,7 @@ jobs:
   macos-apple-silicon:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure & Build (CMake + Metal 3)
         run: |
           cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
@@ -67,7 +67,7 @@ jobs:
           '
           rm -rf /tmp/pkg-smoke-macos
       - name: Upload macOS ARM64 Release Package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ooo-engine-macos-arm64
           path: dist/ooo-engine-macos-arm64.tar.gz
@@ -76,13 +76,19 @@ jobs:
   linux-x64:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build libsqlite3-dev zlib1g-dev glslang-tools
       - name: Hygiene Audit (Trademarks & Hardcoded Paths)
         run: make check-hygiene
+      - name: Validate Ephemeral Docker Linux Toolchain
+        run: |
+          bash -n scripts/build_linux_docker.sh
+          docker build --target toolchain -f Dockerfile.linux -t ooo-engine-linux-toolchain .
+          docker run --rm --init ooo-engine-linux-toolchain bash -c "clang++ --version | head -n 1 && cmake --version | head -n 1 && ninja --version && glslangValidator --version | head -n 1"
+          docker rmi -f ooo-engine-linux-toolchain
       - name: Validate All 46 Live Vulkan 1.3 GLSL Stages
         run: |
           python3 -c '
@@ -145,7 +151,7 @@ jobs:
           '
           rm -rf /tmp/pkg-smoke-linux
       - name: Upload Linux x64 Release Package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ooo-engine-linux-x64
           path: dist/ooo-engine-linux-x64.tar.gz
@@ -154,12 +160,12 @@ jobs:
   windows-dx12:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install sqlite3 and zlib via vcpkg
         shell: pwsh
         run: |
           vcpkg install sqlite3:x64-windows zlib:x64-windows
-      - name: Configure, Build & Validate DX12 HLSL SM 6.5 (74 Entry Points)
+      - name: Configure, Build & Validate DX12 HLSL SM 6.5 (75 Entry Points)
         shell: pwsh
         run: |
           ./scripts/build_dx12_win64.ps1 -BuildDir build_cmake -Config Release -SkipTests
@@ -224,7 +230,7 @@ jobs:
           if ($count -ne 120) { throw "Expected 120 packaged MCP tools, got $count" }
           Remove-Item $smoke -Recurse -Force
       - name: Upload Windows x64 Release Package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ooo-engine-windows-x64
           path: dist/ooo-engine-windows-x64.zip
@@ -238,7 +244,7 @@ jobs:
       contents: write
     steps:
       - name: Download Release Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true

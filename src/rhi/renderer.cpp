@@ -766,7 +766,11 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
         IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioGI.SparseBricks"), 1);
         IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Physics.GpuClothHair"), 1);
     }
-    return device_->Initialize(width, height, headless, native_handle);
+    if (!device_->Initialize(width, height, headless, native_handle)) {
+        device_.reset();
+        return false;
+    }
+    return true;
 }
 
 void Renderer::Resize(int width, int height) {
@@ -1147,6 +1151,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             const float eff_cd = (pl->IntensityUnits == 1u) ? pl->Intensity
                                : ((pl->IntensityUnits == 2u) ? (pl->Intensity * kInvFourPi)
                                                              : (pl->Intensity * kUnitlessToCd));
+            // Unified cross-backend GPU intensity ABI: all shaders scale color_inten.w * 0.0005 to recover eff_cd.
+            const float gpu_inten = eff_cd * 2000.0f;
             if (clustered_lights.size() < 1024u) {
                 GpuClusteredLight cl{};
                 cl.pos_radius[0] = static_cast<float>(p.X);
@@ -1156,7 +1162,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cl.color_inten[0] = pl->LightColor.R;
                 cl.color_inten[1] = pl->LightColor.G;
                 cl.color_inten[2] = pl->LightColor.B;
-                cl.color_inten[3] = eff_cd;
+                cl.color_inten[3] = gpu_inten;
                 cl.type_cos_inner[0] = 0.0f; // point light
                 clustered_lights.push_back(cl);
             }
@@ -1168,7 +1174,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 frame.point_lights[pl_cnt].color_inten[0] = pl->LightColor.R;
                 frame.point_lights[pl_cnt].color_inten[1] = pl->LightColor.G;
                 frame.point_lights[pl_cnt].color_inten[2] = pl->LightColor.B;
-                frame.point_lights[pl_cnt].color_inten[3] = eff_cd;
+                frame.point_lights[pl_cnt].color_inten[3] = gpu_inten;
                 if (pl->bCastShadows && pl->AttenuationRadius > 15.f) {
                     point_shadow_cands.push_back({pl_cnt, p, pl->AttenuationRadius, (p - cam_pos).SizeSquared()});
                 }

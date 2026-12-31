@@ -1,5 +1,6 @@
 #include "ooovio/vio_meshlet.h"
 
+#include <cstring>
 #include <algorithm>
 #include <array>
 #include <cmath>

@@ -209,6 +209,8 @@ static fs::path ResolveEngineLibDir(const fs::path& engine_dir) {
     const fs::path exe_dir = GetCurrentExecutableDir();
     if (hasLib(exe_dir)) return exe_dir;
     if (!exe_dir.empty() && hasLib(exe_dir.parent_path())) return exe_dir.parent_path();
+    if (!exe_dir.empty() && hasLib(exe_dir.parent_path() / "lib")) return exe_dir.parent_path() / "lib";
+    if (hasLib(engine_dir / "lib")) return engine_dir / "lib";
 
     const char* build_dirs[] = {"build", "build_cmake", "build_dx12", "build_dx12_cuda"};
     const char* configs[] = {"", "Release", "RelWithDebInfo", "Debug"};
@@ -517,10 +519,34 @@ BuildResult BuildProject(const BuildOptions& opts) {
     }
 
 #if defined(__APPLE__)
+    auto resolveMacTool = [](const char* env_name, const char* xcrun_cmd, const char* fallback_abs, bool want_dir) -> std::string {
+        std::error_code tec;
+        if (const char* ev = std::getenv(env_name); ev && ev[0] != '\0') {
+            return std::string(ev);
+        }
+        if (FILE* pipe = ::popen(xcrun_cmd, "r")) {
+            char buf[2048]{};
+            std::string line;
+            if (std::fgets(buf, sizeof(buf), pipe)) {
+                line = buf;
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+            }
+            const int rc = ::pclose(pipe);
+            if (rc == 0 && !line.empty() && (want_dir ? fs::is_directory(line, tec) : fs::is_regular_file(line, tec))) {
+                return line;
+            }
+        }
+        if (fallback_abs && (want_dir ? fs::is_directory(fallback_abs, tec) : fs::is_regular_file(fallback_abs, tec))) {
+            return std::string(fallback_abs);
+        }
+        return want_dir ? std::string() : std::string("clang++");
+    };
     const EToolchainKind toolchain = EToolchainKind::ClangMacOS;
-    const std::string cxx = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++";
+    const std::string cxx = resolveMacTool("CXX", "xcrun --find clang++ 2>/dev/null",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++", false);
     const std::string linker = cxx;
-    const std::string sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+    const std::string sdk = resolveMacTool("SDKROOT", "xcrun --show-sdk-path 2>/dev/null",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", true);
     const std::string shlib_prefix = "lib";
     const std::string shlib_ext = ".dylib";
     const std::string obj_ext = ".o";

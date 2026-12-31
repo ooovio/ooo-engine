@@ -53,7 +53,8 @@ endif
 
 CORE_C_SRCS := \
 	src/core/uuid7.c \
-	src/core/blake3.c
+	src/core/blake3.c \
+	src/third_party/monocypher/monocypher.c
 
 CORE_CPP_SRCS := \
 	src/core/telemetry.cpp \
@@ -81,6 +82,7 @@ ifeq ($(UNAME_S),Darwin)
   OBJCPP_SRCS := $(wildcard src/rhi/metal/*.mm) $(wildcard src/engine/*.mm)
 else
   OBJCPP_SRCS :=
+  CORE_CPP_SRCS += src/rhi/linux/window_linux.cpp
 endif
 
 ifeq ($(USE_CUDA),1)
@@ -132,7 +134,7 @@ endif
 	fi
 
 check-hygiene:
-	@! grep -rnE "Nanite|Lumen|Chaos|MetaHuman|WorldPartition|World Partition|Unreal Engine|Epic Games|VoxZoo|voxzoo" include/ooovio/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md CMakeLists.txt Dockerfile.linux
+	@! grep -rnE "\b(Nanite|Lumen|Chaos|MetaHuman|WorldPartition|World Partition|Unreal Engine|Epic Games|VoxZoo|voxzoo)\b" include/ooovio/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md CMakeLists.txt Dockerfile.linux
 	@! grep -rnE "/Users/|/home/|antigravity-cli" include/ src/ tests/ docs/ scripts/ README.md CONTRIBUTING.md CMakeLists.txt Dockerfile.linux
 	@echo "Hygiene check passed: 0 trademark matches, 0 hardcoded user paths."
 

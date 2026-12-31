@@ -14,6 +14,7 @@
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/PlayerController.h"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <vector>

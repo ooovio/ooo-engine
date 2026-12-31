@@ -1,9 +1,28 @@
 #pragma once
 
 #include "ue/GameFramework/PlayerController.h"
+#include <cstdint>
 #include <string>
 
 namespace ooovio {
+
+// Portable Linux desktop display descriptor returned by PlatformWindow::GetNativeHandle()
+// on Linux so VulkanRHIDevice can dispatch VK_KHR_wayland_surface or VK_KHR_xlib_surface
+// without requiring Wayland/Xlib compile-time headers in portable engine code.
+enum class ELinuxDisplayBackend : uint8_t {
+    Headless = 0,
+    Wayland  = 1,
+    Xlib     = 2
+};
+
+struct LinuxNativeWindowHandle {
+    static constexpr uint32_t kMagic = 0x4C575349u; // 'LWSI'
+    uint32_t magic = kMagic;
+    ELinuxDisplayBackend backend = ELinuxDisplayBackend::Headless;
+    void* display = nullptr;    // wl_display* (Wayland) or Display* (Xlib)
+    void* surface = nullptr;    // wl_surface* (Wayland)
+    uint64_t x11_window = 0;    // X11 Window ID (Xlib)
+};
 
 struct GamepadInputState {
     float left_x = 0.0f;

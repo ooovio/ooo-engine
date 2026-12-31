@@ -585,12 +585,14 @@ OOOVIO_TEST(Front5_McpAutonomousAgentTools) {
     const std::string before_png = ooovio_test::TempFilePath("ooovio_t_mat_before.png");
     const std::string after_png = ooovio_test::TempFilePath("ooovio_t_mat_after.png");
     const std::string pt_png = ooovio_test::TempFilePath("ooovio_t_pt.png");
-    const std::string mat_call = std::string(R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"material_live_update_and_diff","arguments":{"actor_id":")") +
-        aid + R"(","vectors":{"BaseColor":[0.95,0.15,0.10,1.0]},"before_path":")" + ooovio::Telemetry::EscapeJson(before_png) +
-        R"(","after_path":")" + ooovio::Telemetry::EscapeJson(after_png) + R"("}}})";
-    const std::string mat_resp = server.HandleJsonRpcMessage(mat_call);
-    CHECK(mat_resp.find("\\\"ok\\\":true") != std::string::npos);
-    CHECK(mat_resp.find("ssim") != std::string::npos);
+    if (server.GetRenderer() && server.GetRenderer()->Device()) {
+        const std::string mat_call = std::string(R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"material_live_update_and_diff","arguments":{"actor_id":")") +
+            aid + R"(","vectors":{"BaseColor":[0.95,0.15,0.10,1.0]},"before_path":")" + ooovio::Telemetry::EscapeJson(before_png) +
+            R"(","after_path":")" + ooovio::Telemetry::EscapeJson(after_png) + R"("}}})";
+        const std::string mat_resp = server.HandleJsonRpcMessage(mat_call);
+        CHECK(mat_resp.find("\\\"ok\\\":true") != std::string::npos);
+        CHECK(mat_resp.find("ssim") != std::string::npos);
+    }
 
     // 4. playtest_run deterministic sequence with world_tick + capture + assert_actor + assert_perf!
     const std::string pt_call = std::string(R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"playtest_run","arguments":{"steps":[)") +

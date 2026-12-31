@@ -127,6 +127,12 @@ struct FVioNetPacket {
 //   with Authenticated Wire Encryption (VioNetCrypto) & Impairment Simulation
 // ============================================================================
 
+enum class EVioNetDriverRole : uint8_t {
+    Auto = 0,
+    Initiator = 1,
+    Responder = 2
+};
+
 class UVioNetDriver : public UObject {
     OOOVIO_DECLARE_CLASS(UVioNetDriver, UObject, VioNet)
 public:
@@ -147,10 +153,12 @@ public:
     bool IsUdpBound() const { return UdpFd_ >= 0; }
     uint16_t GetBoundUdpPort() const { return BoundUdpPort_; }
 
-    // Authenticated datagram encryption (per-peer VioNetCrypto with anti-replay window)
+    // Authenticated datagram encryption (directional per-peer VioNetCrypto with anti-replay window)
     void SetEncryptionKey(const uint8_t key[32]);
     void ClearEncryptionKey();
     bool IsEncryptionEnabled() const { return bEncryptionEnabled_; }
+    void SetTransportRole(EVioNetDriverRole role);
+    EVioNetDriverRole GetTransportRole() const { return TransportRole_; }
 
     // Deterministic simulated packet loss / jitter / reordering
     void SetImpairmentConfig(const FVioNetImpairmentConfig& cfg);
@@ -266,7 +274,11 @@ private:
         std::unordered_map<uint32_t, FPendingReliable> pending_reliable;
         std::unordered_set<ooovio::Uuid7> received_reliable_rpc_ids;
         std::unordered_map<ooovio::Uuid7, FActorBaseline> baselines;
-        std::unique_ptr<VioNetCrypto> crypto;
+        std::unique_ptr<VioNetCrypto> send_crypto;
+        std::unique_ptr<VioNetCrypto> recv_crypto;
+        uint32_t tx_salt = 0;
+        uint32_t recv_salt = 0;
+        bool has_recv_salt = false;
     };
 
     struct FDelayedOutbound {
@@ -285,8 +297,17 @@ private:
     float NextRngUnitFloat();
     bool ShouldDropOrDelay(double& out_delay_seconds);
 
-    bool EncodeWireBytes(const FVioNetPacket& packet, VioNetCrypto* crypto, std::vector<uint8_t>& out_wire);
-    bool DecodeWireBytes(const uint8_t* wire, size_t len, VioNetCrypto* crypto, FVioNetPacket& out_pkt);
+    void RebuildDriverCryptoContexts();
+    bool EncodeWireBytes(const FVioNetPacket& packet,
+                         VioNetCrypto* send_crypto,
+                         uint32_t tx_salt,
+                         std::vector<uint8_t>& out_wire);
+    bool DecodeWireBytes(const uint8_t* wire,
+                         size_t len,
+                         std::unique_ptr<VioNetCrypto>& io_recv_crypto,
+                         uint32_t& io_recv_salt,
+                         bool& io_has_recv_salt,
+                         FVioNetPacket& out_pkt);
 
     void EnqueueIncoming(FVioNetPacket&& packet);
     void EnqueueIncomingWire(const uint8_t* wire, size_t len);
@@ -307,8 +328,13 @@ private:
 
     bool bMultiClientServer_ = false;
     bool bEncryptionEnabled_ = false;
+    EVioNetDriverRole TransportRole_ = EVioNetDriverRole::Auto;
     uint8_t EncryptionKey_[32]{};
-    std::unique_ptr<VioNetCrypto> Crypto_;
+    uint32_t TxSalt_ = 0;
+    uint32_t RecvSalt_ = 0;
+    bool bHasRecvSalt_ = false;
+    std::unique_ptr<VioNetCrypto> SendCrypto_;
+    std::unique_ptr<VioNetCrypto> RecvCrypto_;
 
     FVioNetImpairmentConfig ImpairmentConfig_{};
     uint64_t RngState_ = 0x564E4554ULL;

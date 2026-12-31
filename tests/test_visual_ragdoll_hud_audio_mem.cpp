@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooovio/uasset_reader.h"
 #include "ooovio/uasset_physics.h"
 #include "ooovio/uasset_media_decoders.h"
@@ -82,6 +83,7 @@ OOOVIO_TEST(Visual_MannyMraChannelMasksAndLinearNormalSampling) {
 
 OOOVIO_TEST(Visual_TaaDepthDisocclusionShaderAndNoGhosting) {
     using namespace ooovio;
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Visual_TaaDepthDisocclusionShaderAndNoGhosting");
     auto world = std::make_unique<UWorld>();
     auto* cam = world->SpawnActor<ACameraActor>(FVector(-400.0, 0.0, 100.0), FRotator(0.0, 0.0, 0.0));
     auto* pc = world->SpawnActor<APlayerController>();

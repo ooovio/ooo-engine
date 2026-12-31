@@ -9,6 +9,7 @@
 #include "ooovio/pak_vfs.h"
 #include "ooovio/window.h"
 
+#include <algorithm>
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <time.h>

@@ -1,0 +1,64 @@
+name: Linux Multi-Arch CUDA GPU CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "Semicolon-separated CUDA SM architectures (e.g. 86;89;90;100)"
+        required: false
+        default: "86;89;90;100"
+        type: string
+      run_sanitizer:
+        description: "Run compute-sanitizer memcheck and racecheck"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: linux-cuda-gpu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-cuda-gpu:
+    name: linux-x64-cuda-multiarch
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_LINUX_CUDA_GPU == 'true'
+    runs-on: [ self-hosted, linux, X64, cuda ]
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify NVIDIA GPU and CUDA Toolkit
+        run: |
+          set -euo pipefail
+          nvidia-smi
+          nvcc --version
+          python3 scripts/audit_cuda_ptxas.py --run-self-test
+
+      - name: Multi-arch CUDA build, PTXAS spill audit, tests, and sanitizer
+        run: |
+          set -euo pipefail
+          ARGS=(--archs "${{ inputs.cuda_archs || '86;89;90;100' }}" --audit-ptxas)
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.run_sanitizer }}" = "true" ]; then
+            ARGS+=(--run-sanitizer)
+          fi
+          ./scripts/build_cuda_linux.sh "${ARGS[@]}"
+
+      - name: Verify repository hygiene
+        run: make check-hygiene
+
+      - name: Upload PTXAS audit and compute-sanitizer logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-cuda-multiarch-logs
+          path: |
+            build_cuda/ptxas_audit.log
+            build_cuda/sanitizer_memcheck.log
+            build_cuda/sanitizer_racecheck.log
+          if-no-files-found: warn

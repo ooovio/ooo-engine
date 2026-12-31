@@ -43,6 +43,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>

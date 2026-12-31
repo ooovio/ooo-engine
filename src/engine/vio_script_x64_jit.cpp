@@ -32,17 +32,18 @@ namespace ooovio {
 namespace {
 
 // x86-64 register IDs
-constexpr uint8_t kRAX = 0, kRCX = 1, kRDX = 2, kRBX = 3;
+constexpr uint8_t kRAX = 0, kRCX = 1, kRDX = 2;
+[[maybe_unused]] constexpr uint8_t kRBX = 3;
 constexpr uint8_t kRSP = 4, kRBP = 5, kRSI = 6, kRDI = 7;
-constexpr uint8_t kR8  = 8, kR9  = 9, kR10 = 10, kR11 = 11;
+[[maybe_unused]] constexpr uint8_t kR8  = 8, kR9  = 9, kR10 = 10, kR11 = 11;
 constexpr uint8_t kR12 = 12, kR13 = 13, kR14 = 14, kR15 = 15;
 
 // x86-64 condition codes (for 0F 8x / 0F 9x)
 constexpr uint8_t kCC_B  = 0x2;
-constexpr uint8_t kCC_AE = 0x3;
+[[maybe_unused]] constexpr uint8_t kCC_AE = 0x3;
 constexpr uint8_t kCC_E  = 0x4;
-constexpr uint8_t kCC_NE = 0x5;
-constexpr uint8_t kCC_BE = 0x6;
+[[maybe_unused]] constexpr uint8_t kCC_NE = 0x5;
+[[maybe_unused]] constexpr uint8_t kCC_BE = 0x6;
 constexpr uint8_t kCC_A  = 0x7;
 constexpr uint8_t kCC_L  = 0xC;
 constexpr uint8_t kCC_LE = 0xE;
@@ -83,6 +84,23 @@ static double X64TrampolineCos(double x) noexcept { return std::cos(x); }
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("sse4.1")))
 #endif
+static inline __m128 X64Hash3Sse41(__m128i ix, __m128i iy, __m128i iz, __m128i vs,
+                                   __m128i c_px, __m128i c_py, __m128i c_pz,
+                                   __m128i c_m1, __m128i c_m2, __m128i c_one,
+                                   __m128 v_inv) noexcept {
+    __m128i h = _mm_xor_si128(_mm_xor_si128(_mm_mullo_epi32(ix, c_px), _mm_mullo_epi32(iy, c_py)),
+                              _mm_xor_si128(_mm_mullo_epi32(iz, c_pz), vs));
+    h = _mm_mullo_epi32(_mm_xor_si128(h, _mm_srli_epi32(h, 15)), c_m1);
+    h = _mm_mullo_epi32(_mm_xor_si128(h, _mm_srli_epi32(h, 13)), c_m2);
+    h = _mm_xor_si128(h, _mm_srli_epi32(h, 16));
+    __m128i hi = _mm_srli_epi32(h, 1);
+    __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(hi), _mm_set1_ps(2.0f / 4294967296.0f));
+    return _mm_add_ps(f, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(h, c_one)), v_inv));
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("sse4.1")))
+#endif
 static size_t X64PcgHashNoiseBatchSse41(const FVioSimdVec4* positions,
                                         float* io_densities,
                                         size_t count,
@@ -102,17 +120,6 @@ static size_t X64PcgHashNoiseBatchSse41(const FVioSimdVec4* positions,
     const __m128i c_m1 = _mm_set1_epi32(static_cast<int32_t>(0x27d4eb2du));
     const __m128i c_m2 = _mm_set1_epi32(static_cast<int32_t>(0x165667b1u));
     const __m128i c_one = _mm_set1_epi32(1);
-
-    auto hash3 = [&](__m128i ix, __m128i iy, __m128i iz, __m128i vs) -> __m128 {
-        __m128i h = _mm_xor_si128(_mm_xor_si128(_mm_mullo_epi32(ix, c_px), _mm_mullo_epi32(iy, c_py)),
-                                  _mm_xor_si128(_mm_mullo_epi32(iz, c_pz), vs));
-        h = _mm_mullo_epi32(_mm_xor_si128(h, _mm_srli_epi32(h, 15)), c_m1);
-        h = _mm_mullo_epi32(_mm_xor_si128(h, _mm_srli_epi32(h, 13)), c_m2);
-        h = _mm_xor_si128(h, _mm_srli_epi32(h, 16));
-        __m128i hi = _mm_srli_epi32(h, 1);
-        __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(hi), _mm_set1_ps(2.0f / 4294967296.0f));
-        return _mm_add_ps(f, _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(h, c_one)), v_inv));
-    };
 
     size_t i = 0;
     for (; i + 4u <= count; i += 4u) {
@@ -146,14 +153,14 @@ static size_t X64PcgHashNoiseBatchSse41(const FVioSimdVec4* positions,
             const __m128i iy1 = _mm_add_epi32(iy, c_one);
             const __m128i iz1 = _mm_add_epi32(iz, c_one);
 
-            const __m128 c000 = hash3(ix,  iy,  iz,  vseed);
-            const __m128 c100 = hash3(ix1, iy,  iz,  vseed);
-            const __m128 c010 = hash3(ix,  iy1, iz,  vseed);
-            const __m128 c110 = hash3(ix1, iy1, iz,  vseed);
-            const __m128 c001 = hash3(ix,  iy,  iz1, vseed);
-            const __m128 c101 = hash3(ix1, iy,  iz1, vseed);
-            const __m128 c011 = hash3(ix,  iy1, iz1, vseed);
-            const __m128 c111 = hash3(ix1, iy1, iz1, vseed);
+            const __m128 c000 = X64Hash3Sse41(ix,  iy,  iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m128 c100 = X64Hash3Sse41(ix1, iy,  iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m128 c010 = X64Hash3Sse41(ix,  iy1, iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m128 c110 = X64Hash3Sse41(ix1, iy1, iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m128 c001 = X64Hash3Sse41(ix,  iy,  iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m128 c101 = X64Hash3Sse41(ix1, iy,  iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m128 c011 = X64Hash3Sse41(ix,  iy1, iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m128 c111 = X64Hash3Sse41(ix1, iy1, iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
 
             const __m128 x00 = _mm_add_ps(c000, _mm_mul_ps(su, _mm_sub_ps(c100, c000)));
             const __m128 x10 = _mm_add_ps(c010, _mm_mul_ps(su, _mm_sub_ps(c110, c010)));

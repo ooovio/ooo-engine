@@ -399,6 +399,7 @@ OOOVIO_TEST(Wave8_Track7_DeterministicRollbackNetcodeConvergence) {
 // 13. Wave 8 Track 8a: MCP Scene Intelligence & Composition Analysis
 // ============================================================================
 OOOVIO_TEST(Wave8_Track8_McpSceneIntelligenceAndComposition) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track8_McpSceneIntelligenceAndComposition");
     McpServer srv;
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 640; cfg.height = 360;
@@ -510,17 +511,22 @@ OOOVIO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
     CHECK(rb->TryGetBoolField(TEXT("converged"), conv) && conv);
     CHECK(rb->TryGetNumberField(TEXT("rollback_count"), rbc) && rbc >= 1.0);
 
-    // 4. render_configure_uber_visbuf
-    auto vb = CallMcpW8(srv, 5, "render_configure_uber_visbuf", R"({"enabled":true,"tile_classification":true,"sw_depth_resolve":true})");
-    CHECK(vb.IsValid());
-    bool sup = false, en = false, tc = false;
-    CHECK(vb->TryGetBoolField(TEXT("supported"), sup) && sup);
-    CHECK(vb->TryGetBoolField(TEXT("enabled"), en) && en);
-    CHECK(vb->TryGetBoolField(TEXT("tile_classification"), tc) && tc);
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        // 4. render_configure_uber_visbuf
+        auto vb = CallMcpW8(srv, 5, "render_configure_uber_visbuf", R"({"enabled":true,"tile_classification":true,"sw_depth_resolve":true})");
+        CHECK(vb.IsValid());
+        bool sup = false, en = false, tc = false;
+        CHECK(vb->TryGetBoolField(TEXT("supported"), sup) && sup);
+        CHECK(vb->TryGetBoolField(TEXT("enabled"), en) && en);
+        CHECK(vb->TryGetBoolField(TEXT("tile_classification"), tc) && tc);
 
-    // 5. scene_analyze_composition_and_lighting + 6. qa_run_autonomous_playtest_swarm
-    auto ca = CallMcpW8(srv, 6, "scene_analyze_composition_and_lighting", R"({"render_first":true})");
-    CHECK(ca.IsValid());
+        // 5. scene_analyze_composition_and_lighting
+        auto ca = CallMcpW8(srv, 6, "scene_analyze_composition_and_lighting", R"({"render_first":true})");
+        CHECK(ca.IsValid());
+    } else if (ooovio_test::RequireLiveGpu()) {
+        CHECK(false);
+    }
+    // 6. qa_run_autonomous_playtest_swarm
     auto qa = CallMcpW8(srv, 7, "qa_run_autonomous_playtest_swarm", R"({"world_count":4,"steps_per_world":10})");
     CHECK(qa.IsValid());
     srv.Shutdown();

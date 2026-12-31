@@ -766,7 +766,11 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
         IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioGI.SparseBricks"), 1);
         IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Physics.GpuClothHair"), 1);
     }
-    return device_->Initialize(width, height, headless, native_handle);
+    if (!device_->Initialize(width, height, headless, native_handle)) {
+        device_.reset();
+        return false;
+    }
+    return true;
 }
 
 void Renderer::Resize(int width, int height) {

@@ -799,15 +799,19 @@ OOOVIO_TEST(Wave6_Track7_UsdBinaryCrateRoundTripAndRender) {
     cam->GetCameraComponent()->FieldOfView = 55.f;
     pc->SetViewTarget(cam);
 
-    Renderer ren;
-    CHECK(ren.Initialize(960, 540, true, nullptr, ooovio_test::PlatformTestBackendPref()));
-    FrameMetrics fm{};
-    CHECK(ren.RenderWorld(dst, nullptr, nullptr, fm));
-    CHECK(fm.draw_calls >= 4u);
-    const std::string png_out = std::string(kWave6ArtifactDir2) + "/wave6_track7_usd_skel_crate_roundtrip.png";
-    CHECK(ren.SaveScreenshotPNG(png_out));
-    CHECK(fs::exists(png_out) && fs::file_size(png_out) > 12000u);
-    ren.Shutdown();
+    if (ooovio_test::HasLivePlatformGpu()) {
+        Renderer ren;
+        CHECK(ren.Initialize(960, 540, true, nullptr, ooovio_test::PlatformTestBackendPref()));
+        FrameMetrics fm{};
+        CHECK(ren.RenderWorld(dst, nullptr, nullptr, fm));
+        CHECK(fm.draw_calls >= 4u);
+        const std::string png_out = std::string(kWave6ArtifactDir2) + "/wave6_track7_usd_skel_crate_roundtrip.png";
+        CHECK(ren.SaveScreenshotPNG(png_out));
+        CHECK(fs::exists(png_out) && fs::file_size(png_out) > 12000u);
+        ren.Shutdown();
+    } else if (ooovio_test::RequireLiveGpu()) {
+        CHECK(false);
+    }
 
     std::error_code ec;
     fs::remove_all(tmp, ec);
@@ -878,48 +882,52 @@ OOOVIO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
     double drift = 1.0;
     CHECK(fs_r->TryGetNumberField(TEXT("joint_drift_cm"), drift) && drift < 1e-4);
 
-    // 3. playtest_assert_semantic_iou
-    auto bboxes = CallMcpW6(srv, 8, "render_get_visible_actors_2d_bboxes", R"({"render_first":true})");
-    CHECK(bboxes.IsValid());
-    const TArray<TSharedPtr<FJsonValue>>* barr = nullptr;
-    CHECK(bboxes->TryGetArrayField(TEXT("actors"), barr));
-    double bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
-    bool found_box = false;
-    for (int32 i = 0; i < barr->Num(); ++i) {
-        FString aid;
-        if ((*barr)[i]->AsObject()->TryGetStringField(TEXT("actor_id"), aid) && aid == actor_id) {
-            const TArray<TSharedPtr<FJsonValue>>* bb = nullptr;
-            if ((*barr)[i]->AsObject()->TryGetArrayField(TEXT("bbox"), bb) && bb->Num() == 4) {
-                bx0 = (*bb)[0]->AsNumber(); by0 = (*bb)[1]->AsNumber();
-                bx1 = (*bb)[2]->AsNumber(); by1 = (*bb)[3]->AsNumber();
-                found_box = true;
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        // 3. playtest_assert_semantic_iou
+        auto bboxes = CallMcpW6(srv, 8, "render_get_visible_actors_2d_bboxes", R"({"render_first":true})");
+        CHECK(bboxes.IsValid());
+        const TArray<TSharedPtr<FJsonValue>>* barr = nullptr;
+        CHECK(bboxes->TryGetArrayField(TEXT("actors"), barr));
+        double bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+        bool found_box = false;
+        for (int32 i = 0; i < barr->Num(); ++i) {
+            FString aid;
+            if ((*barr)[i]->AsObject()->TryGetStringField(TEXT("actor_id"), aid) && aid == actor_id) {
+                const TArray<TSharedPtr<FJsonValue>>* bb = nullptr;
+                if ((*barr)[i]->AsObject()->TryGetArrayField(TEXT("bbox"), bb) && bb->Num() == 4) {
+                    bx0 = (*bb)[0]->AsNumber(); by0 = (*bb)[1]->AsNumber();
+                    bx1 = (*bb)[2]->AsNumber(); by1 = (*bb)[3]->AsNumber();
+                    found_box = true;
+                }
             }
         }
+        CHECK(found_box);
+        std::ostringstream iou_args;
+        iou_args << "{\"actor_id\":\"" << actor_id.Std() << "\",\"expected_bbox\":["
+                 << bx0 << "," << by0 << "," << bx1 << "," << by1 << "],\"min_iou\":0.85,\"render_first\":false}";
+        auto iou_r = CallMcpW6(srv, 9, "playtest_assert_semantic_iou", iou_args.str());
+        CHECK(iou_r.IsValid());
+        bool passed = false;
+        double iou = 0.0;
+        CHECK(iou_r->TryGetBoolField(TEXT("passed"), passed) && passed);
+        CHECK(iou_r->TryGetNumberField(TEXT("iou"), iou) && iou >= 0.95);
+
+        // 4. playtest_record_video (hardware H.264 .mp4 encode + VideoToolbox decode verification!)
+        const std::string mp4_out = (tmp / "playtest_w6.mp4").string();
+        auto vid_r = CallMcpW6(srv, 10, "playtest_record_video",
+            std::string(R"({"output_path":")") + Telemetry::EscapeJson(mp4_out) + R"(","steps":12,"fps":24})");
+        CHECK(vid_r.IsValid());
+        double vbytes = 0.0;
+        CHECK(vid_r->TryGetNumberField(TEXT("bytes"), vbytes) && vbytes > 2000.0);
+        CHECK(fs::exists(mp4_out));
+
+        std::vector<FVioVideoFrame> decoded;
+        float dec_fps = 0.f;
+        CHECK(DecodeVideoFileHardware(mp4_out, decoded, dec_fps, 24));
+        CHECK(decoded.size() >= 8u);
+    } else if (ooovio_test::RequireLiveGpu()) {
+        CHECK(false);
     }
-    CHECK(found_box);
-    std::ostringstream iou_args;
-    iou_args << "{\"actor_id\":\"" << actor_id.Std() << "\",\"expected_bbox\":["
-             << bx0 << "," << by0 << "," << bx1 << "," << by1 << "],\"min_iou\":0.85,\"render_first\":false}";
-    auto iou_r = CallMcpW6(srv, 9, "playtest_assert_semantic_iou", iou_args.str());
-    CHECK(iou_r.IsValid());
-    bool passed = false;
-    double iou = 0.0;
-    CHECK(iou_r->TryGetBoolField(TEXT("passed"), passed) && passed);
-    CHECK(iou_r->TryGetNumberField(TEXT("iou"), iou) && iou >= 0.95);
-
-    // 4. playtest_record_video (hardware H.264 .mp4 encode + VideoToolbox decode verification!)
-    const std::string mp4_out = (tmp / "playtest_w6.mp4").string();
-    auto vid_r = CallMcpW6(srv, 10, "playtest_record_video",
-        std::string(R"({"output_path":")") + Telemetry::EscapeJson(mp4_out) + R"(","steps":12,"fps":24})");
-    CHECK(vid_r.IsValid());
-    double vbytes = 0.0;
-    CHECK(vid_r->TryGetNumberField(TEXT("bytes"), vbytes) && vbytes > 2000.0);
-    CHECK(fs::exists(mp4_out));
-
-    std::vector<FVioVideoFrame> decoded;
-    float dec_fps = 0.f;
-    CHECK(DecodeVideoFileHardware(mp4_out, decoded, dec_fps, 24));
-    CHECK(decoded.size() >= 8u);
 
     srv.Shutdown();
     std::error_code ec;

@@ -201,9 +201,11 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
         CHECK(ren.IsValid());
         CHECK(has_img);
         CHECK(fs::exists(out_png) && fs::file_size(out_png) > 1000);
-        const TArray<TSharedPtr<FJsonValue>>* passes = nullptr;
-        CHECK(ren->TryGetArrayField(TEXT("rdg_passes"), passes));
-        CHECK(passes->Num() >= 5);
+        if (ren.IsValid()) {
+            const TArray<TSharedPtr<FJsonValue>>* passes = nullptr;
+            CHECK(ren->TryGetArrayField(TEXT("rdg_passes"), passes));
+            CHECK(passes && passes->Num() >= 5);
+        }
         std::error_code ec;
         fs::remove(out_png, ec);
     }

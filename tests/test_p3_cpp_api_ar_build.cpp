@@ -85,16 +85,20 @@ OOOVIO_TEST(P3_ActionRoguelikeOutOfTreeCompiledDylibLoadsCleanly) {
     std::error_code ec;
     if (!fs::is_regular_file(ar_uproj, ec)) OOOVIO_SKIP_TEST("optional sample project not present");
 
-    if (!fs::is_regular_file(ar_dylib, ec)) {
+    void* h = nullptr;
+    if (fs::is_regular_file(ar_dylib, ec)) {
+        h = TestDlOpen(ar_dylib.c_str());
+    }
+    if (h == nullptr) {
         BuildOptions bo;
         bo.uproject_path = ar_uproj;
         bo.output_dir = ar_out;
+        bo.clean = fs::is_regular_file(ar_dylib, ec);
         BuildResult br = BuildProject(bo);
         CHECK(br.ok);
+        CHECK(fs::is_regular_file(ar_dylib, ec));
+        h = TestDlOpen(ar_dylib.c_str());
     }
-    CHECK(fs::is_regular_file(ar_dylib, ec));
-
-    void* h = TestDlOpen(ar_dylib.c_str());
     CHECK(h != nullptr);
     CHECK(TestDlSym(h, "ooovio_create_primary_module") != nullptr);
 }

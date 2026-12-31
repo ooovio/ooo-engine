@@ -1,5 +1,6 @@
 #include "ooovio/vio_net_replay.h"
 #include "ooovio/rhi_cuda.h"
+#include "../third_party/monocypher/monocypher.h"
 
 #include <algorithm>
 #include <bit>
@@ -669,36 +670,72 @@ UVioNetSession::~UVioNetSession() {
     Disconnect();
 }
 
-void UVioNetSession::DeriveSessionKey(const uint8_t SharedKey[VioNetCrypto::kKeyBytes],
-                                      const ooovio::Uuid7& ClientId,
-                                      uint64_t ClientNonce,
-                                      uint64_t ServerNonce,
-                                      uint8_t OutSessionKey[VioNetCrypto::kKeyBytes]) {
-    FBlake3 hasher;
-    static const char kDomain[] = "ooovio-session-key-v1";
-    hasher.Update(kDomain, sizeof(kDomain) - 1);
-    hasher.Update(SharedKey, VioNetCrypto::kKeyBytes);
-    hasher.Update(ClientId.raw.bytes, 16);
-    hasher.Update(&ClientNonce, sizeof(ClientNonce));
-    hasher.Update(&ServerNonce, sizeof(ServerNonce));
-    const FBlake3Hash digest = hasher.Finalize();
-    std::memcpy(OutSessionKey, digest.Bytes, VioNetCrypto::kKeyBytes);
+void UVioNetSession::DeriveHandshakeKey(const uint8_t SharedKey[VioNetCrypto::kKeyBytes],
+                                        const ooovio::Uuid7& ClientId,
+                                        const uint8_t ConnectSalt[16],
+                                        bool bServerToClient,
+                                        uint8_t OutKey[VioNetCrypto::kKeyBytes]) {
+    uint8_t ctx[1u + 16u + 16u]{};
+    ctx[0] = kSessionProtocolVersion;
+    std::memcpy(ctx + 1, ClientId.raw.bytes, 16);
+    std::memcpy(ctx + 17, ConnectSalt, 16);
+    const char* domain = bServerToClient ? "ooovio-vionet-hs-s2c-v2" : "ooovio-vionet-hs-c2s-v2";
+    (void)VioNetCrypto::DeriveSubkey(SharedKey, domain, ctx, sizeof(ctx), OutKey);
 }
 
-FBlake3Hash UVioNetSession::ComputeChallengeProof(uint64_t ServerNonce,
+void UVioNetSession::DeriveDirectionalSessionKeys(const uint8_t SharedKey[VioNetCrypto::kKeyBytes],
+                                                  const uint8_t SharedDh[32],
+                                                  const ooovio::Uuid7& ServerSessionId,
                                                   const ooovio::Uuid7& ClientId,
-                                                  const uint8_t SessionKey[VioNetCrypto::kKeyBytes]) {
-    FBlake3 hasher;
-    static const char kDomain[] = "ooovio-challenge-proof-v1";
-    hasher.Update(kDomain, sizeof(kDomain) - 1);
-    hasher.Update(&ServerNonce, sizeof(ServerNonce));
-    hasher.Update(ClientId.raw.bytes, 16);
-    hasher.Update(SessionKey, VioNetCrypto::kKeyBytes);
-    return hasher.Finalize();
+                                                  const uint8_t ClientEphPublic[32],
+                                                  const uint8_t ServerEphPublic[32],
+                                                  uint64_t ClientNonce,
+                                                  uint64_t ServerNonce,
+                                                  uint8_t OutClientToServerKey[VioNetCrypto::kKeyBytes],
+                                                  uint8_t OutServerToClientKey[VioNetCrypto::kKeyBytes]) {
+    // Combine PSK + X25519 ephemeral DH into an intermediate transcript root secret
+    uint8_t transcript[1u + 32u + 16u + 16u + 32u + 32u + 8u + 8u]{};
+    size_t off = 0;
+    transcript[off++] = kSessionProtocolVersion;
+    std::memcpy(transcript + off, SharedDh, 32); off += 32;
+    std::memcpy(transcript + off, ServerSessionId.raw.bytes, 16); off += 16;
+    std::memcpy(transcript + off, ClientId.raw.bytes, 16); off += 16;
+    std::memcpy(transcript + off, ClientEphPublic, 32); off += 32;
+    std::memcpy(transcript + off, ServerEphPublic, 32); off += 32;
+    for (int i = 0; i < 8; ++i) transcript[off++] = static_cast<uint8_t>((ClientNonce >> (i * 8)) & 0xFFu);
+    for (int i = 0; i < 8; ++i) transcript[off++] = static_cast<uint8_t>((ServerNonce >> (i * 8)) & 0xFFu);
+
+    uint8_t root_secret[VioNetCrypto::kKeyBytes]{};
+    (void)VioNetCrypto::DeriveSubkey(SharedKey, "ooovio-vionet-session-root-v2", transcript, off, root_secret);
+    (void)VioNetCrypto::DeriveSubkey(root_secret, "ooovio-vionet-traffic-c2s-v2", transcript, off, OutClientToServerKey);
+    (void)VioNetCrypto::DeriveSubkey(root_secret, "ooovio-vionet-traffic-s2c-v2", transcript, off, OutServerToClientKey);
+    VioNetCrypto::WipeMemory(root_secret, sizeof(root_secret));
+    VioNetCrypto::WipeMemory(transcript, sizeof(transcript));
+}
+
+void UVioNetSession::ComputeChallengeProof(uint64_t ServerNonce,
+                                           const ooovio::Uuid7& ServerSessionId,
+                                           const ooovio::Uuid7& ClientId,
+                                           const uint8_t ClientEphPublic[32],
+                                           const uint8_t ServerEphPublic[32],
+                                           const uint8_t ClientToServerKey[VioNetCrypto::kKeyBytes],
+                                           uint8_t OutProof[32]) {
+    uint8_t ctx[1u + 8u + 16u + 16u + 32u + 32u]{};
+    size_t off = 0;
+    ctx[off++] = kSessionProtocolVersion;
+    for (int i = 0; i < 8; ++i) ctx[off++] = static_cast<uint8_t>((ServerNonce >> (i * 8)) & 0xFFu);
+    std::memcpy(ctx + off, ServerSessionId.raw.bytes, 16); off += 16;
+    std::memcpy(ctx + off, ClientId.raw.bytes, 16); off += 16;
+    std::memcpy(ctx + off, ClientEphPublic, 32); off += 32;
+    std::memcpy(ctx + off, ServerEphPublic, 32); off += 32;
+    (void)VioNetCrypto::DeriveSubkey(ClientToServerKey, "ooovio-vionet-challenge-proof-v2", ctx, off, OutProof);
 }
 
 void UVioNetSession::Disconnect() {
     for (auto& kv : Clients_) {
+        kv.second.SendCrypto.Clear();
+        kv.second.RecvCrypto.Clear();
+        VioNetCrypto::WipeMemory(kv.second.ExpectedChallengeProof.data(), kv.second.ExpectedChallengeProof.size());
         if (kv.second.bOwnsDriver && kv.second.Driver) {
             kv.second.Driver->DisconnectLoopback();
             kv.second.Driver->CloseUdp();
@@ -707,6 +744,7 @@ void UVioNetSession::Disconnect() {
     }
     Clients_.clear();
     TimedOutClientIds_.clear();
+    RecentConnectSalts_.clear();
 
     for (UVioNetDriver* d : ServerLoopbackDrivers_) {
         if (d) {
@@ -729,8 +767,19 @@ void UVioNetSession::Disconnect() {
         ClientDriver_ = nullptr;
     }
 
+    VioNetCrypto::WipeMemory(SharedKey_.data(), SharedKey_.size());
+    bHasSharedKey_ = false;
+    VioNetCrypto::WipeMemory(ClientEphSecret_.data(), ClientEphSecret_.size());
+    VioNetCrypto::WipeMemory(ClientEphPublic_.data(), ClientEphPublic_.size());
+    VioNetCrypto::WipeMemory(ClientConnectSalt_.data(), ClientConnectSalt_.size());
+    ClientHandshakeSendCrypto_.Clear();
+    ClientHandshakeRecvCrypto_.Clear();
+    ClientSessionSendCrypto_.Clear();
+    ClientSessionRecvCrypto_.Clear();
+
     Role_ = EVioNetSessionRole::None;
     ClientHandshakeState_ = EVioHandshakeState::Disconnected;
+    ClientNonce_ = 0;
     bClientConnectSent_ = false;
     ClientActorsByServerId_.clear();
     ActorDormancy_.clear();
@@ -746,10 +795,9 @@ void UVioNetSession::StartServer(const uint8_t SharedKey[VioNetCrypto::kKeyBytes
     Role_ = EVioNetSessionRole::Server;
     std::memcpy(SharedKey_.data(), SharedKey, VioNetCrypto::kKeyBytes);
     bHasSharedKey_ = true;
-    ServerHandshakeSendCrypto_.SetKey(SharedKey_.data());
-    ServerHandshakeRecvCrypto_.SetKey(SharedKey_.data());
     ReplicationGraph_ = FVioReplicationGraph(CellSizeCm);
     ServerFrame_ = 0;
+    RejectedFrameCount_ = 0;
 }
 
 bool UVioNetSession::StartServerUdp(uint16_t Port, const uint8_t SharedKey[VioNetCrypto::kKeyBytes], double CellSizeCm) {
@@ -772,9 +820,23 @@ bool UVioNetSession::ConnectLoopbackToServer(UVioNetSession* Server, const uint8
     std::memcpy(SharedKey_.data(), SharedKey, VioNetCrypto::kKeyBytes);
     bHasSharedKey_ = true;
     LocalClientId_ = ooovio::Uuid7::New();
-    ClientNonce_ = LocalClientId_.Hash() ^ 0xA1B2C3D4E5F60718ULL;
-    ClientHandshakeSendCrypto_.SetKey(SharedKey_.data());
-    ClientHandshakeRecvCrypto_.SetKey(SharedKey_.data());
+
+    if (!ooovio::FillCryptoRandomBytes(ClientConnectSalt_.data(), ClientConnectSalt_.size()) ||
+        !ooovio::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&ClientNonce_), sizeof(ClientNonce_)) ||
+        !VioNetCrypto::GenerateX25519Keypair(ClientEphSecret_.data(), ClientEphPublic_.data())) {
+        Disconnect();
+        return false;
+    }
+    if (ClientNonce_ == 0) ClientNonce_ = 1;
+
+    uint8_t hs_c2s[VioNetCrypto::kKeyBytes]{};
+    uint8_t hs_s2c[VioNetCrypto::kKeyBytes]{};
+    DeriveHandshakeKey(SharedKey_.data(), LocalClientId_, ClientConnectSalt_.data(), false, hs_c2s);
+    DeriveHandshakeKey(SharedKey_.data(), LocalClientId_, ClientConnectSalt_.data(), true, hs_s2c);
+    (void)ClientHandshakeSendCrypto_.SetTrafficKey(hs_c2s, 1u, EVioNetCryptoDirection::ClientToServer);
+    (void)ClientHandshakeRecvCrypto_.SetTrafficKey(hs_s2c, 1u, EVioNetCryptoDirection::ServerToClient);
+    VioNetCrypto::WipeMemory(hs_c2s, sizeof(hs_c2s));
+    VioNetCrypto::WipeMemory(hs_s2c, sizeof(hs_s2c));
 
     ClientDriver_ = NewObject<UVioNetDriver>(this);
     UVioNetDriver* serverSideDriver = NewObject<UVioNetDriver>(Server);
@@ -785,6 +847,7 @@ bool UVioNetSession::ConnectLoopbackToServer(UVioNetSession* Server, const uint8
     bClientConnectSent_ = false;
     LastConnectSentTime_ = -1e9;
     LastHeartbeatSentTime_ = -1e9;
+    RejectedFrameCount_ = 0;
     return true;
 }
 
@@ -794,9 +857,23 @@ bool UVioNetSession::ConnectUdp(const std::string& Host, uint16_t ServerPort, co
     std::memcpy(SharedKey_.data(), SharedKey, VioNetCrypto::kKeyBytes);
     bHasSharedKey_ = true;
     LocalClientId_ = ooovio::Uuid7::New();
-    ClientNonce_ = LocalClientId_.Hash() ^ 0x55AA33CC11EE7799ULL;
-    ClientHandshakeSendCrypto_.SetKey(SharedKey_.data());
-    ClientHandshakeRecvCrypto_.SetKey(SharedKey_.data());
+
+    if (!ooovio::FillCryptoRandomBytes(ClientConnectSalt_.data(), ClientConnectSalt_.size()) ||
+        !ooovio::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&ClientNonce_), sizeof(ClientNonce_)) ||
+        !VioNetCrypto::GenerateX25519Keypair(ClientEphSecret_.data(), ClientEphPublic_.data())) {
+        Disconnect();
+        return false;
+    }
+    if (ClientNonce_ == 0) ClientNonce_ = 1;
+
+    uint8_t hs_c2s[VioNetCrypto::kKeyBytes]{};
+    uint8_t hs_s2c[VioNetCrypto::kKeyBytes]{};
+    DeriveHandshakeKey(SharedKey_.data(), LocalClientId_, ClientConnectSalt_.data(), false, hs_c2s);
+    DeriveHandshakeKey(SharedKey_.data(), LocalClientId_, ClientConnectSalt_.data(), true, hs_s2c);
+    (void)ClientHandshakeSendCrypto_.SetTrafficKey(hs_c2s, 1u, EVioNetCryptoDirection::ClientToServer);
+    (void)ClientHandshakeRecvCrypto_.SetTrafficKey(hs_s2c, 1u, EVioNetCryptoDirection::ServerToClient);
+    VioNetCrypto::WipeMemory(hs_c2s, sizeof(hs_c2s));
+    VioNetCrypto::WipeMemory(hs_s2c, sizeof(hs_s2c));
 
     ClientDriver_ = NewObject<UVioNetDriver>(this);
     if (!ClientDriver_->BindUdp(0) || !ClientDriver_->SetRemoteUdp(Host, ServerPort)) {
@@ -808,7 +885,37 @@ bool UVioNetSession::ConnectUdp(const std::string& Host, uint16_t ServerPort, co
     bClientConnectSent_ = false;
     LastConnectSentTime_ = -1e9;
     LastHeartbeatSentTime_ = -1e9;
+    RejectedFrameCount_ = 0;
     return true;
+}
+
+bool UVioNetSession::RekeyClientSession(const ooovio::Uuid7& ClientId) {
+    if (Role_ != EVioNetSessionRole::Server) return false;
+    auto it = Clients_.find(ClientId);
+    if (it == Clients_.end() || it->second.State != EVioHandshakeState::Connected || !it->second.Driver) {
+        return false;
+    }
+    ServerClientPeer& peer = it->second;
+    uint8_t rekey_entropy[16]{};
+    if (!ooovio::FillCryptoRandomBytes(rekey_entropy, sizeof(rekey_entropy))) return false;
+    const uint32_t next_epoch = peer.SendCrypto.GetKeyEpoch() + 1u;
+
+    std::vector<uint8_t> body;
+    body.reserve(4u + sizeof(rekey_entropy));
+    WriteLE32(body, next_epoch);
+    body.insert(body.end(), rekey_entropy, rekey_entropy + sizeof(rekey_entropy));
+
+    // Send rekey notification under current epoch before ratcheting both directional contexts
+    SendEncryptedFrame(peer.Driver, peer.SendCrypto, ControlMsgType::Rekey, ClientId, body);
+    const bool ok_tx = peer.SendCrypto.Rekey(rekey_entropy, sizeof(rekey_entropy));
+    const bool ok_rx = peer.RecvCrypto.Rekey(rekey_entropy, sizeof(rekey_entropy));
+    VioNetCrypto::WipeMemory(rekey_entropy, sizeof(rekey_entropy));
+    return ok_tx && ok_rx;
+}
+
+uint32_t UVioNetSession::GetClientKeyEpoch(const ooovio::Uuid7& ClientId) const {
+    auto it = Clients_.find(ClientId);
+    return it != Clients_.end() ? it->second.SendCrypto.GetKeyEpoch() : 0u;
 }
 
 uint16_t UVioNetSession::GetBoundUdpPort() const {
@@ -860,23 +967,39 @@ void UVioNetSession::SendEncryptedFrame(UVioNetDriver* Driver,
                                         VioNetCrypto& Crypto,
                                         ControlMsgType Type,
                                         const ooovio::Uuid7& ClientId,
-                                        const std::vector<uint8_t>& Body) {
+                                        const std::vector<uint8_t>& Body,
+                                        const uint8_t* HandshakeSalt) {
     if (!Driver) return;
+
+    const bool isHandshake = (Type == ControlMsgType::Connect || Type == ControlMsgType::Challenge);
+    if (isHandshake && !HandshakeSalt) return;
 
     std::vector<uint8_t> plaintext;
     plaintext.reserve(1u + Body.size());
     plaintext.push_back(static_cast<uint8_t>(Type));
     plaintext.insert(plaintext.end(), Body.begin(), Body.end());
 
-    std::vector<uint8_t> encrypted;
-    if (!Crypto.EncryptPacket(plaintext, encrypted)) return;
+    // Outer envelope (entirely authenticated as AEAD AAD):
+    //   Phase 0 (handshake): [1B version][1B phase=0][16B ClientId][16B ConnectSalt]
+    //   Phase 1 (session):   [1B version][1B phase=1][16B ClientId]
+    std::vector<uint8_t> outer_header;
+    outer_header.reserve(isHandshake ? 34u : 18u);
+    outer_header.push_back(kSessionProtocolVersion);
+    outer_header.push_back(isHandshake ? 0u : 1u);
+    outer_header.insert(outer_header.end(), ClientId.raw.bytes, ClientId.raw.bytes + 16);
+    if (isHandshake) {
+        outer_header.insert(outer_header.end(), HandshakeSalt, HandshakeSalt + 16);
+    }
 
-    // Outer envelope: [1 byte encrypted_with_session_flag][16 bytes ClientId][encrypted bytes]
+    std::vector<uint8_t> encrypted;
+    if (!Crypto.EncryptPacket(plaintext.data(), plaintext.size(), encrypted,
+                              outer_header.data(), outer_header.size())) {
+        return;
+    }
+
     std::vector<uint8_t> wire;
-    wire.reserve(17u + encrypted.size());
-    const bool isHandshake = (Type == ControlMsgType::Connect || Type == ControlMsgType::Challenge);
-    wire.push_back(isHandshake ? 0u : 1u);
-    wire.insert(wire.end(), ClientId.raw.bytes, ClientId.raw.bytes + 16);
+    wire.reserve(outer_header.size() + encrypted.size());
+    wire.insert(wire.end(), outer_header.begin(), outer_header.end());
     wire.insert(wire.end(), encrypted.begin(), encrypted.end());
 
     Driver->SendRpc(SessionId, "VioNetFrame", wire, /*reliable=*/false);
@@ -970,43 +1093,123 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
                                            const std::vector<FVioRpcMessage>& Msgs,
                                            double NowSeconds) {
     for (const FVioRpcMessage& rpc : Msgs) {
-        if (rpc.payload.size() < 17u + VioNetCrypto::kOverheadBytes) continue;
+        if (rpc.payload.size() < 18u + VioNetCrypto::kOverheadBytes) {
+            ++RejectedFrameCount_;
+            continue;
+        }
 
-        const uint8_t isSession = rpc.payload[0];
+        const uint8_t protoVer = rpc.payload[0];
+        const uint8_t isSession = rpc.payload[1];
+        if (protoVer != kSessionProtocolVersion || (isSession != 0u && isSession != 1u)) {
+            ++RejectedFrameCount_;
+            continue;
+        }
+
         ooovio::Uuid7 clientId;
-        std::memcpy(clientId.raw.bytes, rpc.payload.data() + 1, 16);
-        if (!clientId.IsValid()) continue;
+        std::memcpy(clientId.raw.bytes, rpc.payload.data() + 2, 16);
+        if (!clientId.IsValid()) {
+            ++RejectedFrameCount_;
+            continue;
+        }
 
-        const uint8_t* cipherPtr = rpc.payload.data() + 17;
-        const size_t cipherLen = rpc.payload.size() - 17;
+        const size_t outerLen = (isSession == 0u) ? 34u : 18u;
+        if (rpc.payload.size() < outerLen + VioNetCrypto::kOverheadBytes) {
+            ++RejectedFrameCount_;
+            continue;
+        }
+
+        const uint8_t* aadPtr = rpc.payload.data();
+        const uint8_t* cipherPtr = rpc.payload.data() + outerLen;
+        const size_t cipherLen = rpc.payload.size() - outerLen;
         std::vector<uint8_t> plain;
 
         if (isSession == 0u) {
-            // Handshake Connect encrypted under SharedKey_ (stateless decrypt per client)
-            VioNetCrypto handshakeVerifier(SharedKey_.data());
-            if (!handshakeVerifier.DecryptAndVerifyPacket(cipherPtr, cipherLen, plain) || plain.empty()) {
+            std::array<uint8_t, 16> connectSalt{};
+            std::memcpy(connectSalt.data(), rpc.payload.data() + 18, 16);
+
+            // Derive per-client, per-attempt directional handshake receive key
+            uint8_t hs_c2s[VioNetCrypto::kKeyBytes]{};
+            DeriveHandshakeKey(SharedKey_.data(), clientId, connectSalt.data(), false, hs_c2s);
+            VioNetCrypto handshakeVerifier(hs_c2s, EVioNetCryptoDirection::ClientToServer, 1u);
+            VioNetCrypto::WipeMemory(hs_c2s, sizeof(hs_c2s));
+
+            if (!handshakeVerifier.DecryptAndVerifyPacket(cipherPtr, cipherLen, plain, nullptr, aadPtr, outerLen) ||
+                plain.empty()) {
+                ++RejectedFrameCount_;
                 continue;
             }
             const auto msgType = static_cast<ControlMsgType>(plain[0]);
-            if (msgType != ControlMsgType::Connect || plain.size() < 1u + 8u + 2u) {
+            // Connect body: [1B type][1B ver][8B ClientNonce][2B udpPort][32B ClientEphPub][optional 24B viewPos]
+            if (msgType != ControlMsgType::Connect || plain.size() < 1u + 1u + 8u + 2u + 32u) {
+                ++RejectedFrameCount_;
+                continue;
+            }
+            if (plain[1] != kSessionProtocolVersion) {
+                ++RejectedFrameCount_;
                 continue;
             }
 
-            const uint64_t clientNonce = ReadLE64(plain.data() + 1);
-            const uint16_t clientUdpPort = ReadLE16(plain.data() + 9);
+            const uint64_t clientNonce = ReadLE64(plain.data() + 2);
+            const uint16_t clientUdpPort = ReadLE16(plain.data() + 10);
+            std::array<uint8_t, 32> clientEphPub{};
+            std::memcpy(clientEphPub.data(), plain.data() + 12, 32);
             FVector initialViewPos = FVector::ZeroVector;
-            if (plain.size() >= 1u + 8u + 2u + 24u) {
+            if (plain.size() >= 1u + 1u + 8u + 2u + 32u + 24u) {
                 double vx = 0.0, vy = 0.0, vz = 0.0;
-                std::memcpy(&vx, plain.data() + 11, 8);
-                std::memcpy(&vy, plain.data() + 19, 8);
-                std::memcpy(&vz, plain.data() + 27, 8);
+                std::memcpy(&vx, plain.data() + 44, 8);
+                std::memcpy(&vy, plain.data() + 52, 8);
+                std::memcpy(&vz, plain.data() + 60, 8);
                 initialViewPos = FVector(vx, vy, vz);
             }
+
+            // Reject replayed Connect salts (allow benign retransmit only for matching pending ChallengeSent peer)
+            auto existingIt = Clients_.find(clientId);
+            const bool isPendingRetry =
+                (existingIt != Clients_.end() &&
+                 existingIt->second.State == EVioHandshakeState::ChallengeSent &&
+                 existingIt->second.ConnectSalt == connectSalt &&
+                 existingIt->second.ClientNonce == clientNonce &&
+                 existingIt->second.ClientEphPublic == clientEphPub);
+            if (!isPendingRetry) {
+                bool saltSeen = false;
+                for (const auto& s : RecentConnectSalts_) {
+                    if (s == connectSalt) {
+                        saltSeen = true;
+                        break;
+                    }
+                }
+                if (saltSeen) {
+                    ++RejectedFrameCount_;
+                    continue;
+                }
+                RecentConnectSalts_.push_back(connectSalt);
+                if (RecentConnectSalts_.size() > 512u) {
+                    RecentConnectSalts_.pop_front();
+                }
+            }
+
+            uint8_t srvEphSec[32]{};
+            uint8_t srvEphPub[32]{};
+            uint8_t sharedDh[32]{};
+            uint64_t srvChallengeNonce = 0;
+            if (!ooovio::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&srvChallengeNonce), sizeof(srvChallengeNonce)) ||
+                !VioNetCrypto::GenerateX25519Keypair(srvEphSec, srvEphPub) ||
+                !VioNetCrypto::ComputeX25519SharedSecret(srvEphSec, clientEphPub.data(), sharedDh)) {
+                VioNetCrypto::WipeMemory(srvEphSec, sizeof(srvEphSec));
+                VioNetCrypto::WipeMemory(sharedDh, sizeof(sharedDh));
+                ++RejectedFrameCount_;
+                continue;
+            }
+            VioNetCrypto::WipeMemory(srvEphSec, sizeof(srvEphSec));
+            if (srvChallengeNonce == 0) srvChallengeNonce = 1;
 
             ServerClientPeer& peer = Clients_[clientId];
             peer.ClientId = clientId;
             peer.ClientNonce = clientNonce;
-            peer.ServerChallengeNonce = ooovio::Uuid7::New().Hash() ^ (clientNonce * 0x9E3779B97F4A7C15ULL);
+            peer.ServerChallengeNonce = srvChallengeNonce;
+            peer.ConnectSalt = connectSalt;
+            peer.ClientEphPublic = clientEphPub;
+            std::memcpy(peer.ServerEphPublic.data(), srvEphPub, 32);
             peer.State = EVioHandshakeState::ChallengeSent;
             peer.LastRecvTime = NowSeconds;
             peer.ViewPosition = initialViewPos;
@@ -1025,26 +1228,60 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
                 peer.bOwnsDriver = false;
             }
 
-            DeriveSessionKey(SharedKey_.data(), clientId, peer.ClientNonce, peer.ServerChallengeNonce,
-                             peer.SessionKey.data());
-            peer.SendCrypto.SetKey(peer.SessionKey.data());
-            peer.RecvCrypto.SetKey(peer.SessionKey.data());
+            uint8_t c2sKey[VioNetCrypto::kKeyBytes]{};
+            uint8_t s2cKey[VioNetCrypto::kKeyBytes]{};
+            DeriveDirectionalSessionKeys(SharedKey_.data(),
+                                         sharedDh,
+                                         SessionId,
+                                         clientId,
+                                         peer.ClientEphPublic.data(),
+                                         peer.ServerEphPublic.data(),
+                                         peer.ClientNonce,
+                                         peer.ServerChallengeNonce,
+                                         c2sKey,
+                                         s2cKey);
+            ComputeChallengeProof(peer.ServerChallengeNonce,
+                                  SessionId,
+                                  clientId,
+                                  peer.ClientEphPublic.data(),
+                                  peer.ServerEphPublic.data(),
+                                  c2sKey,
+                                  peer.ExpectedChallengeProof.data());
+            peer.RecvCrypto.Clear();
+            peer.SendCrypto.Clear();
+            (void)peer.RecvCrypto.SetTrafficKey(c2sKey, 1u, EVioNetCryptoDirection::ClientToServer);
+            (void)peer.SendCrypto.SetTrafficKey(s2cKey, 1u, EVioNetCryptoDirection::ServerToClient);
+            VioNetCrypto::WipeMemory(sharedDh, sizeof(sharedDh));
+            VioNetCrypto::WipeMemory(c2sKey, sizeof(c2sKey));
+            VioNetCrypto::WipeMemory(s2cKey, sizeof(s2cKey));
 
-            // Send step 2: encrypted Challenge
+            // Send step 2: encrypted Challenge under distinct ServerToClient handshake key
+            uint8_t hs_s2c[VioNetCrypto::kKeyBytes]{};
+            DeriveHandshakeKey(SharedKey_.data(), clientId, connectSalt.data(), true, hs_s2c);
+            VioNetCrypto challengeCrypto(hs_s2c, EVioNetCryptoDirection::ServerToClient, 1u);
+            VioNetCrypto::WipeMemory(hs_s2c, sizeof(hs_s2c));
+
             std::vector<uint8_t> challengeBody;
-            challengeBody.reserve(32u);
+            challengeBody.reserve(1u + 8u + 8u + 32u + 16u);
+            challengeBody.push_back(kSessionProtocolVersion);
             WriteLE64(challengeBody, peer.ClientNonce);
             WriteLE64(challengeBody, peer.ServerChallengeNonce);
+            challengeBody.insert(challengeBody.end(), peer.ServerEphPublic.begin(), peer.ServerEphPublic.end());
             challengeBody.insert(challengeBody.end(), SessionId.raw.bytes, SessionId.raw.bytes + 16);
 
-            SendEncryptedFrame(peer.Driver, ServerHandshakeSendCrypto_, ControlMsgType::Challenge,
-                               clientId, challengeBody);
+            SendEncryptedFrame(peer.Driver, challengeCrypto, ControlMsgType::Challenge,
+                               clientId, challengeBody, connectSalt.data());
         } else {
             auto cIt = Clients_.find(clientId);
-            if (cIt == Clients_.end()) continue;
+            if (cIt == Clients_.end()) {
+                ++RejectedFrameCount_;
+                continue;
+            }
             ServerClientPeer& peer = cIt->second;
 
-            if (!peer.RecvCrypto.DecryptAndVerifyPacket(cipherPtr, cipherLen, plain) || plain.empty()) {
+            if (!peer.RecvCrypto.DecryptAndVerifyPacket(cipherPtr, cipherLen, plain, nullptr, aadPtr, outerLen) ||
+                plain.empty()) {
+                ++RejectedFrameCount_;
                 continue;
             }
 
@@ -1053,13 +1290,14 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
 
             if (msgType == ControlMsgType::ChallengeResponse) {
                 if (peer.State != EVioHandshakeState::ChallengeSent || plain.size() < 1u + 32u) {
+                    ++RejectedFrameCount_;
                     continue;
                 }
-                const FBlake3Hash expected = ComputeChallengeProof(peer.ServerChallengeNonce, clientId,
-                                                                   peer.SessionKey.data());
-                if (std::memcmp(plain.data() + 1, expected.Bytes, 32) != 0) {
+                if (crypto_verify32(plain.data() + 1, peer.ExpectedChallengeProof.data()) != 0) {
+                    ++RejectedFrameCount_;
                     continue;
                 }
+                VioNetCrypto::WipeMemory(peer.ExpectedChallengeProof.data(), peer.ExpectedChallengeProof.size());
 
                 peer.State = EVioHandshakeState::Connected;
                 TimedOutClientIds_.erase(clientId);
@@ -1290,15 +1528,17 @@ void UVioNetSession::TickClient(UWorld* World, double NowSeconds) {
         (ClientHandshakeState_ == EVioHandshakeState::ConnectSent &&
          (NowSeconds - LastConnectSentTime_) >= HeartbeatIntervalSeconds)) {
         std::vector<uint8_t> connectBody;
-        connectBody.reserve(34u);
+        connectBody.reserve(1u + 8u + 2u + 32u + 24u);
+        connectBody.push_back(kSessionProtocolVersion);
         WriteLE64(connectBody, ClientNonce_);
         WriteLE16(connectBody, ClientDriver_->GetBoundUdpPort());
+        connectBody.insert(connectBody.end(), ClientEphPublic_.begin(), ClientEphPublic_.end());
         const double coords[3] = {ClientViewPosition_.X, ClientViewPosition_.Y, ClientViewPosition_.Z};
         const auto* rawCoords = reinterpret_cast<const uint8_t*>(coords);
         connectBody.insert(connectBody.end(), rawCoords, rawCoords + sizeof(coords));
 
         SendEncryptedFrame(ClientDriver_, ClientHandshakeSendCrypto_, ControlMsgType::Connect,
-                           LocalClientId_, connectBody);
+                           LocalClientId_, connectBody, ClientConnectSalt_.data());
         ClientHandshakeState_ = EVioHandshakeState::ConnectSent;
         bClientConnectSent_ = true;
         LastConnectSentTime_ = NowSeconds;
@@ -1309,41 +1549,109 @@ void UVioNetSession::TickClient(UWorld* World, double NowSeconds) {
     ClientDriver_->PollIncoming(incoming, nullptr);
 
     for (const FVioRpcMessage& rpc : incoming) {
-        if (rpc.payload.size() < 17u + VioNetCrypto::kOverheadBytes) continue;
-        const uint8_t isSession = rpc.payload[0];
+        if (rpc.payload.size() < 18u + VioNetCrypto::kOverheadBytes) {
+            ++RejectedFrameCount_;
+            continue;
+        }
+        const uint8_t protoVer = rpc.payload[0];
+        const uint8_t isSession = rpc.payload[1];
+        if (protoVer != kSessionProtocolVersion || (isSession != 0u && isSession != 1u)) {
+            ++RejectedFrameCount_;
+            continue;
+        }
         ooovio::Uuid7 packetClientId;
-        std::memcpy(packetClientId.raw.bytes, rpc.payload.data() + 1, 16);
-        if (packetClientId != LocalClientId_) continue;
+        std::memcpy(packetClientId.raw.bytes, rpc.payload.data() + 2, 16);
+        if (packetClientId != LocalClientId_) {
+            ++RejectedFrameCount_;
+            continue;
+        }
 
-        const uint8_t* cipherPtr = rpc.payload.data() + 17;
-        const size_t cipherLen = rpc.payload.size() - 17;
+        const size_t outerLen = (isSession == 0u) ? 34u : 18u;
+        if (rpc.payload.size() < outerLen + VioNetCrypto::kOverheadBytes) {
+            ++RejectedFrameCount_;
+            continue;
+        }
+
+        const uint8_t* aadPtr = rpc.payload.data();
+        const uint8_t* cipherPtr = rpc.payload.data() + outerLen;
+        const size_t cipherLen = rpc.payload.size() - outerLen;
         std::vector<uint8_t> plain;
 
         if (isSession == 0u) {
-            if (!ClientHandshakeRecvCrypto_.DecryptAndVerifyPacket(cipherPtr, cipherLen, plain) || plain.empty()) {
+            if (std::memcmp(rpc.payload.data() + 18, ClientConnectSalt_.data(), 16) != 0) {
+                ++RejectedFrameCount_;
+                continue;
+            }
+            if (!ClientHandshakeRecvCrypto_.DecryptAndVerifyPacket(cipherPtr, cipherLen, plain, nullptr, aadPtr, outerLen) ||
+                plain.empty()) {
+                ++RejectedFrameCount_;
                 continue;
             }
             const auto msgType = static_cast<ControlMsgType>(plain[0]);
-            if (msgType == ControlMsgType::Challenge && plain.size() >= 1u + 32u) {
-                const uint64_t echoedClientNonce = ReadLE64(plain.data() + 1);
-                if (echoedClientNonce != ClientNonce_) continue;
-                const uint64_t serverNonce = ReadLE64(plain.data() + 9);
-                std::memcpy(RemoteServerSessionId_.raw.bytes, plain.data() + 17, 16);
+            // Challenge body: [1B type][1B ver][8B echoedClientNonce][8B serverNonce][32B srvEphPub][16B serverSessionId]
+            if (msgType == ControlMsgType::Challenge && plain.size() >= 1u + 1u + 8u + 8u + 32u + 16u) {
+                if (plain[1] != kSessionProtocolVersion) {
+                    ++RejectedFrameCount_;
+                    continue;
+                }
+                const uint64_t echoedClientNonce = ReadLE64(plain.data() + 2);
+                if (echoedClientNonce != ClientNonce_) {
+                    ++RejectedFrameCount_;
+                    continue;
+                }
+                const uint64_t serverNonce = ReadLE64(plain.data() + 10);
+                uint8_t srvEphPub[32]{};
+                std::memcpy(srvEphPub, plain.data() + 18, 32);
+                std::memcpy(RemoteServerSessionId_.raw.bytes, plain.data() + 50, 16);
 
-                uint8_t sessionKey[VioNetCrypto::kKeyBytes]{};
-                DeriveSessionKey(SharedKey_.data(), LocalClientId_, ClientNonce_, serverNonce, sessionKey);
-                ClientSessionSendCrypto_.SetKey(sessionKey);
-                ClientSessionRecvCrypto_.SetKey(sessionKey);
+                uint8_t sharedDh[32]{};
+                if (!VioNetCrypto::ComputeX25519SharedSecret(ClientEphSecret_.data(), srvEphPub, sharedDh)) {
+                    ++RejectedFrameCount_;
+                    continue;
+                }
+                // Wipe ephemeral private key once DH is computed
+                VioNetCrypto::WipeMemory(ClientEphSecret_.data(), ClientEphSecret_.size());
 
-                const FBlake3Hash proof = ComputeChallengeProof(serverNonce, LocalClientId_, sessionKey);
-                std::vector<uint8_t> respBody(proof.Bytes, proof.Bytes + 32);
+                uint8_t c2sKey[VioNetCrypto::kKeyBytes]{};
+                uint8_t s2cKey[VioNetCrypto::kKeyBytes]{};
+                DeriveDirectionalSessionKeys(SharedKey_.data(),
+                                             sharedDh,
+                                             RemoteServerSessionId_,
+                                             LocalClientId_,
+                                             ClientEphPublic_.data(),
+                                             srvEphPub,
+                                             ClientNonce_,
+                                             serverNonce,
+                                             c2sKey,
+                                             s2cKey);
+                ClientSessionSendCrypto_.Clear();
+                ClientSessionRecvCrypto_.Clear();
+                (void)ClientSessionSendCrypto_.SetTrafficKey(c2sKey, 1u, EVioNetCryptoDirection::ClientToServer);
+                (void)ClientSessionRecvCrypto_.SetTrafficKey(s2cKey, 1u, EVioNetCryptoDirection::ServerToClient);
+
+                uint8_t proof[32]{};
+                ComputeChallengeProof(serverNonce,
+                                      RemoteServerSessionId_,
+                                      LocalClientId_,
+                                      ClientEphPublic_.data(),
+                                      srvEphPub,
+                                      c2sKey,
+                                      proof);
+                VioNetCrypto::WipeMemory(sharedDh, sizeof(sharedDh));
+                VioNetCrypto::WipeMemory(c2sKey, sizeof(c2sKey));
+                VioNetCrypto::WipeMemory(s2cKey, sizeof(s2cKey));
+
+                std::vector<uint8_t> respBody(proof, proof + 32);
+                VioNetCrypto::WipeMemory(proof, sizeof(proof));
                 SendEncryptedFrame(ClientDriver_, ClientSessionSendCrypto_, ControlMsgType::ChallengeResponse,
                                    LocalClientId_, respBody);
                 ClientHandshakeState_ = EVioHandshakeState::ChallengeSent;
                 LastServerHeardTime_ = NowSeconds;
             }
         } else {
-            if (!ClientSessionRecvCrypto_.DecryptAndVerifyPacket(cipherPtr, cipherLen, plain) || plain.empty()) {
+            if (!ClientSessionRecvCrypto_.DecryptAndVerifyPacket(cipherPtr, cipherLen, plain, nullptr, aadPtr, outerLen) ||
+                plain.empty()) {
+                ++RejectedFrameCount_;
                 continue;
             }
             LastServerHeardTime_ = NowSeconds;
@@ -1352,6 +1660,18 @@ void UVioNetSession::TickClient(UWorld* World, double NowSeconds) {
             if (msgType == ControlMsgType::Accept) {
                 ClientHandshakeState_ = EVioHandshakeState::Connected;
                 LastHeartbeatSentTime_ = -1e9; // Send first heartbeat promptly
+            } else if (msgType == ControlMsgType::Rekey &&
+                       ClientHandshakeState_ == EVioHandshakeState::Connected) {
+                if (plain.size() >= 1u + 4u + 16u) {
+                    const uint32_t newEpoch = ReadLE32(plain.data() + 1);
+                    const uint8_t* entropy = plain.data() + 5;
+                    if (newEpoch == ClientSessionRecvCrypto_.GetKeyEpoch() + 1u) {
+                        (void)ClientSessionSendCrypto_.Rekey(entropy, 16u);
+                        (void)ClientSessionRecvCrypto_.Rekey(entropy, 16u);
+                    } else {
+                        ++RejectedFrameCount_;
+                    }
+                }
             } else if (msgType == ControlMsgType::HeartbeatAck) {
                 if (plain.size() >= 5u) {
                     const uint32_t ackedSeq = ReadLE32(plain.data() + 1);

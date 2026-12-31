@@ -1326,7 +1326,7 @@ PbrMRTOut pbr_mrt_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
                                 break;
                             }
                         }
-                        float3 p_rad = cl.color_inten.rgb * (cl.color_inten.w * att);
+                        float3 p_rad = cl.color_inten.rgb * (cl.color_inten.w * 0.0005 * att);
                         float3 pH = normalize(V + pl);
                         float p_ndh = max(dot(N, pH), 0.0);
                         float p_vdh = max(dot(V, pH), 0.0);
@@ -1367,7 +1367,7 @@ PbrMRTOut pbr_mrt_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
                     float att = (win * win) / (dist_m * dist_m + 0.35 * 0.35);
                     int pslot = g_pt_shadow_light_to_slot[i >> 2u][i & 3u];
                     float pvis = (pslot >= 0) ? SamplePointShadowPCF((uint)pslot, input.world_pos, g_frame.point_lights[i].pos_radius.xyz, radius) : 1.0;
-                    float3 p_rad = g_frame.point_lights[i].color_inten.rgb * (g_frame.point_lights[i].color_inten.w * att);
+                    float3 p_rad = g_frame.point_lights[i].color_inten.rgb * (g_frame.point_lights[i].color_inten.w * 0.0005 * att);
                     float3 pH = normalize(V + pl);
                     float p_ndh = max(dot(N, pH), 0.0);
                     float p_vdh = max(dot(V, pH), 0.0);

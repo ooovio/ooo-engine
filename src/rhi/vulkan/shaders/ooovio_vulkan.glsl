@@ -825,12 +825,110 @@ layout(std140, set = 0, binding = 1) uniform LiveFrameUBO {
     vec4             fog_color;
 } u_frame;
 
-vec3 VkACESFilm(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+vec3 VkACESFilm(vec3 color) {
+    // Exact UE 5.9 PostProcessCombineLUTs.usf ExpandGamut=1.0 + BlueCorrection=0.6 + FilmToneMap
+    // (TonemapCommon.ush + Scene.cpp defaults: Slope=0.88, Toe=0.55, Shoulder=0.26, BlackClip=0.0, WhiteClip=0.04)
+    const vec3 ap1_rgb2y = vec3(0.2722287168, 0.6740817658, 0.0536895174);
+    vec3 c = max(color, vec3(0.0));
+    vec3 ap1 = max(vec3(
+        dot(vec3(0.6130974, 0.3395231, 0.0473795), c),
+        dot(vec3(0.0701937, 0.9163539, 0.0134524), c),
+        dot(vec3(0.0206156, 0.1095698, 0.8698146), c)
+    ), vec3(0.0));
+    float luma_ap1 = dot(ap1, ap1_rgb2y);
+    if (luma_ap1 > 1e-5) {
+        vec3 ch_ap1 = ap1 / luma_ap1;
+        float cd2 = dot(ch_ap1 - 1.0, ch_ap1 - 1.0);
+        float ea = (1.0 - exp2(-4.0 * cd2)) * (1.0 - exp2(-4.0 * luma_ap1 * luma_ap1));
+        vec3 ap1_exp = vec3(
+            dot(vec3( 1.3704124, -0.3292922, -0.0636831), ap1),
+            dot(vec3(-0.0834335,  1.0970927, -0.0108614), ap1),
+            dot(vec3(-0.0257933, -0.0986258,  1.2036950), ap1)
+        );
+        ap1 = mix(ap1, ap1_exp, ea);
+    }
+    ap1 = max(vec3(
+        dot(vec3(0.9631836, 0.0,       0.0368164), ap1),
+        dot(vec3(0.0,       0.8984765, 0.1015235), ap1),
+        dot(vec3(0.0,       0.0,       1.0),       ap1)
+    ), vec3(0.0));
+    vec3 ap0 = max(vec3(
+        dot(vec3( 0.6954522414, 0.1406786965, 0.1638690622), ap1),
+        dot(vec3( 0.0447945634, 0.8596711185, 0.0955343182), ap1),
+        dot(vec3(-0.0055258826, 0.0040252103, 1.0015006723), ap1)
+    ), vec3(0.0));
+
+    // RRT Glow module (RRT_GLOW_GAIN = 0.05, RRT_GLOW_MID = 0.08)
+    float mx = max(ap0.r, max(ap0.g, ap0.b));
+    float mn = min(ap0.r, min(ap0.g, ap0.b));
+    float sat = (max(mx, 1e-10) - max(mn, 1e-10)) / max(mx, 1e-2);
+    float chroma = sqrt(max(0.0, ap0.b * (ap0.b - ap0.g) + ap0.g * (ap0.g - ap0.r) + ap0.r * (ap0.r - ap0.b)));
+    float yc = (ap0.b + ap0.g + ap0.r + 1.75 * chroma) / 3.0;
+    float sx = (sat - 0.4) / 0.2;
+    float st = max(1.0 - abs(0.5 * sx), 0.0);
+    float s_glow = 0.5 * (1.0 + sign(sx) * (1.0 - st * st));
+    float glow_gain = 0.05 * s_glow;
+    float added_glow = (yc <= (2.0 / 3.0) * 0.08) ? glow_gain : ((yc >= 2.0 * 0.08) ? 0.0 : glow_gain * (0.08 / max(yc, 1e-5) - 0.5));
+    ap0 *= (1.0 + added_glow);
+
+    // Exact UE 5.9 Red Modifier (RRT_RED_SCALE = 0.82, RRT_RED_PIVOT = 0.03, RRT_RED_WIDTH = 135.0)
+    float hue = (ap0.r == ap0.g && ap0.g == ap0.b) ? 0.0 : (57.2957795 * atan(1.7320508 * (ap0.g - ap0.b), 2.0 * ap0.r - ap0.g - ap0.b));
+    if (hue < 0.0) hue += 360.0;
+    float ch = (hue > 180.0) ? (hue - 360.0) : hue;
+    float hw_t = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * ch / 135.0));
+    ap0.r += (hw_t * hw_t) * sat * (0.03 - ap0.r) * (1.0 - 0.82);
+
+    // AP1 working space + Pre-desaturate (0.96)
+    vec3 v = max(vec3(
+        dot(vec3( 1.4514393161, -0.2365107469, -0.2149285693), ap0),
+        dot(vec3(-0.0765537734,  1.1762296998, -0.0996759264), ap0),
+        dot(vec3( 0.0083161484, -0.0060324498,  0.9977163014), ap0)
+    ), vec3(0.0));
+    float y_rrt = dot(v, ap1_rgb2y);
+    v = max(mix(vec3(y_rrt), v, 0.96), vec3(1e-6));
+
+    // UE 5.9 log10 sigmoid film curve (anchored at InMatch=0.18 -> OutMatch=0.18)
+    const float kFilmSlope = 0.88;
+    const float kFilmToe = 0.55;
+    const float kFilmShoulder = 0.26;
+    const float kFilmWhiteClip = 0.04;
+    const float kToeScale = 1.0 - kFilmToe;
+    const float kShoulderScale = 1.0 + kFilmWhiteClip - kFilmShoulder;
+    const float kToeMatch = -0.39051212;
+    const float kStraightMatch = (1.0 - kFilmToe) / kFilmSlope - kToeMatch;
+    const float kShoulderMatch = kFilmShoulder / kFilmSlope - kStraightMatch;
+
+    vec3 lc = log(v) * 0.4342944819;
+    vec3 sc = kFilmSlope * (lc + kStraightMatch);
+    vec3 tc = (2.0 * kToeScale) / (1.0 + exp((-2.0 * kFilmSlope / kToeScale) * (lc - kToeMatch)));
+    vec3 shc = (1.0 + kFilmWhiteClip) - (2.0 * kShoulderScale) / (1.0 + exp((2.0 * kFilmSlope / kShoulderScale) * (lc - kShoulderMatch)));
+    tc = mix(sc, tc, step(lc, vec3(kToeMatch)));
+    shc = mix(sc, shc, step(vec3(kShoulderMatch), lc));
+    vec3 t = clamp((lc - kToeMatch) / (kShoulderMatch - kToeMatch), 0.0, 1.0);
+    t = 1.0 - t;
+    t = (3.0 - 2.0 * t) * t * t;
+    vec3 tone = mix(tc, shc, t);
+
+    // Post-desaturate (0.93) + uncorrect blue + AP1 -> sRGB
+    float y_odt = dot(tone, ap1_rgb2y);
+    tone = max(mix(vec3(y_odt), tone, 0.93), vec3(0.0));
+    tone = max(vec3(
+        dot(vec3( 1.0392249,  0.0000009, -0.0392226), tone),
+        dot(vec3(-0.0000002,  1.1221981, -0.1222006), tone),
+        dot(vec3( 0.0,        0.0,        0.9999998), tone)
+    ), vec3(0.0));
+    return clamp(vec3(
+        dot(vec3( 1.7050510, -0.6217921, -0.0832589), tone),
+        dot(vec3(-0.1302564,  1.1408047, -0.0105483), tone),
+        dot(vec3(-0.0240034, -0.1289690,  1.1529723), tone)
+    ), 0.0, 1.0);
 }
 
 vec3 VkLinearToSrgb(vec3 c) {
-    return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, step(c, vec3(0.0031308)));
 }
 
 vec3 VkEvalSkyRadiance(vec3 dir) {

@@ -81,22 +81,101 @@ bool HasLiveVulkanHardware() {
     return ok;
 }
 
+std::string CurrentTestBinaryPath() {
+#ifdef _WIN32
+    char exe_buf[MAX_PATH] = {};
+    DWORD exe_len = GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
+    if (exe_len > 0 && exe_len < MAX_PATH) {
+        return std::string(exe_buf, exe_len);
+    }
+    return {};
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            std::error_code ec;
+            fs::path can = fs::canonical(fs::path(buf.c_str()), ec);
+            return ec ? std::string(buf.c_str()) : can.string();
+        }
+    }
+    return {};
+#else
+    char buf[4096]{};
+    ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) {
+        buf[len] = '\0';
+        return std::string(buf);
+    }
+    return {};
+#endif
+}
+
+std::string EngineCliBinaryPath() {
+    std::string cli;
+    auto tryPath = [&](const fs::path& p) {
+        std::error_code ec;
+        if (cli.empty() && !p.empty() && fs::is_regular_file(p, ec)) cli = p.string();
+    };
+#ifdef _WIN32
+    char exe_buf[MAX_PATH] = {};
+    DWORD exe_len = GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
+    if (exe_len > 0 && exe_len < MAX_PATH) {
+        tryPath(fs::path(std::string(exe_buf, exe_len)).parent_path() / "ooovio.exe");
+    }
+    tryPath("./build_cmake/Release/ooovio.exe");
+    tryPath("./build_dx12/Release/ooovio.exe");
+#ifdef OOOVIO_SOURCE_DIR
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "Release" / "ooovio.exe");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_dx12" / "Release" / "ooovio.exe");
+#endif
+#elif defined(__APPLE__)
+    {
+        uint32_t sz = 0;
+        _NSGetExecutablePath(nullptr, &sz);
+        if (sz > 0) {
+            std::string buf(sz, '\0');
+            if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+                std::error_code ec;
+                tryPath(fs::canonical(fs::path(buf.c_str()), ec).parent_path() / "ooovio");
+            }
+        }
+    }
+    tryPath("./build_cmake/ooovio");
+    tryPath("./build/ooovio");
+#ifdef OOOVIO_SOURCE_DIR
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooovio");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooovio");
+#endif
+#else
+    {
+        char buf[4096]{};
+        ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (len > 0) {
+            buf[len] = '\0';
+            tryPath(fs::path(buf).parent_path() / "ooovio");
+        }
+    }
+    tryPath("./build_cmake/ooovio");
+    tryPath("./build/ooovio");
+#ifdef OOOVIO_SOURCE_DIR
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooovio");
+    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooovio");
+#endif
+#endif
+    return cli;
+}
+
 bool RunMcpSubprocess(const std::vector<std::string>& requests,
                       std::vector<std::string>& out_lines,
                       int width,
                       int height) {
     out_lines.clear();
 #ifdef _WIN32
-    char exe_buf[MAX_PATH] = {};
-    DWORD exe_len = GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
-    fs::path cli_path;
-    if (exe_len > 0 && exe_len < MAX_PATH) {
-        cli_path = fs::path(std::string(exe_buf, exe_len)).parent_path() / "ooovio.exe";
-    }
-    if (cli_path.empty() || !fs::exists(cli_path)) {
-        cli_path = fs::path(OOOVIO_SOURCE_DIR) / "build_dx12" / "Release" / "ooovio.exe";
-    }
-    if (!fs::exists(cli_path)) return false;
+    const std::string cli_str = EngineCliBinaryPath();
+    if (cli_str.empty()) return false;
+    const fs::path cli_path(cli_str);
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);

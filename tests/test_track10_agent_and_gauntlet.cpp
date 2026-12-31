@@ -230,8 +230,10 @@ OOOVIO_TEST(Track10_VioShowcase5thProjectCookedIoStoreFullPipeline) {
     }
     CHECK(CallMcpTool(srv, 10, "replay_play", "{\"path\":\"" + Telemetry::EscapeJson(rep_file.string()) + "\",\"seek_time_s\":0.032}").IsValid());
 
-    auto gp = CallMcpTool(srv, 12, "profile_gpu_passes", "{}");
-    CHECK(gp.IsValid());
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        auto gp = CallMcpTool(srv, 12, "profile_gpu_passes", "{}");
+        CHECK(gp.IsValid());
+    }
     auto pm = CallMcpTool(srv, 13, "profile_memory_breakdown", "{}");
     CHECK(pm.IsValid());
 

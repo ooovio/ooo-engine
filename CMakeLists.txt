@@ -22,6 +22,7 @@ option(OOOVIO_BUILD_TESTS "Build ooovio-tests unit test suite" ON)
 set(OOOVIO_C_SRCS
     src/core/uuid7.c
     src/core/blake3.c
+    src/third_party/monocypher/monocypher.c
 )
 
 # Core C++ sources (matching Makefile)
@@ -66,6 +67,10 @@ if(APPLE)
 elseif(WIN32)
     set(OOOVIO_PLATFORM_SRCS
         "src/rhi/dx12/window_win32.cpp"
+    )
+else()
+    set(OOOVIO_PLATFORM_SRCS
+        "src/rhi/linux/window_linux.cpp"
     )
 endif()
 
@@ -175,6 +180,10 @@ elseif(WIN32)
             COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E fluid3d_advect_cs -WX -Fo "${CMAKE_BINARY_DIR}/fluid3d_advect_cs.dxil" "${OOOVIO_HLSL}"
             COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E ocean_fft_pass_cs -WX -Fo "${CMAKE_BINARY_DIR}/ocean_fft_pass_cs.dxil" "${OOOVIO_HLSL}"
             COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E indirect_cull_cs -WX -Fo "${CMAKE_BINARY_DIR}/indirect_cull_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T ps_6_5 -E bloom_down_ps -WX -Fo "${CMAKE_BINARY_DIR}/bloom_down_ps.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T ps_6_5 -E bloom_up_ps -WX -Fo "${CMAKE_BINARY_DIR}/bloom_up_ps.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E rt_refl_ao_cs -WX -Fo "${CMAKE_BINARY_DIR}/rt_refl_ao_cs.dxil" "${OOOVIO_HLSL}"
+            COMMAND ${OOOVIO_DXC_EXECUTABLE} -T cs_6_5 -E rt_refl_ao_denoise_cs -WX -Fo "${CMAKE_BINARY_DIR}/rt_refl_ao_denoise_cs.dxil" "${OOOVIO_HLSL}"
             COMMENT "Validate DX12 HLSL SM 6.5 shaders via dxc (-WX)"
         )
     endif()

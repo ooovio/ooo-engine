@@ -1,6 +1,7 @@
 #include "GameFramework/GameplayFrameworkExt.h"
 #include "AbilitySystemComponent.h"
 
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <mutex>
@@ -530,7 +531,7 @@ bool FGameplayTagContainer::HasAnyExact(const FGameplayTagContainer& Other) cons
 }
 
 // ============================================================================
-// VioGAS — UVioAttributeSet, UVioGameplayAbility, UVioAbilitySystemComponent
+// VioGAS â€” UVioAttributeSet, UVioGameplayAbility, UVioAbilitySystemComponent
 // ============================================================================
 
 ooovio::Uuid7 UVioAttributeSet::RegisterAttribute(float InitialValue,

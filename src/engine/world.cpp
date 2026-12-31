@@ -39,6 +39,7 @@
 #include "UnrealClient.h"
 #include "ooovio/telemetry.h"
 
+#include <algorithm>
 #include <mutex>
 #include <queue>
 #include <sstream>

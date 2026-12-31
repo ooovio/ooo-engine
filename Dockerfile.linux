@@ -1,5 +1,7 @@
-# ooo-engine Linux x64 / ARM64 CI & Verification Container (Ubuntu 24.04 + Clang + CMake + Ninja)
-FROM ubuntu:24.04
+# ooo-engine Linux x64 / ARM64 Ephemeral Build & Verification Container
+# Public Ubuntu 24.04 base — zero passwords, zero sudo, zero registry login required.
+
+FROM ubuntu:24.04 AS toolchain
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -7,13 +9,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         clang \
         cmake \
         ninja-build \
+        make \
         libsqlite3-dev \
         zlib1g-dev \
+        glslang-tools \
+        python3 \
+        git \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+RUN git config --global --add safe.directory '*'
+
+WORKDIR /workspace
+
+FROM toolchain AS ci
+
 WORKDIR /src/ooo-engine
 COPY . .
+
+RUN python3 -c '\
+import re, subprocess, sys; \
+src = open("src/rhi/vulkan/shaders/ooovio_vulkan.glsl").read(); \
+stages = sorted(set(re.findall(r"OOOVIO_STAGE_LIVE_[A-Z0-9_]+", src))); \
+failed = []; \
+[failed.append((st, r.stdout + r.stderr)) for st in stages for kind in ["vert" if st.endswith("_VS") else ("frag" if st.endswith("_FS") else ("task" if st.endswith("_TS") else ("mesh" if st.endswith("_MS") else "comp")))] for r in [subprocess.run(["glslangValidator", "-V", "--target-env", "vulkan1.3", "-S", kind, f"-D{st}", "src/rhi/vulkan/shaders/ooovio_vulkan.glsl", "-o", "/tmp/ci_vk.spv"], capture_output=True, text=True)] if r.returncode != 0]; \
+print(f"Vulkan 1.3 GLSL stages passed: {len(stages)-len(failed)}/{len(stages)}"); \
+[print("FAIL:", st, err) for st, err in failed]; \
+sys.exit(1 if failed else 0)'
 
 RUN cmake -B build_linux -G Ninja \
         -DCMAKE_C_COMPILER=clang \
@@ -21,9 +43,15 @@ RUN cmake -B build_linux -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build_linux --parallel
 
-RUN ./build_linux/ooovio-tests \
-    && printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"docker-linux","version":"1"}}}\n' \
-       | ./build_linux/ooovio mcp --headless
+RUN stdbuf -oL -eL ./build_linux/ooovio-tests \
+    && python3 -c '\
+import json, subprocess; \
+reqs = [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"docker-linux","version":"1"}}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]; \
+p = subprocess.run(["./build_linux/ooovio", "mcp", "--headless"], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True); \
+assert p.returncode == 0, p.stderr; \
+tools = [json.loads(l)["result"]["tools"] for l in p.stdout.splitlines() if l.startswith("{") and json.loads(l).get("id")==2][0]; \
+print("MCP tools:", len(tools)); \
+assert len(tools) == 120'
 
 ENTRYPOINT ["./build_linux/ooovio"]
 CMD ["test"]

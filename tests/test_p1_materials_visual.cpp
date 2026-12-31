@@ -21,6 +21,7 @@
 #include "ue/Materials/MaterialInterface.h"
 #include "ue/Misc/Paths.h"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <vector>

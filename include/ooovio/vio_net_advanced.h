@@ -209,26 +209,87 @@ private:
 };
 
 // ============================================================================
-// Authenticated Datagram Cipher (256-bit Key, BLAKE3 CTR Stream + 128-bit MAC
-// + 64-packet Anti-Replay Sliding Window)
+// Authenticated Datagram Cipher (Audited Monocypher 4.0.3 RFC 8439
+// ChaCha20-Poly1305 AEAD + X25519 + BLAKE2b KDF + Anti-Replay Window)
+//
+// Security Status: Underlying primitives come from Cure53-audited Monocypher
+// 4.0.3. The enclosing VioNet protocol integration still requires an
+// independent external security review before enabling production untrusted-
+// internet networking (see VioNetCrypto::IsProductionTransportApproved()).
 // ============================================================================
+
+namespace ooovio {
+bool FillCryptoRandomBytes(uint8_t* out, size_t len);
+} // namespace ooovio
+
+enum class EVioNetCryptoDirection : uint8_t {
+    Unidirectional = 0,
+    ClientToServer = 1,
+    ServerToClient = 2
+};
 
 class VioNetCrypto {
 public:
+    static constexpr uint8_t kProtocolVersion = 2;
     static constexpr size_t kKeyBytes = 32;
+    static constexpr size_t kAeadNonceBytes = 12;
     static constexpr size_t kNonceBytes = 8;
-    static constexpr size_t kTagBytes = 16;
-    static constexpr size_t kOverheadBytes = kNonceBytes + kTagBytes;
+    static constexpr size_t kHeaderBytes = 14; // [1B version][1B dir][4B epoch][8B counter]
+    static constexpr size_t kTagBytes = 16;    // Poly1305 AEAD tag
+    static constexpr size_t kOverheadBytes = kHeaderBytes + kTagBytes;
     static constexpr uint64_t kReplayWindowBits = 64;
+    static constexpr uint64_t kMaxPacketsPerKey = (1ULL << 32);
+    static constexpr bool kHasIndependentExternalSecurityReview = false;
+
+    static bool IsProductionTransportApproved() { return kHasIndependentExternalSecurityReview; }
 
     VioNetCrypto();
-    explicit VioNetCrypto(const uint8_t key[kKeyBytes]);
+    explicit VioNetCrypto(const uint8_t key[kKeyBytes],
+                          EVioNetCryptoDirection dir = EVioNetCryptoDirection::Unidirectional,
+                          uint32_t epoch = 1);
+    ~VioNetCrypto();
 
+    VioNetCrypto(const VioNetCrypto& other);
+    VioNetCrypto& operator=(const VioNetCrypto& other);
+    VioNetCrypto(VioNetCrypto&& other) noexcept;
+    VioNetCrypto& operator=(VioNetCrypto&& other) noexcept;
+
+    void Clear();
+
+    // Install a directional traffic key at an explicit non-zero epoch.
+    // Returns false if key is null, epoch == 0, or if identical (key, epoch, dir) is already active.
+    bool SetTrafficKey(const uint8_t key[kKeyBytes],
+                       uint32_t epoch = 1,
+                       EVioNetCryptoDirection dir = EVioNetCryptoDirection::Unidirectional);
+
+    // Convenience key setter: installs a fresh key at epoch 1, or ratchets via Rekey()
+    // if called again with identical key material (never resets send counter under the same key).
     void SetKey(const uint8_t key[kKeyBytes]);
+
+    // Ratchet to a fresh 256-bit traffic key at KeyEpoch_ + 1, keeping the previous epoch
+    // as a bounded grace receive key for in-flight datagrams until DropPreviousEpochKey().
+    bool Rekey(const uint8_t* extra_entropy = nullptr, size_t entropy_len = 0);
+    void DropPreviousEpochKey();
     void ResetReplayWindow();
 
+    bool HasKey() const { return bHasKey_; }
+    uint32_t GetKeyEpoch() const { return KeyEpoch_; }
+    EVioNetCryptoDirection GetDirection() const { return Direction_; }
     uint64_t GetSendNonce() const { return SendNonce_; }
     uint64_t GetHighestRecvNonce() const { return HighestAcceptedNonce_; }
+    void SetSendNonceForTest(uint64_t n) { SendNonce_ = n; }
+
+    // Audited Monocypher 4.0.3 primitives for session key agreement & KDF
+    static bool DeriveSubkey(const uint8_t master_key[kKeyBytes],
+                             const char* domain,
+                             const uint8_t* context,
+                             size_t context_len,
+                             uint8_t out_key[kKeyBytes]);
+    static bool GenerateX25519Keypair(uint8_t out_secret[32], uint8_t out_public[32]);
+    static bool ComputeX25519SharedSecret(const uint8_t local_secret[32],
+                                          const uint8_t remote_public[32],
+                                          uint8_t out_shared[32]);
+    static void WipeMemory(void* ptr, size_t len);
 
     bool EncryptPacket(const uint8_t* plaintext,
                        size_t plaintext_len,
@@ -251,21 +312,33 @@ public:
                                 uint64_t* out_nonce = nullptr);
 
 private:
-    void ApplyKeystream(uint64_t nonce, const uint8_t* in, uint8_t* out, size_t len) const;
-    void ComputeMacTag(uint64_t nonce,
-                       const uint8_t* aad,
-                       size_t aad_len,
-                       const uint8_t* ciphertext,
-                       size_t ciphertext_len,
-                       uint8_t out_tag[kTagBytes]) const;
-    bool CheckReplayWindow(uint64_t nonce) const;
-    void AcceptNonceInWindow(uint64_t nonce);
+    static void DeriveNonceIv(const uint8_t key[kKeyBytes],
+                              uint32_t epoch,
+                              EVioNetCryptoDirection dir,
+                              uint8_t out_iv[kAeadNonceBytes]);
+    static void BuildAeadNonce(const uint8_t iv[kAeadNonceBytes],
+                               uint32_t epoch,
+                               uint64_t counter,
+                               uint8_t out_nonce[kAeadNonceBytes]);
+    static bool CheckReplayWindowState(uint64_t nonce, uint64_t highest, uint64_t mask);
+    static void AcceptNonceInWindowState(uint64_t nonce, uint64_t& highest, uint64_t& mask);
 
     uint8_t Key_[kKeyBytes]{};
+    uint8_t NonceIv_[kAeadNonceBytes]{};
     bool bHasKey_ = false;
+    EVioNetCryptoDirection Direction_ = EVioNetCryptoDirection::Unidirectional;
+    uint32_t KeyEpoch_ = 0;
     uint64_t SendNonce_ = 0;
     uint64_t HighestAcceptedNonce_ = 0;
     uint64_t ReplayWindowMask_ = 0;
+
+    // Grace receive key from the immediately preceding epoch during rekey rollover
+    uint8_t PrevKey_[kKeyBytes]{};
+    uint8_t PrevNonceIv_[kAeadNonceBytes]{};
+    bool bHasPrevKey_ = false;
+    uint32_t PrevEpoch_ = 0;
+    uint64_t PrevHighestAcceptedNonce_ = 0;
+    uint64_t PrevReplayWindowMask_ = 0;
 };
 
 // ============================================================================

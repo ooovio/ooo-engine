@@ -2,10 +2,28 @@
 #include "Hash/Blake3.h"
 #include "ue/GameFramework/Character.h"
 #include "ue/AbilitySystemComponent.h"
+#include "../third_party/monocypher/monocypher.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#elif !defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/random.h>
+#include <unistd.h>
+#endif
 
 // ============================================================================
 // Client-Side Prediction & Server Reconciliation
@@ -489,16 +507,75 @@ void FVioReplicationGraph::GatherRelevantActorsForClient(const FVector& client_p
 }
 
 // ============================================================================
-// Authenticated Datagram Cipher (VioNetCrypto)
+// Authenticated Datagram Cipher (Audited Monocypher 4.0.3 RFC 8439 AEAD)
 // ============================================================================
+
+namespace ooovio {
+
+bool FillCryptoRandomBytes(uint8_t* out, size_t len) {
+    if (len == 0) return true;
+    if (!out) return false;
+#if defined(__APPLE__)
+    arc4random_buf(out, len);
+    return true;
+#elif defined(_WIN32)
+    size_t offset = 0;
+    while (offset < len) {
+        const ULONG chunk = static_cast<ULONG>(std::min<size_t>(len - offset, 0x40000000u));
+        if (BCryptGenRandom(nullptr, out + offset, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+#else
+    size_t offset = 0;
+    while (offset < len) {
+        const ssize_t n = ::getrandom(out + offset, len - offset, 0);
+        if (n > 0) {
+            offset += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && errno == ENOSYS) {
+            const int fd = ::open("/dev/urandom", O_RDONLY);
+            if (fd < 0) return false;
+            while (offset < len) {
+                const ssize_t r = ::read(fd, out + offset, len - offset);
+                if (r > 0) {
+                    offset += static_cast<size_t>(r);
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    ::close(fd);
+                    return false;
+                }
+            }
+            ::close(fd);
+            return true;
+        } else {
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+} // namespace ooovio
 
 namespace {
 
 inline void WriteLE32(uint8_t out[4], uint32_t v) {
     out[0] = static_cast<uint8_t>(v & 0xFFu);
-    out[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    out[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-    out[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    out[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    out[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    out[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+inline uint32_t ReadLE32(const uint8_t in[4]) {
+    return static_cast<uint32_t>(in[0]) |
+           (static_cast<uint32_t>(in[1]) << 8u) |
+           (static_cast<uint32_t>(in[2]) << 16u) |
+           (static_cast<uint32_t>(in[3]) << 24u);
 }
 
 inline void WriteLE64(uint8_t out[8], uint64_t v) {
@@ -515,35 +592,186 @@ inline uint64_t ReadLE64(const uint8_t in[8]) {
     return v;
 }
 
-inline bool ConstantTimeEqual(const uint8_t* a, const uint8_t* b, size_t len) {
-    uint8_t diff = 0;
-    for (size_t i = 0; i < len; ++i) {
-        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
-    }
-    return diff == 0;
-}
-
-constexpr char kEncDomain[] = "ooovio-vionet-enc-v1";
-constexpr char kMacDomain[] = "ooovio-vionet-mac-v1";
-
 } // namespace
 
 VioNetCrypto::VioNetCrypto() = default;
 
-VioNetCrypto::VioNetCrypto(const uint8_t key[kKeyBytes]) {
-    SetKey(key);
+VioNetCrypto::VioNetCrypto(const uint8_t key[kKeyBytes],
+                           EVioNetCryptoDirection dir,
+                           uint32_t epoch) {
+    (void)SetTrafficKey(key, epoch, dir);
+}
+
+VioNetCrypto::~VioNetCrypto() {
+    Clear();
+}
+
+VioNetCrypto::VioNetCrypto(const VioNetCrypto& other) {
+    *this = other;
+}
+
+VioNetCrypto& VioNetCrypto::operator=(const VioNetCrypto& other) {
+    if (this == &other) return *this;
+    Clear();
+    std::memcpy(Key_, other.Key_, kKeyBytes);
+    std::memcpy(NonceIv_, other.NonceIv_, kAeadNonceBytes);
+    bHasKey_ = other.bHasKey_;
+    Direction_ = other.Direction_;
+    KeyEpoch_ = other.KeyEpoch_;
+    SendNonce_ = other.SendNonce_;
+    HighestAcceptedNonce_ = other.HighestAcceptedNonce_;
+    ReplayWindowMask_ = other.ReplayWindowMask_;
+    std::memcpy(PrevKey_, other.PrevKey_, kKeyBytes);
+    std::memcpy(PrevNonceIv_, other.PrevNonceIv_, kAeadNonceBytes);
+    bHasPrevKey_ = other.bHasPrevKey_;
+    PrevEpoch_ = other.PrevEpoch_;
+    PrevHighestAcceptedNonce_ = other.PrevHighestAcceptedNonce_;
+    PrevReplayWindowMask_ = other.PrevReplayWindowMask_;
+    return *this;
+}
+
+VioNetCrypto::VioNetCrypto(VioNetCrypto&& other) noexcept {
+    *this = std::move(other);
+}
+
+VioNetCrypto& VioNetCrypto::operator=(VioNetCrypto&& other) noexcept {
+    if (this == &other) return *this;
+    Clear();
+    std::memcpy(Key_, other.Key_, kKeyBytes);
+    std::memcpy(NonceIv_, other.NonceIv_, kAeadNonceBytes);
+    bHasKey_ = other.bHasKey_;
+    Direction_ = other.Direction_;
+    KeyEpoch_ = other.KeyEpoch_;
+    SendNonce_ = other.SendNonce_;
+    HighestAcceptedNonce_ = other.HighestAcceptedNonce_;
+    ReplayWindowMask_ = other.ReplayWindowMask_;
+    std::memcpy(PrevKey_, other.PrevKey_, kKeyBytes);
+    std::memcpy(PrevNonceIv_, other.PrevNonceIv_, kAeadNonceBytes);
+    bHasPrevKey_ = other.bHasPrevKey_;
+    PrevEpoch_ = other.PrevEpoch_;
+    PrevHighestAcceptedNonce_ = other.PrevHighestAcceptedNonce_;
+    PrevReplayWindowMask_ = other.PrevReplayWindowMask_;
+    other.Clear();
+    return *this;
+}
+
+void VioNetCrypto::Clear() {
+    crypto_wipe(Key_, sizeof(Key_));
+    crypto_wipe(NonceIv_, sizeof(NonceIv_));
+    bHasKey_ = false;
+    KeyEpoch_ = 0;
+    SendNonce_ = 0;
+    ResetReplayWindow();
+    DropPreviousEpochKey();
+}
+
+void VioNetCrypto::DropPreviousEpochKey() {
+    crypto_wipe(PrevKey_, sizeof(PrevKey_));
+    crypto_wipe(PrevNonceIv_, sizeof(PrevNonceIv_));
+    bHasPrevKey_ = false;
+    PrevEpoch_ = 0;
+    PrevHighestAcceptedNonce_ = 0;
+    PrevReplayWindowMask_ = 0;
+}
+
+void VioNetCrypto::DeriveNonceIv(const uint8_t key[kKeyBytes],
+                                 uint32_t epoch,
+                                 EVioNetCryptoDirection dir,
+                                 uint8_t out_iv[kAeadNonceBytes]) {
+    crypto_blake2b_ctx ctx;
+    crypto_blake2b_keyed_init(&ctx, kAeadNonceBytes, key, kKeyBytes);
+    static constexpr char kIvDomain[] = "ooovio-vionet-iv-v2";
+    crypto_blake2b_update(&ctx, reinterpret_cast<const uint8_t*>(kIvDomain), sizeof(kIvDomain) - 1);
+    uint8_t meta[6]{};
+    meta[0] = kProtocolVersion;
+    meta[1] = static_cast<uint8_t>(dir);
+    WriteLE32(meta + 2, epoch);
+    crypto_blake2b_update(&ctx, meta, sizeof(meta));
+    crypto_blake2b_final(&ctx, out_iv);
+    crypto_wipe(&ctx, sizeof(ctx));
+}
+
+void VioNetCrypto::BuildAeadNonce(const uint8_t iv[kAeadNonceBytes],
+                                  uint32_t epoch,
+                                  uint64_t counter,
+                                  uint8_t out_nonce[kAeadNonceBytes]) {
+    uint8_t raw[kAeadNonceBytes]{};
+    WriteLE32(raw, epoch);
+    WriteLE64(raw + 4, counter);
+    for (size_t i = 0; i < kAeadNonceBytes; ++i) {
+        out_nonce[i] = static_cast<uint8_t>(raw[i] ^ iv[i]);
+    }
+}
+
+bool VioNetCrypto::SetTrafficKey(const uint8_t key[kKeyBytes],
+                                 uint32_t epoch,
+                                 EVioNetCryptoDirection dir) {
+    if (!key || epoch == 0) return false;
+    // Never silently reset send counter under the exact same (key, epoch, direction)
+    if (bHasKey_ && epoch == KeyEpoch_ && dir == Direction_ && crypto_verify32(key, Key_) == 0) {
+        return false;
+    }
+    Clear();
+    std::memcpy(Key_, key, kKeyBytes);
+    Direction_ = dir;
+    KeyEpoch_ = epoch;
+    DeriveNonceIv(Key_, KeyEpoch_, Direction_, NonceIv_);
+    bHasKey_ = true;
+    SendNonce_ = 0;
+    ResetReplayWindow();
+    return true;
 }
 
 void VioNetCrypto::SetKey(const uint8_t key[kKeyBytes]) {
     if (!key) {
-        std::memset(Key_, 0, kKeyBytes);
-        bHasKey_ = false;
+        Clear();
         return;
     }
-    std::memcpy(Key_, key, kKeyBytes);
-    bHasKey_ = true;
+    if (bHasKey_ && crypto_verify32(key, Key_) == 0) {
+        // Ratchet to a distinct key and epoch instead of reusing nonces under the same key
+        (void)Rekey();
+        return;
+    }
+    const EVioNetCryptoDirection dir = Direction_;
+    (void)SetTrafficKey(key, 1u, dir);
+}
+
+bool VioNetCrypto::Rekey(const uint8_t* extra_entropy, size_t entropy_len) {
+    if (!bHasKey_ || KeyEpoch_ == UINT32_MAX) return false;
+    if (entropy_len > 0 && !extra_entropy) return false;
+
+    const uint32_t next_epoch = KeyEpoch_ + 1u;
+    uint8_t next_key[kKeyBytes]{};
+    crypto_blake2b_ctx ctx;
+    crypto_blake2b_keyed_init(&ctx, kKeyBytes, Key_, kKeyBytes);
+    static constexpr char kRekeyDomain[] = "ooovio-vionet-rekey-v2";
+    crypto_blake2b_update(&ctx, reinterpret_cast<const uint8_t*>(kRekeyDomain), sizeof(kRekeyDomain) - 1);
+    uint8_t meta[6]{};
+    meta[0] = kProtocolVersion;
+    meta[1] = static_cast<uint8_t>(Direction_);
+    WriteLE32(meta + 2, next_epoch);
+    crypto_blake2b_update(&ctx, meta, sizeof(meta));
+    if (extra_entropy && entropy_len > 0) {
+        crypto_blake2b_update(&ctx, extra_entropy, entropy_len);
+    }
+    crypto_blake2b_final(&ctx, next_key);
+    crypto_wipe(&ctx, sizeof(ctx));
+
+    // Preserve previous epoch for bounded in-flight packet decryption
+    std::memcpy(PrevKey_, Key_, kKeyBytes);
+    std::memcpy(PrevNonceIv_, NonceIv_, kAeadNonceBytes);
+    bHasPrevKey_ = true;
+    PrevEpoch_ = KeyEpoch_;
+    PrevHighestAcceptedNonce_ = HighestAcceptedNonce_;
+    PrevReplayWindowMask_ = ReplayWindowMask_;
+
+    std::memcpy(Key_, next_key, kKeyBytes);
+    crypto_wipe(next_key, sizeof(next_key));
+    KeyEpoch_ = next_epoch;
+    DeriveNonceIv(Key_, KeyEpoch_, Direction_, NonceIv_);
     SendNonce_ = 0;
     ResetReplayWindow();
+    return true;
 }
 
 void VioNetCrypto::ResetReplayWindow() {
@@ -551,84 +779,80 @@ void VioNetCrypto::ResetReplayWindow() {
     ReplayWindowMask_ = 0;
 }
 
-void VioNetCrypto::ApplyKeystream(uint64_t nonce, const uint8_t* in, uint8_t* out, size_t len) const {
-    constexpr size_t kDomainLen = sizeof(kEncDomain) - 1;
-    uint8_t block_input[kDomainLen + kKeyBytes + 8 + 4];
-    std::memcpy(block_input, kEncDomain, kDomainLen);
-    std::memcpy(block_input + kDomainLen, Key_, kKeyBytes);
-    WriteLE64(block_input + kDomainLen + kKeyBytes, nonce);
+bool VioNetCrypto::DeriveSubkey(const uint8_t master_key[kKeyBytes],
+                                const char* domain,
+                                const uint8_t* context,
+                                size_t context_len,
+                                uint8_t out_key[kKeyBytes]) {
+    if (!master_key || !domain || !out_key) return false;
+    if (context_len > 0 && !context) return false;
+    crypto_blake2b_ctx ctx;
+    crypto_blake2b_keyed_init(&ctx, kKeyBytes, master_key, kKeyBytes);
+    const size_t dlen = std::strlen(domain);
+    uint8_t len_buf[8]{};
+    WriteLE64(len_buf, static_cast<uint64_t>(dlen));
+    crypto_blake2b_update(&ctx, len_buf, 8);
+    if (dlen > 0) {
+        crypto_blake2b_update(&ctx, reinterpret_cast<const uint8_t*>(domain), dlen);
+    }
+    WriteLE64(len_buf, static_cast<uint64_t>(context_len));
+    crypto_blake2b_update(&ctx, len_buf, 8);
+    if (context && context_len > 0) {
+        crypto_blake2b_update(&ctx, context, context_len);
+    }
+    crypto_blake2b_final(&ctx, out_key);
+    crypto_wipe(&ctx, sizeof(ctx));
+    return true;
+}
 
-    uint8_t keystream[32];
-    uint32_t counter = 0;
-    size_t offset = 0;
+bool VioNetCrypto::GenerateX25519Keypair(uint8_t out_secret[32], uint8_t out_public[32]) {
+    if (!out_secret || !out_public) return false;
+    if (!ooovio::FillCryptoRandomBytes(out_secret, 32)) return false;
+    crypto_x25519_public_key(out_public, out_secret);
+    return true;
+}
 
-    while (offset < len) {
-        WriteLE32(block_input + kDomainLen + kKeyBytes + 8, counter);
-        ooovio_blake3_hash(block_input, sizeof(block_input), keystream);
+bool VioNetCrypto::ComputeX25519SharedSecret(const uint8_t local_secret[32],
+                                             const uint8_t remote_public[32],
+                                             uint8_t out_shared[32]) {
+    if (!local_secret || !remote_public || !out_shared) return false;
+    crypto_x25519(out_shared, local_secret, remote_public);
+    // Reject low-order / all-zero shared secrets in constant time (RFC 7748 Section 6.1)
+    static const uint8_t kZeros[32]{};
+    if (crypto_verify32(out_shared, kZeros) == 0) {
+        crypto_wipe(out_shared, 32);
+        return false;
+    }
+    return true;
+}
 
-        const size_t chunk = std::min<size_t>(32, len - offset);
-        for (size_t i = 0; i < chunk; ++i) {
-            out[offset + i] = static_cast<uint8_t>(in[offset + i] ^ keystream[i]);
-        }
-        offset += chunk;
-        ++counter;
+void VioNetCrypto::WipeMemory(void* ptr, size_t len) {
+    if (ptr && len > 0) {
+        crypto_wipe(ptr, len);
     }
 }
 
-void VioNetCrypto::ComputeMacTag(uint64_t nonce,
-                                 const uint8_t* aad,
-                                 size_t aad_len,
-                                 const uint8_t* ciphertext,
-                                 size_t ciphertext_len,
-                                 uint8_t out_tag[kTagBytes]) const {
-    OoovioBlake3Hasher hasher;
-    ooovio_blake3_init(&hasher);
-
-    uint8_t le_buf[8];
-    ooovio_blake3_update(&hasher, kMacDomain, sizeof(kMacDomain) - 1);
-    ooovio_blake3_update(&hasher, Key_, kKeyBytes);
-
-    WriteLE64(le_buf, nonce);
-    ooovio_blake3_update(&hasher, le_buf, 8);
-
-    WriteLE64(le_buf, static_cast<uint64_t>(aad_len));
-    ooovio_blake3_update(&hasher, le_buf, 8);
-    if (aad && aad_len > 0) {
-        ooovio_blake3_update(&hasher, aad, aad_len);
-    }
-
-    WriteLE64(le_buf, static_cast<uint64_t>(ciphertext_len));
-    ooovio_blake3_update(&hasher, le_buf, 8);
-    if (ciphertext && ciphertext_len > 0) {
-        ooovio_blake3_update(&hasher, ciphertext, ciphertext_len);
-    }
-
-    uint8_t full_mac[32];
-    ooovio_blake3_finalize(&hasher, full_mac, sizeof(full_mac));
-    std::memcpy(out_tag, full_mac, kTagBytes);
-}
-
-bool VioNetCrypto::CheckReplayWindow(uint64_t nonce) const {
+bool VioNetCrypto::CheckReplayWindowState(uint64_t nonce, uint64_t highest, uint64_t mask) {
     if (nonce == 0) return false;
-    if (nonce > HighestAcceptedNonce_) return true;
-    const uint64_t diff = HighestAcceptedNonce_ - nonce;
+    if (nonce > highest) return true;
+    const uint64_t diff = highest - nonce;
     if (diff >= kReplayWindowBits) return false;
-    return (ReplayWindowMask_ & (1ULL << diff)) == 0;
+    return (mask & (1ULL << diff)) == 0;
 }
 
-void VioNetCrypto::AcceptNonceInWindow(uint64_t nonce) {
-    if (nonce > HighestAcceptedNonce_) {
-        const uint64_t shift = nonce - HighestAcceptedNonce_;
+void VioNetCrypto::AcceptNonceInWindowState(uint64_t nonce, uint64_t& highest, uint64_t& mask) {
+    if (nonce > highest) {
+        const uint64_t shift = nonce - highest;
         if (shift >= kReplayWindowBits) {
-            ReplayWindowMask_ = 1ULL;
+            mask = 1ULL;
         } else {
-            ReplayWindowMask_ = (ReplayWindowMask_ << shift) | 1ULL;
+            mask = (mask << shift) | 1ULL;
         }
-        HighestAcceptedNonce_ = nonce;
+        highest = nonce;
     } else {
-        const uint64_t diff = HighestAcceptedNonce_ - nonce;
+        const uint64_t diff = highest - nonce;
         if (diff < kReplayWindowBits) {
-            ReplayWindowMask_ |= (1ULL << diff);
+            mask |= (1ULL << diff);
         }
     }
 }
@@ -640,22 +864,39 @@ bool VioNetCrypto::EncryptPacket(const uint8_t* plaintext,
                                  size_t aad_len) {
     if (!bHasKey_) return false;
     if (plaintext_len > 0 && !plaintext) return false;
-    if (SendNonce_ == UINT64_MAX) return false;
+    if (aad_len > 0 && !aad) return false;
+    if (SendNonce_ >= kMaxPacketsPerKey) return false;
 
-    const uint64_t nonce = ++SendNonce_;
-    out_packet.resize(kNonceBytes + plaintext_len + kTagBytes);
+    const uint64_t counter = ++SendNonce_;
+    out_packet.resize(kHeaderBytes + plaintext_len + kTagBytes);
 
-    WriteLE64(out_packet.data(), nonce);
-    if (plaintext_len > 0) {
-        ApplyKeystream(nonce, plaintext, out_packet.data() + kNonceBytes, plaintext_len);
+    uint8_t* hdr = out_packet.data();
+    hdr[0] = kProtocolVersion;
+    hdr[1] = static_cast<uint8_t>(Direction_);
+    WriteLE32(hdr + 2, KeyEpoch_);
+    WriteLE64(hdr + 6, counter);
+
+    std::vector<uint8_t> full_aad;
+    full_aad.reserve(kHeaderBytes + aad_len);
+    full_aad.insert(full_aad.end(), hdr, hdr + kHeaderBytes);
+    if (aad && aad_len > 0) {
+        full_aad.insert(full_aad.end(), aad, aad + aad_len);
     }
 
-    ComputeMacTag(nonce,
-                  aad,
-                  aad_len,
-                  out_packet.data() + kNonceBytes,
-                  plaintext_len,
-                  out_packet.data() + kNonceBytes + plaintext_len);
+    uint8_t aead_nonce[kAeadNonceBytes]{};
+    BuildAeadNonce(NonceIv_, KeyEpoch_, counter, aead_nonce);
+
+    crypto_aead_ctx aead_ctx;
+    crypto_aead_init_ietf(&aead_ctx, Key_, aead_nonce);
+    crypto_aead_write(&aead_ctx,
+                      out_packet.data() + kHeaderBytes,
+                      out_packet.data() + kHeaderBytes + plaintext_len,
+                      full_aad.data(),
+                      full_aad.size(),
+                      plaintext,
+                      plaintext_len);
+    crypto_wipe(&aead_ctx, sizeof(aead_ctx));
+    crypto_wipe(aead_nonce, sizeof(aead_nonce));
     return true;
 }
 
@@ -672,29 +913,79 @@ bool VioNetCrypto::DecryptAndVerifyPacket(const uint8_t* packet,
                                           size_t aad_len) {
     out_plaintext.clear();
     if (!bHasKey_ || !packet || packet_len < kOverheadBytes) return false;
+    if (aad_len > 0 && !aad) return false;
 
-    const uint64_t nonce = ReadLE64(packet);
-    if (!CheckReplayWindow(nonce)) return false;
+    const uint8_t version = packet[0];
+    const uint8_t dir = packet[1];
+    const uint32_t epoch = ReadLE32(packet + 2);
+    const uint64_t counter = ReadLE64(packet + 6);
 
-    const size_t ciphertext_len = packet_len - kOverheadBytes;
-    const uint8_t* ciphertext = packet + kNonceBytes;
-    const uint8_t* received_tag = packet + kNonceBytes + ciphertext_len;
+    if (version != kProtocolVersion) return false;
+    if (dir != static_cast<uint8_t>(Direction_)) return false;
+    if (epoch == 0 || counter == 0) return false;
 
-    uint8_t expected_tag[kTagBytes];
-    ComputeMacTag(nonce, aad, aad_len, ciphertext, ciphertext_len, expected_tag);
-    if (!ConstantTimeEqual(expected_tag, received_tag, kTagBytes)) {
+    const uint8_t* active_key = nullptr;
+    const uint8_t* active_iv = nullptr;
+    uint64_t* active_highest = nullptr;
+    uint64_t* active_mask = nullptr;
+
+    if (epoch == KeyEpoch_) {
+        active_key = Key_;
+        active_iv = NonceIv_;
+        active_highest = &HighestAcceptedNonce_;
+        active_mask = &ReplayWindowMask_;
+    } else if (bHasPrevKey_ && epoch == PrevEpoch_) {
+        active_key = PrevKey_;
+        active_iv = PrevNonceIv_;
+        active_highest = &PrevHighestAcceptedNonce_;
+        active_mask = &PrevReplayWindowMask_;
+    } else {
         return false;
     }
 
-    // Only advance anti-replay window after MAC verification succeeds
-    AcceptNonceInWindow(nonce);
+    if (!CheckReplayWindowState(counter, *active_highest, *active_mask)) {
+        return false;
+    }
+
+    const size_t ciphertext_len = packet_len - kOverheadBytes;
+    const uint8_t* ciphertext = packet + kHeaderBytes;
+    const uint8_t* received_tag = packet + kHeaderBytes + ciphertext_len;
+
+    std::vector<uint8_t> full_aad;
+    full_aad.reserve(kHeaderBytes + aad_len);
+    full_aad.insert(full_aad.end(), packet, packet + kHeaderBytes);
+    if (aad && aad_len > 0) {
+        full_aad.insert(full_aad.end(), aad, aad + aad_len);
+    }
+
+    uint8_t aead_nonce[kAeadNonceBytes]{};
+    BuildAeadNonce(active_iv, epoch, counter, aead_nonce);
 
     out_plaintext.resize(ciphertext_len);
-    if (ciphertext_len > 0) {
-        ApplyKeystream(nonce, ciphertext, out_plaintext.data(), ciphertext_len);
+    crypto_aead_ctx aead_ctx;
+    crypto_aead_init_ietf(&aead_ctx, active_key, aead_nonce);
+    const int mismatch = crypto_aead_read(&aead_ctx,
+                                          out_plaintext.data(),
+                                          received_tag,
+                                          full_aad.data(),
+                                          full_aad.size(),
+                                          ciphertext,
+                                          ciphertext_len);
+    crypto_wipe(&aead_ctx, sizeof(aead_ctx));
+    crypto_wipe(aead_nonce, sizeof(aead_nonce));
+
+    if (mismatch != 0) {
+        if (!out_plaintext.empty()) {
+            crypto_wipe(out_plaintext.data(), out_plaintext.size());
+        }
+        out_plaintext.clear();
+        return false;
     }
+
+    // Only advance anti-replay window after Poly1305 AEAD verification succeeds
+    AcceptNonceInWindowState(counter, *active_highest, *active_mask);
     if (out_nonce) {
-        *out_nonce = nonce;
+        *out_nonce = counter;
     }
     return true;
 }

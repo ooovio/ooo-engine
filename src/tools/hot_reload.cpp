@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <unordered_set>
 
 #ifdef __APPLE__
@@ -226,7 +227,15 @@ FVioHotReloadPollResult FVioHotReloader::WaitForEvents(int timeout_ms, IRHIDevic
         }
     }
 #else
-    (void)timeout_ms;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(0, timeout_ms));
+    while (true) {
+        auto res = Poll(device);
+        if (!res.events.empty() || std::chrono::steady_clock::now() >= deadline) {
+            return res;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 #endif
     return Poll(device);
 }

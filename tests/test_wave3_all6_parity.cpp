@@ -245,7 +245,25 @@ struct ChildMcpProc {
         to_child = p_in[1];
         from_child = p_out[0];
         in_stream = ::fdopen(from_child, "r");
-        return in_stream != nullptr;
+        if (!in_stream) return false;
+        const char* init_msg = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}\n";
+        const size_t init_len = std::strlen(init_msg);
+        size_t sent = 0;
+        while (sent < init_len) {
+            ssize_t n = ::write(to_child, init_msg + sent, init_len - sent);
+            if (n <= 0) { Stop(); return false; }
+            sent += static_cast<size_t>(n);
+        }
+        char buf[4096];
+        std::string resp_line;
+        while (::fgets(buf, sizeof(buf), in_stream)) {
+            resp_line.append(buf);
+            if (!resp_line.empty() && resp_line.back() != '\n') continue;
+            if (resp_line.find("\"jsonrpc\"") != std::string::npos) return true;
+            resp_line.clear();
+        }
+        Stop();
+        return false;
     }
 
     TSharedPtr<FJsonObject> CallTool(const std::string& tool, const std::string& args_json = "{}") {
@@ -311,7 +329,7 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
     fs::create_directories(art_dir, ec);
 
 #ifndef _WIN32
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
     const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
     if (fs::is_regular_file(bin_path, ec)) {
@@ -390,16 +408,16 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
         std::string cmd1 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
             "\" --frames 3 --width 320 --height 180 --save-frames \"" + golden_dir.string() + "\" >/dev/null 2>&1";
         CHECK_EQ(::system(cmd1.c_str()), 0);
-        CHECK(fs::is_regular_file(golden_dir / "BenchMini.png", ec));
-
-        // 2. Run bench against matching golden -> must PASS (exit 0)
-        std::string cmd2 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
-            "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
-            "\" --min-ssim 0.90 --save-frames \"" + out_dir.string() + "\" >/dev/null 2>&1";
-        CHECK_EQ(::system(cmd2.c_str()), 0);
-
-        // 3. Overwrite golden with solid black PNG -> bench --min-ssim 0.90 MUST FAIL (non-zero exit)!
         if (ooovio_test::HasLivePlatformGpu()) {
+            CHECK(fs::is_regular_file(golden_dir / "BenchMini.png", ec));
+
+            // 2. Run bench against matching golden -> must PASS (exit 0)
+            std::string cmd2 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
+                "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
+                "\" --min-ssim 0.90 --save-frames \"" + out_dir.string() + "\" >/dev/null 2>&1";
+            CHECK_EQ(::system(cmd2.c_str()), 0);
+
+            // 3. Overwrite golden with solid black PNG -> bench --min-ssim 0.90 MUST FAIL (non-zero exit)!
             std::vector<uint8_t> black(320u * 180u * 4u, 0u);
             for (size_t i = 0; i < 320u * 180u; ++i) black[i * 4u + 3u] = 255u;
             // Create a solid black PNG via a headless renderer with zero actors/black sky
@@ -415,11 +433,13 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
                 dev->SaveLastFramePNG((golden_dir / "BenchMini.png").string());
                 dev->Shutdown();
             }
+            std::string cmd3 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
+                "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
+                "\" --min-ssim 0.90 >/dev/null 2>&1";
+            CHECK(::system(cmd3.c_str()) != 0);
+        } else if (ooovio_test::RequireLiveGpu()) {
+            CHECK(false);
         }
-        std::string cmd3 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
-            "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
-            "\" --min-ssim 0.90 >/dev/null 2>&1";
-        CHECK(::system(cmd3.c_str()) != 0);
         fs::remove_all(tmp_root, ec);
     }
 #endif
@@ -481,6 +501,7 @@ OOOVIO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
     CHECK_EQ(mm2.groups[0].meshlet_count, mm.groups[0].meshlet_count);
 
     // Live Metal 3 execution verifying meshlet_cull_compact_kernel + drawMeshThreadgroupsWithIndirectBuffer
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track2_ClusterGroupMeshletDag");
     Renderer renderer;
     CHECK(renderer.Initialize(640, 360, true, nullptr, ooovio_test::PlatformTestBackendPref()));
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("W3MeshletWorld"));
@@ -781,6 +802,7 @@ OOOVIO_TEST(Wave3_Track3_Vulkan13FullAAAParity) {
 // (Stays ACTIVE even when prev_frame_tris > 2,000,000 within BLAS/TLAS budgets!)
 // ============================================================================
 OOOVIO_TEST(Wave3_Track4_StreamingHardwareRTBudgeting) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track4_StreamingHardwareRTBudgeting");
     Renderer renderer;
     CHECK(renderer.Initialize(480, 270, true, nullptr, ooovio_test::PlatformTestBackendPref()));
 
@@ -1017,7 +1039,7 @@ OOOVIO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
 #ifdef _WIN32
     CHECK(true);
 #else
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     std::error_code ec;
     CHECK(fs::is_regular_file(bin_path, ec));
 
@@ -1034,6 +1056,12 @@ OOOVIO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
     auto srv_net = srv_proc.CallTool("net_start_listen_server",
         "{\"port\":0,\"encryption_key_hex\":\"" + net_key + "\"}");
     CHECK(srv_net.IsValid() && srv_net->GetBoolField(TEXT("ok")));
+    if (!srv_net.IsValid()) {
+        srv_proc.Stop();
+        cli1_proc.Stop();
+        cli2_proc.Stop();
+        return;
+    }
     const int srv_port = static_cast<int>(srv_net->GetNumberField(TEXT("bound_port")));
     CHECK(srv_port > 0);
 

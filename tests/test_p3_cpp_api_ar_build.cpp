@@ -75,7 +75,13 @@ OOOVIO_TEST(P3_ActionRoguelikeOutOfTreeCompiledDylibLoadsCleanly) {
 
     const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
     const std::string ar_out   = ooovio_test::TempFilePath("ar_ooovio_build");
+#ifdef _WIN32
+    const std::string ar_dylib = ar_out + "/Binaries/Ooovio/ActionRoguelike.dll";
+#elif defined(__APPLE__)
     const std::string ar_dylib = ar_out + "/Binaries/Ooovio/libActionRoguelike.dylib";
+#else
+    const std::string ar_dylib = ar_out + "/Binaries/Ooovio/libActionRoguelike.so";
+#endif
     std::error_code ec;
     if (!fs::is_regular_file(ar_uproj, ec)) OOOVIO_SKIP_TEST("optional sample project not present");
 

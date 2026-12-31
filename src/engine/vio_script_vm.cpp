@@ -4,6 +4,7 @@
 #include "ue/Engine/VioScript.h"
 #include "ue/Engine/World.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cmath>

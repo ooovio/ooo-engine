@@ -1,0 +1,60 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 0.01
+    upAxis = "Z"
+    timeCodesPerSecond = 24
+)
+
+def Xform "World"
+{
+    def Material "NeutralMat"
+    {
+        token outputs:surface.connect = </World/NeutralMat/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.72, 0.74, 0.78)
+            float inputs:metallic = 0.0
+            float inputs:roughness = 0.55
+            token outputs:surface
+        }
+    }
+
+    def Xform "BoxRoot"
+    {
+        double3 xformOp:translate = (0, 0, 50)
+
+        def Mesh "UnitBox"
+        {
+            rel material:binding = </World/NeutralMat>
+            int[] faceVertexCounts = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+            int[] faceVertexIndices = [
+                0, 2, 1, 0, 3, 2,
+                4, 5, 6, 4, 6, 7,
+                0, 1, 5, 0, 5, 4,
+                3, 6, 2, 3, 7, 6,
+                0, 4, 7, 0, 7, 3,
+                1, 2, 6, 1, 6, 5
+            ]
+            point3f[] points = [
+                (-50, -50, -50), (50, -50, -50), (50, 50, -50), (-50, 50, -50),
+                (-50, -50,  50), (50, -50,  50), (50, 50,  50), (-50, 50,  50)
+            ]
+        }
+    }
+
+    def DistantLight "SunLight"
+    {
+        color3f inputs:color = (1.0, 0.96, 0.90)
+        float inputs:intensity = 3.0
+    }
+
+    def Camera "MainCam"
+    {
+        double3 xformOp:translate = (-300, 0, 140)
+        float focalLength = 35.0
+        float horizontalAperture = 36.0
+    }
+}

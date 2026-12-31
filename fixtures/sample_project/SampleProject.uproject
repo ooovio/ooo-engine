@@ -1,0 +1,7 @@
+{
+  "FileVersion": 3,
+  "EngineAssociation": "ooo-engine",
+  "Category": "Samples",
+  "Description": "Clean-room CC0-1.0 redistributable test fixture for ooo-engine platform verification.",
+  "Modules": []
+}

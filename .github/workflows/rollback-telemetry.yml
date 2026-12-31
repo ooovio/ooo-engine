@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: rollback-telemetry-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   capture-os:
@@ -28,7 +28,7 @@ jobs:
             test_bin: build_cmake/ooovio-tests
             cli_bin: build_cmake/ooovio
           - label: windows-x64
-            os: windows-latest
+            os: windows-2022
             test_bin: build_cmake/Release/ooovio-tests.exe
             cli_bin: build_cmake/Release/ooovio.exe
     runs-on: ${{ matrix.os }}
@@ -38,21 +38,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Configure and build (Windows x64 + vcpkg)
+        if: matrix.label == 'windows-x64'
+        shell: pwsh
+        run: |
+          vcpkg install sqlite3:x64-windows zlib:x64-windows
+          ./scripts/build_dx12_win64.ps1 -BuildDir build_cmake -Config Release -SkipTests -SkipDxc
+
       - name: Configure and build (CMake Release)
+        if: matrix.label != 'windows-x64'
         shell: bash
         run: |
           set -euo pipefail
           if [ "${{ matrix.label }}" = "linux-x64" ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq clang libsqlite3-dev zlib1g-dev
-            cmake -B build_cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
-            cmake --build build_cmake -j
-          elif [ "${{ matrix.label }}" = "windows-x64" ]; then
-            cmake -B build_cmake -A x64
-            cmake --build build_cmake --config Release -j
+            sudo apt-get install -y -qq clang ninja-build libsqlite3-dev zlib1g-dev
+            cmake -B build_cmake -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+            cmake --build build_cmake
           else
             cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
-            cmake --build build_cmake -j
+            cmake --build build_cmake --parallel "$(sysctl -n hw.ncpu)"
           fi
 
       - name: Capture cross-OS rollback and MCP perf telemetry
@@ -60,8 +65,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p telemetry_out
-          python3 scripts/ci_regression_telemetry.py --run-self-test
-          python3 scripts/ci_regression_telemetry.py capture \
+          PY="python3"
+          if ! command -v python3 >/dev/null 2>&1 || ! python3 --version >/dev/null 2>&1; then
+            PY="python"
+          fi
+          "$PY" scripts/ci_regression_telemetry.py --run-self-test
+          "$PY" scripts/ci_regression_telemetry.py capture \
             --test-bin "${{ matrix.test_bin }}" \
             --cli-bin "${{ matrix.cli_bin }}" \
             --out "telemetry_out/${{ matrix.label }}.json"

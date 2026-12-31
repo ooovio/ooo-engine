@@ -151,7 +151,7 @@ void FVioVirtualShadowMap::UpdateClipmaps(const FVector& camera_pos, const FVect
         const int64_t new_origin_x = static_cast<int64_t>(std::floor(cam_x / page_size_ws));
         const int64_t new_origin_y = static_cast<int64_t>(std::floor(cam_y / page_size_ws));
 
-        const double depth_half = std::max(static_cast<double>(cm.half_extent_cm) * 1.5, 4500.0);
+        const double depth_half = std::max(static_cast<double>(cm.half_extent_cm) * 2.5, 10000.0);
         const double z_snap = depth_half * 0.5;
         int64_t new_origin_z = cm.page_origin_z;
         if (!initialized_) {

@@ -536,9 +536,112 @@ vertex FullscreenVSOut fullscreen_vs(uint vid [[vertex_id]]) {
     return o;
 }
 
-static inline float3 ACESFilm(float3 x) {
-    float a = 2.51f, b = 0.03f, c = 2.43f, d = 0.59f, e = 0.14f;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
+static inline float3 SRGBToLinear(float3 c) {
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c * (1.0f / 12.92f);
+    float3 hi = pow(max((c + 0.055f) * (1.0f / 1.055f), float3(1e-6f)), float3(2.4f));
+    return select(hi, lo, c <= float3(0.04045f));
+}
+
+static inline float3 ACESFilm(float3 color) {
+    // Exact UE 5.9 PostProcessCombineLUTs.usf ExpandGamut=1.0 + BlueCorrection=0.6 + FilmToneMap
+    // (TonemapCommon.ush + Scene.cpp defaults: Slope=0.88, Toe=0.55, Shoulder=0.26, BlackClip=0.0, WhiteClip=0.04)
+    // Explicit row dot products avoid MSL column-major matrix construction pitfalls.
+    const float3 ap1_rgb2y = float3(0.2722287168f, 0.6740817658f, 0.0536895174f);
+    float3 c = max(color, float3(0.0f));
+    float3 ap1 = max(float3(
+        dot(float3(0.6130974f, 0.3395231f, 0.0473795f), c),
+        dot(float3(0.0701937f, 0.9163539f, 0.0134524f), c),
+        dot(float3(0.0206156f, 0.1095698f, 0.8698146f), c)
+    ), float3(0.0f));
+    float luma_ap1 = dot(ap1, ap1_rgb2y);
+    if (luma_ap1 > 1e-5f) {
+        float3 ch_ap1 = ap1 / luma_ap1;
+        float cd2 = dot(ch_ap1 - 1.0f, ch_ap1 - 1.0f);
+        float ea = (1.0f - exp2(-4.0f * cd2)) * (1.0f - exp2(-4.0f * luma_ap1 * luma_ap1));
+        float3 ap1_exp = float3(
+            dot(float3( 1.3704124f, -0.3292922f, -0.0636831f), ap1),
+            dot(float3(-0.0834335f,  1.0970927f, -0.0108614f), ap1),
+            dot(float3(-0.0257933f, -0.0986258f,  1.2036950f), ap1)
+        );
+        ap1 = mix(ap1, ap1_exp, ea);
+    }
+    ap1 = max(float3(
+        dot(float3(0.9631836f, 0.0f,       0.0368164f), ap1),
+        dot(float3(0.0f,       0.8984765f, 0.1015235f), ap1),
+        dot(float3(0.0f,       0.0f,       1.0f),       ap1)
+    ), float3(0.0f));
+    float3 ap0 = max(float3(
+        dot(float3( 0.6954522414f, 0.1406786965f, 0.1638690622f), ap1),
+        dot(float3( 0.0447945634f, 0.8596711185f, 0.0955343182f), ap1),
+        dot(float3(-0.0055258826f, 0.0040252103f, 1.0015006723f), ap1)
+    ), float3(0.0f));
+
+    // RRT Glow module (RRT_GLOW_GAIN = 0.05, RRT_GLOW_MID = 0.08)
+    float mx = max(ap0.r, max(ap0.g, ap0.b));
+    float mn = min(ap0.r, min(ap0.g, ap0.b));
+    float sat = (max(mx, 1e-10f) - max(mn, 1e-10f)) / max(mx, 1e-2f);
+    float chroma = sqrt(max(0.0f, ap0.b * (ap0.b - ap0.g) + ap0.g * (ap0.g - ap0.r) + ap0.r * (ap0.r - ap0.b)));
+    float yc = (ap0.b + ap0.g + ap0.r + 1.75f * chroma) / 3.0f;
+    float sx = (sat - 0.4f) / 0.2f;
+    float st = max(1.0f - abs(0.5f * sx), 0.0f);
+    float s_glow = 0.5f * (1.0f + sign(sx) * (1.0f - st * st));
+    float glow_gain = 0.05f * s_glow;
+    float added_glow = (yc <= (2.0f / 3.0f) * 0.08f) ? glow_gain : ((yc >= 2.0f * 0.08f) ? 0.0f : glow_gain * (0.08f / max(yc, 1e-5f) - 0.5f));
+    ap0 *= (1.0f + added_glow);
+
+    // Exact UE 5.9 Red Modifier (RRT_RED_SCALE = 0.82, RRT_RED_PIVOT = 0.03, RRT_RED_WIDTH = 135.0)
+    float hue = (ap0.r == ap0.g && ap0.g == ap0.b) ? 0.0f : (57.2957795f * atan2(1.7320508f * (ap0.g - ap0.b), 2.0f * ap0.r - ap0.g - ap0.b));
+    if (hue < 0.0f) hue += 360.0f;
+    float ch = (hue > 180.0f) ? (hue - 360.0f) : hue;
+    float hw_t = smoothstep(0.0f, 1.0f, 1.0f - abs(2.0f * ch / 135.0f));
+    ap0.r += (hw_t * hw_t) * sat * (0.03f - ap0.r) * (1.0f - 0.82f);
+
+    // AP1 working space + Pre-desaturate (0.96)
+    float3 v = max(float3(
+        dot(float3( 1.4514393161f, -0.2365107469f, -0.2149285693f), ap0),
+        dot(float3(-0.0765537734f,  1.1762296998f, -0.0996759264f), ap0),
+        dot(float3( 0.0083161484f, -0.0060324498f,  0.9977163014f), ap0)
+    ), float3(0.0f));
+    float y_rrt = dot(v, ap1_rgb2y);
+    v = max(mix(float3(y_rrt), v, 0.96f), float3(1e-6f));
+
+    // UE 5.9 log10 sigmoid film curve (anchored at InMatch=0.18 -> OutMatch=0.18)
+    const float kFilmSlope = 0.88f;
+    const float kFilmToe = 0.55f;
+    const float kFilmShoulder = 0.26f;
+    const float kFilmWhiteClip = 0.04f;
+    const float kToeScale = 1.0f - kFilmToe; // 0.45
+    const float kShoulderScale = 1.0f + kFilmWhiteClip - kFilmShoulder; // 0.78
+    const float kToeMatch = -0.39051212f;
+    const float kStraightMatch = (1.0f - kFilmToe) / kFilmSlope - kToeMatch; // 0.90187576
+    const float kShoulderMatch = kFilmShoulder / kFilmSlope - kStraightMatch; // -0.60642121
+
+    float3 lc = log10(v);
+    float3 sc = kFilmSlope * (lc + kStraightMatch);
+    float3 tc = (2.0f * kToeScale) / (1.0f + exp((-2.0f * kFilmSlope / kToeScale) * (lc - kToeMatch)));
+    float3 shc = (1.0f + kFilmWhiteClip) - (2.0f * kShoulderScale) / (1.0f + exp((2.0f * kFilmSlope / kShoulderScale) * (lc - kShoulderMatch)));
+    tc = select(sc, tc, lc < kToeMatch);
+    shc = select(sc, shc, lc > kShoulderMatch);
+    float3 t = saturate((lc - kToeMatch) / (kShoulderMatch - kToeMatch));
+    // ShoulderMatch (-0.6064) < ToeMatch (-0.3905), so invert t per TonemapCommon.ush line 216
+    t = 1.0f - t;
+    t = (3.0f - 2.0f * t) * t * t;
+    float3 tone = mix(tc, shc, t);
+
+    // Post-desaturate (0.93) + uncorrect blue + AP1 -> sRGB
+    float y_odt = dot(tone, ap1_rgb2y);
+    tone = max(mix(float3(y_odt), tone, 0.93f), float3(0.0f));
+    tone = max(float3(
+        dot(float3( 1.0392249f,  0.0000009f, -0.0392226f), tone),
+        dot(float3(-0.0000002f,  1.1221981f, -0.1222006f), tone),
+        dot(float3( 0.0f,        0.0f,        0.9999998f), tone)
+    ), float3(0.0f));
+    return clamp(float3(
+        dot(float3( 1.7050510f, -0.6217921f, -0.0832589f), tone),
+        dot(float3(-0.1302564f,  1.1408047f, -0.0105483f), tone),
+        dot(float3(-0.0240034f, -0.1289690f,  1.1529723f), tone)
+    ), 0.0f, 1.0f);
 }
 
 static inline float3 ReconstructWorldPos(float2 uv, float depth, constant GpuFrameConstants& frame) {
@@ -1166,8 +1269,8 @@ static inline PbrMRTOut EvaluatePbrShading(
 
     float4 tex_c = (draw.material_params.w > 0.5f) ? albedo_tex.sample(linear_samp, in.uv) : float4(1.0f);
     if (draw.extra_params.x > 0.0f && tex_c.a < draw.extra_params.x) discard_fragment();
-    float3 tex_lin = pow(clamp(tex_c.rgb, 0.0f, 1.0f), float3(2.2f));
-    float3 vcol_lin = pow(clamp(in.color.rgb, 0.0f, 1.0f), float3(2.2f));
+    float3 tex_lin = SRGBToLinear(tex_c.rgb);
+    float3 vcol_lin = SRGBToLinear(in.color.rgb);
     float3 tint_col = clamp(draw.base_color.rgb, 0.0f, 3.5f);
     float3 albedo;
     if (draw.material_flags.w < 0.5f) {
@@ -1332,7 +1435,7 @@ static inline PbrMRTOut EvaluatePbrShading(
     }
 
     // Point Lights (with optional 512x512x6 omnidirectional shadow cubemaps)
-    uint pl_cnt = min(uint(frame.post_params.w), 16u);
+    uint pl_cnt = (cluster_info.x == 0u) ? min(uint(frame.post_params.w), 16u) : 0u;
     uint pt_shadow_cnt = min(uint(point_shadow_u.near_far_cnt.z), 4u);
     for (uint i = 0; i < pl_cnt; ++i) {
         float3 to_l = frame.point_lights[i].pos_radius.xyz - in.world_pos;

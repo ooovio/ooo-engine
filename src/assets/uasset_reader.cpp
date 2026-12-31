@@ -842,14 +842,21 @@ static void ParseMaterialParams(const uint8_t* data, size_t size, size_t start, 
         }
     }
 
-    if (out.blend_mode.empty() && !out.parent_asset_path.empty()) {
+    if (!out.parent_asset_path.empty()) {
         std::string lp = out.parent_asset_path;
         for (char& ch : lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (lp.find("mask") != std::string::npos) out.blend_mode = "BLEND_Masked";
-        else if (lp.find("translucent") != std::string::npos) out.blend_mode = "BLEND_Translucent";
+        if (out.blend_mode.empty()) {
+            if (lp.find("mask") != std::string::npos) out.blend_mode = "BLEND_Masked";
+            else if (lp.find("translucent") != std::string::npos) out.blend_mode = "BLEND_Translucent";
+        }
+        if (lp.find("interchangeassets/gltf") != std::string::npos) {
+            out.scalar_params.emplace("MetallicFactor", 1.0f);
+            out.scalar_params.emplace("RoughnessFactor", 1.0f);
+        }
     }
     if (!out.has_opacity_mask_clip) {
-        auto ac = out.scalar_params.find("AlphaCutoff");
+        auto ac = out.scalar_params.find("OpacityMaskClipValue");
+        if (ac == out.scalar_params.end()) ac = out.scalar_params.find("AlphaCutoff");
         if (ac == out.scalar_params.end()) ac = out.scalar_params.find("AlphaMaskClipValue");
         if (ac != out.scalar_params.end() && ac->second > 0.0f) {
             out.opacity_mask_clip = ac->second;

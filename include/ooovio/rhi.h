@@ -446,7 +446,25 @@ struct GpuVisBufStats {
     uint32_t tiles_classified        = 0;
     uint32_t material_buckets_active = 0;
     uint32_t sw_depth_resolved       = 0;
+    uint32_t tasks_culled            = 0;
+    uint32_t persistent_pool_meshes  = 0;
+    uint32_t transient_allocs_last_frame = 0;
+    bool     sm66_bindless_active    = false;
+    bool     gpu_indirect_tasks      = false;
 };
+
+struct GpuSceneRingStats {
+    uint32_t capacity_instances      = 0;
+    uint32_t active_instances        = 0;
+    uint32_t last_dirty_ranges       = 0;
+    uint32_t last_dirty_instances    = 0;
+    uint64_t total_dirty_uploads     = 0;
+    uint64_t ring_bytes_uploaded     = 0;
+    uint32_t ring_wraps              = 0;
+    uint32_t srv_descriptor_index    = 0;
+};
+
+class FVioGpuSceneBuffer;
 
 // Wave 7 Track 5: GPU Compute XPBD Cloth & Groom Hair Solver PODs
 struct alignas(16) GpuClothParticle {
@@ -795,6 +813,13 @@ public:
     virtual void SetVisBufDepthResolveEnabled(bool enabled) { (void)enabled; }
     virtual bool IsVisBufDepthResolveEnabled() const { return false; }
     virtual GpuVisBufStats LastVisBufStats() const { return {}; }
+    virtual bool SupportsVisBufBindlessSm66() const { return false; }
+    virtual void SetVisBufBindlessSm66Enabled(bool enabled) { (void)enabled; }
+    virtual bool IsVisBufBindlessSm66Enabled() const { return false; }
+
+    // Wave 8 Track 5: Persistent GPU-Resident FVioGpuScene Upload-Heap Ring Streaming
+    virtual bool SyncGpuSceneBuffer(FVioGpuSceneBuffer& gpu_scene) { (void)gpu_scene; return false; }
+    virtual GpuSceneRingStats LastGpuSceneRingStats() const { return {}; }
 
     // Wave 7/8 Track 5: GPU Compute XPBD Cloth & Groom Hair Solver
     virtual bool SupportsGpuClothAndHair() const { return false; }

@@ -181,10 +181,13 @@ try {
                 @{ Entry = "sparse_sdf_gi_cs";             Profile = "cs_6_5" },
                 @{ Entry = "taa_tonemap_mrt_ps";           Profile = "ps_6_5" },
                 @{ Entry = "viogi_composite_ps";           Profile = "ps_6_5" },
+                @{ Entry = "visbuf_build_tasks_cs";        Profile = "cs_6_5" },
                 @{ Entry = "visbuf_classify_cs";           Profile = "cs_6_5" },
                 @{ Entry = "visbuf_clear_cs";              Profile = "cs_6_5" },
                 @{ Entry = "visbuf_shade_cs";              Profile = "cs_6_5" },
+                @{ Entry = "visbuf_shade_sm66_cs";         Profile = "cs_6_6" },
                 @{ Entry = "visbuf_sw_raster_cs";          Profile = "cs_6_5" },
+                @{ Entry = "visbuf_sw_raster_sm66_cs";     Profile = "cs_6_6" },
                 @{ Entry = "volumetric_fog_inject_cs";     Profile = "cs_6_5" },
                 @{ Entry = "volumetric_fog_integrate_cs";  Profile = "cs_6_5" },
                 @{ Entry = "vsm_mark_pages_cs";            Profile = "cs_6_5" }
@@ -198,7 +201,7 @@ try {
                 }
             }
             if (Test-Path $tmpOut) { Remove-Item $tmpOut -Force }
-            Write-Host "Validated $($shaderChecks.Count) HLSL SM 6.5 entry points with 0 errors/warnings." -ForegroundColor Green
+            Write-Host "Validated $($shaderChecks.Count) HLSL SM 6.5/6.6 entry points with 0 errors/warnings." -ForegroundColor Green
         } else {
             Write-Host "dxc.exe not found in PATH or Windows 10/11 SDK; skipping offline DXIL compile check." -ForegroundColor DarkYellow
         }

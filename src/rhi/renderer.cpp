@@ -824,6 +824,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
 
     // Wave 8 Track 5: Incrementally sync persistent UUIDv7-keyed GPU-Resident Scene SoA table
     gpu_scene_.SyncFromWorld(world);
+    if (device_ && gpu_scene_.DirtyCount() > 0u) {
+        device_->SyncGpuSceneBuffer(gpu_scene_);
+    }
     static std::once_flag reg_gpu_cloth_hair_cv;
     std::call_once(reg_gpu_cloth_hair_cv, []() {
         IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Physics.GpuClothHair"), 1);

@@ -408,16 +408,16 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
         std::string cmd1 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
             "\" --frames 3 --width 320 --height 180 --save-frames \"" + golden_dir.string() + "\" >/dev/null 2>&1";
         CHECK_EQ(::system(cmd1.c_str()), 0);
-        CHECK(fs::is_regular_file(golden_dir / "BenchMini.png", ec));
-
-        // 2. Run bench against matching golden -> must PASS (exit 0)
-        std::string cmd2 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
-            "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
-            "\" --min-ssim 0.90 --save-frames \"" + out_dir.string() + "\" >/dev/null 2>&1";
-        CHECK_EQ(::system(cmd2.c_str()), 0);
-
-        // 3. Overwrite golden with solid black PNG -> bench --min-ssim 0.90 MUST FAIL (non-zero exit)!
         if (ooovio_test::HasLivePlatformGpu()) {
+            CHECK(fs::is_regular_file(golden_dir / "BenchMini.png", ec));
+
+            // 2. Run bench against matching golden -> must PASS (exit 0)
+            std::string cmd2 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
+                "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
+                "\" --min-ssim 0.90 --save-frames \"" + out_dir.string() + "\" >/dev/null 2>&1";
+            CHECK_EQ(::system(cmd2.c_str()), 0);
+
+            // 3. Overwrite golden with solid black PNG -> bench --min-ssim 0.90 MUST FAIL (non-zero exit)!
             std::vector<uint8_t> black(320u * 180u * 4u, 0u);
             for (size_t i = 0; i < 320u * 180u; ++i) black[i * 4u + 3u] = 255u;
             // Create a solid black PNG via a headless renderer with zero actors/black sky
@@ -433,11 +433,13 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
                 dev->SaveLastFramePNG((golden_dir / "BenchMini.png").string());
                 dev->Shutdown();
             }
+            std::string cmd3 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
+                "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
+                "\" --min-ssim 0.90 >/dev/null 2>&1";
+            CHECK(::system(cmd3.c_str()) != 0);
+        } else if (ooovio_test::RequireLiveGpu()) {
+            CHECK(false);
         }
-        std::string cmd3 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
-            "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
-            "\" --min-ssim 0.90 >/dev/null 2>&1";
-        CHECK(::system(cmd3.c_str()) != 0);
         fs::remove_all(tmp_root, ec);
     }
 #endif

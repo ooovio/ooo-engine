@@ -558,8 +558,10 @@ OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
     auto res = hr.WaitForEvents(2000, nullptr);
     writer.join();
     CHECK(res.events.size() == 1u);
-    CHECK(res.events[0].kind == EHotReloadFileKind::Shader);
-    CHECK(!res.events[0].blake3_hex.empty());
+    if (!res.events.empty()) {
+        CHECK(res.events[0].kind == EHotReloadFileKind::Shader);
+        CHECK(!res.events[0].blake3_hex.empty());
+    }
     hr.Clear();
 
     // Test atomic rollback when a project module fails to compile

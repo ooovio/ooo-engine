@@ -488,10 +488,14 @@ OOOVIO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
     CHECK_EQ(tools->Num(), 120);
 
     // 1. render_inspect_gpu_scene_soa
-    auto soa = CallMcpW8(srv, 2, "render_inspect_gpu_scene_soa", R"({"sync_first":true})");
-    CHECK(soa.IsValid());
-    double active_inst = 0.0;
-    CHECK(soa->TryGetNumberField(TEXT("active_instances"), active_inst) && active_inst >= 1.0);
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        auto soa = CallMcpW8(srv, 2, "render_inspect_gpu_scene_soa", R"({"sync_first":true})");
+        CHECK(soa.IsValid());
+        double active_inst = 0.0;
+        CHECK(soa->TryGetNumberField(TEXT("active_instances"), active_inst) && active_inst >= 1.0);
+    } else if (ooovio_test::RequireLiveGpu()) {
+        CHECK(false);
+    }
 
     // 2. jit_benchmark_pcg_and_script
     auto jit = CallMcpW8(srv, 3, "jit_benchmark_pcg_and_script", R"({"point_count":8192,"script_iters":50000})");

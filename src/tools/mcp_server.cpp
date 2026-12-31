@@ -69,7 +69,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <io.h>
 #else
+#include <cerrno>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -904,13 +906,34 @@ int McpServer::RunStdioLoop(std::istream& in, std::ostream& out) {
     bool eof = false;
     while (true) {
         if (!eof) {
-            in.read(chunk, sizeof(chunk));
-            const std::streamsize n = in.gcount();
-            if (n > 0) {
-                decoder.Feed(chunk, static_cast<size_t>(n));
-            }
-            if (!in.good()) {
-                eof = true;
+            if (&in == &std::cin) {
+#ifdef _WIN32
+                int n = ::_read(::_fileno(stdin), chunk, static_cast<unsigned int>(sizeof(chunk)));
+                if (n > 0) {
+                    decoder.Feed(chunk, static_cast<size_t>(n));
+                } else {
+                    eof = true;
+                }
+#else
+                ssize_t n = 0;
+                do {
+                    n = ::read(STDIN_FILENO, chunk, sizeof(chunk));
+                } while (n < 0 && errno == EINTR);
+                if (n > 0) {
+                    decoder.Feed(chunk, static_cast<size_t>(n));
+                } else {
+                    eof = true;
+                }
+#endif
+            } else {
+                in.read(chunk, sizeof(chunk));
+                const std::streamsize n = in.gcount();
+                if (n > 0) {
+                    decoder.Feed(chunk, static_cast<size_t>(n));
+                }
+                if (!in.good()) {
+                    eof = true;
+                }
             }
         }
 

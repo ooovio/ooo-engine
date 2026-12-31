@@ -604,30 +604,8 @@ VioNetCrypto::VioNetCrypto(const uint8_t key[kKeyBytes],
 
 VioNetCrypto::~VioNetCrypto() {
     Clear();
-}
-
-VioNetCrypto::VioNetCrypto(const VioNetCrypto& other) {
-    *this = other;
-}
-
-VioNetCrypto& VioNetCrypto::operator=(const VioNetCrypto& other) {
-    if (this == &other) return *this;
-    Clear();
-    std::memcpy(Key_, other.Key_, kKeyBytes);
-    std::memcpy(NonceIv_, other.NonceIv_, kAeadNonceBytes);
-    bHasKey_ = other.bHasKey_;
-    Direction_ = other.Direction_;
-    KeyEpoch_ = other.KeyEpoch_;
-    SendNonce_ = other.SendNonce_;
-    HighestAcceptedNonce_ = other.HighestAcceptedNonce_;
-    ReplayWindowMask_ = other.ReplayWindowMask_;
-    std::memcpy(PrevKey_, other.PrevKey_, kKeyBytes);
-    std::memcpy(PrevNonceIv_, other.PrevNonceIv_, kAeadNonceBytes);
-    bHasPrevKey_ = other.bHasPrevKey_;
-    PrevEpoch_ = other.PrevEpoch_;
-    PrevHighestAcceptedNonce_ = other.PrevHighestAcceptedNonce_;
-    PrevReplayWindowMask_ = other.PrevReplayWindowMask_;
-    return *this;
+    UsedKeyFingerprints_.clear();
+    UsedKeyFingerprintOrder_.clear();
 }
 
 VioNetCrypto::VioNetCrypto(VioNetCrypto&& other) noexcept {
@@ -651,11 +629,15 @@ VioNetCrypto& VioNetCrypto::operator=(VioNetCrypto&& other) noexcept {
     PrevEpoch_ = other.PrevEpoch_;
     PrevHighestAcceptedNonce_ = other.PrevHighestAcceptedNonce_;
     PrevReplayWindowMask_ = other.PrevReplayWindowMask_;
+    UsedKeyFingerprints_ = std::move(other.UsedKeyFingerprints_);
+    UsedKeyFingerprintOrder_ = std::move(other.UsedKeyFingerprintOrder_);
     other.Clear();
+    other.UsedKeyFingerprints_.clear();
+    other.UsedKeyFingerprintOrder_.clear();
     return *this;
 }
 
-void VioNetCrypto::Clear() {
+void VioNetCrypto::WipeActiveAndPreviousKeys() {
     crypto_wipe(Key_, sizeof(Key_));
     crypto_wipe(NonceIv_, sizeof(NonceIv_));
     bHasKey_ = false;
@@ -663,6 +645,10 @@ void VioNetCrypto::Clear() {
     SendNonce_ = 0;
     ResetReplayWindow();
     DropPreviousEpochKey();
+}
+
+void VioNetCrypto::Clear() {
+    WipeActiveAndPreviousKeys();
 }
 
 void VioNetCrypto::DropPreviousEpochKey() {
@@ -674,13 +660,43 @@ void VioNetCrypto::DropPreviousEpochKey() {
     PrevReplayWindowMask_ = 0;
 }
 
+std::string VioNetCrypto::ComputeKeyTupleFingerprint(const uint8_t key[kKeyBytes],
+                                                     uint32_t epoch,
+                                                     EVioNetCryptoDirection dir) {
+    uint8_t digest[16]{};
+    crypto_blake2b_ctx ctx;
+    crypto_blake2b_keyed_init(&ctx, sizeof(digest), key, kKeyBytes);
+    static constexpr char kFpDomain[] = "ooo-vionet-keyfp-v3";
+    crypto_blake2b_update(&ctx, reinterpret_cast<const uint8_t*>(kFpDomain), sizeof(kFpDomain) - 1);
+    uint8_t meta[6]{};
+    meta[0] = kProtocolVersion;
+    meta[1] = static_cast<uint8_t>(dir);
+    WriteLE32(meta + 2, epoch);
+    crypto_blake2b_update(&ctx, meta, sizeof(meta));
+    crypto_blake2b_final(&ctx, digest);
+    crypto_wipe(&ctx, sizeof(ctx));
+    std::string out(reinterpret_cast<const char*>(digest), sizeof(digest));
+    crypto_wipe(digest, sizeof(digest));
+    return out;
+}
+
+void VioNetCrypto::RecordKeyTupleFingerprint(const std::string& fp) {
+    if (UsedKeyFingerprints_.insert(fp).second) {
+        UsedKeyFingerprintOrder_.push_back(fp);
+        if (UsedKeyFingerprintOrder_.size() > kMaxTrackedKeyFingerprints) {
+            UsedKeyFingerprints_.erase(UsedKeyFingerprintOrder_.front());
+            UsedKeyFingerprintOrder_.pop_front();
+        }
+    }
+}
+
 void VioNetCrypto::DeriveNonceIv(const uint8_t key[kKeyBytes],
                                  uint32_t epoch,
                                  EVioNetCryptoDirection dir,
                                  uint8_t out_iv[kAeadNonceBytes]) {
     crypto_blake2b_ctx ctx;
     crypto_blake2b_keyed_init(&ctx, kAeadNonceBytes, key, kKeyBytes);
-    static constexpr char kIvDomain[] = "ooo-vionet-iv-v2";
+    static constexpr char kIvDomain[] = "ooo-vionet-iv-v3";
     crypto_blake2b_update(&ctx, reinterpret_cast<const uint8_t*>(kIvDomain), sizeof(kIvDomain) - 1);
     uint8_t meta[6]{};
     meta[0] = kProtocolVersion;
@@ -707,11 +723,13 @@ bool VioNetCrypto::SetTrafficKey(const uint8_t key[kKeyBytes],
                                  uint32_t epoch,
                                  EVioNetCryptoDirection dir) {
     if (!key || epoch == 0) return false;
-    // Never silently reset send counter under the exact same (key, epoch, direction)
-    if (bHasKey_ && epoch == KeyEpoch_ && dir == Direction_ && crypto_verify32(key, Key_) == 0) {
+    // Never reinstall any previously used (key, epoch, direction) tuple on this context
+    // (blocks both immediate reinstall and K1 -> K2 -> K1 nonce-counter reset).
+    const std::string fp = ComputeKeyTupleFingerprint(key, epoch, dir);
+    if (UsedKeyFingerprints_.find(fp) != UsedKeyFingerprints_.end()) {
         return false;
     }
-    Clear();
+    WipeActiveAndPreviousKeys();
     std::memcpy(Key_, key, kKeyBytes);
     Direction_ = dir;
     KeyEpoch_ = epoch;
@@ -719,21 +737,8 @@ bool VioNetCrypto::SetTrafficKey(const uint8_t key[kKeyBytes],
     bHasKey_ = true;
     SendNonce_ = 0;
     ResetReplayWindow();
+    RecordKeyTupleFingerprint(fp);
     return true;
-}
-
-void VioNetCrypto::SetKey(const uint8_t key[kKeyBytes]) {
-    if (!key) {
-        Clear();
-        return;
-    }
-    if (bHasKey_ && crypto_verify32(key, Key_) == 0) {
-        // Ratchet to a distinct key and epoch instead of reusing nonces under the same key
-        (void)Rekey();
-        return;
-    }
-    const EVioNetCryptoDirection dir = Direction_;
-    (void)SetTrafficKey(key, 1u, dir);
 }
 
 bool VioNetCrypto::Rekey(const uint8_t* extra_entropy, size_t entropy_len) {
@@ -744,7 +749,7 @@ bool VioNetCrypto::Rekey(const uint8_t* extra_entropy, size_t entropy_len) {
     uint8_t next_key[kKeyBytes]{};
     crypto_blake2b_ctx ctx;
     crypto_blake2b_keyed_init(&ctx, kKeyBytes, Key_, kKeyBytes);
-    static constexpr char kRekeyDomain[] = "ooo-vionet-rekey-v2";
+    static constexpr char kRekeyDomain[] = "ooo-vionet-rekey-v3";
     crypto_blake2b_update(&ctx, reinterpret_cast<const uint8_t*>(kRekeyDomain), sizeof(kRekeyDomain) - 1);
     uint8_t meta[6]{};
     meta[0] = kProtocolVersion;
@@ -771,6 +776,7 @@ bool VioNetCrypto::Rekey(const uint8_t* extra_entropy, size_t entropy_len) {
     DeriveNonceIv(Key_, KeyEpoch_, Direction_, NonceIv_);
     SendNonce_ = 0;
     ResetReplayWindow();
+    RecordKeyTupleFingerprint(ComputeKeyTupleFingerprint(Key_, KeyEpoch_, Direction_));
     return true;
 }
 
@@ -910,7 +916,8 @@ bool VioNetCrypto::DecryptAndVerifyPacket(const uint8_t* packet,
                                           std::vector<uint8_t>& out_plaintext,
                                           uint64_t* out_nonce,
                                           const uint8_t* aad,
-                                          size_t aad_len) {
+                                          size_t aad_len,
+                                          uint32_t* out_epoch) {
     out_plaintext.clear();
     if (!bHasKey_ || !packet || packet_len < kOverheadBytes) return false;
     if (aad_len > 0 && !aad) return false;
@@ -987,13 +994,16 @@ bool VioNetCrypto::DecryptAndVerifyPacket(const uint8_t* packet,
     if (out_nonce) {
         *out_nonce = counter;
     }
+    if (out_epoch) {
+        *out_epoch = epoch;
+    }
     return true;
 }
 
 bool VioNetCrypto::DecryptAndVerifyPacket(const std::vector<uint8_t>& packet,
                                           std::vector<uint8_t>& out_plaintext,
                                           uint64_t* out_nonce) {
-    return DecryptAndVerifyPacket(packet.data(), packet.size(), out_plaintext, out_nonce, nullptr, 0);
+    return DecryptAndVerifyPacket(packet.data(), packet.size(), out_plaintext, out_nonce, nullptr, 0, nullptr);
 }
 
 // ============================================================================

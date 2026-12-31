@@ -230,7 +230,7 @@ enum class EVioNetCryptoDirection : uint8_t {
 
 class VioNetCrypto {
 public:
-    static constexpr uint8_t kProtocolVersion = 2;
+    static constexpr uint8_t kProtocolVersion = 3;
     static constexpr size_t kKeyBytes = 32;
     static constexpr size_t kAeadNonceBytes = 12;
     static constexpr size_t kNonceBytes = 8;
@@ -238,7 +238,9 @@ public:
     static constexpr size_t kTagBytes = 16;    // Poly1305 AEAD tag
     static constexpr size_t kOverheadBytes = kHeaderBytes + kTagBytes;
     static constexpr uint64_t kReplayWindowBits = 64;
+    static constexpr uint64_t kAutoRekeyPacketThreshold = (1ULL << 30);
     static constexpr uint64_t kMaxPacketsPerKey = (1ULL << 32);
+    static constexpr size_t kMaxTrackedKeyFingerprints = 256;
     static constexpr bool kHasIndependentExternalSecurityReview = false;
 
     static bool IsProductionTransportApproved() { return kHasIndependentExternalSecurityReview; }
@@ -249,22 +251,20 @@ public:
                           uint32_t epoch = 1);
     ~VioNetCrypto();
 
-    VioNetCrypto(const VioNetCrypto& other);
-    VioNetCrypto& operator=(const VioNetCrypto& other);
+    // Strictly move-only: copying a live AEAD context risks catastrophic nonce reuse.
+    VioNetCrypto(const VioNetCrypto&) = delete;
+    VioNetCrypto& operator=(const VioNetCrypto&) = delete;
     VioNetCrypto(VioNetCrypto&& other) noexcept;
     VioNetCrypto& operator=(VioNetCrypto&& other) noexcept;
 
     void Clear();
 
     // Install a directional traffic key at an explicit non-zero epoch.
-    // Returns false if key is null, epoch == 0, or if identical (key, epoch, dir) is already active.
+    // Returns false if key is null, epoch == 0, or if this (key, epoch, dir) tuple
+    // was previously installed on this context (prevents K1 -> K2 -> K1 nonce reset).
     bool SetTrafficKey(const uint8_t key[kKeyBytes],
                        uint32_t epoch = 1,
                        EVioNetCryptoDirection dir = EVioNetCryptoDirection::Unidirectional);
-
-    // Convenience key setter: installs a fresh key at epoch 1, or ratchets via Rekey()
-    // if called again with identical key material (never resets send counter under the same key).
-    void SetKey(const uint8_t key[kKeyBytes]);
 
     // Ratchet to a fresh 256-bit traffic key at KeyEpoch_ + 1, keeping the previous epoch
     // as a bounded grace receive key for in-flight datagrams until DropPreviousEpochKey().
@@ -273,6 +273,8 @@ public:
     void ResetReplayWindow();
 
     bool HasKey() const { return bHasKey_; }
+    bool HasPreviousEpochKey() const { return bHasPrevKey_; }
+    bool NeedsRekey() const { return bHasKey_ && SendNonce_ >= kAutoRekeyPacketThreshold; }
     uint32_t GetKeyEpoch() const { return KeyEpoch_; }
     EVioNetCryptoDirection GetDirection() const { return Direction_; }
     uint64_t GetSendNonce() const { return SendNonce_; }
@@ -305,7 +307,8 @@ public:
                                 std::vector<uint8_t>& out_plaintext,
                                 uint64_t* out_nonce = nullptr,
                                 const uint8_t* aad = nullptr,
-                                size_t aad_len = 0);
+                                size_t aad_len = 0,
+                                uint32_t* out_epoch = nullptr);
 
     bool DecryptAndVerifyPacket(const std::vector<uint8_t>& packet,
                                 std::vector<uint8_t>& out_plaintext,
@@ -320,6 +323,11 @@ private:
                                uint32_t epoch,
                                uint64_t counter,
                                uint8_t out_nonce[kAeadNonceBytes]);
+    static std::string ComputeKeyTupleFingerprint(const uint8_t key[kKeyBytes],
+                                                  uint32_t epoch,
+                                                  EVioNetCryptoDirection dir);
+    void RecordKeyTupleFingerprint(const std::string& fp);
+    void WipeActiveAndPreviousKeys();
     static bool CheckReplayWindowState(uint64_t nonce, uint64_t highest, uint64_t mask);
     static void AcceptNonceInWindowState(uint64_t nonce, uint64_t& highest, uint64_t& mask);
 
@@ -339,6 +347,10 @@ private:
     uint32_t PrevEpoch_ = 0;
     uint64_t PrevHighestAcceptedNonce_ = 0;
     uint64_t PrevReplayWindowMask_ = 0;
+
+    // Monotonic key-tuple history (16-byte keyed BLAKE2b fingerprints) preventing key/epoch reuse
+    std::unordered_set<std::string> UsedKeyFingerprints_;
+    std::deque<std::string> UsedKeyFingerprintOrder_;
 };
 
 // ============================================================================

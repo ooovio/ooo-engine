@@ -141,7 +141,7 @@ struct FVioNetCustomMessage {
 class UVioNetSession : public UObject {
     OOO_DECLARE_CLASS(UVioNetSession, UObject, VioNet)
 public:
-    static constexpr uint8_t kSessionProtocolVersion = 2;
+    static constexpr uint8_t kSessionProtocolVersion = 3;
 
     ooo::Uuid7 SessionId;
 
@@ -163,9 +163,16 @@ public:
     void Disconnect();
 
     // Key rotation & protocol security diagnostics
+    void SetRequireProductionApprovedTransport(bool bRequire) { bRequireProductionApprovedTransport_ = bRequire; }
+    bool GetRequireProductionApprovedTransport() const { return bRequireProductionApprovedTransport_; }
     bool RekeyClientSession(const ooo::Uuid7& ClientId);
     uint32_t GetClientKeyEpoch(const ooo::Uuid7& ClientId) const;
     uint32_t GetLocalKeyEpoch() const { return ClientSessionSendCrypto_.GetKeyEpoch(); }
+    bool HasPendingClientRekey(const ooo::Uuid7& ClientId) const;
+    bool HasClientPreviousEpochKey(const ooo::Uuid7& ClientId) const;
+    bool HasLocalPreviousEpochKey() const {
+        return ClientSessionRecvCrypto_.HasPreviousEpochKey() || ClientSessionSendCrypto_.HasPreviousEpochKey();
+    }
     uint64_t GetRejectedFrameCount() const { return RejectedFrameCount_; }
 
     EVioNetSessionRole GetRole() const { return Role_; }
@@ -215,7 +222,8 @@ private:
         Heartbeat = 5,
         HeartbeatAck = 6,
         FragmentedData = 7,
-        Rekey = 8
+        Rekey = 8,
+        RekeyAck = 9
     };
 
     enum class DataChannelType : uint8_t {
@@ -234,8 +242,15 @@ private:
         std::array<uint8_t, 32> ClientEphPublic{};
         std::array<uint8_t, 32> ServerEphPublic{};
         std::array<uint8_t, 32> ExpectedChallengeProof{};
+        std::array<uint8_t, 32> ServerAcceptProof{};
+        std::vector<uint8_t> CachedChallengeBody;
+        VioNetCrypto HandshakeSendCrypto;
+        VioNetCrypto HandshakeRecvCrypto;
         VioNetCrypto SendCrypto;
         VioNetCrypto RecvCrypto;
+        uint32_t PendingRekeyEpoch = 0;
+        std::vector<uint8_t> PendingRekeyWireFrame;
+        double PendingRekeyLastSent = -1e9;
         FVioPacketFragmenter Fragmenter;
         FVioCongestionController Congestion;
         FVector ViewPosition = FVector::ZeroVector;
@@ -255,6 +270,7 @@ private:
                                              const uint8_t SharedDh[32],
                                              const ooo::Uuid7& ServerSessionId,
                                              const ooo::Uuid7& ClientId,
+                                             const uint8_t ConnectSalt[16],
                                              const uint8_t ClientEphPublic[32],
                                              const uint8_t ServerEphPublic[32],
                                              uint64_t ClientNonce,
@@ -265,10 +281,27 @@ private:
     static void ComputeChallengeProof(uint64_t ServerNonce,
                                       const ooo::Uuid7& ServerSessionId,
                                       const ooo::Uuid7& ClientId,
+                                      const uint8_t ConnectSalt[16],
                                       const uint8_t ClientEphPublic[32],
                                       const uint8_t ServerEphPublic[32],
                                       const uint8_t ClientToServerKey[VioNetCrypto::kKeyBytes],
                                       uint8_t OutProof[32]);
+
+    static void ComputeServerAcceptProof(uint64_t ServerNonce,
+                                         const ooo::Uuid7& ServerSessionId,
+                                         const ooo::Uuid7& ClientId,
+                                         const uint8_t ConnectSalt[16],
+                                         const uint8_t ClientEphPublic[32],
+                                         const uint8_t ServerEphPublic[32],
+                                         const uint8_t ServerToClientKey[VioNetCrypto::kKeyBytes],
+                                         uint8_t OutProof[32]);
+
+    bool BuildEncryptedWireFrame(VioNetCrypto& Crypto,
+                                 ControlMsgType Type,
+                                 const ooo::Uuid7& ClientId,
+                                 const std::vector<uint8_t>& Body,
+                                 std::vector<uint8_t>& OutWire,
+                                 const uint8_t* HandshakeSalt = nullptr);
 
     void SendEncryptedFrame(UVioNetDriver* Driver,
                             VioNetCrypto& Crypto,
@@ -297,6 +330,7 @@ private:
     EVioNetSessionRole Role_ = EVioNetSessionRole::None;
     std::array<uint8_t, VioNetCrypto::kKeyBytes> SharedKey_{};
     bool bHasSharedKey_ = false;
+    bool bRequireProductionApprovedTransport_ = false;
     uint64_t RejectedFrameCount_ = 0;
 
     // Server-side state
@@ -305,8 +339,10 @@ private:
     std::unordered_map<ooo::Uuid7, ServerClientPeer> Clients_;
     std::unordered_set<ooo::Uuid7> TimedOutClientIds_;
     std::deque<std::array<uint8_t, 16>> RecentConnectSalts_;
+    std::unordered_set<std::string> RecentConnectSaltSet_;
     FVioReplicationGraph ReplicationGraph_;
     uint64_t ServerFrame_ = 0;
+    double LastServerTickTime_ = 0.0;
     std::unordered_map<ooo::Uuid7, EVioNetDormancy> ActorDormancy_;
     std::unordered_map<ooo::Uuid7, std::pair<float, float>> ActorRelevancyOverrides_;
     std::unordered_map<ooo::Uuid7, uint64_t> ActorReplicationSendCounts_;
@@ -320,6 +356,7 @@ private:
     std::array<uint8_t, 16> ClientConnectSalt_{};
     std::array<uint8_t, 32> ClientEphSecret_{};
     std::array<uint8_t, 32> ClientEphPublic_{};
+    std::array<uint8_t, 32> ExpectedServerAcceptProof_{};
     VioNetCrypto ClientHandshakeSendCrypto_;
     VioNetCrypto ClientHandshakeRecvCrypto_;
     VioNetCrypto ClientSessionSendCrypto_;

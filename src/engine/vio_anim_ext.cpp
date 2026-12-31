@@ -1,5 +1,5 @@
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/audio.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/audio.h"
 
 #include <algorithm>
 #include <cctype>
@@ -280,12 +280,12 @@ FVector MakePerpVector(const FVector& N) {
 // 1. DispatchAnimNotifies & 3D Spatial Sound Notifies
 // ============================================================================
 
-ooovio::Uuid7 TriggerSpatialSoundNotify(const FVector& Location,
+ooo::Uuid7 TriggerSpatialSoundNotify(const FVector& Location,
                                         float FreqHz,
                                         float DurationSec,
                                         float Volume,
                                         float AttenuationRadius) {
-    constexpr int32_t kSampleRate = ooovio::AudioEngine::kSampleRate;
+    constexpr int32_t kSampleRate = ooo::AudioEngine::kSampleRate;
     const float clamped_dur = std::clamp(DurationSec, 0.01f, 2.0f);
     const float clamped_freq = std::clamp(FreqHz, 40.0f, 8000.0f);
     const size_t nsamples = static_cast<size_t>(std::max(1.0f, clamped_dur * static_cast<float>(kSampleRate)));
@@ -298,7 +298,7 @@ ooovio::Uuid7 TriggerSpatialSoundNotify(const FVector& Location,
                           + 0.35 * std::sin(kTwoPi * static_cast<double>(clamped_freq) * 0.5 * t);
         pcm[i] = static_cast<float>(tone * env * 0.65);
     }
-    return ooovio::AudioEngine::Get().PlayPCM3D(
+    return ooo::AudioEngine::Get().PlayPCM3D(
         pcm, kSampleRate, 1, Location, std::clamp(Volume, 0.0f, 2.0f), 1.0f, AttenuationRadius, false);
 }
 
@@ -358,16 +358,16 @@ void DispatchAnimNotifies(const TArray<FAnimNotifyEvent>& Notifies,
 // 2. UAnimMontage & FMontagePlayState
 // ============================================================================
 
-ooovio::Uuid7 UAnimMontage::AddSection(float StartTime,
+ooo::Uuid7 UAnimMontage::AddSection(float StartTime,
                                        float EndTime,
                                        bool bLoopSection,
-                                       const ooovio::Uuid7& NextSectionId) {
+                                       const ooo::Uuid7& NextSectionId) {
     FMontageSection sec(StartTime, std::max(StartTime, EndTime), bLoopSection, NextSectionId);
     Sections.Add(sec);
     return sec.SectionId;
 }
 
-const FMontageSection* UAnimMontage::FindSection(const ooovio::Uuid7& SectionId) const {
+const FMontageSection* UAnimMontage::FindSection(const ooo::Uuid7& SectionId) const {
     if (!SectionId.IsValid()) return nullptr;
     for (const auto& sec : Sections) {
         if (sec.SectionId == SectionId) return &sec;
@@ -375,7 +375,7 @@ const FMontageSection* UAnimMontage::FindSection(const ooovio::Uuid7& SectionId)
     return nullptr;
 }
 
-FMontageSection* UAnimMontage::FindSection(const ooovio::Uuid7& SectionId) {
+FMontageSection* UAnimMontage::FindSection(const ooo::Uuid7& SectionId) {
     if (!SectionId.IsValid()) return nullptr;
     for (auto& sec : Sections) {
         if (sec.SectionId == SectionId) return &sec;
@@ -383,7 +383,7 @@ FMontageSection* UAnimMontage::FindSection(const ooovio::Uuid7& SectionId) {
     return nullptr;
 }
 
-void UAnimMontage::SetNextSection(const ooovio::Uuid7& FromSectionId, const ooovio::Uuid7& NextSectionId) {
+void UAnimMontage::SetNextSection(const ooo::Uuid7& FromSectionId, const ooo::Uuid7& NextSectionId) {
     if (FMontageSection* sec = FindSection(FromSectionId)) {
         sec->NextSectionId = NextSectionId;
     }
@@ -400,13 +400,13 @@ float UAnimMontage::GetPlayLength() const {
     return maxEnd > kAnimEps ? maxEnd : 1.0f;
 }
 
-bool FMontagePlayState::JumpToSection(const ooovio::Uuid7& SectionId, USkeletalMeshComponent* Owner) {
+bool FMontagePlayState::JumpToSection(const ooo::Uuid7& SectionId, USkeletalMeshComponent* Owner) {
     return ::JumpToSection(*this, SectionId, Owner);
 }
 
 FMontagePlayState PlayMontage(UAnimMontage* Montage,
                               float PlayRate,
-                              const ooovio::Uuid7& StartSectionId) {
+                              const ooo::Uuid7& StartSectionId) {
     FMontagePlayState state;
     if (!Montage || !Montage->Sequence) return state;
 
@@ -432,7 +432,7 @@ FMontagePlayState PlayMontage(UAnimMontage* Montage,
         state.CurrentSectionId = startSec->SectionId;
         state.Position = startSec->StartTime;
     } else {
-        state.CurrentSectionId = ooovio::Uuid7::Nil();
+        state.CurrentSectionId = ooo::Uuid7::Nil();
         state.Position = 0.0f;
     }
 
@@ -441,7 +441,7 @@ FMontagePlayState PlayMontage(UAnimMontage* Montage,
 }
 
 bool JumpToSection(FMontagePlayState& State,
-                   const ooovio::Uuid7& SectionId,
+                   const ooo::Uuid7& SectionId,
                    USkeletalMeshComponent* Owner) {
     if (!State.Montage || !SectionId.IsValid()) return false;
     const FMontageSection* targetSec = State.Montage->FindSection(SectionId);
@@ -934,7 +934,7 @@ void FVioMotionFeature::ToArray(float Out[kNumChannels]) const {
     }
 }
 
-void UVioMotionMatcher::AddClip(const ooovio::Uuid7& ClipId,
+void UVioMotionMatcher::AddClip(const ooo::Uuid7& ClipId,
                                 const UAnimSequence* Seq,
                                 const FReferenceSkeleton& RefSkel,
                                 int32 LeftFootBone,
@@ -1057,7 +1057,7 @@ void UVioMotionMatcher::BuildDatabase() {
 }
 
 FVioMotionMatchResult UVioMotionMatcher::SearchBestPose(const FVioMotionFeature& Query,
-                                                        const ooovio::Uuid7& CurrentClipId,
+                                                        const ooo::Uuid7& CurrentClipId,
                                                         float CurrentTime,
                                                         float ContinuationBias) const {
     FVioMotionMatchResult best;
@@ -1112,16 +1112,16 @@ void UVioMotionMatcher::Clear() {
 // 8. UVioIKRetargeter
 // ============================================================================
 
-ooovio::Uuid7 UVioIKRetargeter::AddRetargetChain(const FVioRetargetChain& Chain) {
+ooo::Uuid7 UVioIKRetargeter::AddRetargetChain(const FVioRetargetChain& Chain) {
     FVioRetargetChain copy = Chain;
     if (!copy.ChainId.IsValid()) {
-        copy.ChainId = ooovio::Uuid7::New();
+        copy.ChainId = ooo::Uuid7::New();
     }
     Chains_.Add(std::move(copy));
     return Chains_.Last().ChainId;
 }
 
-ooovio::Uuid7 UVioIKRetargeter::AddRetargetChain(const TArray<int32>& SrcBones,
+ooo::Uuid7 UVioIKRetargeter::AddRetargetChain(const TArray<int32>& SrcBones,
                                                  const TArray<int32>& DstBones,
                                                  bool bUseTwoBoneIK,
                                                  const FVector& PoleVector) {
@@ -1133,7 +1133,7 @@ ooovio::Uuid7 UVioIKRetargeter::AddRetargetChain(const TArray<int32>& SrcBones,
     return AddRetargetChain(chain);
 }
 
-const FVioRetargetChain* UVioIKRetargeter::FindChain(const ooovio::Uuid7& ChainId) const {
+const FVioRetargetChain* UVioIKRetargeter::FindChain(const ooo::Uuid7& ChainId) const {
     if (!ChainId.IsValid()) return nullptr;
     for (const auto& c : Chains_) {
         if (c.ChainId == ChainId) return &c;
@@ -1256,7 +1256,7 @@ void UVioIKRetargeter::RetargetPose(const FReferenceSkeleton& SrcRef,
             const FQuat desiredEndCSRot = dstPoseCS[dEnd].Rotation;
 
             FVector outJointPos, outEndPos;
-            ooovio::SolveTwoBoneIK(rootPos, midPos, endPos, targetPos, jointTargetPos, outJointPos, outEndPos);
+            ooo::SolveTwoBoneIK(rootPos, midPos, endPos, targetPos, jointTargetPos, outJointPos, outEndPos);
 
             // Rotate upper limb bone (dRoot -> dMid)
             const FVector curUpper = (dstPoseCS[dMid].Translation - dstPoseCS[dRoot].Translation).GetSafeNormal();
@@ -1299,7 +1299,7 @@ void UVioIKRetargeter::RetargetPose(const FReferenceSkeleton& SrcRef,
 // ============================================================================
 
 void UVioPhysicalAnimationComponent::InitializeRagdoll(USkeletalMeshComponent* Mesh,
-                                                       ooovio::VioArticulatedWorld& PhysWorld,
+                                                       ooo::VioArticulatedWorld& PhysWorld,
                                                        float DefaultBoneMass) {
     // Clean up any prior physics state
     for (const auto& jid : JointIds_) {
@@ -1359,9 +1359,9 @@ void UVioPhysicalAnimationComponent::InitializeRagdoll(USkeletalMeshComponent* M
         const double radius = FMath::Clamp(boneLen * 0.22, 3.5, 14.0);
         const double halfH = std::max(radius, boneLen * 0.45);
 
-        ooovio::FVioArticulatedBody body;
-        body.type = ooovio::VioBodyType::Dynamic;
-        body.shape = ooovio::FVioColliderShape::MakeCapsule(radius, halfH);
+        ooo::FVioArticulatedBody body;
+        body.type = ooo::VioBodyType::Dynamic;
+        body.shape = ooo::FVioColliderShape::MakeCapsule(radius, halfH);
         body.position = wsTransforms[static_cast<size_t>(i)].Translation;
         body.rotation = wsTransforms[static_cast<size_t>(i)].Rotation.GetNormalized();
         body.mass = boneMass;
@@ -1370,7 +1370,7 @@ void UVioPhysicalAnimationComponent::InitializeRagdoll(USkeletalMeshComponent* M
         body.linear_damping = 0.05;
         body.angular_damping = 0.15;
 
-        const ooovio::Uuid7 bodyId = PhysWorld.AddBody(body);
+        const ooo::Uuid7 bodyId = PhysWorld.AddBody(body);
         BoneToBodyId_[i] = bodyId;
     }
 
@@ -1392,7 +1392,7 @@ void UVioPhysicalAnimationComponent::InitializeRagdoll(USkeletalMeshComponent* M
                                (children[static_cast<size_t>(p)].size() == 1) &&
                                (children[static_cast<size_t>(i)].size() == 1);
 
-        ooovio::FVioJointDesc jd;
+        ooo::FVioJointDesc jd;
         jd.body_a = itP->second;
         jd.body_b = itC->second;
         jd.local_anchor_a = pWS.Rotation.UnrotateVector(offsetW);
@@ -1403,13 +1403,13 @@ void UVioPhysicalAnimationComponent::InitializeRagdoll(USkeletalMeshComponent* M
 
         if (bUseHinge) {
             const FVector hingeAxisW = MakePerpVector(boneAxisW);
-            jd.type = ooovio::EVioJointType::Hinge;
+            jd.type = ooo::EVioJointType::Hinge;
             jd.local_axis_a = pWS.Rotation.UnrotateVector(hingeAxisW).GetSafeNormal(kMathEps, FVector::RightVector);
             jd.local_axis_b = cWS.Rotation.UnrotateVector(hingeAxisW).GetSafeNormal(kMathEps, FVector::RightVector);
             jd.limit_min = -1.6;
             jd.limit_max = 1.6;
         } else {
-            jd.type = ooovio::EVioJointType::ConeTwist;
+            jd.type = ooo::EVioJointType::ConeTwist;
             jd.local_axis_a = pWS.Rotation.UnrotateVector(boneAxisW).GetSafeNormal(kMathEps, FVector::UpVector);
             jd.local_axis_b = cWS.Rotation.UnrotateVector(boneAxisW).GetSafeNormal(kMathEps, FVector::UpVector);
             jd.swing_limit_rad = 0.7853981633974483; // 45 deg
@@ -1458,15 +1458,15 @@ bool UVioPhysicalAnimationComponent::IsBoneSimulated(int32 BoneIdx) const {
     return BoneSimulated_.IsValidIndex(BoneIdx) ? (BoneSimulated_[BoneIdx] != 0) : false;
 }
 
-ooovio::Uuid7 UVioPhysicalAnimationComponent::GetBodyIdForBone(int32 BoneIdx) const {
+ooo::Uuid7 UVioPhysicalAnimationComponent::GetBodyIdForBone(int32 BoneIdx) const {
     auto it = BoneToBodyId_.find(BoneIdx);
-    return (it != BoneToBodyId_.end()) ? it->second : ooovio::Uuid7::Nil();
+    return (it != BoneToBodyId_.end()) ? it->second : ooo::Uuid7::Nil();
 }
 
 void UVioPhysicalAnimationComponent::TickPhysicalAnimation(float Dt,
-                                                           ooovio::VioArticulatedWorld& PhysWorld,
+                                                           ooo::VioArticulatedWorld& PhysWorld,
                                                            bool bStepWorld,
-                                                           const ooovio::CollisionWorld* StaticWorld) {
+                                                           const ooo::CollisionWorld* StaticWorld) {
     if (!bInitialized_ || !TargetMesh || !TargetMesh->GetSkinnedAsset() || Dt <= kAnimEps) {
         return;
     }
@@ -1495,7 +1495,7 @@ void UVioPhysicalAnimationComponent::TickPhysicalAnimation(float Dt,
     for (int32 i = 0; i < numBones; ++i) {
         auto it = BoneToBodyId_.find(i);
         if (it == BoneToBodyId_.end()) continue;
-        ooovio::FVioArticulatedBody* body = PhysWorld.FindBody(it->second);
+        ooo::FVioArticulatedBody* body = PhysWorld.FindBody(it->second);
         if (!body) continue;
 
         const FVector targetLinVel = (animWS[i].Translation - PrevTargetWorldPose_[i].Translation) * invDt;
@@ -1504,7 +1504,7 @@ void UVioPhysicalAnimationComponent::TickPhysicalAnimation(float Dt,
 
         const bool bSim = BoneSimulated_.IsValidIndex(i) && (BoneSimulated_[i] != 0);
         if (!bSim) {
-            body->type = ooovio::VioBodyType::Kinematic;
+            body->type = ooo::VioBodyType::Kinematic;
             body->position = animWS[i].Translation;
             body->rotation = animWS[i].Rotation.GetNormalized();
             body->linear_velocity = targetLinVel;
@@ -1512,7 +1512,7 @@ void UVioPhysicalAnimationComponent::TickPhysicalAnimation(float Dt,
             continue;
         }
 
-        body->type = ooovio::VioBodyType::Dynamic;
+        body->type = ooo::VioBodyType::Dynamic;
         if (driveScale > 1e-5) {
             const FVector posErr = animWS[i].Translation - body->position;
             const FVector velErr = targetLinVel - body->linear_velocity;
@@ -1552,7 +1552,7 @@ void UVioPhysicalAnimationComponent::TickPhysicalAnimation(float Dt,
         const double w = bSim ? static_cast<double>(PhysicsBlendWeight_) : 0.0;
 
         auto it = BoneToBodyId_.find(i);
-        const ooovio::FVioArticulatedBody* body = (it != BoneToBodyId_.end()) ? PhysWorld.FindBody(it->second) : nullptr;
+        const ooo::FVioArticulatedBody* body = (it != BoneToBodyId_.end()) ? PhysWorld.FindBody(it->second) : nullptr;
 
         if (bSim && w > 1e-6 && body) {
             FTransform physCS = body->GetTransform().GetRelativeTransform(compToWorld);
@@ -1644,7 +1644,7 @@ void FVioAnimGraphRuntime::Evaluate(float DeltaSeconds,
             FVector jointP = csPose[ik.JointBoneIdx].Translation;
             FVector endP = csPose[ik.EndBoneIdx].Translation;
             FVector newJoint = jointP, newEnd = endP;
-            ooovio::SolveTwoBoneIK(rootP, jointP, endP, ik.TargetComponentSpace, ik.PoleVectorComponentSpace, newJoint, newEnd);
+            ooo::SolveTwoBoneIK(rootP, jointP, endP, ik.TargetComponentSpace, ik.PoleVectorComponentSpace, newJoint, newEnd);
             double w = FMath::Clamp(static_cast<double>(ik.Weight), 0.0, 1.0);
             csPose[ik.JointBoneIdx].Translation = FMath::Lerp(jointP, newJoint, w);
             csPose[ik.EndBoneIdx].Translation = FMath::Lerp(endP, newEnd, w);
@@ -1660,7 +1660,7 @@ void FVioAnimGraphRuntime::Evaluate(float DeltaSeconds,
             }
             if (!valid) continue;
             std::vector<FVector> orig = pts;
-            ooovio::SolveFABRIK(pts, fk.TargetComponentSpace, fk.MaxIterations, 0.01);
+            ooo::SolveFABRIK(pts, fk.TargetComponentSpace, fk.MaxIterations, 0.01);
             double w = FMath::Clamp(static_cast<double>(fk.Weight), 0.0, 1.0);
             for (int32 k = 0; k < fk.BoneChain.Num(); ++k) {
                 csPose[fk.BoneChain[k]].Translation = FMath::Lerp(orig[static_cast<size_t>(k)], pts[static_cast<size_t>(k)], w);
@@ -1716,12 +1716,12 @@ bool ComputeBarycentric2D(const FVector2D& p, const FVector2D& a, const FVector2
 
 } // namespace
 
-ooovio::Uuid7 FVioBlendSpace2D::AddSample(const FVector2D& Coord, UAnimSequence* Seq) {
+ooo::Uuid7 FVioBlendSpace2D::AddSample(const FVector2D& Coord, UAnimSequence* Seq) {
     FVioBlendSample2D s;
-    s.SampleId = ooovio::Uuid7::New();
+    s.SampleId = ooo::Uuid7::New();
     s.Coord = Coord;
     s.Sequence = Seq;
-    const ooovio::Uuid7 id = s.SampleId;
+    const ooo::Uuid7 id = s.SampleId;
     Samples.push_back(s);
     return id;
 }
@@ -1893,7 +1893,7 @@ bool FVioBlendSpace2D::EvaluateTriangulated(const FVector2D& Param,
     return true;
 }
 
-ooovio::Uuid7 FVioAimOffset::AddSample(float YawDeg, float PitchDeg, UAnimSequence* PoseSeq) {
+ooo::Uuid7 FVioAimOffset::AddSample(float YawDeg, float PitchDeg, UAnimSequence* PoseSeq) {
     return Grid.AddSample(FVector2D(static_cast<double>(YawDeg), static_cast<double>(PitchDeg)), PoseSeq);
 }
 
@@ -1972,7 +1972,7 @@ bool EvaluateFootGroundIK(UWorld* World,
         const FVector p_foot  = InOutComponentSpace[foot].Translation + FVector(0.0, 0.0, pelvis_shift);
         const FVector pole = p_calf + FVector(40.0, 0.0, 0.0);
         FVector new_calf = p_calf, new_foot = p_foot;
-        ooovio::SolveTwoBoneIK(p_thigh, p_calf, p_foot, target_cs, pole, new_calf, new_foot);
+        ooo::SolveTwoBoneIK(p_thigh, p_calf, p_foot, target_cs, pole, new_calf, new_foot);
         InOutComponentSpace[thigh].Translation = p_thigh;
         InOutComponentSpace[calf].Translation = new_calf;
         InOutComponentSpace[foot].Translation = new_foot;
@@ -2055,7 +2055,7 @@ void ApplyLegTwoBoneIKWithRotations(const FReferenceSkeleton& ref_skel,
     const FVector pole_pos = ComputeSafeKneePole(p_thigh, p_calf, p_foot, target_foot_cs, fallback_fwd);
     FVector new_calf = p_calf;
     FVector new_foot = p_foot;
-    ooovio::SolveTwoBoneIK(p_thigh, p_calf, p_foot, target_foot_cs, pole_pos, new_calf, new_foot);
+    ooo::SolveTwoBoneIK(p_thigh, p_calf, p_foot, target_foot_cs, pole_pos, new_calf, new_foot);
 
     const FVector new_upper = (new_calf - p_thigh).GetSafeNormal();
     const FVector new_lower = (new_foot - new_calf).GetSafeNormal();
@@ -2144,7 +2144,7 @@ double ComputeAnalyticalPelvisDropForLeg(const FVector& p_thigh,
 
 } // namespace
 
-namespace ooovio {
+namespace ooo {
 
 void FVioOrientationWarpingNode::Evaluate(const FReferenceSkeleton& ref_skel,
                                           TArray<FTransform>& in_out_local_pose) {
@@ -2454,4 +2454,4 @@ bool FVioPredictiveFootLockSolver::Evaluate(UWorld* world,
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo

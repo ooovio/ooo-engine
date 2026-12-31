@@ -1,9 +1,9 @@
 #include "test_framework.h"
-#include "ooovio/audio.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/uasset_data_decoders.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_script_vm.h"
+#include "ooo/audio.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/uasset_data_decoders.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_script_vm.h"
 #include "ue/AbilitySystemComponent.h"
 #include "ue/Animation/AnimSequence.h"
 #include "ue/Curves/CurveLinearColor.h"
@@ -21,44 +21,44 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(Bucket3_BlueprintVMContainersLatentsDispatchersInterfacesAndK2) {
-    auto& vm = ooovio::VioScriptVM::Get();
+OOO_TEST(Bucket3_BlueprintVMContainersLatentsDispatchersInterfacesAndK2) {
+    auto& vm = ooo::VioScriptVM::Get();
     UWorld* world = NewObject<UWorld>(nullptr, FName(TEXT("BPWorld")));
-    ooovio::RegisterStandardK2Natives(vm, world);
+    ooo::RegisterStandardK2Natives(vm, world);
     CHECK(vm.RegisteredNativeCount() >= 60u);
 
     // 1. Containers (Array / Map / Struct) via K2 natives
-    ooovio::FVioScriptValue arr, len_v, elem_v;
-    CHECK(vm.CallNativeDirect("K2_ArrayMake", world, {ooovio::FVioScriptValue::MakeInt(10), ooovio::FVioScriptValue::MakeInt(20)}, &arr));
+    ooo::FVioScriptValue arr, len_v, elem_v;
+    CHECK(vm.CallNativeDirect("K2_ArrayMake", world, {ooo::FVioScriptValue::MakeInt(10), ooo::FVioScriptValue::MakeInt(20)}, &arr));
     CHECK(arr.IsArray());
-    CHECK(vm.CallNativeDirect("K2_ArrayAdd", world, {arr, ooovio::FVioScriptValue::MakeInt(30)}));
+    CHECK(vm.CallNativeDirect("K2_ArrayAdd", world, {arr, ooo::FVioScriptValue::MakeInt(30)}));
     CHECK(vm.CallNativeDirect("K2_ArrayLength", world, {arr}, &len_v));
     CHECK_EQ(len_v.AsInt(), 3);
-    CHECK(vm.CallNativeDirect("K2_ArrayGet", world, {arr, ooovio::FVioScriptValue::MakeInt(2)}, &elem_v));
+    CHECK(vm.CallNativeDirect("K2_ArrayGet", world, {arr, ooo::FVioScriptValue::MakeInt(2)}, &elem_v));
     CHECK_EQ(elem_v.AsInt(), 30);
 
-    ooovio::FVioScriptValue mp, found;
+    ooo::FVioScriptValue mp, found;
     CHECK(vm.CallNativeDirect("K2_MapMake", world, {}, &mp));
-    CHECK(vm.CallNativeDirect("K2_MapAdd", world, {mp, ooovio::FVioScriptValue::MakeString("Power"), ooovio::FVioScriptValue::MakeDouble(99.5)}));
-    CHECK(vm.CallNativeDirect("K2_MapFind", world, {mp, ooovio::FVioScriptValue::MakeString("Power")}, &found));
+    CHECK(vm.CallNativeDirect("K2_MapAdd", world, {mp, ooo::FVioScriptValue::MakeString("Power"), ooo::FVioScriptValue::MakeDouble(99.5)}));
+    CHECK(vm.CallNativeDirect("K2_MapFind", world, {mp, ooo::FVioScriptValue::MakeString("Power")}, &found));
     CHECK(std::fabs(found.AsDouble() - 99.5) < 1e-5);
 
-    ooovio::FVioScriptValue st, st_val;
-    CHECK(vm.CallNativeDirect("K2_StructMake", world, {ooovio::FVioScriptValue::MakeString("FItemInfo")}, &st));
-    CHECK(vm.CallNativeDirect("K2_StructSet", world, {st, ooovio::FVioScriptValue::MakeString("Cost"), ooovio::FVioScriptValue::MakeInt(250)}));
-    CHECK(vm.CallNativeDirect("K2_StructGet", world, {st, ooovio::FVioScriptValue::MakeString("Cost")}, &st_val));
+    ooo::FVioScriptValue st, st_val;
+    CHECK(vm.CallNativeDirect("K2_StructMake", world, {ooo::FVioScriptValue::MakeString("FItemInfo")}, &st));
+    CHECK(vm.CallNativeDirect("K2_StructSet", world, {st, ooo::FVioScriptValue::MakeString("Cost"), ooo::FVioScriptValue::MakeInt(250)}));
+    CHECK(vm.CallNativeDirect("K2_StructGet", world, {st, ooo::FVioScriptValue::MakeString("Cost")}, &st_val));
     CHECK_EQ(st_val.AsInt(), 250);
 
     // 2. Math & Vector K2 natives
-    ooovio::FVioScriptValue clamped, vdist;
-    CHECK(vm.CallNativeDirect("K2_Clamp", world, {ooovio::FVioScriptValue::MakeDouble(15.0), ooovio::FVioScriptValue::MakeDouble(0.0), ooovio::FVioScriptValue::MakeDouble(10.0)}, &clamped));
+    ooo::FVioScriptValue clamped, vdist;
+    CHECK(vm.CallNativeDirect("K2_Clamp", world, {ooo::FVioScriptValue::MakeDouble(15.0), ooo::FVioScriptValue::MakeDouble(0.0), ooo::FVioScriptValue::MakeDouble(10.0)}, &clamped));
     CHECK(std::fabs(clamped.AsDouble() - 10.0) < 1e-5);
-    CHECK(vm.CallNativeDirect("K2_VectorDistance", world, {ooovio::FVioScriptValue::MakeVector(FVector(0,0,0)), ooovio::FVioScriptValue::MakeVector(FVector(3,4,0))}, &vdist));
+    CHECK(vm.CallNativeDirect("K2_VectorDistance", world, {ooo::FVioScriptValue::MakeVector(FVector(0,0,0)), ooo::FVioScriptValue::MakeVector(FVector(3,4,0))}, &vdist));
     CHECK(std::fabs(vdist.AsDouble() - 5.0) < 1e-5);
 
     // 3. Latent Delay, Timeline, Event Dispatcher & Blueprint Interface
     AActor* act = world->SpawnActor<AActor>(FVector(0.0, 0.0, 0.0), FRotator::ZeroRotator);
-    auto* rt = NewObject<ooovio::UVioBlueprintRuntimeComponent>(act);
+    auto* rt = NewObject<ooo::UVioBlueprintRuntimeComponent>(act);
     rt->RegisterComponent();
 
     bool delay_fired = false;
@@ -70,13 +70,13 @@ OOOVIO_TEST(Bucket3_BlueprintVMContainersLatentsDispatchersInterfacesAndK2) {
 
     float last_tl_val = -1.0f;
     bool tl_finished = false;
-    ooovio::FVioTimelineInstance tl;
+    ooo::FVioTimelineInstance tl;
     tl.name = "DoorOpen";
     tl.length = 1.0f;
     tl.keys = {{0.0f, 0.0f}, {1.0f, 90.0f}};
     tl.on_update = [&](float v) { last_tl_val = v; };
     tl.on_finished = [&]() { tl_finished = true; };
-    ooovio::Uuid7 tl_id = rt->AddTimeline(std::move(tl));
+    ooo::Uuid7 tl_id = rt->AddTimeline(std::move(tl));
     rt->FindTimeline(tl_id)->PlayFromStart();
     rt->TickLatentAndTimelines(0.5f);
     CHECK(std::fabs(last_tl_val - 45.0f) < 1.0f);
@@ -87,26 +87,26 @@ OOOVIO_TEST(Bucket3_BlueprintVMContainersLatentsDispatchersInterfacesAndK2) {
 
     double disp_sum = 0.0;
     auto& disp = rt->GetOrCreateDispatcher("OnHealthChanged");
-    ooovio::Uuid7 bid = disp.Bind([&](const std::vector<ooovio::FVioScriptValue>& a) {
+    ooo::Uuid7 bid = disp.Bind([&](const std::vector<ooo::FVioScriptValue>& a) {
         if (!a.empty()) disp_sum += a[0].AsDouble();
     });
-    disp.Broadcast({ooovio::FVioScriptValue::MakeDouble(42.0)});
+    disp.Broadcast({ooo::FVioScriptValue::MakeDouble(42.0)});
     CHECK(std::fabs(disp_sum - 42.0) < 1e-5);
     CHECK(disp.Unbind(bid));
 
-    auto& ireg = ooovio::FVioBlueprintInterfaceRegistry::Get();
+    auto& ireg = ooo::FVioBlueprintInterfaceRegistry::Get();
     ireg.RegisterImplementation(act->ObjectId, "IInteractable", "Interact",
-        [](const std::vector<ooovio::FVioScriptValue>& a) {
-            return ooovio::FVioScriptValue::MakeInt(a.empty() ? 1 : a[0].AsInt() * 2);
+        [](const std::vector<ooo::FVioScriptValue>& a) {
+            return ooo::FVioScriptValue::MakeInt(a.empty() ? 1 : a[0].AsInt() * 2);
         });
     CHECK(ireg.ImplementsInterface(act->ObjectId, "IInteractable"));
-    ooovio::FVioScriptValue iret;
-    CHECK(ireg.CallInterfaceMessage(act->ObjectId, "IInteractable", "Interact", {ooovio::FVioScriptValue::MakeInt(21)}, &iret));
+    ooo::FVioScriptValue iret;
+    CHECK(ireg.CallInterfaceMessage(act->ObjectId, "IInteractable", "Interact", {ooo::FVioScriptValue::MakeInt(21)}, &iret));
     CHECK_EQ(iret.AsInt(), 42);
     ireg.UnregisterActor(act->ObjectId);
 }
 
-OOOVIO_TEST(Bucket3_DelaunayBlendSpaceAnimGraphAndStreamingAudio) {
+OOO_TEST(Bucket3_DelaunayBlendSpaceAnimGraphAndStreamingAudio) {
     // 1. Build 4-bone skeleton & 2D Bowyer-Watson Delaunay BlendSpace
     FReferenceSkeleton skel;
     auto addBone = [&](const TCHAR* nm, int32 parent, const FTransform& xf) {
@@ -179,7 +179,7 @@ OOOVIO_TEST(Bucket3_DelaunayBlendSpaceAnimGraphAndStreamingAudio) {
         pushU16(static_cast<uint16_t>(s));
     }
 
-    ooovio::FVioStreamingAudioSource streamer;
+    ooo::FVioStreamingAudioSource streamer;
     CHECK(streamer.OpenMemory(wav.data(), wav.size()));
     streamer.SetLooping(true);
     std::vector<float> pcm_block(4096, 0.0f);
@@ -194,7 +194,7 @@ OOOVIO_TEST(Bucket3_DelaunayBlendSpaceAnimGraphAndStreamingAudio) {
     CHECK(st.ring_buffer_capacity_bytes == 65536u);
 }
 
-OOOVIO_TEST(Bucket3_RealActionRoguelikeBinaryDataDecodersAndCompatHeaders) {
+OOO_TEST(Bucket3_RealActionRoguelikeBinaryDataDecodersAndCompatHeaders) {
     // 1. Verify new clean-room compat headers work end-to-end
     auto* ct = NewObject<UCurveTable>();
     FRichCurve rc; rc.AddKey(0.0f, 10.0f); rc.AddKey(10.0f, 50.0f);
@@ -225,41 +225,41 @@ OOOVIO_TEST(Bucket3_RealActionRoguelikeBinaryDataDecodersAndCompatHeaders) {
     CHECK(lsp != nullptr && std::fabs(ls->GetDuration() - 4.0) < 1e-4);
 
     // 2. Verify binary .uasset data decoders against real unmodified ActionRoguelike assets (if present on machine)
-    const std::string ar = ooovio_test::ActionRoguelikeRoot() + "/Content/ActionRoguelike";
+    const std::string ar = ooo_test::ActionRoguelikeRoot() + "/Content/ActionRoguelike";
     if (fs::is_directory(ar)) {
-        ooovio::FVioDecodedDataTable dt;
-        CHECK(ooovio::ExtractUAssetDataTable(ar + "/Monsters/DT_Monsters.uasset", dt));
+        ooo::FVioDecodedDataTable dt;
+        CHECK(ooo::ExtractUAssetDataTable(ar + "/Monsters/DT_Monsters.uasset", dt));
         CHECK(!dt.table_name.empty());
         CHECK(!dt.rows.empty());
 
-        ooovio::FVioDecodedCurveFloat curve;
-        CHECK(ooovio::ExtractUAssetCurveFloat(ar + "/Curves/SpawnCreditsCurve.uasset", curve));
+        ooo::FVioDecodedCurveFloat curve;
+        CHECK(ooo::ExtractUAssetCurveFloat(ar + "/Curves/SpawnCreditsCurve.uasset", curve));
         CHECK(!curve.curve_name.empty());
         CHECK(!curve.keys.empty());
         CHECK(std::isfinite(curve.Evaluate(curve.keys.front().time)));
 
-        ooovio::FVioDecodedDataAsset da;
-        CHECK(ooovio::ExtractUAssetDataAsset(ar + "/Projectiles/DA_ProjectileConfigAI.uasset", da));
+        ooo::FVioDecodedDataAsset da;
+        CHECK(ooo::ExtractUAssetDataAsset(ar + "/Projectiles/DA_ProjectileConfigAI.uasset", da));
         CHECK(!da.asset_class.empty());
         CHECK(!da.referenced_assets.empty() || !da.numbers.empty());
 
-        ooovio::FVioDecodedInputAction ia;
-        CHECK(ooovio::ExtractUAssetInputAction(ar + "/Input/IA_Move.uasset", ia));
+        ooo::FVioDecodedInputAction ia;
+        CHECK(ooo::ExtractUAssetInputAction(ar + "/Input/IA_Move.uasset", ia));
         CHECK_EQ(ia.action_name, "IA_Move");
-        CHECK(ia.value_type == ooovio::EVioDecodedInputValueType::Axis2D);
+        CHECK(ia.value_type == ooo::EVioDecodedInputValueType::Axis2D);
 
-        ooovio::FVioDecodedInputMappingContext imc;
-        CHECK(ooovio::ExtractUAssetInputMappingContext(ar + "/Input/IMC_PlayerDefault.uasset", imc));
+        ooo::FVioDecodedInputMappingContext imc;
+        CHECK(ooo::ExtractUAssetInputMappingContext(ar + "/Input/IMC_PlayerDefault.uasset", imc));
         CHECK_EQ(imc.context_name, "IMC_PlayerDefault");
         CHECK(!imc.mappings.empty());
 
-        ooovio::FVioDecodedBehaviorTree bt;
-        CHECK(ooovio::ExtractUAssetBehaviorTree(ar + "/AI/MinionRangedBT.uasset", bt));
+        ooo::FVioDecodedBehaviorTree bt;
+        CHECK(ooo::ExtractUAssetBehaviorTree(ar + "/AI/MinionRangedBT.uasset", bt));
         CHECK_EQ(bt.tree_name, "MinionRangedBT");
         CHECK(bt.nodes.size() >= 5u);
 
-        ooovio::FVioDecodedBlackboard bb;
-        CHECK(ooovio::ExtractUAssetBlackboard(ar + "/AI/MinionRangedBB.uasset", bb));
+        ooo::FVioDecodedBlackboard bb;
+        CHECK(ooo::ExtractUAssetBlackboard(ar + "/AI/MinionRangedBB.uasset", bb));
         CHECK_EQ(bb.blackboard_name, "MinionRangedBB");
         CHECK(!bb.keys.empty());
     }

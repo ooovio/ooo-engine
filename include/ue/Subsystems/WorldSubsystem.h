@@ -3,8 +3,8 @@
 #include "Engine/World.h"
 #include "Subsystems/Subsystem.h"
 
-#ifndef OOOVIO_SUBSYSTEM_COLLECTION_BASE_DEFINED
-#define OOOVIO_SUBSYSTEM_COLLECTION_BASE_DEFINED
+#ifndef OOO_SUBSYSTEM_COLLECTION_BASE_DEFINED
+#define OOO_SUBSYSTEM_COLLECTION_BASE_DEFINED
 using FSubsystemCollectionBase = FSubsystemCollection;
 #endif
 
@@ -14,7 +14,7 @@ struct TStatId {};
 #endif
 
 class UTickableWorldSubsystem : public UWorldSubsystem {
-    OOOVIO_DECLARE_CLASS(UTickableWorldSubsystem, UWorldSubsystem, Engine)
+    OOO_DECLARE_CLASS(UTickableWorldSubsystem, UWorldSubsystem, Engine)
 public:
     using UWorldSubsystem::Initialize;
 

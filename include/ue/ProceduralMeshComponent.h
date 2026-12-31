@@ -37,7 +37,7 @@ struct FProcMeshSection {
 };
 
 class UProceduralMeshComponent : public UPrimitiveComponent {
-    OOOVIO_DECLARE_CLASS(UProceduralMeshComponent, UPrimitiveComponent, Engine)
+    OOO_DECLARE_CLASS(UProceduralMeshComponent, UPrimitiveComponent, Engine)
 public:
     TArray<FProcMeshSection> ProcMeshSections;
     uint64 GeometryRevision = 0;

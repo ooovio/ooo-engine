@@ -9,7 +9,7 @@ if (-not (Test-Path $ObjDir)) {
     throw "ObjDir does not exist: $ObjDir"
 }
 
-$objListFile = Join-Path $ObjDir "ooovio_objects.txt"
+$objListFile = Join-Path $ObjDir "ooo_objects.txt"
 $objs = Get-ChildItem -Path $ObjDir -Filter "*.obj" -Recurse | ForEach-Object { $_.FullName -replace '\\', '/' }
 if (-not $objs -or $objs.Count -eq 0) {
     throw "No .obj files found under $ObjDir"
@@ -29,7 +29,7 @@ if ($lines.Count -le 65000) {
 
 # Drop ONLY purely internal MSVC STL / WRL / lambda / template-helper symbols
 # that are implicitly inline in headers and push the export table past the
-# 65,535 COFF import-library limit. Never drop @ooovio@@ or extern "C" symbols.
+# 65,535 COFF import-library limit. Never drop @ooo@@ or extern "C" symbols.
 $dropPattern = '(WRL@Microsoft|lambda_|^\s+\?\?\$|^\s+\?[A-Za-z0-9_?]+@\?\$?(allocator|char_traits|default_delete|_Hash|_Tree|_List|_Deque|_Compressed_pair|_String_val|_Uninitialized|_Container|_Node|_Iterator|_Ufill|_Umove|_Ucopy|_Alloc_construct_ptr|_Ref_count|_Func_impl))'
 
 $out = New-Object System.Collections.Generic.List[string] ($lines.Count)

@@ -1,4 +1,4 @@
-#include "ooovio/vio_script_x64_jit.h"
+#include "ooo/vio_script_x64_jit.h"
 
 #include <algorithm>
 #include <chrono>
@@ -8,7 +8,7 @@
 #include <sstream>
 
 #if defined(__x86_64__) || defined(_M_X64)
-#define OOOVIO_X64_JIT_HOST 1
+#define OOO_X64_JIT_HOST 1
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -25,10 +25,10 @@
 #endif
 #include <immintrin.h>
 #else
-#define OOOVIO_X64_JIT_HOST 0
+#define OOO_X64_JIT_HOST 0
 #endif
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 // x86-64 register IDs
@@ -59,7 +59,7 @@ constexpr uint8_t kJitRegsBase   = kR12;
 constexpr uint8_t kJitStepsLeft  = kR13;
 constexpr uint8_t kJitStatusPtr  = kR14;
 
-#if OOOVIO_X64_JIT_HOST
+#if OOO_X64_JIT_HOST
 static uint64_t ReadXcr0Low() noexcept {
 #ifdef _WIN32
     return _xgetbv(0);
@@ -521,12 +521,12 @@ static size_t X64VectorBatchAvx2(EVioNeonVecOp op,
 // 16-wide AVX-512F standalone kernels (runtime CPUID + OSXSAVE gated)
 // ============================================================================
 #if defined(__GNUC__) || defined(__clang__) || (defined(_MSC_VER) && _MSC_VER >= 1920)
-#define OOOVIO_HAS_AVX512_INTRIN 1
+#define OOO_HAS_AVX512_INTRIN 1
 #else
-#define OOOVIO_HAS_AVX512_INTRIN 0
+#define OOO_HAS_AVX512_INTRIN 0
 #endif
 
-#if OOOVIO_HAS_AVX512_INTRIN
+#if OOO_HAS_AVX512_INTRIN
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("avx512f")))
 #endif
@@ -736,7 +736,7 @@ static void X64PcgHashNoiseBatchImpl(const FVioSimdVec4* positions,
     const bool mul_existing = (params->multiply_existing != 0u);
 
     size_t i = 0;
-#if OOOVIO_HAS_AVX512_INTRIN
+#if OOO_HAS_AVX512_INTRIN
     if (HostSupportsAvx512FInternal()) {
         i = X64PcgHashNoiseBatchAvx512(positions, io_densities, count, scale, pers, octaves, seed_base, mul_existing);
     }
@@ -801,9 +801,9 @@ static size_t X64PcgTransformFilterBatchImpl(const FVioSimdVec4* in_pos,
     const bool invert = (params->invert_filter != 0u);
     size_t kept = 0u;
 
-#if OOOVIO_X64_JIT_HOST
+#if OOO_X64_JIT_HOST
     size_t i = 0;
-#if OOOVIO_HAS_AVX512_INTRIN
+#if OOO_HAS_AVX512_INTRIN
     if (HostSupportsAvx512FInternal()) {
         i = X64PcgTransformFilterBatchAvx512(in_pos, in_dens, out_pos, out_keep, count, lo, hi, invert,
                                              params->scale_xyz, params->offset_xyz, kept);
@@ -850,8 +850,8 @@ static void X64VectorBatchImpl(EVioNeonVecOp op,
                                float param) noexcept {
     if (!a || count == 0u) return;
     size_t i = 0;
-#if OOOVIO_X64_JIT_HOST
-#if OOOVIO_HAS_AVX512_INTRIN
+#if OOO_X64_JIT_HOST
+#if OOO_HAS_AVX512_INTRIN
     if (HostSupportsAvx512FInternal()) {
         i = X64VectorBatchAvx512(op, a, b, out, out_scalars, count, param);
     }
@@ -908,7 +908,7 @@ static void X64VectorBatchImpl(EVioNeonVecOp op,
 
 void* AllocateExecutablePage(const std::vector<uint8_t>& bytes, size_t& out_mapped) {
     out_mapped = 0;
-#if OOOVIO_X64_JIT_HOST
+#if OOO_X64_JIT_HOST
     if (bytes.empty()) return nullptr;
     const size_t page = 4096u;
     const size_t sz = (bytes.size() + page - 1u) & ~(page - 1u);
@@ -946,7 +946,7 @@ struct X64PendingBranch {
     int32_t target_kind = 0; // 0=IR, 1=epilogue, 2=timeout, 3=divzero
     uint32_t target_ir = 0;
 };
-#endif // OOOVIO_X64_JIT_HOST
+#endif // OOO_X64_JIT_HOST
 
 } // namespace
 
@@ -1150,7 +1150,7 @@ FVioX64JitBlock& FVioX64JitBlock::operator=(FVioX64JitBlock&& other) noexcept {
 }
 
 void FVioX64JitBlock::Release() {
-#if OOOVIO_X64_JIT_HOST
+#if OOO_X64_JIT_HOST
     if (code_ptr && mapped_bytes > 0) {
 #ifdef _WIN32
         VirtualFree(code_ptr, 0, MEM_RELEASE);
@@ -1178,11 +1178,11 @@ std::string FVioX64JitBlock::DisassembleSummary() const {
 // FVioX64JitCompiler
 // ============================================================================
 bool FVioX64JitCompiler::IsSupportedOnHost() {
-    return OOOVIO_X64_JIT_HOST != 0;
+    return OOO_X64_JIT_HOST != 0;
 }
 
 bool FVioX64JitCompiler::HostSupportsAvx2() {
-#if OOOVIO_X64_JIT_HOST
+#if OOO_X64_JIT_HOST
     return HostSupportsAvx2FmaInternal();
 #else
     return false;
@@ -1190,7 +1190,7 @@ bool FVioX64JitCompiler::HostSupportsAvx2() {
 }
 
 bool FVioX64JitCompiler::HostSupportsAvx512F() {
-#if OOOVIO_X64_JIT_HOST && OOOVIO_HAS_AVX512_INTRIN
+#if OOO_X64_JIT_HOST && OOO_HAS_AVX512_INTRIN
     return HostSupportsAvx512FInternal();
 #else
     return false;
@@ -1216,7 +1216,7 @@ std::shared_ptr<FVioX64JitBlock> FVioX64JitCompiler::Compile(const FVioRegProgra
 std::shared_ptr<FVioX64JitBlock> FVioX64JitCompiler::CompileForMode(const FVioRegProgram& prog,
                                                                     bool double_mode,
                                                                     std::string* out_err) {
-#if !OOOVIO_X64_JIT_HOST
+#if !OOO_X64_JIT_HOST
     if (out_err) *out_err = "x86-64 JIT is not supported on this host architecture";
     return nullptr;
 #else
@@ -1514,7 +1514,7 @@ bool FVioX64JitCompiler::ExecuteDouble(const FVioX64JitBlock& block,
     return out_status == kStatusOk;
 }
 
-#if OOOVIO_X64_JIT_HOST
+#if OOO_X64_JIT_HOST
 template <EVioNeonVecOp Op>
 static void X64VecBatchTrampoline(const FVioSimdVec4* a,
                                   const FVioSimdVec4* b,
@@ -1527,7 +1527,7 @@ static void X64VecBatchTrampoline(const FVioSimdVec4* a,
 #endif
 
 std::shared_ptr<FVioX64JitBlock> FVioX64JitCompiler::CompileVectorBatchOp(EVioNeonVecOp op, std::string* out_err) {
-#if !OOOVIO_X64_JIT_HOST
+#if !OOO_X64_JIT_HOST
     if (out_err) *out_err = "x86-64 JIT unsupported";
     return nullptr;
 #else
@@ -1575,7 +1575,7 @@ bool FVioX64JitCompiler::ExecuteVectorBatch(const FVioX64JitBlock& blk,
                                             size_t count,
                                             float scalar_param) {
     if (!blk.code_ptr || !blk.is_simd_batch || blk.vec_op != op || !a) return false;
-#if OOOVIO_X64_JIT_HOST
+#if OOO_X64_JIT_HOST
     auto fn = reinterpret_cast<VecBatchFn>(blk.code_ptr);
     fn(a, b, out, out_scalars, count, scalar_param);
     return true;
@@ -1586,7 +1586,7 @@ bool FVioX64JitCompiler::ExecuteVectorBatch(const FVioX64JitBlock& blk,
 }
 
 std::shared_ptr<FVioX64JitBlock> FVioX64JitCompiler::CompilePcgKernel(EVioPcgJitKernelOp op, std::string* out_err) {
-#if !OOOVIO_X64_JIT_HOST
+#if !OOO_X64_JIT_HOST
     if (out_err) *out_err = "x86-64 JIT unsupported";
     return nullptr;
 #else
@@ -1708,4 +1708,4 @@ void FVioX64JitHotCache::Clear() {
     entries_.clear();
 }
 
-} // namespace ooovio
+} // namespace ooo

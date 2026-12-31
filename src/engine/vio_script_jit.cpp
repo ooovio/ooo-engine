@@ -1,4 +1,4 @@
-#include "ooovio/vio_script_jit.h"
+#include "ooo/vio_script_jit.h"
 
 #include <algorithm>
 #include <array>
@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 struct DecodedStackOp {
@@ -1068,4 +1068,4 @@ bool FVioScriptOptimizer::Execute(const FVioRegProgram& prog,
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -5,26 +5,26 @@
 
 #include <functional>
 
-#ifndef OOOVIO_FANIMNOTIFYEVENT_DEFINED
-#define OOOVIO_FANIMNOTIFYEVENT_DEFINED 1
+#ifndef OOO_FANIMNOTIFYEVENT_DEFINED
+#define OOO_FANIMNOTIFYEVENT_DEFINED 1
 struct FAnimNotifyEvent {
-    ooovio::Uuid7 NotifyId;
+    ooo::Uuid7 NotifyId;
     FName NotifyName = NAME_None;
     float TriggerTime = 0.0f;
-    std::function<void(class USkeletalMeshComponent*, const ooovio::Uuid7&)> Notify;
+    std::function<void(class USkeletalMeshComponent*, const ooo::Uuid7&)> Notify;
 
-    FAnimNotifyEvent() : NotifyId(ooovio::Uuid7::New()) {}
+    FAnimNotifyEvent() : NotifyId(ooo::Uuid7::New()) {}
     FAnimNotifyEvent(float InTriggerTime,
-                     std::function<void(class USkeletalMeshComponent*, const ooovio::Uuid7&)> InCallback,
-                     const ooovio::Uuid7& InId = ooovio::Uuid7::New())
-        : NotifyId(InId.IsValid() ? InId : ooovio::Uuid7::New())
+                     std::function<void(class USkeletalMeshComponent*, const ooo::Uuid7&)> InCallback,
+                     const ooo::Uuid7& InId = ooo::Uuid7::New())
+        : NotifyId(InId.IsValid() ? InId : ooo::Uuid7::New())
         , TriggerTime(InTriggerTime)
         , Notify(std::move(InCallback)) {}
 };
 #endif
 
 struct FAnimStateNode {
-    ooovio::Uuid7 StateId;
+    ooo::Uuid7 StateId;
     FName StateName;
     UAnimSequence* Sequence = nullptr;
     float PlayRate = 1.f;
@@ -32,28 +32,28 @@ struct FAnimStateNode {
 };
 
 struct FAnimStateTransition {
-    ooovio::Uuid7 FromStateId;
-    ooovio::Uuid7 ToStateId;
+    ooo::Uuid7 FromStateId;
+    ooo::Uuid7 ToStateId;
     float CrossfadeDuration = 0.2f;
     std::function<bool()> CanEnter;
 };
 
 class UAnimStateMachine : public UObject {
-    OOOVIO_DECLARE_CLASS(UAnimStateMachine, UObject, Engine)
+    OOO_DECLARE_CLASS(UAnimStateMachine, UObject, Engine)
 public:
     TArray<FAnimStateNode> States;
     TArray<FAnimStateTransition> Transitions;
-    ooovio::Uuid7 CurrentStateId;
-    ooovio::Uuid7 PreviousStateId;
+    ooo::Uuid7 CurrentStateId;
+    ooo::Uuid7 PreviousStateId;
     float CurrentStateTime = 0.f;
     float PreviousStateTime = 0.f;
     float BlendAlpha = 1.f;
     float BlendDuration = 0.f;
 
-    ooovio::Uuid7 AddState(FName Name, UAnimSequence* Seq, float PlayRate = 1.f, bool bLoop = true);
-    void AddTransition(const ooovio::Uuid7& FromId, const ooovio::Uuid7& ToId,
+    ooo::Uuid7 AddState(FName Name, UAnimSequence* Seq, float PlayRate = 1.f, bool bLoop = true);
+    void AddTransition(const ooo::Uuid7& FromId, const ooo::Uuid7& ToId,
                        float CrossfadeDuration, std::function<bool()> CanEnter);
-    void SetInitialState(const ooovio::Uuid7& StateId);
+    void SetInitialState(const ooo::Uuid7& StateId);
     FName GetCurrentStateName() const {
         for (const auto& s : States) {
             if (s.StateId == CurrentStateId) return s.StateName;
@@ -70,12 +70,12 @@ class UAnimMontage;
 class UVioControlRig;
 
 struct FAnimSlotMontageEntry {
-    ooovio::Uuid7 EntryId;
+    ooo::Uuid7 EntryId;
     FName SlotName = FName(TEXT("DefaultSlot"));
     FName BranchRootBone = NAME_None;
     int32 BlendDepth = 0;
     UAnimMontage* Montage = nullptr;
-    ooovio::Uuid7 CurrentSectionId = ooovio::Uuid7::Nil();
+    ooo::Uuid7 CurrentSectionId = ooo::Uuid7::Nil();
     float Position = 0.0f;
     float PlayRate = 1.0f;
     float ElapsedTime = 0.0f;
@@ -84,11 +84,11 @@ struct FAnimSlotMontageEntry {
     bool bBlendingOut = false;
     float BlendOutElapsed = 0.0f;
 
-    FAnimSlotMontageEntry() : EntryId(ooovio::Uuid7::New()) {}
+    FAnimSlotMontageEntry() : EntryId(ooo::Uuid7::New()) {}
 };
 
 class UAnimInstance : public UObject {
-    OOOVIO_DECLARE_CLASS(UAnimInstance, UObject, Engine)
+    OOO_DECLARE_CLASS(UAnimInstance, UObject, Engine)
 public:
     class USkeletalMeshComponent* OwningComponent = nullptr;
     UAnimStateMachine* StateMachine = nullptr;
@@ -114,15 +114,15 @@ public:
 
     float Montage_Play(UAnimSequence* MontageSeq, float InPlayRate = 1.f);
     float Montage_PlayAsset(UAnimMontage* Montage, float InPlayRate = 1.f);
-    ooovio::Uuid7 Montage_PlayInSlot(UAnimMontage* Montage,
+    ooo::Uuid7 Montage_PlayInSlot(UAnimMontage* Montage,
                                      FName SlotName,
                                      float InPlayRate = 1.f,
                                      FName BranchRootBone = NAME_None,
                                      int32 BlendDepth = 0,
-                                     const ooovio::Uuid7& StartSectionId = ooovio::Uuid7::Nil());
-    bool Montage_JumpToSection(const ooovio::Uuid7& SectionId, FName SlotName = NAME_None);
-    bool Montage_SetNextSection(const ooovio::Uuid7& FromSectionId,
-                                const ooovio::Uuid7& NextSectionId,
+                                     const ooo::Uuid7& StartSectionId = ooo::Uuid7::Nil());
+    bool Montage_JumpToSection(const ooo::Uuid7& SectionId, FName SlotName = NAME_None);
+    bool Montage_SetNextSection(const ooo::Uuid7& FromSectionId,
+                                const ooo::Uuid7& NextSectionId,
                                 FName SlotName = NAME_None);
     void Montage_Stop();
     void Montage_StopSlot(FName SlotName, bool bImmediate = false);

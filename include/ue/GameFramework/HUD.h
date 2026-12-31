@@ -5,7 +5,7 @@
 #include "Engine/Font.h"
 
 class AHUD : public AActor {
-    OOOVIO_DECLARE_CLASS(AHUD, AActor, Engine)
+    OOO_DECLARE_CLASS(AHUD, AActor, Engine)
 public:
     APlayerController* PlayerOwner = nullptr;
     UCanvas* Canvas = nullptr;

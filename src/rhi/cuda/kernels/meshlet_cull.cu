@@ -1,6 +1,6 @@
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/bvh.h"
-#include "ooovio/rhi.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/bvh.h"
+#include "ooo/rhi.h"
 
 #include <cuda_runtime.h>
 #include <math.h>
@@ -26,9 +26,9 @@ __device__ inline float len3_dev(const float v[3]) {
 // Kernel 1: VioMeshlet Parallel GPU Frustum + Normal-Cone + LOD DAG Culling
 // ============================================================================
 __global__ void cull_meshlets_kernel(
-    const ooovio::FVioMeshlet* __restrict__ meshlets,
+    const ooo::FVioMeshlet* __restrict__ meshlets,
     uint32_t meshlet_count,
-    const ooovio::GpuMat4* __restrict__ world_matrix,
+    const ooo::GpuMat4* __restrict__ world_matrix,
     const float* __restrict__ frustum_planes,
     float cam_x, float cam_y, float cam_z,
     float screen_error_threshold_px,
@@ -40,8 +40,8 @@ __global__ void cull_meshlets_kernel(
     const uint32_t mid = blockIdx.x * blockDim.x + threadIdx.x;
     if (mid >= meshlet_count) return;
 
-    const ooovio::FVioMeshlet m = meshlets[mid];
-    const ooovio::GpuMat4 W = *world_matrix;
+    const ooo::FVioMeshlet m = meshlets[mid];
+    const ooo::GpuMat4 W = *world_matrix;
 
     // Column vectors of column-major 4x4 model matrix
     const float c0[3] = {W.m[0],  W.m[1],  W.m[2]};
@@ -151,7 +151,7 @@ __device__ inline bool gi_intersect_aabb(const float orig[3], const float dir[3]
 }
 
 __device__ inline bool gi_intersect_tri(const float o[3], const float d[3], float max_t,
-                                        const ooovio::BVHTriangle& tri,
+                                        const ooo::BVHTriangle& tri,
                                         float& out_t, float out_n[3]) {
     const float e1[3] = {tri.v1[0] - tri.v0[0], tri.v1[1] - tri.v0[1], tri.v1[2] - tri.v0[2]};
     const float e2[3] = {tri.v2[0] - tri.v0[0], tri.v2[1] - tri.v0[1], tri.v2[2] - tri.v0[2]};
@@ -187,9 +187,9 @@ __device__ inline bool gi_intersect_tri(const float o[3], const float d[3], floa
     return true;
 }
 
-__device__ inline bool gi_trace_closest(const ooovio::BVHNode* __restrict__ nodes,
+__device__ inline bool gi_trace_closest(const ooo::BVHNode* __restrict__ nodes,
                                         uint32_t node_count,
-                                        const ooovio::BVHTriangle* __restrict__ tris,
+                                        const ooo::BVHTriangle* __restrict__ tris,
                                         const uint32_t* __restrict__ tri_indices,
                                         const float o[3], const float d[3], float max_t,
                                         float& out_t, float out_n[3], uint32_t& out_sec) {
@@ -214,7 +214,7 @@ __device__ inline bool gi_trace_closest(const ooovio::BVHNode* __restrict__ node
     stack[sp++] = 0u;
 
     while (sp > 0) {
-        const ooovio::BVHNode node = nodes[stack[--sp]];
+        const ooo::BVHNode node = nodes[stack[--sp]];
         if (node.count > 0u) {
             for (uint32_t i = 0; i < node.count; ++i) {
                 const uint32_t tid = tri_indices[node.left_or_first + i];
@@ -252,9 +252,9 @@ __device__ inline bool gi_trace_closest(const ooovio::BVHNode* __restrict__ node
     return hit_any;
 }
 
-__device__ inline bool gi_trace_any_hit(const ooovio::BVHNode* __restrict__ nodes,
+__device__ inline bool gi_trace_any_hit(const ooo::BVHNode* __restrict__ nodes,
                                         uint32_t node_count,
-                                        const ooovio::BVHTriangle* __restrict__ tris,
+                                        const ooo::BVHTriangle* __restrict__ tris,
                                         const uint32_t* __restrict__ tri_indices,
                                         const float o[3], const float d[3], float max_t) {
     if (node_count == 0) return false;
@@ -275,7 +275,7 @@ __device__ inline bool gi_trace_any_hit(const ooovio::BVHNode* __restrict__ node
     stack[sp++] = 0u;
 
     while (sp > 0) {
-        const ooovio::BVHNode node = nodes[stack[--sp]];
+        const ooo::BVHNode node = nodes[stack[--sp]];
         if (node.count > 0u) {
             for (uint32_t i = 0; i < node.count; ++i) {
                 const uint32_t tid = tri_indices[node.left_or_first + i];
@@ -298,9 +298,9 @@ __device__ inline bool gi_trace_any_hit(const ooovio::BVHNode* __restrict__ node
 }
 
 __global__ void gi_probe_trace_kernel(
-    const ooovio::BVHNode* __restrict__ nodes,
+    const ooo::BVHNode* __restrict__ nodes,
     uint32_t node_count,
-    const ooovio::BVHTriangle* __restrict__ tris,
+    const ooo::BVHTriangle* __restrict__ tris,
     const uint32_t* __restrict__ tri_indices,
     const float* __restrict__ section_albedos,
     uint32_t section_count,
@@ -439,10 +439,10 @@ __global__ void gi_probe_trace_kernel(
 
 } // namespace
 
-extern "C" int ooovio_cuda_cull_meshlets(
-    const ooovio::FVioMeshlet* d_meshlets,
+extern "C" int ooo_cuda_cull_meshlets(
+    const ooo::FVioMeshlet* d_meshlets,
     uint32_t meshlet_count,
-    const ooovio::GpuMat4* d_world_matrix,
+    const ooo::GpuMat4* d_world_matrix,
     const float* d_frustum_planes,
     const float camera_pos[3],
     float screen_error_threshold_px,
@@ -479,10 +479,10 @@ extern "C" int ooovio_cuda_cull_meshlets(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_gi_probe_trace(
-    const ooovio::BVHNode* d_nodes,
+extern "C" int ooo_cuda_gi_probe_trace(
+    const ooo::BVHNode* d_nodes,
     uint32_t node_count,
-    const ooovio::BVHTriangle* d_tris,
+    const ooo::BVHTriangle* d_tris,
     const uint32_t* d_tri_indices,
     const float* d_section_albedos,
     uint32_t section_count,
@@ -757,8 +757,8 @@ __global__ void bake_surface_cache_probes_cuda_kernel(
 }
 
 __global__ void hiz_occlusion_cull_cuda_kernel(
-    const ooovio::FVioMeshlet* __restrict__ meshlets, uint32_t meshlet_count,
-    const ooovio::GpuMat4* __restrict__ world_m, const ooovio::GpuMat4* __restrict__ prev_vp,
+    const ooo::FVioMeshlet* __restrict__ meshlets, uint32_t meshlet_count,
+    const ooo::GpuMat4* __restrict__ world_m, const ooo::GpuMat4* __restrict__ prev_vp,
     const float* __restrict__ frustum_planes, float cam_x, float cam_y, float cam_z,
     const float* __restrict__ hiz_mip0, int hiz_w, int hiz_h,
     float screen_err_px, float proj_factor,
@@ -766,8 +766,8 @@ __global__ void hiz_occlusion_cull_cuda_kernel(
 {
     uint32_t mid = blockIdx.x * blockDim.x + threadIdx.x;
     if (mid >= meshlet_count) return;
-    ooovio::FVioMeshlet m = meshlets[mid];
-    ooovio::GpuMat4 W = *world_m;
+    ooo::FVioMeshlet m = meshlets[mid];
+    ooo::GpuMat4 W = *world_m;
     float wc[3] = {
         W.m[0]*m.bound_center[0] + W.m[4]*m.bound_center[1] + W.m[8]*m.bound_center[2] + W.m[12],
         W.m[1]*m.bound_center[0] + W.m[5]*m.bound_center[1] + W.m[9]*m.bound_center[2] + W.m[13],
@@ -788,7 +788,7 @@ __global__ void hiz_occlusion_cull_cuda_kernel(
     if (!(err_px <= screen_err_px && p_px > screen_err_px)) return;
 
     if (hiz_mip0 && hiz_w > 0 && hiz_h > 0) {
-        ooovio::GpuMat4 VP = *prev_vp;
+        ooo::GpuMat4 VP = *prev_vp;
         float fp[3] = {wc[0] - (dx / dlen) * wr, wc[1] - (dy / dlen) * wr, wc[2] - (dz / dlen) * wr};
         float cw = VP.m[3]*fp[0] + VP.m[7]*fp[1] + VP.m[11]*fp[2] + VP.m[15];
         if (cw > 1e-3f) {
@@ -832,7 +832,7 @@ __global__ void auto_exposure_histogram_cuda_kernel(
 
 } // namespace
 
-extern "C" int ooovio_cuda_sdf_gi_probe_trace_ex(
+extern "C" int ooo_cuda_sdf_gi_probe_trace_ex(
     const float* d_sdf_voxels, int rx, int ry, int rz,
     const float bounds_min[3], const float bounds_max[3],
     int nx, int ny, int nz,
@@ -854,7 +854,7 @@ extern "C" int ooovio_cuda_sdf_gi_probe_trace_ex(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_sdf_gi_probe_trace(
+extern "C" int ooo_cuda_sdf_gi_probe_trace(
     const float* d_sdf_voxels, int rx, int ry, int rz,
     const float bounds_min[3], const float bounds_max[3],
     int nx, int ny, int nz,
@@ -874,9 +874,9 @@ extern "C" int ooovio_cuda_sdf_gi_probe_trace(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_hiz_occlusion_cull(
-    const ooovio::FVioMeshlet* d_meshlets, uint32_t meshlet_count,
-    const ooovio::GpuMat4* d_world_matrix, const ooovio::GpuMat4* d_prev_vp,
+extern "C" int ooo_cuda_hiz_occlusion_cull(
+    const ooo::FVioMeshlet* d_meshlets, uint32_t meshlet_count,
+    const ooo::GpuMat4* d_world_matrix, const ooo::GpuMat4* d_prev_vp,
     const float* d_frustum_planes, const float camera_pos[3],
     const float* d_hiz_mip0, int hiz_w, int hiz_h,
     float screen_error_threshold_px, float fov_y_rad, float viewport_height_px,
@@ -895,7 +895,7 @@ extern "C" int ooovio_cuda_hiz_occlusion_cull(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_auto_exposure_histogram(
+extern "C" int ooo_cuda_auto_exposure_histogram(
     const float* d_hdr_rgba, int width, int height, uint32_t* d_out_hist64, void* cuda_stream)
 {
     if (width <= 0 || height <= 0) return 0;
@@ -909,8 +909,8 @@ extern "C" int ooovio_cuda_auto_exposure_histogram(
 
 namespace {
 __global__ void clustered_light_cull_cuda_kernel(
-    const ooovio::GpuClusteredLight* __restrict__ lights, uint32_t light_count,
-    const ooovio::GpuFrameConstants* __restrict__ frame,
+    const ooo::GpuClusteredLight* __restrict__ lights, uint32_t light_count,
+    const ooo::GpuFrameConstants* __restrict__ frame,
     uint32_t* __restrict__ out_cluster_counts,
     uint32_t* __restrict__ out_cluster_indices)
 {
@@ -961,9 +961,9 @@ __global__ void clustered_light_cull_cuda_kernel(
 }
 } // namespace
 
-extern "C" int ooovio_cuda_clustered_light_cull(
-    const ooovio::GpuClusteredLight* d_lights, uint32_t light_count,
-    const ooovio::GpuFrameConstants* d_frame,
+extern "C" int ooo_cuda_clustered_light_cull(
+    const ooo::GpuClusteredLight* d_lights, uint32_t light_count,
+    const ooo::GpuFrameConstants* d_frame,
     uint32_t* d_out_cluster_counts, uint32_t* d_out_cluster_indices,
     void* cuda_stream)
 {
@@ -983,9 +983,9 @@ namespace {
 
 __global__ void vsm_mark_pages_cuda_kernel(
     const float* __restrict__ depth_buffer, int width, int height,
-    const ooovio::GpuMat4* __restrict__ inv_view_proj,
+    const ooo::GpuMat4* __restrict__ inv_view_proj,
     float cam_x, float cam_y, float cam_z,
-    const ooovio::GpuMat4* __restrict__ clipmap_vps,
+    const ooo::GpuMat4* __restrict__ clipmap_vps,
     float dist0, float dist1, float dist2, float dist3,
     uint32_t* __restrict__ d_page_requests)
 {
@@ -1140,15 +1140,15 @@ __device__ inline void eval_curl_turbulence_dev(float x, float y, float z,
 }
 
 __global__ void particle_sim_cuda_kernel(
-    const ooovio::GpuParticleSimParams* __restrict__ params,
-    ooovio::GpuParticleState* __restrict__ particles,
+    const ooo::GpuParticleSimParams* __restrict__ params,
+    ooo::GpuParticleState* __restrict__ particles,
     uint32_t count)
 {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
 
-    const ooovio::GpuParticleSimParams prm = *params;
-    ooovio::GpuParticleState p = particles[idx];
+    const ooo::GpuParticleSimParams prm = *params;
+    ooo::GpuParticleState p = particles[idx];
 
     const float dt = prm.gravity_dt[3];
     const float life = p.vel_life[3];
@@ -1203,19 +1203,19 @@ __global__ void particle_sim_cuda_kernel(
 }
 
 __global__ void bvh_refit_cuda_kernel(
-    ooovio::BVHNode* __restrict__ nodes,
+    ooo::BVHNode* __restrict__ nodes,
     uint32_t node_count,
-    const ooovio::BVHTriangle* __restrict__ tris,
+    const ooo::BVHTriangle* __restrict__ tris,
     const uint32_t* __restrict__ tri_indices)
 {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= node_count) return;
-    ooovio::BVHNode n = nodes[idx];
+    ooo::BVHNode n = nodes[idx];
     if (n.count == 0u) return;
     float bmin[3] = {1e30f, 1e30f, 1e30f};
     float bmax[3] = {-1e30f, -1e30f, -1e30f};
     for (uint32_t i = 0u; i < n.count; ++i) {
-        const ooovio::BVHTriangle& t = tris[tri_indices[n.left_or_first + i]];
+        const ooo::BVHTriangle& t = tris[tri_indices[n.left_or_first + i]];
         for (int a = 0; a < 3; ++a) {
             bmin[a] = fminf(bmin[a], fminf(t.v0[a], fminf(t.v1[a], t.v2[a])));
             bmax[a] = fmaxf(bmax[a], fmaxf(t.v0[a], fmaxf(t.v1[a], t.v2[a])));
@@ -1253,11 +1253,11 @@ __global__ void xpbd_cloth_step_cuda_kernel(
 
 } // namespace
 
-extern "C" int ooovio_cuda_vsm_mark_pages(
+extern "C" int ooo_cuda_vsm_mark_pages(
     const float* d_depth_buffer, int width, int height,
-    const ooovio::GpuMat4* d_inv_view_proj,
+    const ooo::GpuMat4* d_inv_view_proj,
     const float camera_pos[3],
-    const ooovio::GpuMat4* d_clipmap_vps,
+    const ooo::GpuMat4* d_clipmap_vps,
     const float clipmap_max_dists[4],
     uint32_t* d_page_requests,
     void* cuda_stream)
@@ -1276,7 +1276,7 @@ extern "C" int ooovio_cuda_vsm_mark_pages(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_svgf_atrous_denoise(
+extern "C" int ooo_cuda_svgf_atrous_denoise(
     const float* d_in_radiance_var,
     const float* d_normal_rough,
     const float* d_depth_buf,
@@ -1297,9 +1297,9 @@ extern "C" int ooovio_cuda_svgf_atrous_denoise(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_particle_sim(
-    const ooovio::GpuParticleSimParams* d_params,
-    ooovio::GpuParticleState* d_particles,
+extern "C" int ooo_cuda_particle_sim(
+    const ooo::GpuParticleSimParams* d_params,
+    ooo::GpuParticleState* d_particles,
     uint32_t count,
     void* cuda_stream)
 {
@@ -1311,7 +1311,7 @@ extern "C" int ooovio_cuda_particle_sim(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_bake_surface_cache_probes(
+extern "C" int ooo_cuda_bake_surface_cache_probes(
     const float* d_in_sh4x4,
     uint32_t probe_count,
     float* d_out_band0_rgba,
@@ -1330,10 +1330,10 @@ extern "C" int ooovio_cuda_bake_surface_cache_probes(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_bvh_refit(
-    ooovio::BVHNode* d_nodes,
+extern "C" int ooo_cuda_bvh_refit(
+    ooo::BVHNode* d_nodes,
     uint32_t node_count,
-    const ooovio::BVHTriangle* d_tris,
+    const ooo::BVHTriangle* d_tris,
     const uint32_t* d_tri_indices,
     void* cuda_stream)
 {
@@ -1345,7 +1345,7 @@ extern "C" int ooovio_cuda_bvh_refit(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_xpbd_cloth_step(
+extern "C" int ooo_cuda_xpbd_cloth_step(
     float* d_pos_inv_mass,
     float* d_vel,
     uint32_t particle_count,

@@ -10,7 +10,7 @@ assignees: ''
 - **OS & Architecture**: (e.g., Windows 11 x64, macOS 15 ARM64, Ubuntu 24.04 x64)
 - **GPU & Driver**: (e.g., RTX 4070 SUPER / Driver XXX, Apple M2 Ultra, D3D12 WARP, Headless CI)
 - **RHI Backend(s)**: (Metal 3 / Vulkan 1.3 / Direct3D 12 SM 6.5 / CUDA 13.5)
-- **Build Configuration**: (e.g., CMake Release, Makefile, `-DOOOVIO_ENABLE_CUDA=ON`)
+- **Build Configuration**: (e.g., CMake Release, Makefile, `-DOOO_ENABLE_CUDA=ON`)
 - **Commit SHA**:
 
 ## Reproduction Steps

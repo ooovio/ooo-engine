@@ -1,11 +1,11 @@
 #include "test_framework.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/builder.h"
-#include "ooovio/rhi.h"
-#include "ooovio/bvh.h"
-#include "ooovio/window.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/audio.h"
+#include "ooo/engine_paths.h"
+#include "ooo/builder.h"
+#include "ooo/rhi.h"
+#include "ooo/bvh.h"
+#include "ooo/window.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/audio.h"
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/Character.h"
 #include "ue/GameFramework/PlayerController.h"
@@ -17,29 +17,29 @@
 #include <string>
 #include <vector>
 
-OOOVIO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
-    using namespace ooovio;
+OOO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
+    using namespace ooo;
 
     // 1. Native Windows MSVC cl.exe + link.exe
     FModuleCompileCommandSpec msvc_c;
     msvc_c.toolchain = EToolchainKind::MsvcWindows;
     msvc_c.api_macro = "ACTIONROGUELIKE_API=DLLEXPORT";
     msvc_c.standalone_gen_cpp = true;
-    msvc_c.include_dirs = {"C:/ooovio/include", "C:/ooovio/include/ue"};
+    msvc_c.include_dirs = {"C:/ooo/include", "C:/ooo/include/ue"};
     msvc_c.src_path = "C:/proj/Source/ActionRoguelike/Foo.cpp";
     msvc_c.obj_path = "C:/proj/Obj/Foo.cpp.obj";
     std::string msvc_ccmd = FormatModuleCompileCommand(msvc_c);
     CHECK(msvc_ccmd.find("cl.exe") != std::string::npos);
     CHECK(msvc_ccmd.find("/nologo /c /O2 /std:c++20 /EHsc /MD /W3 /bigobj /utf-8") != std::string::npos);
     CHECK(msvc_ccmd.find("/DACTIONROGUELIKE_API=DLLEXPORT") != std::string::npos);
-    CHECK(msvc_ccmd.find("/DOOOVIO_STANDALONE_GEN_CPP=1") != std::string::npos);
+    CHECK(msvc_ccmd.find("/DOOO_STANDALONE_GEN_CPP=1") != std::string::npos);
     CHECK(msvc_ccmd.find("/Fo\"C:/proj/Obj/Foo.cpp.obj\"") != std::string::npos);
 
     FModuleLinkCommandSpec msvc_l;
     msvc_l.toolchain = EToolchainKind::MsvcWindows;
     msvc_l.module_name = "ActionRoguelike";
     msvc_l.obj_paths = {"C:/proj/Obj/Foo.cpp.obj"};
-    msvc_l.engine_lib_dir = "C:/ooovio/build";
+    msvc_l.engine_lib_dir = "C:/ooo/build";
     msvc_l.out_lib_path = "C:/proj/Binaries/ActionRoguelike.dll";
     std::string msvc_lcmd = FormatModuleLinkCommand(msvc_l);
     CHECK(msvc_lcmd.find("link.exe") != std::string::npos);
@@ -91,8 +91,8 @@ OOOVIO_TEST(XPlat_MsvcAndClangBuildCommandFormatting) {
     CHECK(lin_lcmd.find("-looo") != std::string::npos);
 }
 
-OOOVIO_TEST(XPlat_GamepadInputToCharacterMovement) {
-    using namespace ooovio;
+OOO_TEST(XPlat_GamepadInputToCharacterMovement) {
+    using namespace ooo;
 
     auto world = std::make_unique<UWorld>();
     auto* pc = world->SpawnActor<APlayerController>();
@@ -147,8 +147,8 @@ OOOVIO_TEST(XPlat_GamepadInputToCharacterMovement) {
     CHECK(!pc->IsInputKeyDown(EKeys::Gamepad_RightTrigger));
 }
 
-OOOVIO_TEST(XPlat_AnimNotifySpatialAudio3D) {
-    using namespace ooovio;
+OOO_TEST(XPlat_AnimNotifySpatialAudio3D) {
+    using namespace ooo;
 
     auto& audio = AudioEngine::Get();
     audio.StopAll();
@@ -188,8 +188,8 @@ OOOVIO_TEST(XPlat_AnimNotifySpatialAudio3D) {
     audio.StopAll();
 }
 
-OOOVIO_TEST(XPlat_HlslDx12CudaCbufferAndWinLinuxPortabilityAudit) {
-    using namespace ooovio;
+OOO_TEST(XPlat_HlslDx12CudaCbufferAndWinLinuxPortabilityAudit) {
+    using namespace ooo;
 
     // 1. Exact GPU & BVH POD ABI sizes across Metal 3, DX12 HLSL & CUDA
     CHECK_EQ(sizeof(GpuVertex), 32u);
@@ -202,7 +202,7 @@ OOOVIO_TEST(XPlat_HlslDx12CudaCbufferAndWinLinuxPortabilityAudit) {
     CHECK_EQ(sizeof(BVHNode), 32u);
 
     auto readAll = [](const std::string& rel) -> std::string {
-        std::string full = ooovio::ResolveEngineFilePath(rel);
+        std::string full = ooo::ResolveEngineFilePath(rel);
         std::ifstream ifs(full);
         if (!ifs.is_open()) return {};
         std::ostringstream oss;
@@ -211,7 +211,7 @@ OOOVIO_TEST(XPlat_HlslDx12CudaCbufferAndWinLinuxPortabilityAudit) {
     };
 
     // 2. DX12 HLSL structural parity & shader entry points
-    const std::string hlsl = readAll("src/rhi/dx12/shaders/ooovio_dx12.hlsl");
+    const std::string hlsl = readAll("src/rhi/dx12/shaders/ooo_dx12.hlsl");
     CHECK(!hlsl.empty());
     CHECK(hlsl.find("struct GpuVertex") != std::string::npos);
     CHECK(hlsl.find("struct GpuSkinVertex") != std::string::npos);
@@ -255,7 +255,7 @@ OOOVIO_TEST(XPlat_HlslDx12CudaCbufferAndWinLinuxPortabilityAudit) {
     const std::string dockerfile = readAll("Dockerfile.linux");
     CHECK(dockerfile.find("FROM ubuntu:24.04") != std::string::npos);
     CHECK(dockerfile.find("ooo-tests") != std::string::npos);
-    // Verify phased `namespace ooo = ooovio;` alias (Issue #22)
+    // Verify phased `namespace ooo = ooo;` alias (Issue #22)
     ooo::Uuid7 alias_id = ooo::Uuid7::New();
     CHECK(alias_id.IsValid());
 

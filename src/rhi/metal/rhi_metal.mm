@@ -1,11 +1,11 @@
-#include "ooovio/rhi_metal.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/vio_font.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/vio_vsm.h"
-#include "ooovio/ddc.h"
-#include "ooovio/telemetry.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/engine_paths.h"
+#include "ooo/vio_font.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/vio_vsm.h"
+#include "ooo/ddc.h"
+#include "ooo/telemetry.h"
 #include "ue/Engine/Engine.h"
 
 #define FVector Carbon_FVector
@@ -33,7 +33,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 static const std::string& ResolveMetalCliPath() {
@@ -83,8 +83,8 @@ static id<MTLLibrary> CompileMslToMetalLibrary(id<MTLDevice> device,
         const std::string uid = Uuid7::New().ToString();
         fs::path tmp_dir = fs::temp_directory_path(ec);
         if (ec) tmp_dir = "/tmp";
-        fs::path in_p = tmp_dir / ("ooovio_msl_" + uid + ".metal");
-        fs::path out_p = tmp_dir / ("ooovio_msl_" + uid + ".metallib");
+        fs::path in_p = tmp_dir / ("ooo_msl_" + uid + ".metal");
+        fs::path out_p = tmp_dir / ("ooo_msl_" + uid + ".metallib");
         bool wrote = false;
         {
             std::ofstream ofs(in_p, std::ios::binary | std::ios::trunc);
@@ -298,14 +298,14 @@ struct alignas(16) SurfaceCacheGpuUniformsGpu {
 static_assert(sizeof(SurfaceCacheGpuUniformsGpu) == 48, "SurfaceCacheGpuUniformsGpu layout must match shaders");
 
 static std::string DefaultShaderCachePath() {
-    if (const char* env_p = std::getenv("OOOVIO_PSO_CACHE_PATH"); env_p && *env_p) {
+    if (const char* env_p = std::getenv("OOO_PSO_CACHE_PATH"); env_p && *env_p) {
         return std::string(env_p);
     }
-    if (const char* ddc_p = std::getenv("OOOVIO_DDC_DIR"); ddc_p && *ddc_p) {
+    if (const char* ddc_p = std::getenv("OOO_DDC_DIR"); ddc_p && *ddc_p) {
         return std::string(ddc_p) + "/metal_pso_cache_v1.metallib";
     }
     const char* home = std::getenv("HOME");
-    std::string dir = home ? (std::string(home) + "/.cache/ooovio") : "/tmp/ooovio_cache";
+    std::string dir = home ? (std::string(home) + "/.cache/ooo") : "/tmp/ooo_cache";
     return dir + "/metal_pso_cache_v1.metallib";
 }
 
@@ -338,8 +338,8 @@ static void ExtractFrustumPlanesFromVP(const GpuMat4& vp, float out_planes[6][4]
 
 static std::string LoadMetalShaderSource() {
     std::vector<std::string> candidates;
-    if (const char* env_dir = std::getenv("OOOVIO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
-        candidates.push_back(std::string(env_dir) + "/ooovio_metal.metal");
+    if (const char* env_dir = std::getenv("OOO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
+        candidates.push_back(std::string(env_dir) + "/ooo_metal.metal");
     }
     {
         char exe_buf[4096]{};
@@ -348,13 +348,13 @@ static std::string LoadMetalShaderSource() {
             std::error_code ec;
             fs::path exe_p = fs::weakly_canonical(fs::path(exe_buf), ec);
             if (!ec) {
-                candidates.push_back((exe_p.parent_path() / "../Shaders/ooovio_metal.metal").string());
-                candidates.push_back((exe_p.parent_path() / "Shaders/ooovio_metal.metal").string());
+                candidates.push_back((exe_p.parent_path() / "../Shaders/ooo_metal.metal").string());
+                candidates.push_back((exe_p.parent_path() / "Shaders/ooo_metal.metal").string());
             }
         }
     }
-    candidates.push_back(ResolveEngineFilePath("src/rhi/metal/shaders/ooovio_metal.metal"));
-    candidates.push_back("src/rhi/metal/shaders/ooovio_metal.metal");
+    candidates.push_back(ResolveEngineFilePath("src/rhi/metal/shaders/ooo_metal.metal"));
+    candidates.push_back("src/rhi/metal/shaders/ooo_metal.metal");
     for (const auto& p : candidates) {
         std::ifstream f(p);
         if (f) {
@@ -403,7 +403,7 @@ public:
 
             device_ = MTLCreateSystemDefaultDevice();
             if (!device_) {
-                Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Error, "MTLCreateSystemDefaultDevice() returned nil");
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, "MTLCreateSystemDefaultDevice() returned nil");
                 return false;
             }
             NSString* devName = [device_ name];
@@ -414,11 +414,11 @@ public:
             }
             is_paravirtual_ = is_paravirtual;
             supports_metal3_ = supports_metal3;
-            const char* allow_pv = std::getenv("OOOVIO_ALLOW_PARAVIRTUAL_METAL");
+            const char* allow_pv = std::getenv("OOO_ALLOW_PARAVIRTUAL_METAL");
             if (is_paravirtual && !(allow_pv && allow_pv[0] == '1')) {
-                Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Warning,
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning,
                     "Metal 3 hardware unavailable (Apple Paravirtual VM GPU detected: " +
-                    DeviceName() + "); set OOOVIO_ALLOW_PARAVIRTUAL_METAL=1 to force init");
+                    DeviceName() + "); set OOO_ALLOW_PARAVIRTUAL_METAL=1 to force init");
                 device_ = nil;
                 return false;
             }
@@ -765,7 +765,7 @@ public:
 
             CreateTargets(width_, height_);
             initialized_ = true;
-            Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Display,
+            Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Display,
                                      "Metal 3 RHI initialized on " + DeviceName() +
                                      " (" + std::to_string(width_) + "x" + std::to_string(height_) + ")");
             return true;
@@ -1096,7 +1096,7 @@ public:
             id<MTLLibrary> lib = CompileMslToMetalLibrary(device_, shader_source, true, &err);
             if (!lib) {
                 std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "compile error";
-                Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Warning, "Custom material MSL compile failed: " + msg);
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning, "Custom material MSL compile failed: " + msg);
                 return false;
             }
             id<MTLFunction> fsFn = [lib newFunctionWithName:@"custom_pbr_fs"];
@@ -1337,7 +1337,7 @@ public:
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status == MTLCommandBufferStatusError && cb.error) {
-                std::fprintf(stderr, "LogOoovioMetal: Error: Metal command buffer error: %s\n",
+                std::fprintf(stderr, "LogOooMetal: Error: Metal command buffer error: %s\n",
                              cb.error.localizedDescription ? cb.error.localizedDescription.UTF8String : "unknown");
             }
             std::memcpy(&out_visible_count, [indirect_vis_cnt_buf_ contents], sizeof(uint32_t));
@@ -1810,7 +1810,7 @@ public:
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status == MTLCommandBufferStatusError && cb.error) {
-                std::fprintf(stderr, "LogOoovioMetal: Error: Metal command buffer error: %s\n",
+                std::fprintf(stderr, "LogOooMetal: Error: Metal command buffer error: %s\n",
                              cb.error.localizedDescription ? cb.error.localizedDescription.UTF8String : "unknown");
             }
 
@@ -2366,7 +2366,7 @@ public:
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status == MTLCommandBufferStatusError && cb.error) {
-                std::fprintf(stderr, "LogOoovioMetal: Error: Metal command buffer error: %s\n",
+                std::fprintf(stderr, "LogOooMetal: Error: Metal command buffer error: %s\n",
                              cb.error.localizedDescription ? cb.error.localizedDescription.UTF8String : "unknown");
             }
 
@@ -2403,7 +2403,7 @@ public:
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status == MTLCommandBufferStatusError && cb.error) {
-                std::fprintf(stderr, "LogOoovioMetal: Error: Metal command buffer error: %s\n",
+                std::fprintf(stderr, "LogOooMetal: Error: Metal command buffer error: %s\n",
                              cb.error.localizedDescription ? cb.error.localizedDescription.UTF8String : "unknown");
             }
 
@@ -3225,7 +3225,7 @@ public:
                         static bool logged_ind_missing = false;
                         if (!logged_ind_missing) {
                             logged_ind_missing = true;
-                            Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Warning,
+                            Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning,
                                 "GPU-driven indirect path unavailable: icb=" + std::to_string(indirect_cmd_buf_ != nil) +
                                 " enc_pso=" + std::to_string(indirect_encode_pbr_pso_ != nil) +
                                 " pbr_pso=" + std::to_string(pbr_indirect_opaque_pso_ != nil));
@@ -5031,7 +5031,7 @@ public:
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status == MTLCommandBufferStatusError && cb.error) {
-                std::fprintf(stderr, "LogOoovioMetal: Error: Metal command buffer error: %s\n",
+                std::fprintf(stderr, "LogOooMetal: Error: Metal command buffer error: %s\n",
                              cb.error.localizedDescription ? cb.error.localizedDescription.UTF8String : "unknown");
             }
             if (last_gpu_driven_stats_.indirect_submitted > 0u && indirect_counts_buf_) {
@@ -5743,14 +5743,14 @@ private:
     bool BuildCoreShaderPipelines() {
         std::string src = LoadMetalShaderSource();
         if (src.empty()) {
-            Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Error, "Could not load ooovio_metal.metal shader source");
+            Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, "Could not load ooo_metal.metal shader source");
             return false;
         }
         NSError* err = nil;
         library_ = CompileMslToMetalLibrary(device_, src, true, &err);
         if (!library_) {
             std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown shader error";
-            Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Error, "Metal shader compile failed: " + msg);
+            Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, "Metal shader compile failed: " + msg);
             return false;
         }
 
@@ -5769,7 +5769,7 @@ private:
                                                                                        error:&cerr];
             if (!pso) {
                 std::string msg = cerr ? std::string([[cerr localizedDescription] UTF8String]) : "nil pso";
-                Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Warning,
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning,
                     std::string("Compute PSO creation failed for ") + [fnName UTF8String] + ": " + msg);
             }
             if (pso && binary_archive_) {
@@ -5792,7 +5792,7 @@ private:
             if (!pso) {
                 std::string msg = perr ? std::string([[perr localizedDescription] UTF8String]) : "nil pso";
                 std::string fn = d.fragmentFunction && d.fragmentFunction.name ? std::string([d.fragmentFunction.name UTF8String]) : "unknown";
-                Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Warning,
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning,
                     "Render PSO creation failed for " + fn + ": " + msg);
             }
             if (pso && binary_archive_) {
@@ -6534,4 +6534,4 @@ std::unique_ptr<IRHIDevice> CreateMetalRHIDevice() {
     return std::make_unique<MetalRHIDevice>();
 }
 
-} // namespace ooovio
+} // namespace ooo

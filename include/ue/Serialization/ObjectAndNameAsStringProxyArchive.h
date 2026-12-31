@@ -3,8 +3,8 @@
 #include "CoreMinimal.h"
 #include "Serialization/MemoryReader.h"
 
-#ifndef OOOVIO_FMEMORYWRITER_DEFINED
-#define OOOVIO_FMEMORYWRITER_DEFINED 1
+#ifndef OOO_FMEMORYWRITER_DEFINED
+#define OOO_FMEMORYWRITER_DEFINED 1
 class FMemoryWriter : public FArchive {
 public:
     explicit FMemoryWriter(TArray<uint8>& InBytes, bool bInIsPersistent = false, bool bSetOffset = false)
@@ -73,7 +73,7 @@ public:
             if (Path.IsEmpty()) {
                 Obj = nullptr;
             } else if (bLoadIfFindFails) {
-                Obj = ooovio::LoadAssetObject(UObject::StaticClass(), nullptr, *Path);
+                Obj = ooo::LoadAssetObject(UObject::StaticClass(), nullptr, *Path);
             } else {
                 Obj = nullptr;
             }

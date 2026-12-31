@@ -70,10 +70,10 @@ if [ "${AUDIT_PTXAS}" -eq 1 ]; then
 fi
 
 echo ""
-echo "[2/5] Configuring CMake with -DOOOVIO_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}..."
+echo "[2/5] Configuring CMake with -DOOO_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}..."
 cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-    -DOOOVIO_ENABLE_CUDA=ON \
+    -DOOO_ENABLE_CUDA=ON \
     -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
     "${CMAKE_EXTRA_ARGS[@]}"
 

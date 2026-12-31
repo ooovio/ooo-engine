@@ -1,12 +1,12 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/ddc.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/renderer.h"
-#include "ooovio/bvh.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/uuid7.h"
+#include "ooo/ddc.h"
+#include "ooo/texture_decode.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/renderer.h"
+#include "ooo/bvh.h"
+#include "ooo/material_compiler.h"
+#include "ooo/uuid7.h"
 #include "ue/Engine/World.h"
 #include "ue/Components/StaticMeshComponent.h"
 #include "ue/ProceduralMeshComponent.h"
@@ -20,14 +20,14 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(DDC_Blake3PutGetTamperRejectAndLruEviction) {
-    using namespace ooovio;
+OOO_TEST(DDC_Blake3PutGetTamperRejectAndLruEviction) {
+    using namespace ooo;
 
     auto& ddc = DerivedDataCache::Get();
     const std::string prev_dir = ddc.GetCacheDir();
     const bool prev_en = ddc.IsEnabled();
 
-    fs::path tmp_ddc = fs::temp_directory_path() / ("ooovio_ddc_test_" + Uuid7::New().ToString());
+    fs::path tmp_ddc = fs::temp_directory_path() / ("ooo_ddc_test_" + Uuid7::New().ToString());
     ddc.SetCacheDir(tmp_ddc.string());
     ddc.SetEnabled(true);
     ddc.ResetStats();
@@ -107,15 +107,15 @@ OOOVIO_TEST(DDC_Blake3PutGetTamperRejectAndLruEviction) {
 }
 
 #if defined(__APPLE__)
-OOOVIO_TEST(DDC_MetalBinaryArchiveAutoPersistenceRoundTrip) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("DDC_MetalBinaryArchiveAutoPersistenceRoundTrip");
-    fs::path cache_file = fs::temp_directory_path() / ("ooovio_ba_" + Uuid7::New().ToString() + ".metallib");
+OOO_TEST(DDC_MetalBinaryArchiveAutoPersistenceRoundTrip) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_PLATFORM_GPU("DDC_MetalBinaryArchiveAutoPersistenceRoundTrip");
+    fs::path cache_file = fs::temp_directory_path() / ("ooo_ba_" + Uuid7::New().ToString() + ".metallib");
     std::error_code ec;
     fs::remove(cache_file, ec);
 
     {
-        auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+        auto dev = ooo_test::CreatePlatformTestRHIDevice();
         CHECK(dev != nullptr);
         dev->SetShaderCachePath(cache_file.string());
         CHECK(dev->Initialize(64, 64, true, nullptr));
@@ -125,7 +125,7 @@ OOOVIO_TEST(DDC_MetalBinaryArchiveAutoPersistenceRoundTrip) {
     CHECK(fs::is_regular_file(cache_file, ec));
 
     {
-        auto dev2 = ooovio_test::CreatePlatformTestRHIDevice();
+        auto dev2 = ooo_test::CreatePlatformTestRHIDevice();
         dev2->SetShaderCachePath(cache_file.string());
         CHECK(dev2->Initialize(64, 64, true, nullptr));
         CHECK(dev2->WasLastShaderCacheHit());
@@ -134,14 +134,14 @@ OOOVIO_TEST(DDC_MetalBinaryArchiveAutoPersistenceRoundTrip) {
     fs::remove(cache_file, ec);
 }
 
-OOOVIO_TEST(DDC_AsyncColdShaderPrewarmAndHotSwap) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("DDC_AsyncColdShaderPrewarmAndHotSwap");
+OOO_TEST(DDC_AsyncColdShaderPrewarmAndHotSwap) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_PLATFORM_GPU("DDC_AsyncColdShaderPrewarmAndHotSwap");
     auto& ddc = DerivedDataCache::Get();
     const std::string prev_dir = ddc.GetCacheDir();
     const bool prev_en = ddc.IsEnabled();
 
-    fs::path tmp_ddc = fs::temp_directory_path() / ("ooovio_async_ddc_" + Uuid7::New().ToString());
+    fs::path tmp_ddc = fs::temp_directory_path() / ("ooo_async_ddc_" + Uuid7::New().ToString());
     ddc.SetCacheDir(tmp_ddc.string());
     ddc.SetEnabled(true);
     ddc.ResetStats();
@@ -208,9 +208,9 @@ OOOVIO_TEST(DDC_AsyncColdShaderPrewarmAndHotSwap) {
     fs::remove_all(tmp_ddc, ec);
 }
 
-OOOVIO_TEST(DDC_CpuStagingMemoryTrim) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("DDC_CpuStagingMemoryTrim");
+OOO_TEST(DDC_CpuStagingMemoryTrim) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_PLATFORM_GPU("DDC_CpuStagingMemoryTrim");
     auto world = std::make_unique<UWorld>();
     AActor* actor = world->SpawnActor<AActor>(FVector(400, 0, 200), FRotator::ZeroRotator);
     auto* pmc = NewObject<UProceduralMeshComponent>(actor);
@@ -254,13 +254,13 @@ OOOVIO_TEST(DDC_CpuStagingMemoryTrim) {
     renderer.Shutdown();
 }
 
-OOOVIO_TEST(DDC_BvhAndMeshAndLazyTextureCacheRoundTrip) {
-    using namespace ooovio;
+OOO_TEST(DDC_BvhAndMeshAndLazyTextureCacheRoundTrip) {
+    using namespace ooo;
     auto& ddc = DerivedDataCache::Get();
     const std::string prev_dir = ddc.GetCacheDir();
     const bool prev_en = ddc.IsEnabled();
 
-    fs::path tmp_ddc = fs::temp_directory_path() / ("ooovio_bvh_tex_ddc_" + Uuid7::New().ToString());
+    fs::path tmp_ddc = fs::temp_directory_path() / ("ooo_bvh_tex_ddc_" + Uuid7::New().ToString());
     ddc.SetCacheDir(tmp_ddc.string());
     ddc.SetEnabled(true);
     ddc.ResetStats();
@@ -346,12 +346,12 @@ OOOVIO_TEST(DDC_BvhAndMeshAndLazyTextureCacheRoundTrip) {
     mat->BaseColorTexture = lazy_tex;
     pmc->SetMaterial(0, mat);
 
-    if (!::ooovio_test::HasLivePlatformGpu()) {
+    if (!::ooo_test::HasLivePlatformGpu()) {
         ddc.SetCacheDir(prev_dir);
         ddc.SetEnabled(prev_en);
         std::error_code skip_ec;
         fs::remove_all(tmp_ddc, skip_ec);
-        OOOVIO_SKIP_IF_NO_PLATFORM_GPU("DDC_BvhAndMeshAndLazyTextureCacheRoundTrip");
+        OOO_SKIP_IF_NO_PLATFORM_GPU("DDC_BvhAndMeshAndLazyTextureCacheRoundTrip");
     }
     Renderer renderer;
     CHECK(renderer.Initialize(128, 128, true));

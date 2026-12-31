@@ -1,26 +1,26 @@
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/rdg.h"
-#include "ooovio/vio_font.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/vio_framework_ext.h"
-#include "ooovio/vio_groom.h"
-#include "ooovio/vio_sim_ext.h"
-#include "ooovio/vio_particles.h"
-#include "ooovio/audio.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/vio_virtual_texture.h"
-#include "ooovio/vio_texture_stream.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/job_system.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/ddc.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/telemetry.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/rdg.h"
+#include "ooo/vio_font.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/vio_framework_ext.h"
+#include "ooo/vio_groom.h"
+#include "ooo/vio_sim_ext.h"
+#include "ooo/vio_particles.h"
+#include "ooo/audio.h"
+#include "ooo/material_compiler.h"
+#include "ooo/vio_virtual_texture.h"
+#include "ooo/vio_texture_stream.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/job_system.h"
+#include "ooo/texture_decode.h"
+#include "ooo/ddc.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/telemetry.h"
 #include "ue/Engine/Engine.h"
 #include "ue/Camera/CameraActor.h"
 #include "ue/Camera/CameraComponent.h"
@@ -38,7 +38,7 @@
 #include "ue/GameFramework/PlayerController.h"
 #include "ue/GameFramework/GameplayFrameworkExt.h"
 #include "ue/ProceduralMeshComponent.h"
-#include "ooovio/vio_dynamic_mesh.h"
+#include "ooo/vio_dynamic_mesh.h"
 #include "ue/UI/UserWidget.h"
 #include "ue/UnrealClient.h"
 
@@ -57,7 +57,7 @@
 #include <malloc/malloc.h>
 #endif
 
-namespace ooovio {
+namespace ooo {
 
 // ============================================================================
 // Shared Column-Major 4x4 Matrix Math (LH Z-up -> Clip space [0..1] Z)
@@ -816,7 +816,7 @@ void Renderer::Shutdown() {
 
 bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, FrameMetrics& out_metrics) {
     if (!device_ || !world) return false;
-    OOOVIO_TRACE_SCOPE("Renderer::RenderWorld", "render");
+    OOO_TRACE_SCOPE("Renderer::RenderWorld", "render");
     double t0 = FPlatformTime::Seconds();
     auto& cs = CacheState();
     DrainReadyAsyncShaders(cs);
@@ -2875,7 +2875,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 // Deferred off-screen & sub-pixel skinning: if outside frustum or < MinScreenRadiusPx, skip streaming, skinning & draw!
                 if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 &&
                     (!IsBoundsInFrustum(frustum, pc->Bounds) || isTooSmallOnScreen(pc->Bounds))) {
-                    ooovio::SetSkinnedAnimUpdateRateDivisor(skc->ObjectId, 0u);
+                    ooo::SetSkinnedAnimUpdateRateDivisor(skc->ObjectId, 0u);
                     draws_culled++;
                     skinned_culled++;
                     break;
@@ -2885,7 +2885,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     const double rad_cm = std::max(40.0, pc->Bounds.SphereRadius);
                     const double proj_px_skin = (rad_cm / dist_cm) * static_cast<double>(height_) * 0.85;
                     const uint8_t div = (proj_px_skin >= 48.0) ? 1u : ((proj_px_skin >= 18.0) ? 2u : 4u);
-                    ooovio::SetSkinnedAnimUpdateRateDivisor(skc->ObjectId, div);
+                    ooo::SetSkinnedAnimUpdateRateDivisor(skc->ObjectId, div);
                 }
 
                 if (skc->bRefreshTransformDirty) skc->RefreshBoneTransforms();
@@ -4059,7 +4059,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             PendingAsyncShaderCount(),
             pf_proc_ms, pf_static_ms, pf_skin_ms, pf_blas_ms, pf_aaa_ms,
             static_cast<double>(freed_bytes) / (1024.0 * 1024.0));
-        Telemetry::Get().EmitLog("LogOoovioPerf", LogSeverity::Display, pbuf);
+        Telemetry::Get().EmitLog("LogOooPerf", LogSeverity::Display, pbuf);
     }
     LaunchQueuedAsyncShaders(cs, device_.get());
     cs.prev_view_proj = frame.view_proj;
@@ -4175,12 +4175,12 @@ bool Renderer::CompileMaterialGraph(UMaterialInterface* mat) {
     const auto* sw_ptr = static_switch_overrides.empty() ? nullptr : &static_switch_overrides;
     FCompiledMaterialShader compiled;
     if (device_->BackendType() == RHIBackendType::DirectX12) {
-        compiled = ::ooovio::CompileMaterialGraphFullPbrHlsl(*root_graph, nullptr, nullptr, sw_ptr);
+        compiled = ::ooo::CompileMaterialGraphFullPbrHlsl(*root_graph, nullptr, nullptr, sw_ptr);
     } else if (device_->BackendType() == RHIBackendType::Vulkan) {
-        compiled = ::ooovio::CompileMaterialGraphFullPbrGlsl(*root_graph, nullptr, nullptr, sw_ptr);
+        compiled = ::ooo::CompileMaterialGraphFullPbrGlsl(*root_graph, nullptr, nullptr, sw_ptr);
     } else {
         // Compile master graph once with parameterized buffer(11) overrides; static-switch instances get dedicated PSOs!
-        compiled = ::ooovio::CompileMaterialGraphFullPbrMsl(*root_graph, nullptr, nullptr, sw_ptr);
+        compiled = ::ooo::CompileMaterialGraphFullPbrMsl(*root_graph, nullptr, nullptr, sw_ptr);
     }
     if (!compiled.ok) return false;
     bool translucent = (mat->GetEffectiveBlendMode() == BLEND_Translucent);
@@ -4278,9 +4278,9 @@ uint32_t Renderer::PrewarmWorldMaterials(UWorld* world, bool allow_async_req) {
             }
             const auto* sw_ptr = sw_map.empty() ? nullptr : &sw_map;
             FCompiledMaterialShader compiled = is_dx12
-                ? ::ooovio::CompileMaterialGraphFullPbrHlsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr)
-                : (is_vk ? ::ooovio::CompileMaterialGraphFullPbrGlsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr)
-                         : ::ooovio::CompileMaterialGraphFullPbrMsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr));
+                ? ::ooo::CompileMaterialGraphFullPbrHlsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr)
+                : (is_vk ? ::ooo::CompileMaterialGraphFullPbrGlsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr)
+                         : ::ooo::CompileMaterialGraphFullPbrMsl(*root_m->ExpressionGraph, nullptr, nullptr, sw_ptr));
             if (compiled.ok) {
                 entries[idx].source = std::move(compiled.source);
                 entries[idx].texture_slots = std::move(compiled.texture_slots);
@@ -4563,14 +4563,14 @@ std::unordered_map<uint32_t, Uuid7> Renderer::GetLastPickIdMap() const {
     return CacheState().pick_id_to_actor;
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 bool UStaticMesh::BuildMeshletHierarchy(uint32_t MaxLods) {
     if (!RenderData || RenderData->LODResources.IsEmpty()) return false;
     const auto& lod = RenderData->LODResources[0];
     if (lod.Positions.IsEmpty() || lod.Indices.Num() < 3) return false;
-    auto mm = std::make_shared<ooovio::FVioMeshletMesh>();
-    ooovio::BuildMeshletLodHierarchy(
+    auto mm = std::make_shared<ooo::FVioMeshletMesh>();
+    ooo::BuildMeshletLodHierarchy(
         lod.Positions.GetData(),
         lod.Normals.IsEmpty() ? nullptr : lod.Normals.GetData(),
         lod.UVs.IsEmpty() ? nullptr : lod.UVs.GetData(),

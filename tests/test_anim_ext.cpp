@@ -1,5 +1,5 @@
 #include "test_framework.h"
-#include "ooovio/vio_anim_ext.h"
+#include "ooo/vio_anim_ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -101,19 +101,19 @@ UAnimSequence* MakeLinearRootWalkClip(float Length,
 // Test 1: Anim Notifies & Notify States (Wrap-Around Safe Dispatch)
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_notifies_wrap_around) {
+OOO_TEST(anim_ext_notifies_wrap_around) {
     USkeletalMeshComponent* owner = NewObject<USkeletalMeshComponent>();
 
-    std::vector<ooovio::Uuid7> firedIds;
-    FAnimNotifyEvent evStart(0.05f, [&](USkeletalMeshComponent* comp, const ooovio::Uuid7& id) {
+    std::vector<ooo::Uuid7> firedIds;
+    FAnimNotifyEvent evStart(0.05f, [&](USkeletalMeshComponent* comp, const ooo::Uuid7& id) {
         CHECK_EQ(comp, owner);
         firedIds.push_back(id);
     });
-    FAnimNotifyEvent evEnd(0.95f, [&](USkeletalMeshComponent* comp, const ooovio::Uuid7& id) {
+    FAnimNotifyEvent evEnd(0.95f, [&](USkeletalMeshComponent* comp, const ooo::Uuid7& id) {
         CHECK_EQ(comp, owner);
         firedIds.push_back(id);
     });
-    FAnimNotifyEvent evMid(0.50f, [&](USkeletalMeshComponent*, const ooovio::Uuid7& id) {
+    FAnimNotifyEvent evMid(0.50f, [&](USkeletalMeshComponent*, const ooo::Uuid7& id) {
         firedIds.push_back(id);
     });
 
@@ -128,16 +128,16 @@ OOOVIO_TEST(anim_ext_notifies_wrap_around) {
     // Wrapping notify state: starts at 0.85, duration 0.30 -> wraps past 1.0 to 0.15
     FAnimNotifyStateEvent wrapState(
         0.85f, 0.30f,
-        [&](USkeletalMeshComponent* comp, const ooovio::Uuid7& id, float dur) {
+        [&](USkeletalMeshComponent* comp, const ooo::Uuid7& id, float dur) {
             CHECK_EQ(comp, owner);
             CHECK(id.IsValid());
             CHECK_NEAR(dur, 0.30f, 1e-5);
             ++beginCount;
         },
-        [&](USkeletalMeshComponent*, const ooovio::Uuid7&, float dt) {
+        [&](USkeletalMeshComponent*, const ooo::Uuid7&, float dt) {
             totalTickDt += dt;
         },
-        [&](USkeletalMeshComponent*, const ooovio::Uuid7&) {
+        [&](USkeletalMeshComponent*, const ooo::Uuid7&) {
             ++endCount;
         });
 
@@ -182,7 +182,7 @@ OOOVIO_TEST(anim_ext_notifies_wrap_around) {
 // Test 2: UAnimMontage Sections, Branching, Loop, Smooth Hermite Blend In/Out
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_montage_sections_and_blends) {
+OOO_TEST(anim_ext_montage_sections_and_blends) {
     FReferenceSkeleton skel = MakeHumanoidSkeleton(1.0);
 
     UAnimSequence* seq = NewObject<UAnimSequence>();
@@ -203,13 +203,13 @@ OOOVIO_TEST(anim_ext_montage_sections_and_blends) {
     montage->BlendInTime = 0.2f;
     montage->BlendOutTime = 0.2f;
 
-    ooovio::Uuid7 secIntro = montage->AddSection(0.0f, 0.5f, false);
-    ooovio::Uuid7 secLoop = montage->AddSection(0.5f, 1.0f, true);
-    ooovio::Uuid7 secOutro = montage->AddSection(1.0f, 2.0f, false);
+    ooo::Uuid7 secIntro = montage->AddSection(0.0f, 0.5f, false);
+    ooo::Uuid7 secLoop = montage->AddSection(0.5f, 1.0f, true);
+    ooo::Uuid7 secOutro = montage->AddSection(1.0f, 2.0f, false);
     montage->SetNextSection(secIntro, secLoop);
 
     int32 outroNotifyCount = 0;
-    montage->Notifies.Add(FAnimNotifyEvent(1.25f, [&](USkeletalMeshComponent*, const ooovio::Uuid7&) {
+    montage->Notifies.Add(FAnimNotifyEvent(1.25f, [&](USkeletalMeshComponent*, const ooo::Uuid7&) {
         ++outroNotifyCount;
     }));
 
@@ -278,7 +278,7 @@ OOOVIO_TEST(anim_ext_montage_sections_and_blends) {
 // Test 3: Per-Bone Layered Blend (Branch Isolation & Depth Grading)
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_blend_poses_per_bone) {
+OOO_TEST(anim_ext_blend_poses_per_bone) {
     FReferenceSkeleton skel = MakeHumanoidSkeleton(1.0);
     TArray<FTransform> basePose = skel.GetRefBonePose();
     TArray<FTransform> overlayPose = skel.GetRefBonePose();
@@ -323,7 +323,7 @@ OOOVIO_TEST(anim_ext_blend_poses_per_bone) {
 // Test 4: Local-Space & Mesh-Space Additive Pose Math
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_additive_local_and_mesh_space) {
+OOO_TEST(anim_ext_additive_local_and_mesh_space) {
     FReferenceSkeleton skel = MakeHumanoidSkeleton(1.0);
     TArray<FTransform> refPose = skel.GetRefBonePose();
     TArray<FTransform> basePose = refPose;
@@ -372,7 +372,7 @@ OOOVIO_TEST(anim_ext_additive_local_and_mesh_space) {
 // Test 5: Pose Inertialization (Quintic Smooth Decay Without Old Clip)
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_inertializer_smooth_decay) {
+OOO_TEST(anim_ext_inertializer_smooth_decay) {
     TArray<FTransform> prevA;
     TArray<FTransform> prevB;
     TArray<FTransform> target;
@@ -420,7 +420,7 @@ OOOVIO_TEST(anim_ext_inertializer_smooth_decay) {
 // Test 6: Root Motion Wrap Extraction & Stripping
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_root_motion_wrap_and_strip) {
+OOO_TEST(anim_ext_root_motion_wrap_and_strip) {
     FReferenceSkeleton skel = MakeHumanoidSkeleton(1.0);
     // 1.0s looping walk moving +100 cm along +X per cycle
     UAnimSequence* walkSeq = MakeLinearRootWalkClip(1.0f, FVector(100.0, 0.0, 0.0), 0.0, true, skel);
@@ -458,7 +458,7 @@ OOOVIO_TEST(anim_ext_root_motion_wrap_and_strip) {
 // Test 7: Motion Matching Database & Clip Selection
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_motion_matching) {
+OOO_TEST(anim_ext_motion_matching) {
     FReferenceSkeleton skel = MakeHumanoidSkeleton(1.0);
 
     // Clip A: Idle (0 cm/s)
@@ -470,10 +470,10 @@ OOOVIO_TEST(anim_ext_motion_matching) {
     // Clip D: Strafe Right (+150 cm/s along +Y)
     UAnimSequence* strafeSeq = MakeLinearRootWalkClip(1.0f, FVector(0.0, 150.0, 0.0), 0.0, true, skel, 10.0);
 
-    ooovio::Uuid7 idleId = ooovio::Uuid7::New();
-    ooovio::Uuid7 walkId = ooovio::Uuid7::New();
-    ooovio::Uuid7 runId = ooovio::Uuid7::New();
-    ooovio::Uuid7 strafeId = ooovio::Uuid7::New();
+    ooo::Uuid7 idleId = ooo::Uuid7::New();
+    ooo::Uuid7 walkId = ooo::Uuid7::New();
+    ooo::Uuid7 runId = ooo::Uuid7::New();
+    ooo::Uuid7 strafeId = ooo::Uuid7::New();
 
     UVioMotionMatcher* matcher = NewObject<UVioMotionMatcher>();
     matcher->AddClip(idleId, idleSeq, skel, 7, 10, 0, 20.0f);
@@ -494,7 +494,7 @@ OOOVIO_TEST(anim_ext_motion_matching) {
     sprintQuery.TrajectoryPos[1] = FVector2D(180.0, 0.0);
     sprintQuery.TrajectoryPos[2] = FVector2D(270.0, 0.0);
 
-    FVioMotionMatchResult resSprint = matcher->SearchBestPose(sprintQuery, ooovio::Uuid7::Nil(), 0.0f);
+    FVioMotionMatchResult resSprint = matcher->SearchBestPose(sprintQuery, ooo::Uuid7::Nil(), 0.0f);
     CHECK(resSprint.Valid);
     CHECK(resSprint.ClipId == runId);
 
@@ -507,13 +507,13 @@ OOOVIO_TEST(anim_ext_motion_matching) {
     strafeQuery.TrajectoryPos[1] = FVector2D(0.0, 60.0);
     strafeQuery.TrajectoryPos[2] = FVector2D(0.0, 90.0);
 
-    FVioMotionMatchResult resStrafe = matcher->SearchBestPose(strafeQuery, ooovio::Uuid7::Nil(), 0.0f);
+    FVioMotionMatchResult resStrafe = matcher->SearchBestPose(strafeQuery, ooo::Uuid7::Nil(), 0.0f);
     CHECK(resStrafe.Valid);
     CHECK(resStrafe.ClipId == strafeId);
 
     // Continuation bias lowers cost when staying on the current clip near current time
     FVioMotionMatchResult resNoBias = matcher->SearchBestPose(resSprint.Valid ? sprintQuery : strafeQuery,
-                                                              ooovio::Uuid7::Nil(), 0.0f, 1.0f);
+                                                              ooo::Uuid7::Nil(), 0.0f, 1.0f);
     FVioMotionMatchResult resWithBias = matcher->SearchBestPose(sprintQuery, runId, resSprint.Time, 0.75f);
     CHECK(resWithBias.ClipId == runId);
     CHECK(resWithBias.Cost < resNoBias.Cost);
@@ -529,7 +529,7 @@ OOOVIO_TEST(anim_ext_motion_matching) {
 // Test 8: IK Retargeter (Cross-Height Hip Ratio + Chain Remap + Two-Bone IK)
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_ik_retargeter) {
+OOO_TEST(anim_ext_ik_retargeter) {
     // Source character: 1.0x height (pelvis at Z=90, legs 45+45=90)
     FReferenceSkeleton srcSkel = MakeHumanoidSkeleton(1.0);
     // Destination character: 1.5x taller giant (pelvis at Z=135, legs 67.5+67.5=135)
@@ -538,8 +538,8 @@ OOOVIO_TEST(anim_ext_ik_retargeter) {
     UVioIKRetargeter* retargeter = NewObject<UVioIKRetargeter>();
     retargeter->SetRootBones(1, 1); // Pelvis -> Pelvis
 
-    ooovio::Uuid7 spineChain = retargeter->AddRetargetChain({2, 3, 4}, {2, 3, 4}, false);
-    ooovio::Uuid7 leftLegChain = retargeter->AddRetargetChain({5, 6, 7}, {5, 6, 7}, true, FVector(1.0, 0.0, 0.0));
+    ooo::Uuid7 spineChain = retargeter->AddRetargetChain({2, 3, 4}, {2, 3, 4}, false);
+    ooo::Uuid7 leftLegChain = retargeter->AddRetargetChain({5, 6, 7}, {5, 6, 7}, true, FVector(1.0, 0.0, 0.0));
     CHECK(spineChain.IsValid());
     CHECK(leftLegChain.IsValid());
     CHECK(retargeter->FindChain(leftLegChain) != nullptr);
@@ -580,7 +580,7 @@ OOOVIO_TEST(anim_ext_ik_retargeter) {
 // Test 9: Physical Animation Component (Ragdoll Drop, PD Drive & Blending)
 // ============================================================================
 
-OOOVIO_TEST(anim_ext_physical_animation_ragdoll_and_blend) {
+OOO_TEST(anim_ext_physical_animation_ragdoll_and_blend) {
     USkeletalMesh* skelMesh = NewObject<USkeletalMesh>();
     skelMesh->RefSkeleton = MakeHumanoidSkeleton(1.0);
 
@@ -589,7 +589,7 @@ OOOVIO_TEST(anim_ext_physical_animation_ragdoll_and_blend) {
     meshComp->SetWorldLocation(FVector(0.0, 0.0, 200.0));
     meshComp->RefreshBoneTransforms();
 
-    ooovio::VioArticulatedWorld physWorld;
+    ooo::VioArticulatedWorld physWorld;
     physWorld.Gravity = FVector(0.0, 0.0, -980.0);
 
     UVioPhysicalAnimationComponent* physAnim = NewObject<UVioPhysicalAnimationComponent>();
@@ -611,7 +611,7 @@ OOOVIO_TEST(anim_ext_physical_animation_ragdoll_and_blend) {
     CHECK(ragdollPelvisWorldZ < initialPelvisWorldZ - 40.0);
 
     // Verify mesh bone matches physics body transform at full ragdoll weight
-    const ooovio::FVioArticulatedBody* pelvisBody = physWorld.FindBody(physAnim->GetBodyIdForBone(1));
+    const ooo::FVioArticulatedBody* pelvisBody = physWorld.FindBody(physAnim->GetBodyIdForBone(1));
     CHECK(pelvisBody != nullptr);
     CHECK_NEAR(ragdollPelvisWorldZ, pelvisBody->position.Z, 1e-2);
 
@@ -651,7 +651,7 @@ OOOVIO_TEST(anim_ext_physical_animation_ragdoll_and_blend) {
     const FVector blendedHeadPos = meshComp->GetBoneTransform(4).Translation;
     CHECK_NEAR(blendedPelvisZ, initialPelvisWorldZ, 1e-3); // Non-simulated pelvis remains pinned
     CHECK(blendedHeadPos.X > animHeadPos.X + 0.5);         // Simulated head visibly reacts to impulse
-    const ooovio::FVioArticulatedBody* headBody = physWorld.FindBody(physAnim->GetBodyIdForBone(4));
+    const ooo::FVioArticulatedBody* headBody = physWorld.FindBody(physAnim->GetBodyIdForBone(4));
     CHECK(headBody != nullptr);
     CHECK(blendedHeadPos.X < headBody->position.X + 1e-2); // 0.5 blend sits between animated & physics body
 

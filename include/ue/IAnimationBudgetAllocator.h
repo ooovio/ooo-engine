@@ -111,8 +111,8 @@ private:
 
 inline IAnimationBudgetAllocator* IAnimationBudgetAllocator::Get(UWorld* World) {
     if (!World) return nullptr;
-    static std::unordered_map<ooovio::Uuid7, std::unique_ptr<FAnimationBudgetAllocator>> Allocators;
-    const ooovio::Uuid7 WorldId = World->GetObjectId();
+    static std::unordered_map<ooo::Uuid7, std::unique_ptr<FAnimationBudgetAllocator>> Allocators;
+    const ooo::Uuid7 WorldId = World->GetObjectId();
     auto& Ptr = Allocators[WorldId];
     if (!Ptr) {
         Ptr = std::make_unique<FAnimationBudgetAllocator>();

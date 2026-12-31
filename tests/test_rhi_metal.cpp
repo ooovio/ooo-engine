@@ -1,11 +1,11 @@
 #include "test_framework.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/uasset_reader.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/material_compiler.h"
+#include "ooo/uasset_reader.h"
 #include "ue/Components/DecalComponent.h"
-#include "ooovio/rhi_cuda.h"
+#include "ooo/rhi_cuda.h"
 #include "ue/Misc/FileHelper.h"
 #include "ue/Engine/World.h"
 #include "ue/Camera/CameraActor.h"
@@ -22,16 +22,16 @@
 #include <filesystem>
 #include <vector>
 
-OOOVIO_TEST(rhi_metal3_compute_skin_morph_and_pbr_render) {
+OOO_TEST(rhi_metal3_compute_skin_morph_and_pbr_render) {
     // 1. Verify compact cache-line GPU POD layout parity across Metal 3, DirectX 12 & CUDA
-    CHECK_EQ(sizeof(ooovio::GpuVertex), 32u);
-    CHECK_EQ(sizeof(ooovio::GpuSkinVertex), 64u);
-    CHECK_EQ(sizeof(ooovio::GpuMorphDelta), 32u);
-    auto cuda_info = ooovio::QueryCudaDeviceInfo();
+    CHECK_EQ(sizeof(ooo::GpuVertex), 32u);
+    CHECK_EQ(sizeof(ooo::GpuSkinVertex), 64u);
+    CHECK_EQ(sizeof(ooo::GpuMorphDelta), 32u);
+    auto cuda_info = ooo::QueryCudaDeviceInfo();
     (void)cuda_info;
 
     // 2. Initialize headless Metal 3 RHI on Apple Silicon
-    ooovio::Renderer renderer;
+    ooo::Renderer renderer;
     bool init_ok = renderer.Initialize(320, 180, true, nullptr);
     if (!init_ok) {
         std::printf("  [Metal3] skipped (no GPU device visible in current sandbox)\n");
@@ -39,49 +39,49 @@ OOOVIO_TEST(rhi_metal3_compute_skin_morph_and_pbr_render) {
     }
     CHECK(renderer.Device() != nullptr);
 #ifdef _WIN32
-    CHECK_EQ(static_cast<int>(renderer.Device()->BackendType()), static_cast<int>(ooovio::RHIBackendType::DirectX12));
+    CHECK_EQ(static_cast<int>(renderer.Device()->BackendType()), static_cast<int>(ooo::RHIBackendType::DirectX12));
 #elif defined(__APPLE__)
-    CHECK_EQ(static_cast<int>(renderer.Device()->BackendType()), static_cast<int>(ooovio::RHIBackendType::Metal3));
+    CHECK_EQ(static_cast<int>(renderer.Device()->BackendType()), static_cast<int>(ooo::RHIBackendType::Metal3));
 #endif
 
     // 3. Verify GPU Metal 3 skin_and_morph_kernel matches CPU reference bit-accurately!
-    std::vector<ooovio::GpuSkinVertex> in_verts(64);
+    std::vector<ooo::GpuSkinVertex> in_verts(64);
     for (uint32_t i = 0; i < 64; ++i) {
         auto& v = in_verts[i];
         v.pos[0] = static_cast<float>(i) * 0.5f;
         v.pos[1] = 2.0f;
         v.pos[2] = 1.0f;
         v.source_vertex_id = i;
-        v.normal[0] = ooovio::PackSNorm16(0.f);
-        v.normal[1] = ooovio::PackSNorm16(0.f);
-        v.normal[2] = ooovio::PackSNorm16(1.f);
+        v.normal[0] = ooo::PackSNorm16(0.f);
+        v.normal[1] = ooo::PackSNorm16(0.f);
+        v.normal[2] = ooo::PackSNorm16(1.f);
         v.normal[3] = 0;
         v.u = 0.5f; v.v = 0.5f;
         v.color[0] = 255; v.color[1] = 255; v.color[2] = 255; v.color[3] = 255;
-        v.bone_indices[0] = 0; v.bone_weights[0] = ooovio::PackUNorm8(0.7f);
-        v.bone_indices[1] = 1; v.bone_weights[1] = ooovio::PackUNorm8(0.3f);
+        v.bone_indices[0] = 0; v.bone_weights[0] = ooo::PackUNorm8(0.7f);
+        v.bone_indices[1] = 1; v.bone_weights[1] = ooo::PackUNorm8(0.3f);
     }
-    std::vector<ooovio::GpuMat4> bones(2);
-    bones[0] = ooovio::MakeModelMatrix(FTransform(FRotator(0.0, 90.0, 0.0), FVector(10.0, 0.0, 0.0)));
-    bones[1] = ooovio::MakeModelMatrix(FTransform(FRotator(0.0, 0.0, 0.0), FVector(0.0, 20.0, 5.0)));
+    std::vector<ooo::GpuMat4> bones(2);
+    bones[0] = ooo::MakeModelMatrix(FTransform(FRotator(0.0, 90.0, 0.0), FVector(10.0, 0.0, 0.0)));
+    bones[1] = ooo::MakeModelMatrix(FTransform(FRotator(0.0, 0.0, 0.0), FVector(0.0, 20.0, 5.0)));
 
-    std::vector<ooovio::GpuMorphDelta> deltas(2);
+    std::vector<ooo::GpuMorphDelta> deltas(2);
     deltas[0] = {{3.f, -1.f, 2.f}, 5u, {0.f, 0.f, 0.f}, 0.5f};
     deltas[1] = {{1.f,  2.f, 0.f}, 5u, {0.f, 0.f, 0.f}, 0.25f};
 
-    std::vector<ooovio::GpuVertex> gpu_out(64), cpu_out(64);
+    std::vector<ooo::GpuVertex> gpu_out(64), cpu_out(64);
     CHECK(renderer.Device()->ComputeSkinAndMorph(in_verts.data(), 64, bones.data(), 2, deltas.data(), 2, gpu_out.data()));
-    ooovio::CpuReferenceSkinAndMorph(in_verts.data(), 64, bones.data(), 2, deltas.data(), 2, cpu_out.data());
+    ooo::CpuReferenceSkinAndMorph(in_verts.data(), 64, bones.data(), 2, deltas.data(), 2, cpu_out.data());
     for (size_t i = 0; i < 64; ++i) {
         CHECK_NEAR(gpu_out[i].pos[0], cpu_out[i].pos[0], 1e-3);
         CHECK_NEAR(gpu_out[i].pos[1], cpu_out[i].pos[1], 1e-3);
         CHECK_NEAR(gpu_out[i].pos[2], cpu_out[i].pos[2], 1e-3);
-        CHECK_NEAR(ooovio::UnpackSNorm16(gpu_out[i].normal[2]), ooovio::UnpackSNorm16(cpu_out[i].normal[2]), 2e-3);
+        CHECK_NEAR(ooo::UnpackSNorm16(gpu_out[i].normal[2]), ooo::UnpackSNorm16(cpu_out[i].normal[2]), 2e-3);
     }
 
     // 4. Verify zero-copy GPU-resident RenderFrameEx batched skinning + GPU buffer release
-    ooovio::Uuid7 skin_asset_id = ooovio::Uuid7::New();
-    ooovio::Uuid7 skin_inst_id = ooovio::Uuid7::New();
+    ooo::Uuid7 skin_asset_id = ooo::Uuid7::New();
+    ooo::Uuid7 skin_inst_id = ooo::Uuid7::New();
     std::vector<uint32_t> skin_idx = {0, 1, 2, 2, 3, 0};
     CHECK(renderer.Device()->UploadSkinnedAsset(skin_asset_id, in_verts.data(), 64, skin_idx.data(), 6));
     CHECK(renderer.Device()->HasSkinnedAsset(skin_asset_id));
@@ -182,7 +182,7 @@ OOOVIO_TEST(rhi_metal3_compute_skin_morph_and_pbr_render) {
     HiddenBehindCam->SetWorldLocation(FVector(-3000.0, 0.0, 120.0));
     HiddenBehindCam->RegisterComponent();
 
-    ooovio::FrameMetrics fm{};
+    ooo::FrameMetrics fm{};
     CHECK(renderer.RenderWorld(W, nullptr, nullptr, fm));
     CHECK(fm.draw_calls >= 4u); // ground + sphere + 2 multi-material sections
     CHECK(fm.draws_culled >= 1u);
@@ -206,7 +206,7 @@ OOOVIO_TEST(rhi_metal3_compute_skin_morph_and_pbr_render) {
     CHECK(sum > 0);
     CHECK(max_r > min_r + 20);
 
-    const std::string png_path = ooovio_test::TempFilePath("ooovio_metal_test.png");
+    const std::string png_path = ooo_test::TempFilePath("ooo_metal_test.png");
     CHECK(renderer.SaveScreenshotPNG(png_path));
     CHECK(std::filesystem::file_size(png_path) > 500u);
     std::printf("  [Metal3] rendered %ux%u (%u draws, %u culled, %u tris, %.2f ms, RSS=%.1fMB, GPU=%.2fMB) -> %s\n",
@@ -215,19 +215,19 @@ OOOVIO_TEST(rhi_metal3_compute_skin_morph_and_pbr_render) {
     (void)skin_inst_id;
 }
 
-OOOVIO_TEST(rhi_dx12_backend_and_hlsl_parity) {
+OOO_TEST(rhi_dx12_backend_and_hlsl_parity) {
     // Verify DirectX 12 backend query & explicit backend selection behavior
-    auto dx_info = ooovio::QueryDX12DeviceInfo();
+    auto dx_info = ooo::QueryDX12DeviceInfo();
 #ifdef _WIN32
     (void)dx_info;
 #else
     CHECK(!dx_info.available);
-    ooovio::Renderer dx_renderer;
-    CHECK(!dx_renderer.Initialize(320, 180, true, nullptr, ooovio::RHIBackendPreference::DirectX12));
+    ooo::Renderer dx_renderer;
+    CHECK(!dx_renderer.Initialize(320, 180, true, nullptr, ooo::RHIBackendPreference::DirectX12));
 #endif
 
     // Verify DirectX 12 HLSL shader suite exists and matches all entry points & shared POD layouts
-    const char* hlsl_path = ooovio::GetDX12ShaderSourcePath();
+    const char* hlsl_path = ooo::GetDX12ShaderSourcePath();
     CHECK(hlsl_path != nullptr);
     CHECK(std::filesystem::exists(hlsl_path));
 
@@ -263,8 +263,8 @@ OOOVIO_TEST(rhi_dx12_backend_and_hlsl_parity) {
     CHECK(hlsl.Contains(TEXT("float4 hud_ps(")));
 }
 
-OOOVIO_TEST(rhi_metal_aaa_pipeline_decals_custom_material_pso_and_taa) {
-    ooovio::Renderer renderer;
+OOO_TEST(rhi_metal_aaa_pipeline_decals_custom_material_pso_and_taa) {
+    ooo::Renderer renderer;
     if (!renderer.Initialize(320, 180, true)) {
         std::printf("  [Metal3-AAA] skipped (no Metal device)\n");
         return;
@@ -281,30 +281,30 @@ OOOVIO_TEST(rhi_metal_aaa_pipeline_decals_custom_material_pso_and_taa) {
     W->FirstPlayerController = PC;
 
     // Compile a custom MaterialExpression graph directly into a live Metal 3 MRT PSO!
-    ooovio::UMaterialGraph graph;
+    ooo::UMaterialGraph graph;
     graph.name = "CustomEmissiveRipple";
-    ooovio::FMaterialExprNode n0;
-    n0.kind = ooovio::EMaterialExprKind::Constant3;
+    ooo::FMaterialExprNode n0;
+    n0.kind = ooo::EMaterialExprKind::Constant3;
     n0.vec3_value[0] = 0.92f; n0.vec3_value[1] = 0.68f; n0.vec3_value[2] = 0.18f;
     auto c0 = graph.AddNode(n0);
 
-    ooovio::FMaterialExprNode n1;
-    n1.kind = ooovio::EMaterialExprKind::Constant;
+    ooo::FMaterialExprNode n1;
+    n1.kind = ooo::EMaterialExprKind::Constant;
     n1.scalar_value = 0.25f;
     auto c1 = graph.AddNode(n1);
 
-    ooovio::FMaterialExprNode n2;
-    n2.kind = ooovio::EMaterialExprKind::Constant;
+    ooo::FMaterialExprNode n2;
+    n2.kind = ooo::EMaterialExprKind::Constant;
     n2.scalar_value = 0.85f;
     auto c2 = graph.AddNode(n2);
 
-    ooovio::FMaterialExprNode n3;
-    n3.kind = ooovio::EMaterialExprKind::Fresnel;
+    ooo::FMaterialExprNode n3;
+    n3.kind = ooo::EMaterialExprKind::Fresnel;
     n3.scalar_value = 3.0f;
     auto fres = graph.AddNode(n3);
 
-    ooovio::FMaterialExprNode n4;
-    n4.kind = ooovio::EMaterialExprKind::Multiply;
+    ooo::FMaterialExprNode n4;
+    n4.kind = ooo::EMaterialExprKind::Multiply;
     n4.input_a = c0;
     n4.input_b = fres;
     auto em = graph.AddNode(n4);
@@ -315,9 +315,9 @@ OOOVIO_TEST(rhi_metal_aaa_pipeline_decals_custom_material_pso_and_taa) {
     graph.Emissive = em;
 
 #ifdef _WIN32
-    auto compiled = ooovio::CompileMaterialGraphFullPbrHlsl(graph);
+    auto compiled = ooo::CompileMaterialGraphFullPbrHlsl(graph);
 #else
-    auto compiled = ooovio::CompileMaterialGraphFullPbrMsl(graph);
+    auto compiled = ooo::CompileMaterialGraphFullPbrMsl(graph);
 #endif
     CHECK(compiled.ok);
     CHECK(renderer.Device()->CompileCustomMaterialShader(graph.graph_id, compiled.source, false));
@@ -345,7 +345,7 @@ OOOVIO_TEST(rhi_metal_aaa_pipeline_decals_custom_material_pso_and_taa) {
     Decal->RegisterComponent();
 
     // Render 3 consecutive frames to exercise frame 0 reset + frames 1..2 Halton VioTAA temporal resolve!
-    ooovio::FrameMetrics fm{};
+    ooo::FrameMetrics fm{};
     for (int f = 0; f < 3; ++f) {
         CHECK(renderer.RenderWorld(W, nullptr, nullptr, fm));
     }

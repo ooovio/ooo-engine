@@ -2,7 +2,7 @@
 
 #include <utility>
 
-namespace ooovio_detail {
+namespace ooo_detail {
 template <typename Fn>
 struct ScopeGuard {
     Fn Func;
@@ -18,8 +18,8 @@ template <typename Fn>
 ScopeGuard<Fn> operator+(ScopeGuardHelper, Fn&& F) {
     return ScopeGuard<Fn>(std::forward<Fn>(F));
 }
-} // namespace ooovio_detail
+} // namespace ooo_detail
 
-#define OOOVIO_SCOPE_CAT_IMPL(a, b) a##b
-#define OOOVIO_SCOPE_CAT(a, b) OOOVIO_SCOPE_CAT_IMPL(a, b)
-#define ON_SCOPE_EXIT const auto OOOVIO_SCOPE_CAT(ooovio_scope_exit_, __LINE__) = ::ooovio_detail::ScopeGuardHelper{} + [&]()
+#define OOO_SCOPE_CAT_IMPL(a, b) a##b
+#define OOO_SCOPE_CAT(a, b) OOO_SCOPE_CAT_IMPL(a, b)
+#define ON_SCOPE_EXIT const auto OOO_SCOPE_CAT(ooo_scope_exit_, __LINE__) = ::ooo_detail::ScopeGuardHelper{} + [&]()

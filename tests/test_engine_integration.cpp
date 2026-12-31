@@ -1,14 +1,14 @@
 #include "test_framework.h"
-#include "ooovio/renderer.h"
-#include "ooovio/audio.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/vio_joints.h"
-#include "ooovio/vio_cloth_fracture.h"
-#include "ooovio/vio_sequencer.h"
-#include "ooovio/vio_streaming.h"
+#include "ooo/renderer.h"
+#include "ooo/audio.h"
+#include "ooo/material_compiler.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/vio_joints.h"
+#include "ooo/vio_cloth_fracture.h"
+#include "ooo/vio_sequencer.h"
+#include "ooo/vio_streaming.h"
 
 #include "ue/Engine/World.h"
 #include "ue/Engine/Engine.h"
@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(world_tick_integrated_subsystems_and_renderer_cvars_landscape_widget) {
+OOO_TEST(world_tick_integrated_subsystems_and_renderer_cvars_landscape_widget) {
     UWorld* W = NewObject<UWorld>(nullptr, TEXT("IntegratedWorld"));
     auto* PC = W->SpawnActor<APlayerController>();
     auto* Cam = W->SpawnActor<ACameraActor>();
@@ -39,18 +39,18 @@ OOOVIO_TEST(world_tick_integrated_subsystems_and_renderer_cvars_landscape_widget
     W->FirstPlayerController = PC;
 
     // 1. Articulated physics body inside UWorld::GetArticulatedPhysics()
-    ooovio::FVioArticulatedBody b;
-    b.shape = ooovio::FVioColliderShape::MakeSphere(25.0);
+    ooo::FVioArticulatedBody b;
+    b.shape = ooo::FVioColliderShape::MakeSphere(25.0);
     b.position = FVector(0.0, 0.0, 500.0);
     b.mass = 5.0;
     b.inv_mass = 0.2;
-    ooovio::Uuid7 bid = W->GetArticulatedPhysics().AddBody(b);
+    ooo::Uuid7 bid = W->GetArticulatedPhysics().AddBody(b);
 
     // 2. VioGAS ability component with active duration effect ticked by UWorld::Tick
     AActor* Hero = W->SpawnActor<AActor>();
     auto* ASC = NewObject<UVioAbilitySystemComponent>(Hero);
     auto* AttrSet = ASC->GetOrCreateAttributeSet();
-    ooovio::Uuid7 hp_id = AttrSet->RegisterAttribute(100.0f, 0.0f, 200.0f, TEXT("Health"));
+    ooo::Uuid7 hp_id = AttrSet->RegisterAttribute(100.0f, 0.0f, 200.0f, TEXT("Health"));
     ASC->RegisterComponent();
     Hero->OwnedComponents.Add(ASC);
     FVioGameplayEffect regen;
@@ -119,14 +119,14 @@ OOOVIO_TEST(world_tick_integrated_subsystems_and_renderer_cvars_landscape_widget
     CHECK(cell_loaded); // WorldStreamer loaded cell around camera!
 
     // 6. Verify Renderer CVar toggles, Audio listener sync, Landscape LOD, WidgetComponent, and real .uasset MaterialExpression PSO compilation
-    ooovio::Renderer renderer;
+    ooo::Renderer renderer;
     if (renderer.Initialize(320, 180, true)) {
-        ooovio::FrameMetrics fm{};
+        ooo::FrameMetrics fm{};
         CHECK(renderer.RenderWorld(W, nullptr, nullptr, fm));
         CHECK(fm.draw_calls >= 1u);
 
         FVector lpos, lright;
-        ooovio::AudioEngine::Get().GetListenerTransform(lpos, lright);
+        ooo::AudioEngine::Get().GetListenerTransform(lpos, lright);
         CHECK_NEAR(lpos.X, -600.0, 1e-3);
 
         // Toggle GTAO off via CVar and confirm clean render
@@ -136,7 +136,7 @@ OOOVIO_TEST(world_tick_integrated_subsystems_and_renderer_cvars_landscape_widget
 
         // Compile a real .uasset Material expression graph if sample project content is present
         fs::path proj_dir;
-        if (const char* env = std::getenv("OOOVIO_SAMPLE_PROJECT_DIR"); env && env[0] != '\0') {
+        if (const char* env = std::getenv("OOO_SAMPLE_PROJECT_DIR"); env && env[0] != '\0') {
             std::error_code ec;
             fs::path cand(env);
             if (fs::is_directory(cand / "Content" / "Generated", ec)) proj_dir = cand;
@@ -155,9 +155,9 @@ OOOVIO_TEST(world_tick_integrated_subsystems_and_renderer_cvars_landscape_widget
     }
 }
 
-OOOVIO_TEST(asset_registry_direct_obj_wav_and_pak_v11_fallback) {
+OOO_TEST(asset_registry_direct_obj_wav_and_pak_v11_fallback) {
     // 1. Direct .obj load through LoadObject<UStaticMesh>
-    const std::string tmp_obj = ooovio_test::TempFilePath("ooovio_reg_test.obj");
+    const std::string tmp_obj = ooo_test::TempFilePath("ooo_reg_test.obj");
     {
         std::ofstream f(tmp_obj);
         f << "v 0 0 0\nv 100 0 0\nv 0 100 0\nf 1 2 3\n";
@@ -178,19 +178,19 @@ OOOVIO_TEST(asset_registry_direct_obj_wav_and_pak_v11_fallback) {
 
     // 2. Verify DirectX 12 HLSL AAA multi-pass parity & CUDA host wrappers compile/link cleanly
     FString hlsl;
-    CHECK(FFileHelper::LoadFileToString(hlsl, ooovio::GetDX12ShaderSourcePath()));
+    CHECK(FFileHelper::LoadFileToString(hlsl, ooo::GetDX12ShaderSourcePath()));
     CHECK(hlsl.Contains(TEXT("PbrMRTOut sky_atmosphere_mrt_ps(")));
     CHECK(hlsl.Contains(TEXT("float4 decal_ps(")));
     CHECK(hlsl.Contains(TEXT("float gtao_blur_ps(")));
     CHECK(hlsl.Contains(TEXT("TaaTonemapOut taa_tonemap_mrt_ps(")));
 
-    ooovio::FVioMeshletMesh empty_mm;
-    ooovio::GpuMat4 id{};
+    ooo::FVioMeshletMesh empty_mm;
+    ooo::GpuMat4 id{};
     float planes[6][4]{};
     float cpos[3]{0, 0, 0};
     std::vector<uint32_t> vis;
-#ifndef OOOVIO_ENABLE_CUDA
-    CHECK(!ooovio::CudaCullMeshlets(empty_mm, id, planes, cpos, 1.0f, 1.0f, 720.0f, vis));
+#ifndef OOO_ENABLE_CUDA
+    CHECK(!ooo::CudaCullMeshlets(empty_mm, id, planes, cpos, 1.0f, 1.0f, 720.0f, vis));
 #endif
 
     std::error_code ec;

@@ -4,7 +4,7 @@
 #include "Materials/MaterialInterface.h"
 
 class UWidgetBlueprintLibrary : public UObject {
-    OOOVIO_DECLARE_CLASS(UWidgetBlueprintLibrary, UObject, UMG)
+    OOO_DECLARE_CLASS(UWidgetBlueprintLibrary, UObject, UMG)
 public:
     static UUserWidget* Create(UObject* WorldContextObject, UClass* WidgetType, APlayerController* OwningPlayer) {
         if (!WidgetType) return nullptr;
@@ -61,7 +61,7 @@ public:
         if (!WidgetClass) return;
 
         std::vector<UObject*> AllObjects;
-        ooovio::ObjectRegistry::Get().GetAllObjects(AllObjects);
+        ooo::ObjectRegistry::Get().GetAllObjects(AllObjects);
         for (UObject* Obj : AllObjects) {
             if (!IsValid(Obj) || !Obj->IsA(WidgetClass)) continue;
             if (UUserWidget* UW = Cast<UUserWidget>(Obj)) {

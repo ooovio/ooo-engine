@@ -1,5 +1,5 @@
-#include "ooovio/agent_api.h"
-#include "ooovio/telemetry.h"
+#include "ooo/agent_api.h"
+#include "ooo/telemetry.h"
 #include "ue/Components/StaticMeshComponent.h"
 #include "ue/Engine/StaticMesh.h"
 
@@ -8,7 +8,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -267,4 +267,4 @@ std::string AgentSceneController::RaycastJson(UWorld* world,
     return Oss.str();
 }
 
-} // namespace ooovio
+} // namespace ooo

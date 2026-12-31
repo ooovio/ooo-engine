@@ -15,7 +15,7 @@ struct FNiagaraDataChannelEntry {
 };
 
 class UNiagaraDataChannelWriter : public UObject {
-    OOOVIO_DECLARE_CLASS(UNiagaraDataChannelWriter, UObject, Niagara)
+    OOO_DECLARE_CLASS(UNiagaraDataChannelWriter, UObject, Niagara)
 public:
     const UNiagaraDataChannelAsset* ChannelAsset = nullptr;
     FNDCAccessContextInst AccessContext;
@@ -71,7 +71,7 @@ public:
 };
 
 class UNiagaraDataChannelReader : public UObject {
-    OOOVIO_DECLARE_CLASS(UNiagaraDataChannelReader, UObject, Niagara)
+    OOO_DECLARE_CLASS(UNiagaraDataChannelReader, UObject, Niagara)
 public:
     TArray<FNiagaraDataChannelEntry> Entries;
 

@@ -1,8 +1,8 @@
 #include "test_framework.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/uuid7.h"
+#include "ooo/engine_paths.h"
+#include "ooo/engine_host.h"
+#include "ooo/telemetry.h"
+#include "ooo/uuid7.h"
 #include "ue/Engine/World.h"
 
 #include <cstdlib>
@@ -31,7 +31,7 @@ static std::string ResolveProbeEngineLibDir(const fs::path& engine_dir) {
 #endif
     std::error_code ec;
     auto hasLib = [&](const fs::path& d) { return !d.empty() && fs::is_regular_file(d / lib_name, ec); };
-    if (const char* env = std::getenv("OOOVIO_LIB_DIR"); env && env[0] != '\0' && hasLib(env)) {
+    if (const char* env = std::getenv("OOO_LIB_DIR"); env && env[0] != '\0' && hasLib(env)) {
         return std::string(env);
     }
     fs::path exe_dir;
@@ -62,7 +62,7 @@ static std::string ResolveProbeEngineLibDir(const fs::path& engine_dir) {
 }
 
 static bool CompileHotReloadProbeLib(const fs::path& src_cpp, const fs::path& out_lib) {
-    const std::string engine_dir = ooovio::ResolveEngineRootPath().string();
+    const std::string engine_dir = ooo::ResolveEngineRootPath().string();
     const std::string lib_dir = ResolveProbeEngineLibDir(engine_dir);
     std::ostringstream cmd;
 #if defined(__APPLE__)
@@ -106,7 +106,7 @@ static bool WriteProbeSource(const fs::path& cpp_path, int tick_increment) {
     if (!f.is_open()) return false;
     f << "#include \"ue/Engine/World.h\"\n"
       << "class AHotReloadProbeActor : public AActor {\n"
-      << "    OOOVIO_DECLARE_CLASS(AHotReloadProbeActor, AActor, HotReloadProbe)\n"
+      << "    OOO_DECLARE_CLASS(AHotReloadProbeActor, AActor, HotReloadProbe)\n"
       << "public:\n"
       << "    int32 Counter = 0;\n"
       << "    AHotReloadProbeActor() {\n"
@@ -123,7 +123,7 @@ static bool WriteProbeSource(const fs::path& cpp_path, int tick_increment) {
       << "struct FProbeReg {\n"
       << "    FProbeReg() {\n"
       << "        UClass* C = AHotReloadProbeActor::StaticClass();\n"
-      << "        ::ooovio::RegisterReflectedProperty(C, \"Counter\", &AHotReloadProbeActor::Counter);\n"
+      << "        ::ooo::RegisterReflectedProperty(C, \"Counter\", &AHotReloadProbeActor::Counter);\n"
       << "    }\n"
       << "};\n"
       << "static FProbeReg GProbeReg;\n"
@@ -133,8 +133,8 @@ static bool WriteProbeSource(const fs::path& cpp_path, int tick_increment) {
 
 } // namespace
 
-OOOVIO_TEST(LiveIter_CppModuleHotReloadRebindsFactoryAndPreservesUuid7) {
-    using namespace ooovio;
+OOO_TEST(LiveIter_CppModuleHotReloadRebindsFactoryAndPreservesUuid7) {
+    using namespace ooo;
 
 #if defined(_WIN32)
     // Windows test compiles via MSVC in CI; skip runtime clang++ invocation on Win32
@@ -147,7 +147,7 @@ OOOVIO_TEST(LiveIter_CppModuleHotReloadRebindsFactoryAndPreservesUuid7) {
         ".so";
 #endif
 
-    fs::path tmp_dir = fs::temp_directory_path() / ("ooovio_hr_test_" + Uuid7::New().ToString());
+    fs::path tmp_dir = fs::temp_directory_path() / ("ooo_hr_test_" + Uuid7::New().ToString());
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
 
@@ -220,14 +220,14 @@ OOOVIO_TEST(LiveIter_CppModuleHotReloadRebindsFactoryAndPreservesUuid7) {
 #endif
 }
 
-OOOVIO_TEST(LiveIter_ChromeTracePerfettoExport) {
-    using namespace ooovio;
+OOO_TEST(LiveIter_ChromeTracePerfettoExport) {
+    using namespace ooo;
 
     auto& tel = Telemetry::Get();
     tel.ClearTraceEvents();
 
     {
-        OOOVIO_TRACE_SCOPE("TestOuterSpan", "test");
+        OOO_TRACE_SCOPE("TestOuterSpan", "test");
         auto world = std::make_unique<UWorld>();
         world->Tick(1.0f / 60.0f);
         tel.RecordTraceCounter("RSS_MB", GetProcessRSSMB());
@@ -236,7 +236,7 @@ OOOVIO_TEST(LiveIter_ChromeTracePerfettoExport) {
 
     CHECK(tel.TraceEventCount() >= 4u);
 
-    fs::path trace_path = fs::temp_directory_path() / ("ooovio_trace_" + Uuid7::New().ToString() + ".json");
+    fs::path trace_path = fs::temp_directory_path() / ("ooo_trace_" + Uuid7::New().ToString() + ".json");
     size_t exported = 0;
     CHECK(tel.ExportChromeTraceJson(trace_path.string(), &exported));
     CHECK(exported >= 4u);

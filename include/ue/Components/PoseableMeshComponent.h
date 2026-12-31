@@ -12,7 +12,7 @@ enum Type : uint8 {
 } // namespace EBoneSpaces
 
 class USkinnedMeshComponent : public UPrimitiveComponent {
-    OOOVIO_DECLARE_CLASS(USkinnedMeshComponent, UPrimitiveComponent, Engine)
+    OOO_DECLARE_CLASS(USkinnedMeshComponent, UPrimitiveComponent, Engine)
 public:
     USkinnedAsset* SkinnedAsset = nullptr;
     TArray<FTransform> BoneSpaceTransforms;
@@ -98,7 +98,7 @@ public:
 };
 
 class UPoseableMeshComponent : public USkinnedMeshComponent {
-    OOOVIO_DECLARE_CLASS(UPoseableMeshComponent, USkinnedMeshComponent, Engine)
+    OOO_DECLARE_CLASS(UPoseableMeshComponent, USkinnedMeshComponent, Engine)
 public:
     void SetBoneTransformByName(FName BoneName, const FTransform& InTransform, EBoneSpaces::Type BoneSpace);
     FTransform GetBoneTransformByName(FName BoneName, EBoneSpaces::Type BoneSpace) const;

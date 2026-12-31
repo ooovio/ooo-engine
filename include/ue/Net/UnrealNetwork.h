@@ -4,8 +4,8 @@
 
 #include <utility>
 
-#ifndef OOOVIO_LIFETIME_PROPERTY_DEFINED
-#define OOOVIO_LIFETIME_PROPERTY_DEFINED
+#ifndef OOO_LIFETIME_PROPERTY_DEFINED
+#define OOO_LIFETIME_PROPERTY_DEFINED
 
 enum ELifetimeCondition : uint8 {
     COND_None = 0,
@@ -41,7 +41,7 @@ struct FDoRepLifetimeParams {
 
 class FLifetimeProperty {
 public:
-    ooovio::Uuid7 RegistrationId;
+    ooo::Uuid7 RegistrationId;
     uint16 RepIndex = 0;
     ELifetimeCondition Condition = COND_None;
     ELifetimeRepNotifyCondition RepNotifyCondition = REPNOTIFY_OnChanged;
@@ -49,13 +49,13 @@ public:
     FName ClassName = NAME_None;
     FName PropertyName = NAME_None;
 
-    FLifetimeProperty() : RegistrationId(ooovio::Uuid7::New()) {}
+    FLifetimeProperty() : RegistrationId(ooo::Uuid7::New()) {}
 
     explicit FLifetimeProperty(uint16 InRepIndex,
                                ELifetimeCondition InCondition = COND_None,
                                ELifetimeRepNotifyCondition InRepNotifyCondition = REPNOTIFY_OnChanged,
                                bool bInIsPushBased = false)
-        : RegistrationId(ooovio::Uuid7::New()),
+        : RegistrationId(ooo::Uuid7::New()),
           RepIndex(InRepIndex),
           Condition(InCondition),
           RepNotifyCondition(InRepNotifyCondition),
@@ -75,9 +75,9 @@ public:
     }
 };
 
-#endif // OOOVIO_LIFETIME_PROPERTY_DEFINED
+#endif // OOO_LIFETIME_PROPERTY_DEFINED
 
-namespace ooovio::net {
+namespace ooo::net {
 
 inline void RegisterReplicatedProperty(TArray<FLifetimeProperty>& OutLifetimeProps,
                                        const TCHAR* InClassName,
@@ -92,12 +92,12 @@ inline void RegisterReplicatedProperty(TArray<FLifetimeProperty>& OutLifetimePro
     OutLifetimeProps.Add(Prop);
 }
 
-} // namespace ooovio::net
+} // namespace ooo::net
 
 #define DOREPLIFETIME_WITH_PARAMS_FAST(c, v, params) \
     do { \
         static_cast<void>(sizeof(decltype(std::declval<const c&>().v))); \
-        ::ooovio::net::RegisterReplicatedProperty(OutLifetimeProps, TEXT(#c), TEXT(#v), (params)); \
+        ::ooo::net::RegisterReplicatedProperty(OutLifetimeProps, TEXT(#c), TEXT(#v), (params)); \
     } while (0)
 
 #define DOREPLIFETIME_WITH_PARAMS(c, v, params) \
@@ -106,7 +106,7 @@ inline void RegisterReplicatedProperty(TArray<FLifetimeProperty>& OutLifetimePro
 #define DOREPLIFETIME(c, v) \
     do { \
         static_cast<void>(sizeof(decltype(std::declval<const c&>().v))); \
-        ::ooovio::net::RegisterReplicatedProperty( \
+        ::ooo::net::RegisterReplicatedProperty( \
             OutLifetimeProps, TEXT(#c), TEXT(#v), \
             FDoRepLifetimeParams{ COND_None, REPNOTIFY_OnChanged, false }); \
     } while (0)
@@ -114,7 +114,7 @@ inline void RegisterReplicatedProperty(TArray<FLifetimeProperty>& OutLifetimePro
 #define DOREPLIFETIME_CONDITION(c, v, cond) \
     do { \
         static_cast<void>(sizeof(decltype(std::declval<const c&>().v))); \
-        ::ooovio::net::RegisterReplicatedProperty( \
+        ::ooo::net::RegisterReplicatedProperty( \
             OutLifetimeProps, TEXT(#c), TEXT(#v), \
             FDoRepLifetimeParams{ (cond), REPNOTIFY_OnChanged, false }); \
     } while (0)
@@ -122,7 +122,7 @@ inline void RegisterReplicatedProperty(TArray<FLifetimeProperty>& OutLifetimePro
 #define DOREPLIFETIME_CONDITION_NOTIFY(c, v, cond, repnotify) \
     do { \
         static_cast<void>(sizeof(decltype(std::declval<const c&>().v))); \
-        ::ooovio::net::RegisterReplicatedProperty( \
+        ::ooo::net::RegisterReplicatedProperty( \
             OutLifetimeProps, TEXT(#c), TEXT(#v), \
             FDoRepLifetimeParams{ (cond), (repnotify), false }); \
     } while (0)

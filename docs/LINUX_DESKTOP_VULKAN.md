@@ -6,8 +6,8 @@ This guide documents `ooo-engine`'s Linux WSI Vulkan 1.3 surface dispatch, zero-
 
 ## 1. Vulkan 1.3 Linux WSI Surface Dispatch (`VK_KHR_wayland_surface` / `VK_KHR_xlib_surface`)
 
-- `include/ooovio/window.h` defines the portable `ooovio::LinuxNativeWindowHandle` descriptor (`magic = 0x4C575349`, `ELinuxDisplayBackend::{Headless, Wayland, Xlib}`, `display`, `surface`, `x11_window`).
-- `src/rhi/vulkan/rhi_vulkan.cpp` selects strictly Linux-native instance extensions (`VK_KHR_surface` + `VK_KHR_wayland_surface` or `VK_KHR_xlib_surface`) rather than macOS-only `VK_KHR_portability_enumeration` / `VK_EXT_metal_surface`, and creates the presentation surface via `ooovio::CreateLinuxVulkanSurface(...)`.
+- `include/ooo/window.h` defines the portable `ooo::LinuxNativeWindowHandle` descriptor (`magic = 0x4C575349`, `ELinuxDisplayBackend::{Headless, Wayland, Xlib}`, `display`, `surface`, `x11_window`).
+- `src/rhi/vulkan/rhi_vulkan.cpp` selects strictly Linux-native instance extensions (`VK_KHR_surface` + `VK_KHR_wayland_surface` or `VK_KHR_xlib_surface`) rather than macOS-only `VK_KHR_portability_enumeration` / `VK_EXT_metal_surface`, and creates the presentation surface via `ooo::CreateLinuxVulkanSurface(...)`.
 - Because `VulkanRHIDevice` loads `libvulkan.so.1` and WSI entry points dynamically (`dlopen` + `vkGetInstanceProcAddr`), no Wayland or X11 development headers are required for headless Linux CI builds.
 
 > **Follow-up**: Full `dlopen`-based Wayland (`libwayland-client.so.0` + `xdg-shell`) and X11 (`libX11.so.6`) event-loop/input wiring inside `src/rhi/linux/window_linux.cpp` is sequenced immediately after PR #29 merges to avoid file conflicts.

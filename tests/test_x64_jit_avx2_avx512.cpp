@@ -1,5 +1,5 @@
 #include "test_framework.h"
-#include "ooovio/vio_script_x64_jit.h"
+#include "ooo/vio_script_x64_jit.h"
 
 #include <algorithm>
 #include <chrono>
@@ -10,7 +10,7 @@
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
 static float RefPcgHash3(int32_t x, int32_t y, int32_t z, uint32_t seed) {
     uint32_t h = (static_cast<uint32_t>(x) * 73856093u) ^
@@ -142,9 +142,9 @@ static bool Near(float a, float b, float eps = 1e-5f) {
 
 } // namespace
 
-OOOVIO_TEST(X64Jit_Avx2Avx512ParityAndSpeedup) {
+OOO_TEST(X64Jit_Avx2Avx512ParityAndSpeedup) {
     if (!FVioX64JitCompiler::IsSupportedOnHost()) {
-        OOOVIO_SKIP_TEST("X64Jit_Avx2Avx512ParityAndSpeedup: non-x86-64 host");
+        OOO_SKIP_TEST("X64Jit_Avx2Avx512ParityAndSpeedup: non-x86-64 host");
     }
 
     const bool has_avx2 = FVioX64JitCompiler::HostSupportsAvx2();

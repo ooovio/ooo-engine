@@ -1,9 +1,9 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/rhi_metal.h"
+#include "ooo/material_compiler.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/rhi_metal.h"
 #include "ue/Camera/CameraActor.h"
 #include "ue/Components/StaticMeshComponent.h"
 #include "ue/Engine/StaticMesh.h"
@@ -13,9 +13,9 @@
 #include <cmath>
 #include <vector>
 
-OOOVIO_TEST(Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds");
-    ooovio::Renderer renderer;
+OOO_TEST(Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds");
+    ooo::Renderer renderer;
     CHECK(renderer.Initialize(256, 144, true, nullptr));
 
     UWorld* world = NewObject<UWorld>(nullptr, FName(TEXT("VisualFidelityWorld")));
@@ -39,7 +39,7 @@ OOOVIO_TEST(Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds) {
     setCVar(TEXT("r.VolumetricFog.Froxels"), 1);
     setCVar(TEXT("r.VolumetricClouds"), 1);
 
-    ooovio::FrameMetrics fm{};
+    ooo::FrameMetrics fm{};
     CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
     if (renderer.Device()->SupportsHardwareRayTracing()) {
         CHECK(renderer.Device()->HasRayTracingTLAS());
@@ -67,9 +67,9 @@ OOOVIO_TEST(Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds) {
     renderer.Shutdown();
 }
 
-OOOVIO_TEST(Bucket2_NativeMetalFXTemporalUpscaler) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_NativeMetalFXTemporalUpscaler");
-    ooovio::Renderer renderer;
+OOO_TEST(Bucket2_NativeMetalFXTemporalUpscaler) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_NativeMetalFXTemporalUpscaler");
+    ooo::Renderer renderer;
     CHECK(renderer.Initialize(320, 180, true, nullptr));
 
     UWorld* world = NewObject<UWorld>(nullptr, FName(TEXT("MetalFXWorld")));
@@ -91,7 +91,7 @@ OOOVIO_TEST(Bucket2_NativeMetalFXTemporalUpscaler) {
     };
     setCVar(TEXT("r.ScreenPercentage"), 100);
     setCVar(TEXT("r.MetalFX"), 1);
-    ooovio::FrameMetrics fm{};
+    ooo::FrameMetrics fm{};
     CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
     CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
     std::vector<uint8_t> native_rgba;
@@ -121,7 +121,7 @@ OOOVIO_TEST(Bucket2_NativeMetalFXTemporalUpscaler) {
 #endif
         }
         CHECK(found_mfx);
-        auto diff = ooovio::ComputeImageVisualDiff(native_rgba.data(), mfx_rgba.data(), nw, nh);
+        auto diff = ooo::ComputeImageVisualDiff(native_rgba.data(), mfx_rgba.data(), nw, nh);
         CHECK(diff.valid);
         CHECK(diff.ssim > 0.75);
     }
@@ -130,56 +130,56 @@ OOOVIO_TEST(Bucket2_NativeMetalFXTemporalUpscaler) {
     renderer.Shutdown();
 }
 
-OOOVIO_TEST(Bucket2_AdvancedMaterialCompilerShadingModelsAndMPC) {
+OOO_TEST(Bucket2_AdvancedMaterialCompilerShadingModelsAndMPC) {
     // 1. Register a Material Parameter Collection (MPC) by UUIDv7
-    ooovio::UMaterialParameterCollection mpc;
+    ooo::UMaterialParameterCollection mpc;
     mpc.name = "MPC_GlobalEnv";
     mpc.SetVectorParameter("TintColor", {0.2f, 0.7f, 0.9f, 1.0f});
     mpc.SetScalarParameter("Wetness", 0.75f);
-    const ooovio::Uuid7 mpc_id = ooovio::MaterialParameterCollectionRegistry::Get().Register(mpc);
-    CHECK(ooovio::MaterialParameterCollectionRegistry::Get().Contains(mpc_id));
+    const ooo::Uuid7 mpc_id = ooo::MaterialParameterCollectionRegistry::Get().Register(mpc);
+    CHECK(ooo::MaterialParameterCollectionRegistry::Get().Contains(mpc_id));
 
-    auto buildAndVerify = [&](ooovio::EMaterialShadingModel model, const char* expected_token) {
-        ooovio::UMaterialGraph g;
+    auto buildAndVerify = [&](ooo::EMaterialShadingModel model, const char* expected_token) {
+        ooo::UMaterialGraph g;
         g.name = "AdvancedMat";
         g.shading_model = model;
 
-        ooovio::FMaterialExprNode pom;
-        pom.kind = ooovio::EMaterialExprKind::ParallaxOcclusion;
+        ooo::FMaterialExprNode pom;
+        pom.kind = ooo::EMaterialExprKind::ParallaxOcclusion;
         pom.pom_height_ratio = 0.05f;
         pom.pom_steps = 8;
         auto id_pom = g.AddNode(pom);
 
-        ooovio::FMaterialExprNode tex;
-        tex.kind = ooovio::EMaterialExprKind::TextureSample;
+        ooo::FMaterialExprNode tex;
+        tex.kind = ooo::EMaterialExprKind::TextureSample;
         tex.input_a = id_pom;
         auto id_tex = g.AddNode(tex);
 
-        ooovio::FMaterialExprNode mpc_n;
-        mpc_n.kind = ooovio::EMaterialExprKind::CollectionParameter;
+        ooo::FMaterialExprNode mpc_n;
+        mpc_n.kind = ooo::EMaterialExprKind::CollectionParameter;
         mpc_n.collection_id = mpc_id;
         mpc_n.param_name = "TintColor";
         auto id_mpc = g.AddNode(mpc_n);
 
-        ooovio::FMaterialExprNode custom;
-        custom.kind = ooovio::EMaterialExprKind::CustomCode;
+        ooo::FMaterialExprNode custom;
+        custom.kind = ooo::EMaterialExprKind::CustomCode;
         custom.custom_code = "return clamp(A * B + float3(0.05f, 0.05f, 0.05f), 0.0f, 1.0f);";
         custom.input_a = id_tex;
         custom.input_b = id_mpc;
         auto id_custom = g.AddNode(custom);
 
-        ooovio::FMaterialExprNode c_cc;
-        c_cc.kind = ooovio::EMaterialExprKind::Constant;
+        ooo::FMaterialExprNode c_cc;
+        c_cc.kind = ooo::EMaterialExprKind::Constant;
         c_cc.scalar_value = 0.85f;
         auto id_cc = g.AddNode(c_cc);
 
-        ooovio::FMaterialExprNode c_aniso;
-        c_aniso.kind = ooovio::EMaterialExprKind::Constant;
+        ooo::FMaterialExprNode c_aniso;
+        c_aniso.kind = ooo::EMaterialExprKind::Constant;
         c_aniso.scalar_value = 0.6f;
         auto id_aniso = g.AddNode(c_aniso);
 
-        ooovio::FMaterialExprNode c_sss;
-        c_sss.kind = ooovio::EMaterialExprKind::Constant3;
+        ooo::FMaterialExprNode c_sss;
+        c_sss.kind = ooo::EMaterialExprKind::Constant3;
         c_sss.vec3_value[0] = 0.9f; c_sss.vec3_value[1] = 0.3f; c_sss.vec3_value[2] = 0.2f;
         auto id_sss = g.AddNode(c_sss);
 
@@ -188,17 +188,17 @@ OOOVIO_TEST(Bucket2_AdvancedMaterialCompilerShadingModelsAndMPC) {
         g.Anisotropy = id_aniso;
         g.SubsurfaceColor = id_sss;
 
-        auto hlsl = ooovio::CompileMaterialGraph(g, ooovio::EShaderTargetLang::DirectX12HLSL);
+        auto hlsl = ooo::CompileMaterialGraph(g, ooo::EShaderTargetLang::DirectX12HLSL);
         CHECK(hlsl.ok);
         CHECK(hlsl.source.find("CustomNode_0") != std::string::npos);
         CHECK(hlsl.source.find("pom_uv") != std::string::npos);
         CHECK(hlsl.source.find("mpc_TintColor") != std::string::npos);
 
-        auto msl = ooovio::CompileMaterialGraphFullPbrMsl(g);
+        auto msl = ooo::CompileMaterialGraphFullPbrMsl(g);
         CHECK(msl.ok);
         CHECK(msl.source.find(expected_token) != std::string::npos);
 #ifdef _WIN32
-        auto plat_sh = ooovio::CompileMaterialGraphFullPbrHlsl(g);
+        auto plat_sh = ooo::CompileMaterialGraphFullPbrHlsl(g);
         CHECK(plat_sh.ok);
         return plat_sh.source;
 #else
@@ -206,18 +206,18 @@ OOOVIO_TEST(Bucket2_AdvancedMaterialCompilerShadingModelsAndMPC) {
 #endif
     };
 
-    std::string cc_msl = buildAndVerify(ooovio::EMaterialShadingModel::ClearCoat, "Clear-Coat");
-    std::string aniso_msl = buildAndVerify(ooovio::EMaterialShadingModel::Anisotropic, "CustomD_GGX_Aniso");
-    std::string sss_msl = buildAndVerify(ooovio::EMaterialShadingModel::Subsurface, "Subsurface Scattering");
-    std::string unlit_msl = buildAndVerify(ooovio::EMaterialShadingModel::Unlit, "color = albedo + mo.emissive;");
+    std::string cc_msl = buildAndVerify(ooo::EMaterialShadingModel::ClearCoat, "Clear-Coat");
+    std::string aniso_msl = buildAndVerify(ooo::EMaterialShadingModel::Anisotropic, "CustomD_GGX_Aniso");
+    std::string sss_msl = buildAndVerify(ooo::EMaterialShadingModel::Subsurface, "Subsurface Scattering");
+    std::string unlit_msl = buildAndVerify(ooo::EMaterialShadingModel::Unlit, "color = albedo + mo.emissive;");
 
     // Live-compile all 4 shading models on real Metal 3 GPU!
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_ShadingModelsCompile");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Bucket2_ShadingModelsCompile");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(128, 128, true, nullptr));
-    CHECK(dev->CompileCustomMaterialShader(ooovio::Uuid7::New(), cc_msl, false));
-    CHECK(dev->CompileCustomMaterialShader(ooovio::Uuid7::New(), aniso_msl, false));
-    CHECK(dev->CompileCustomMaterialShader(ooovio::Uuid7::New(), sss_msl, false));
-    CHECK(dev->CompileCustomMaterialShader(ooovio::Uuid7::New(), unlit_msl, false));
+    CHECK(dev->CompileCustomMaterialShader(ooo::Uuid7::New(), cc_msl, false));
+    CHECK(dev->CompileCustomMaterialShader(ooo::Uuid7::New(), aniso_msl, false));
+    CHECK(dev->CompileCustomMaterialShader(ooo::Uuid7::New(), sss_msl, false));
+    CHECK(dev->CompileCustomMaterialShader(ooo::Uuid7::New(), unlit_msl, false));
     dev->Shutdown();
 }

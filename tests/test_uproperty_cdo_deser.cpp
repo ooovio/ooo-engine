@@ -1,7 +1,7 @@
 #include "test_framework.h"
-#include "ooovio/uht.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/engine_host.h"
+#include "ooo/uht.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/engine_host.h"
 #include "ue/CoreMinimal.h"
 #include "ue/EnhancedInput.h"
 #include "ue/GameFramework/Character.h"
@@ -17,7 +17,7 @@ namespace fs = std::filesystem;
 namespace {
 
 class UTestReflectedDataAsset : public UObject {
-    OOOVIO_DECLARE_CLASS(UTestReflectedDataAsset, UObject, TestMod)
+    OOO_DECLARE_CLASS(UTestReflectedDataAsset, UObject, TestMod)
 public:
     float WalkSpeed = 100.0f;
     int32 MaxCharges = 1;
@@ -34,23 +34,23 @@ public:
 
 static void RegisterTestReflectedProps() {
     UClass* C = UTestReflectedDataAsset::StaticClass();
-    ooovio::RegisterReflectedProperty(C, "WalkSpeed", &UTestReflectedDataAsset::WalkSpeed, true);
-    ooovio::RegisterReflectedProperty(C, "MaxCharges", &UTestReflectedDataAsset::MaxCharges, true);
-    ooovio::RegisterReflectedProperty(C, "bCanFly", &UTestReflectedDataAsset::bCanFly, false);
-    ooovio::RegisterReflectedProperty(C, "AssetTag", &UTestReflectedDataAsset::AssetTag, false);
-    ooovio::RegisterReflectedProperty(C, "Label", &UTestReflectedDataAsset::Label, true);
-    ooovio::RegisterReflectedProperty(C, "Offset", &UTestReflectedDataAsset::Offset, true);
-    ooovio::RegisterReflectedProperty(C, "AbilityTag", &UTestReflectedDataAsset::AbilityTag, false);
-    ooovio::RegisterReflectedProperty(C, "MoveAction", &UTestReflectedDataAsset::MoveAction, false);
-    ooovio::RegisterReflectedProperty(C, "SpawnClass", &UTestReflectedDataAsset::SpawnClass, false);
-    ooovio::RegisterReflectedProperty(C, "ExtraClasses", &UTestReflectedDataAsset::ExtraClasses, false);
-    ooovio::RegisterReflectedProperty(C, "BoneMap", &UTestReflectedDataAsset::BoneMap, false);
+    ooo::RegisterReflectedProperty(C, "WalkSpeed", &UTestReflectedDataAsset::WalkSpeed, true);
+    ooo::RegisterReflectedProperty(C, "MaxCharges", &UTestReflectedDataAsset::MaxCharges, true);
+    ooo::RegisterReflectedProperty(C, "bCanFly", &UTestReflectedDataAsset::bCanFly, false);
+    ooo::RegisterReflectedProperty(C, "AssetTag", &UTestReflectedDataAsset::AssetTag, false);
+    ooo::RegisterReflectedProperty(C, "Label", &UTestReflectedDataAsset::Label, true);
+    ooo::RegisterReflectedProperty(C, "Offset", &UTestReflectedDataAsset::Offset, true);
+    ooo::RegisterReflectedProperty(C, "AbilityTag", &UTestReflectedDataAsset::AbilityTag, false);
+    ooo::RegisterReflectedProperty(C, "MoveAction", &UTestReflectedDataAsset::MoveAction, false);
+    ooo::RegisterReflectedProperty(C, "SpawnClass", &UTestReflectedDataAsset::SpawnClass, false);
+    ooo::RegisterReflectedProperty(C, "ExtraClasses", &UTestReflectedDataAsset::ExtraClasses, false);
+    ooo::RegisterReflectedProperty(C, "BoneMap", &UTestReflectedDataAsset::BoneMap, false);
 }
 
 } // namespace
 
-OOOVIO_TEST(UProp_ReflectionSettersGettersAndUhtEmission) {
-    using namespace ooovio;
+OOO_TEST(UProp_ReflectionSettersGettersAndUhtEmission) {
+    using namespace ooo;
     RegisterTestReflectedProps();
 
     auto* da = NewObject<UTestReflectedDataAsset>(nullptr, TEXT("TestDA"));
@@ -104,8 +104,8 @@ OOOVIO_TEST(UProp_ReflectionSettersGettersAndUhtEmission) {
     CHECK(rep_out.count("Offset") == 1u);
     CHECK(rep_out.count("bCanFly") == 0u);
 
-    // Verify ooovio-uht emits _ooovio_register_properties in .generated.h and .gen.cpp
-    fs::path tmp_dir = fs::temp_directory_path() / ("ooovio_uht_prop_" + Uuid7::New().ToString());
+    // Verify ooo-uht emits _ooo_register_properties in .generated.h and .gen.cpp
+    fs::path tmp_dir = fs::temp_directory_path() / ("ooo_uht_prop_" + Uuid7::New().ToString());
     fs::create_directories(tmp_dir);
     fs::path hdr = tmp_dir / "SampleConfig.h";
     {
@@ -130,18 +130,18 @@ OOOVIO_TEST(UProp_ReflectionSettersGettersAndUhtEmission) {
     std::ostringstream gss;
     gss << gcpp.rdbuf();
     std::string gtxt = gss.str();
-    CHECK(gtxt.find("USampleConfig::_ooovio_register_properties") != std::string::npos);
+    CHECK(gtxt.find("USampleConfig::_ooo_register_properties") != std::string::npos);
     CHECK(gtxt.find("RegisterReflectedProperty(C, \"Health\", &USampleConfig::Health, true)") != std::string::npos);
     CHECK(gtxt.find("bBitFlag") == std::string::npos); // bitfields safely skipped
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
 }
 
-OOOVIO_TEST(UProp_RealActionRoguelikeInputAndDataAssetDeserialization) {
-    using namespace ooovio;
-    const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
+OOO_TEST(UProp_RealActionRoguelikeInputAndDataAssetDeserialization) {
+    using namespace ooo;
+    const std::string ar_root = ooo_test::ActionRoguelikeRoot();
     std::error_code ec;
-    if (!fs::exists(ar_root + "/ActionRoguelike.uproject", ec)) OOOVIO_SKIP_TEST("optional sample project not present");
+    if (!fs::exists(ar_root + "/ActionRoguelike.uproject", ec)) OOO_SKIP_TEST("optional sample project not present");
 
     FPaths::SetProjectDir(FString(ar_root));
 

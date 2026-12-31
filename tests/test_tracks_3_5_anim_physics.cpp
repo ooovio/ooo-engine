@@ -1,10 +1,10 @@
 #include "test_framework.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_control_rig.h"
-#include "ooovio/vio_joints.h"
-#include "ooovio/vio_cloth_fracture.h"
-#include "ooovio/vio_sim_ext.h"
-#include "ooovio/audio.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_control_rig.h"
+#include "ooo/vio_joints.h"
+#include "ooo/vio_cloth_fracture.h"
+#include "ooo/vio_sim_ext.h"
+#include "ooo/audio.h"
 #include "ue/Animation/AnimInstance.h"
 #include "ue/Components/SkeletalMeshComponent.h"
 #include "ue/Components/StaticMeshComponent.h"
@@ -83,8 +83,8 @@ UAnimSequence* MakeConstantBoneAnim(const char* name, FName bone_name, const FTr
 
 } // namespace
 
-OOOVIO_TEST(Track3_MontageSlotsRootMotionDelaunayBlendSpaceFootIKAndRigVM) {
-    using namespace ooovio;
+OOO_TEST(Track3_MontageSlotsRootMotionDelaunayBlendSpaceFootIKAndRigVM) {
+    using namespace ooo;
 
     auto world = std::make_unique<UWorld>();
     // Floor at Z=0 + wall ahead at X=180
@@ -181,8 +181,8 @@ OOOVIO_TEST(Track3_MontageSlotsRootMotionDelaunayBlendSpaceFootIKAndRigVM) {
     CHECK(std::fabs(cs[2].Translation.Y - 12.5) < 1.0);
 }
 
-OOOVIO_TEST(Track5_ManifoldTowerActiveRagdollFractureAudioPacejkaAndCapsuleCloth) {
-    using namespace ooovio;
+OOO_TEST(Track5_ManifoldTowerActiveRagdollFractureAudioPacejkaAndCapsuleCloth) {
+    using namespace ooo;
 
     // 1. Warm-started 4-point Contact Manifold Cache + Stacked Box Tower
     auto world = std::make_unique<UWorld>();

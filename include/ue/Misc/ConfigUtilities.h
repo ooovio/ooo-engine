@@ -29,8 +29,8 @@ inline void ApplyCVarSettingsFromIni(const TCHAR* InSectionName, const TCHAR* In
         if (bInSection) {
             FString Key, Val;
             if (Trimmed.Split(TEXT("="), &Key, &Val, ESearchCase::CaseSensitive)) {
-                ooovio::Telemetry::Get().EmitLog(
-                    "LogConfig", ooovio::LogSeverity::Verbose,
+                ooo::Telemetry::Get().EmitLog(
+                    "LogConfig", ooo::LogSeverity::Verbose,
                     std::string("Applied ini CVar ") + Key.TrimStartAndEnd().Std() + "=" + Val.TrimStartAndEnd().Std());
             }
         }

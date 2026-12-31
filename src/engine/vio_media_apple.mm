@@ -1,4 +1,4 @@
-#include "ooovio/vio_media.h"
+#include "ooo/vio_media.h"
 
 #define FVector Carbon_FVector
 #import <AVFoundation/AVFoundation.h>
@@ -12,7 +12,7 @@
 #include <cstring>
 #include <unistd.h>
 
-namespace ooovio {
+namespace ooo {
 
 bool DecodeVideoFileHardware(const std::string& file_path,
                              std::vector<FVioVideoFrame>& out_frames,
@@ -220,4 +220,4 @@ bool EncodeTestMp4VideoHardware(const std::string& out_mp4_path,
     }
 }
 
-} // namespace ooovio
+} // namespace ooo

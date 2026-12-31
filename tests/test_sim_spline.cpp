@@ -1,5 +1,5 @@
 #include "test_framework.h"
-#include "ooovio/vio_sim_ext.h"
+#include "ooo/vio_sim_ext.h"
 #include "ue/Components/SplineComponent.h"
 #include "ue/Engine/StaticMesh.h"
 #include "ue/Engine/World.h"
@@ -77,9 +77,9 @@ static UStaticMesh* MakeBeamStaticMesh(UObject* Outer, bool bMultiSection = fals
     return mesh;
 }
 
-static std::shared_ptr<ooovio::BVHMesh> MakeStaticFloorBvh(float HalfSize, float Z) {
-    auto mesh = std::make_shared<ooovio::BVHMesh>();
-    std::vector<ooovio::BVHTriangle> tris(2);
+static std::shared_ptr<ooo::BVHMesh> MakeStaticFloorBvh(float HalfSize, float Z) {
+    auto mesh = std::make_shared<ooo::BVHMesh>();
+    std::vector<ooo::BVHTriangle> tris(2);
     tris[0] = {{-HalfSize, -HalfSize, Z}, { HalfSize, -HalfSize, Z}, { HalfSize,  HalfSize, Z}, 0};
     tris[1] = {{-HalfSize, -HalfSize, Z}, { HalfSize,  HalfSize, Z}, {-HalfSize,  HalfSize, Z}, 0};
     mesh->Build(std::move(tris));
@@ -88,7 +88,7 @@ static std::shared_ptr<ooovio::BVHMesh> MakeStaticFloorBvh(float HalfSize, float
 
 } // namespace
 
-OOOVIO_TEST(physical_material_properties_and_combiners) {
+OOO_TEST(physical_material_properties_and_combiners) {
     UPhysicalMaterial* ice = NewObject<UPhysicalMaterial>();
     UPhysicalMaterial* rubber = NewObject<UPhysicalMaterial>();
 
@@ -128,7 +128,7 @@ OOOVIO_TEST(physical_material_properties_and_combiners) {
     delete rubber;
 }
 
-OOOVIO_TEST(vio_cloth_component_simulation_and_mesh_sync) {
+OOO_TEST(vio_cloth_component_simulation_and_mesh_sync) {
     UWorld* world = NewObject<UWorld>();
     AActor* actor = world->SpawnActor<AActor>();
     UVioClothComponent* cloth = NewObject<UVioClothComponent>(actor);
@@ -152,12 +152,12 @@ OOOVIO_TEST(vio_cloth_component_simulation_and_mesh_sync) {
     CHECK_NEAR(sec->ProcVertexBuffer[0].Normal.Size(), 1.0, 1e-4);
 
     // Add sphere collider beneath the hanging cloth center & apply wind
-    const ooovio::Uuid7 sphereId = cloth->AddSphereCollider(FVector(50.0, 40.0, 100.0), 30.0);
+    const ooo::Uuid7 sphereId = cloth->AddSphereCollider(FVector(50.0, 40.0, 100.0), 30.0);
     CHECK(sphereId.IsValid());
     cloth->SetWind(FVector(0.0, 0.0, 40.0));
 
     // Also add a static world floor at Z = 0
-    world->Collision.AddOrUpdateBody(ooovio::Uuid7::Nil(),
+    world->Collision.AddOrUpdateBody(ooo::Uuid7::Nil(),
                                      MakeStaticFloorBvh(500.0f, 0.0f),
                                      FTransform::Identity,
                                      true,
@@ -197,7 +197,7 @@ OOOVIO_TEST(vio_cloth_component_simulation_and_mesh_sync) {
     delete world;
 }
 
-OOOVIO_TEST(vio_destructible_component_fracture_damage_and_debris) {
+OOO_TEST(vio_destructible_component_fracture_damage_and_debris) {
     UWorld* world = NewObject<UWorld>();
     AActor* actor = world->SpawnActor<AActor>();
     UVioDestructibleComponent* destr = NewObject<UVioDestructibleComponent>(actor);
@@ -274,7 +274,7 @@ OOOVIO_TEST(vio_destructible_component_fracture_damage_and_debris) {
     delete world;
 }
 
-OOOVIO_TEST(vio_water_body_gerstner_and_shallow_water_ripples) {
+OOO_TEST(vio_water_body_gerstner_and_shallow_water_ripples) {
     UWorld* world = NewObject<UWorld>();
     AActor* waterActor = world->SpawnActor<AActor>();
     UVioWaterBodyComponent* water = NewObject<UVioWaterBodyComponent>(waterActor);
@@ -349,7 +349,7 @@ OOOVIO_TEST(vio_water_body_gerstner_and_shallow_water_ripples) {
     delete world;
 }
 
-OOOVIO_TEST(vio_buoyancy_component_actor_and_rigid_body_floating) {
+OOO_TEST(vio_buoyancy_component_actor_and_rigid_body_floating) {
     UWorld* world = NewObject<UWorld>();
 
     // Calm flat water surface at Z = 0
@@ -373,10 +373,10 @@ OOOVIO_TEST(vio_buoyancy_component_actor_and_rigid_body_floating) {
     buoy->LinearDrag = 2.5f;
     buoy->AngularDrag = 2.0f;
 
-    const ooovio::Uuid7 p0 = buoy->AddPontoon(FVector( 60.0,  40.0, 0.0), 40.0f, 1.0f);
-    const ooovio::Uuid7 p1 = buoy->AddPontoon(FVector( 60.0, -40.0, 0.0), 40.0f, 1.0f);
-    const ooovio::Uuid7 p2 = buoy->AddPontoon(FVector(-60.0,  40.0, 0.0), 40.0f, 1.0f);
-    const ooovio::Uuid7 p3 = buoy->AddPontoon(FVector(-60.0, -40.0, 0.0), 40.0f, 1.0f);
+    const ooo::Uuid7 p0 = buoy->AddPontoon(FVector( 60.0,  40.0, 0.0), 40.0f, 1.0f);
+    const ooo::Uuid7 p1 = buoy->AddPontoon(FVector( 60.0, -40.0, 0.0), 40.0f, 1.0f);
+    const ooo::Uuid7 p2 = buoy->AddPontoon(FVector(-60.0,  40.0, 0.0), 40.0f, 1.0f);
+    const ooo::Uuid7 p3 = buoy->AddPontoon(FVector(-60.0, -40.0, 0.0), 40.0f, 1.0f);
     CHECK(buoy->BuoyancyId.IsValid());
     CHECK(buoy->FindPontoonById(p0) != nullptr);
     CHECK(buoy->FindPontoonById(p1) != nullptr);
@@ -392,12 +392,12 @@ OOOVIO_TEST(vio_buoyancy_component_actor_and_rigid_body_floating) {
     CHECK(std::fabs(buoy->Velocity.Z) < 30.0);
 
     // 2. Linked VioArticulatedWorld rigid body buoyancy
-    ooovio::FVioArticulatedBody crateBody;
-    crateBody.type = ooovio::VioBodyType::Dynamic;
-    crateBody.shape = ooovio::FVioColliderShape::MakeBox(FVector(35.0, 35.0, 35.0));
+    ooo::FVioArticulatedBody crateBody;
+    crateBody.type = ooo::VioBodyType::Dynamic;
+    crateBody.shape = ooo::FVioColliderShape::MakeBox(FVector(35.0, 35.0, 35.0));
     crateBody.position = FVector(150.0, 0.0, -90.0);
     crateBody.mass = 100.0;
-    const ooovio::Uuid7 bodyId = world->GetArticulatedPhysics().AddBody(crateBody);
+    const ooo::Uuid7 bodyId = world->GetArticulatedPhysics().AddBody(crateBody);
 
     AActor* crateActor = world->SpawnActor<AActor>();
     USceneComponent* crateRoot = NewObject<USceneComponent>(crateActor);
@@ -421,7 +421,7 @@ OOOVIO_TEST(vio_buoyancy_component_actor_and_rigid_body_floating) {
     delete world;
 }
 
-OOOVIO_TEST(spline_component_catmull_rom_arc_length_and_queries) {
+OOO_TEST(spline_component_catmull_rom_arc_length_and_queries) {
     UWorld* world = NewObject<UWorld>();
     AActor* actor = world->SpawnActor<AActor>();
     USplineComponent* spline = NewObject<USplineComponent>(actor);
@@ -462,10 +462,10 @@ OOOVIO_TEST(spline_component_catmull_rom_arc_length_and_queries) {
 
     // 2. Closed loop spline (square of 4 points -> smooth closed curve)
     spline->ClearSplinePoints(false);
-    const ooovio::Uuid7 pt0 = spline->AddSplinePoint(FVector(  0.0,   0.0, 0.0), false);
-    const ooovio::Uuid7 pt1 = spline->AddSplinePoint(FVector(100.0,   0.0, 0.0), false);
-    const ooovio::Uuid7 pt2 = spline->AddSplinePoint(FVector(100.0, 100.0, 0.0), false);
-    const ooovio::Uuid7 pt3 = spline->AddSplinePoint(FVector(  0.0, 100.0, 0.0), false);
+    const ooo::Uuid7 pt0 = spline->AddSplinePoint(FVector(  0.0,   0.0, 0.0), false);
+    const ooo::Uuid7 pt1 = spline->AddSplinePoint(FVector(100.0,   0.0, 0.0), false);
+    const ooo::Uuid7 pt2 = spline->AddSplinePoint(FVector(100.0, 100.0, 0.0), false);
+    const ooo::Uuid7 pt3 = spline->AddSplinePoint(FVector(  0.0, 100.0, 0.0), false);
     CHECK(pt0.IsValid() && pt1.IsValid() && pt2.IsValid() && pt3.IsValid());
     CHECK(spline->FindPointById(pt2) != nullptr);
 
@@ -489,7 +489,7 @@ OOOVIO_TEST(spline_component_catmull_rom_arc_length_and_queries) {
     delete world;
 }
 
-OOOVIO_TEST(spline_mesh_component_hermite_deformation_roll_scale_and_sections) {
+OOO_TEST(spline_mesh_component_hermite_deformation_roll_scale_and_sections) {
     UWorld* world = NewObject<UWorld>();
     AActor* actor = world->SpawnActor<AActor>();
     USplineMeshComponent* splineMesh = NewObject<USplineMeshComponent>(actor);

@@ -1,7 +1,7 @@
 #include "test_framework.h"
 
-#include "ooovio/mcp_server.h"
-#include "ooovio/vio_rollback_stress.h"
+#include "ooo/mcp_server.h"
+#include "ooo/vio_rollback_stress.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -11,8 +11,8 @@
 // Issue #17: Cross-OS Deterministic Rollback Stress & CI Telemetry Tests
 // ============================================================================
 
-OOOVIO_TEST(Issue17_CanonicalRollbackStressBitExactHash) {
-    ooovio::FVioCrossOsRollbackConfig cfg{};
+OOO_TEST(Issue17_CanonicalRollbackStressBitExactHash) {
+    ooo::FVioCrossOsRollbackConfig cfg{};
     cfg.seed = 0x00017C05505ULL;
     cfg.frame_count = 240u;
     cfg.player_count = 4u;
@@ -20,8 +20,8 @@ OOOVIO_TEST(Issue17_CanonicalRollbackStressBitExactHash) {
     cfg.max_remote_delay_frames = 6u;
     cfg.reorder_every_n = 5u;
 
-    const ooovio::FVioCrossOsRollbackReport rep =
-        ooovio::RunCanonicalRollbackStressScenario(cfg);
+    const ooo::FVioCrossOsRollbackReport rep =
+        ooo::RunCanonicalRollbackStressScenario(cfg);
 
     CHECK(rep.fp_contract_disabled);
     CHECK(rep.converged);
@@ -33,34 +33,34 @@ OOOVIO_TEST(Issue17_CanonicalRollbackStressBitExactHash) {
     CHECK_EQ(rep.checkpoint_hashes.size(), 4u);
 
     // Repeat with an independent delay/reorder schedule: final BLAKE3 hash must be bit-identical
-    ooovio::FVioCrossOsRollbackConfig cfg_alt = cfg;
+    ooo::FVioCrossOsRollbackConfig cfg_alt = cfg;
     cfg_alt.max_remote_delay_frames = 3u;
     cfg_alt.reorder_every_n = 3u;
-    const ooovio::FVioCrossOsRollbackReport rep_alt =
-        ooovio::RunCanonicalRollbackStressScenario(cfg_alt);
+    const ooo::FVioCrossOsRollbackReport rep_alt =
+        ooo::RunCanonicalRollbackStressScenario(cfg_alt);
     CHECK(rep_alt.converged);
     CHECK_EQ(rep_alt.final_world_hash, rep.final_world_hash);
     CHECK(rep_alt.checkpoint_hashes == rep.checkpoint_hashes);
 
     // Emit JSON report when requested by scripts/ci_regression_telemetry.py
-    if (const char* out_path = std::getenv("OOOVIO_ROLLBACK_TELEMETRY_OUT");
+    if (const char* out_path = std::getenv("OOO_ROLLBACK_TELEMETRY_OUT");
         out_path && out_path[0] != '\0') {
         std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
         CHECK(ofs.good());
-        ofs << ooovio::SerializeRollbackReportJson(rep) << "\n";
+        ofs << ooo::SerializeRollbackReportJson(rep) << "\n";
     }
 }
 
-OOOVIO_TEST(Issue17_MultiProcessLoopbackUdpRollbackConvergence) {
-    ooovio::FVioCrossOsRollbackConfig cfg{};
+OOO_TEST(Issue17_MultiProcessLoopbackUdpRollbackConvergence) {
+    ooo::FVioCrossOsRollbackConfig cfg{};
     cfg.seed = 0x00017D00BEEFULL;
     cfg.frame_count = 120u;
     cfg.player_count = 2u;
     cfg.max_rollback_frames = 64u;
     cfg.max_remote_delay_frames = 5u;
 
-    const ooovio::FVioCrossOsRollbackReport rep =
-        ooovio::RunLoopbackUdpRollbackStress(cfg);
+    const ooo::FVioCrossOsRollbackReport rep =
+        ooo::RunLoopbackUdpRollbackStress(cfg);
 
     CHECK(rep.udp_packets_sent >= 240u);
     CHECK_EQ(rep.udp_packets_received, rep.udp_packets_sent);
@@ -72,13 +72,13 @@ OOOVIO_TEST(Issue17_MultiProcessLoopbackUdpRollbackConvergence) {
     CHECK_EQ(rep.final_world_hash, rep.oracle_world_hash);
 }
 
-OOOVIO_TEST(Issue17_McpPerfPassTimingsAndTelemetryContract) {
-    ooovio::McpServerConfig cfg{};
+OOO_TEST(Issue17_McpPerfPassTimingsAndTelemetryContract) {
+    ooo::McpServerConfig cfg{};
     cfg.headless = true;
     cfg.width = 320;
     cfg.height = 180;
 
-    ooovio::McpServer srv;
+    ooo::McpServer srv;
     CHECK(srv.Initialize(cfg));
 
     const std::string init_resp = srv.HandleJsonRpcMessage(

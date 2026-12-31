@@ -21,12 +21,12 @@ struct FRichCurveKey {
                   ERichCurveInterpMode InMode = RCIM_Linear)
         : Time(InTime), Value(InValue), ArriveTangent(InArrive), LeaveTangent(InLeave), InterpMode(InMode) {}
 
-    static void _ooovio_apply_struct_props(FRichCurveKey& Dst,
-                                           const std::unordered_map<std::string, ::ooovio::FReflectedPropValue>& Props) {
-        if (auto it = Props.find("Time"); it != Props.end()) ::ooovio::AssignReflectedField(Dst.Time, it->second);
-        if (auto it = Props.find("Value"); it != Props.end()) ::ooovio::AssignReflectedField(Dst.Value, it->second);
-        if (auto it = Props.find("ArriveTangent"); it != Props.end()) ::ooovio::AssignReflectedField(Dst.ArriveTangent, it->second);
-        if (auto it = Props.find("LeaveTangent"); it != Props.end()) ::ooovio::AssignReflectedField(Dst.LeaveTangent, it->second);
+    static void _ooo_apply_struct_props(FRichCurveKey& Dst,
+                                           const std::unordered_map<std::string, ::ooo::FReflectedPropValue>& Props) {
+        if (auto it = Props.find("Time"); it != Props.end()) ::ooo::AssignReflectedField(Dst.Time, it->second);
+        if (auto it = Props.find("Value"); it != Props.end()) ::ooo::AssignReflectedField(Dst.Value, it->second);
+        if (auto it = Props.find("ArriveTangent"); it != Props.end()) ::ooo::AssignReflectedField(Dst.ArriveTangent, it->second);
+        if (auto it = Props.find("LeaveTangent"); it != Props.end()) ::ooo::AssignReflectedField(Dst.LeaveTangent, it->second);
     }
 };
 
@@ -34,17 +34,17 @@ struct FRichCurve {
     TArray<FRichCurveKey> Keys;
     float DefaultValue = 0.0f;
 
-    static void _ooovio_apply_struct_props(FRichCurve& Dst,
-                                           const std::unordered_map<std::string, ::ooovio::FReflectedPropValue>& Props) {
+    static void _ooo_apply_struct_props(FRichCurve& Dst,
+                                           const std::unordered_map<std::string, ::ooo::FReflectedPropValue>& Props) {
         if (auto it = Props.find("DefaultValue"); it != Props.end()) {
-            ::ooovio::AssignReflectedField(Dst.DefaultValue, it->second);
+            ::ooo::AssignReflectedField(Dst.DefaultValue, it->second);
         }
-        if (auto it = Props.find("Keys"); it != Props.end() && it->second.kind == ::ooovio::EReflectedValueKind::Array) {
+        if (auto it = Props.find("Keys"); it != Props.end() && it->second.kind == ::ooo::EReflectedValueKind::Array) {
             Dst.Keys.Empty();
             for (const auto& elem : it->second.array_val) {
-                if (elem.kind == ::ooovio::EReflectedValueKind::Map) {
+                if (elem.kind == ::ooo::EReflectedValueKind::Map) {
                     FRichCurveKey K;
-                    FRichCurveKey::_ooovio_apply_struct_props(K, elem.map_val);
+                    FRichCurveKey::_ooo_apply_struct_props(K, elem.map_val);
                     Dst.AddKey(K.Time, K.Value, K.InterpMode);
                 }
             }
@@ -141,7 +141,7 @@ struct FRichCurve {
 };
 
 class UCurveBase : public UObject {
-    OOOVIO_DECLARE_CLASS(UCurveBase, UObject, Engine)
+    OOO_DECLARE_CLASS(UCurveBase, UObject, Engine)
 public:
     virtual void GetTimeRange(float& MinTime, float& MaxTime) const {
         MinTime = 0.0f;
@@ -154,7 +154,7 @@ public:
 };
 
 class UCurveFloat : public UCurveBase {
-    OOOVIO_DECLARE_CLASS(UCurveFloat, UCurveBase, Engine)
+    OOO_DECLARE_CLASS(UCurveFloat, UCurveBase, Engine)
 public:
     FRichCurve FloatCurve;
 
@@ -182,13 +182,13 @@ struct FRuntimeFloatCurve {
         return ExternalCurve ? &ExternalCurve->FloatCurve : &EditorCurveData;
     }
 
-    static void _ooovio_apply_struct_props(FRuntimeFloatCurve& Dst,
-                                           const std::unordered_map<std::string, ::ooovio::FReflectedPropValue>& Props) {
-        if (auto it = Props.find("EditorCurveData"); it != Props.end() && it->second.kind == ::ooovio::EReflectedValueKind::Map) {
-            FRichCurve::_ooovio_apply_struct_props(Dst.EditorCurveData, it->second.map_val);
+    static void _ooo_apply_struct_props(FRuntimeFloatCurve& Dst,
+                                           const std::unordered_map<std::string, ::ooo::FReflectedPropValue>& Props) {
+        if (auto it = Props.find("EditorCurveData"); it != Props.end() && it->second.kind == ::ooo::EReflectedValueKind::Map) {
+            FRichCurve::_ooo_apply_struct_props(Dst.EditorCurveData, it->second.map_val);
         }
         if (auto it = Props.find("ExternalCurve"); it != Props.end()) {
-            ::ooovio::AssignReflectedField(Dst.ExternalCurve, it->second);
+            ::ooo::AssignReflectedField(Dst.ExternalCurve, it->second);
         }
     }
 };

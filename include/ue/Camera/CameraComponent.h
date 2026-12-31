@@ -23,7 +23,7 @@ struct FPostProcessSettings {
 };
 
 class UCameraComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(UCameraComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(UCameraComponent, USceneComponent, Engine)
 public:
     float FieldOfView = 90.f;
     float AspectRatio = 16.f / 9.f;

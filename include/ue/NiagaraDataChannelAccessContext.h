@@ -6,9 +6,9 @@
 #include <memory>
 
 struct FNDCAccessContextBase {
-    ooovio::Uuid7 ContextId;
+    ooo::Uuid7 ContextId;
 
-    FNDCAccessContextBase() : ContextId(ooovio::Uuid7::New()) {}
+    FNDCAccessContextBase() : ContextId(ooo::Uuid7::New()) {}
     virtual ~FNDCAccessContextBase() = default;
 };
 

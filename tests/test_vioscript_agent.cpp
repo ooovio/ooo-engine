@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/agent_api.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/agent_api.h"
 #include "ue/Engine/VioScript.h"
 #include "ue/Engine/World.h"
 #include "ue/Serialization/JsonSerializer.h"
@@ -11,7 +11,7 @@
 namespace {
 
 class AVioScriptTestActor : public AActor {
-    OOOVIO_DECLARE_CLASS(AVioScriptTestActor, AActor, Test)
+    OOO_DECLARE_CLASS(AVioScriptTestActor, AActor, Test)
 public:
     bool bActive = false;
     int32 Score = 0;
@@ -43,20 +43,20 @@ public:
 
         Cls->AddFunction(FName(TEXT("ApplyBonus")), [](UObject* Ctx, void* RawParams) {
             auto* Self = Cast<AVioScriptTestActor>(Ctx);
-            auto* Params = static_cast<ooovio::FVioScriptNativeParams*>(RawParams);
+            auto* Params = static_cast<ooo::FVioScriptNativeParams*>(RawParams);
             if (!Self || !Params) return;
             Self->NativeCalls++;
             int64_t Base = Params->Args.size() > 0 ? Params->Args[0].AsInt() : 0;
             int64_t Mult = Params->Args.size() > 1 ? Params->Args[1].AsInt() : 1;
-            Params->ReturnValue = ooovio::FVioScriptValue::MakeInt(Base * Mult + 5);
+            Params->ReturnValue = ooo::FVioScriptValue::MakeInt(Base * Mult + 5);
         });
     }
 };
 
 } // namespace
 
-OOOVIO_TEST(vioscript_vm_loops_branches_and_uobject_properties) {
-    using namespace ooovio;
+OOO_TEST(vioscript_vm_loops_branches_and_uobject_properties) {
+    using namespace ooo;
 
     UWorld* World = NewObject<UWorld>();
     auto* Actor = World->SpawnActor<AVioScriptTestActor>();
@@ -192,8 +192,8 @@ OOOVIO_TEST(vioscript_vm_loops_branches_and_uobject_properties) {
     }
 }
 
-OOOVIO_TEST(agent_api_snapshot_diff_and_scene_control) {
-    using namespace ooovio;
+OOO_TEST(agent_api_snapshot_diff_and_scene_control) {
+    using namespace ooo;
 
     UWorld* World = NewObject<UWorld>();
     AgentSceneController Controller;

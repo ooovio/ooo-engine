@@ -1,10 +1,10 @@
-#include "ooovio/gc.h"
-#include "ooovio/telemetry.h"
+#include "ooo/gc.h"
+#include "ooo/telemetry.h"
 
 #include <queue>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -103,4 +103,4 @@ GCStats GarbageCollector::PurgeGarbageMarked() {
     return stats;
 }
 
-} // namespace ooovio
+} // namespace ooo

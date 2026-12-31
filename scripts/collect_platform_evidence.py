@@ -110,7 +110,7 @@ def check_mcp_headless(cli_bin: str) -> Dict[str, Any]:
 
 
 def run_test_suite(test_bin: str, test_filter: str = "") -> Dict[str, Any]:
-    with tempfile.NamedTemporaryFile(prefix="ooovio_evidence_", suffix=".json", delete=False) as tf:
+    with tempfile.NamedTemporaryFile(prefix="ooo_evidence_", suffix=".json", delete=False) as tf:
         tmp_path = Path(tf.name)
     try:
         cmd = [test_bin, "--json-out", str(tmp_path)]

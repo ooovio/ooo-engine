@@ -1,7 +1,7 @@
 #include "ue/Sound/SoundBase.h"
 #include "ue/Engine/GameplayStatics.h"
-#include "ooovio/audio.h"
-#include "ooovio/vio_audio_ext.h"
+#include "ooo/audio.h"
+#include "ooo/vio_audio_ext.h"
 
 #include <algorithm>
 #include <atomic>
@@ -227,7 +227,7 @@ void UAudioComponent::Play(float StartTime) {
     const bool effective_loop = bLooping || s_loop;
 
     for (size_t i = 0; i < waves.size(); ++i) {
-        ooovio::Uuid7 vid = ooovio::AudioEngine::Get().PlaySound(
+        ooo::Uuid7 vid = ooo::AudioEngine::Get().PlaySound(
             waves[i],
             GetComponentLocation(),
             effective_vol,
@@ -251,7 +251,7 @@ void UGameplayStatics::PlaySoundAtLocation(const UObject* WorldContextObject, US
     std::vector<const USoundWave*> waves;
     if (!ResolvePlayableWaves(Sound, s_vol, s_pitch, s_loop, waves)) return;
     for (const USoundWave* w : waves) {
-        ooovio::AudioEngine::Get().PlaySound(
+        ooo::AudioEngine::Get().PlaySound(
             w, Location, VolumeMultiplier * s_vol, PitchMultiplier * s_pitch,
             2400.0f, s_loop, true, 120.0f, StartTime);
     }
@@ -265,7 +265,7 @@ void UGameplayStatics::PlaySound2D(const UObject* WorldContextObject, USoundBase
     std::vector<const USoundWave*> waves;
     if (!ResolvePlayableWaves(Sound, s_vol, s_pitch, s_loop, waves)) return;
     for (const USoundWave* w : waves) {
-        ooovio::AudioEngine::Get().PlaySound(
+        ooo::AudioEngine::Get().PlaySound(
             w, FVector::ZeroVector, VolumeMultiplier * s_vol, PitchMultiplier * s_pitch,
             2400.0f, s_loop, false, 120.0f, StartTime);
     }
@@ -294,13 +294,13 @@ UAudioComponent* UGameplayStatics::SpawnSoundAttached(USoundBase* Sound, USceneC
 
 void UAudioComponent::Stop() {
     if (VoiceId.IsValid()) {
-        ooovio::AudioEngine::Get().StopVoice(VoiceId);
-        VoiceId = ooovio::Uuid7::Nil();
+        ooo::AudioEngine::Get().StopVoice(VoiceId);
+        VoiceId = ooo::Uuid7::Nil();
     }
 }
 
 bool UAudioComponent::IsPlaying() const {
-    return VoiceId.IsValid() && ooovio::AudioEngine::Get().IsVoicePlaying(VoiceId);
+    return VoiceId.IsValid() && ooo::AudioEngine::Get().IsVoicePlaying(VoiceId);
 }
 
 void UAudioComponent::SetVolumeMultiplier(float NewVolumeMultiplier) {
@@ -337,7 +337,7 @@ void UAudioComponent::SyncVoiceState() {
     float base_vol = Sound ? Sound->VolumeMultiplier : 1.0f;
     float base_pitch = Sound ? Sound->PitchMultiplier : 1.0f;
     bool base_loop = Sound ? Sound->bLooping : false;
-    ooovio::AudioEngine::Get().UpdateVoice(
+    ooo::AudioEngine::Get().UpdateVoice(
         VoiceId,
         GetComponentLocation(),
         VolumeMultiplier * base_vol,
@@ -351,7 +351,7 @@ void UAudioComponent::SyncVoiceState() {
 // ============================================================================
 // AudioDSPGraph
 // ============================================================================
-namespace ooovio {
+namespace ooo {
 
 Uuid7 AudioDSPGraph::AddOscillator(AudioOscillatorWaveform waveform, float frequency_hz, float amplitude) {
     AudioDSPNode node;
@@ -2048,4 +2048,4 @@ FVioStreamingAudioStats FVioStreamingAudioSource::GetStats() const {
     return s;
 }
 
-} // namespace ooovio
+} // namespace ooo

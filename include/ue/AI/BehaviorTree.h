@@ -6,7 +6,7 @@
 #include "AI/NavigationSystem.h"
 #include "BehaviorTree/Blackboard/BlackboardKey.h"
 #include "GenericTeamAgentInterface.h"
-#include "ooovio/uuid7.h"
+#include "ooo/uuid7.h"
 
 #include <functional>
 #include <memory>
@@ -16,19 +16,19 @@
 class AAIController;
 class UBlackboardComponent;
 class UBehaviorTree;
-namespace ooovio { struct FVioBlueprintAsset; }
+namespace ooo { struct FVioBlueprintAsset; }
 
 // ============================================================================
 // UBlackboardComponent — Keyed AI memory (UUIDv7-backed component & keys)
 // ============================================================================
 class UBlackboardComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UBlackboardComponent, UActorComponent, AIModule)
+    OOO_DECLARE_CLASS(UBlackboardComponent, UActorComponent, AIModule)
 public:
     using FBlackboardValue = std::variant<bool, int32, float, FString, FVector, UObject*>;
 
-    ooovio::Uuid7 BlackboardId;
+    ooo::Uuid7 BlackboardId;
 
-    UBlackboardComponent() : BlackboardId(ooovio::Uuid7::New()) {}
+    UBlackboardComponent() : BlackboardId(ooo::Uuid7::New()) {}
 
     void SetValueAsBool(FName Key, bool Value) { Values_[Key] = Value; NotifyObservers(Key); }
     void SetValueAsInt(FName Key, int32 Value) { Values_[Key] = Value; NotifyObservers(Key); }
@@ -140,14 +140,14 @@ struct FBTExecutionContext {
 
 class BTNode {
 public:
-    ooovio::Uuid7 NodeId;
+    ooo::Uuid7 NodeId;
     FString NodeName;
 
     explicit BTNode(const FString& InName = FString(TEXT("BTNode")))
-        : NodeId(ooovio::Uuid7::New()), NodeName(InName) {}
+        : NodeId(ooo::Uuid7::New()), NodeName(InName) {}
     virtual ~BTNode() = default;
 
-    ooovio::Uuid7 GetNodeId() const { return NodeId; }
+    ooo::Uuid7 GetNodeId() const { return NodeId; }
     virtual EBTNodeResult Execute(FBTExecutionContext& Context) = 0;
     virtual void Reset() {}
 };
@@ -215,7 +215,7 @@ public:
 // Blueprint-driven Behavior Tree Task executing ReceiveExecuteAI / ReceiveTickAI on VioScriptVM
 class UBTTask_BlueprintBase : public BTNode {
 public:
-    std::shared_ptr<ooovio::FVioBlueprintAsset> BlueprintAsset;
+    std::shared_ptr<ooo::FVioBlueprintAsset> BlueprintAsset;
     std::string ExecuteFuncName = "ReceiveExecuteAI";
     std::string TickFuncName = "ReceiveTickAI";
     bool bExecuting = false;
@@ -236,7 +236,7 @@ public:
 // Blueprint-driven Behavior Tree Service ticking ReceiveTickAI on an interval while child executes
 class UBTService_BlueprintBase : public BTNode {
 public:
-    std::shared_ptr<ooovio::FVioBlueprintAsset> BlueprintAsset;
+    std::shared_ptr<ooo::FVioBlueprintAsset> BlueprintAsset;
     std::shared_ptr<BTNode> Child;
     std::string TickFuncName = "ReceiveTickAI";
     float IntervalSeconds = 0.25f;
@@ -257,12 +257,12 @@ public:
 // UBehaviorTree
 // ============================================================================
 class UBehaviorTree : public UObject {
-    OOOVIO_DECLARE_CLASS(UBehaviorTree, UObject, AIModule)
+    OOO_DECLARE_CLASS(UBehaviorTree, UObject, AIModule)
 public:
-    ooovio::Uuid7 TreeId;
+    ooo::Uuid7 TreeId;
     std::shared_ptr<BTNode> RootNode;
 
-    UBehaviorTree() : TreeId(ooovio::Uuid7::New()) {}
+    UBehaviorTree() : TreeId(ooo::Uuid7::New()) {}
 
     void SetRootNode(std::shared_ptr<BTNode> InRoot) { RootNode = std::move(InRoot); }
     std::shared_ptr<BTNode> GetRootNode() const { return RootNode; }
@@ -278,7 +278,7 @@ public:
 class UBrainComponent;
 
 class AAIController : public AController, public IGenericTeamAgentInterface {
-    OOOVIO_DECLARE_CLASS(AAIController, AController, AIModule)
+    OOO_DECLARE_CLASS(AAIController, AController, AIModule)
 public:
     UBlackboardComponent* Blackboard = nullptr;
     UBehaviorTree* ActiveBehaviorTree = nullptr;

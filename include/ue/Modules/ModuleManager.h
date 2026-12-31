@@ -30,10 +30,10 @@ public:
 };
 
 #define IMPLEMENT_PRIMARY_GAME_MODULE(ModuleImplClass, ModuleName, DEPRECATED_GameName) \
-    extern "C" DLLEXPORT IModuleInterface* ooovio_create_primary_module() { \
+    extern "C" DLLEXPORT IModuleInterface* ooo_create_primary_module() { \
         static ModuleImplClass Instance; \
         return &Instance; \
     } \
-    extern "C" DLLEXPORT const char* ooovio_primary_module_name() { \
+    extern "C" DLLEXPORT const char* ooo_primary_module_name() { \
         return #ModuleName; \
     }

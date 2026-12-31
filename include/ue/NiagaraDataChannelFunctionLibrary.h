@@ -7,7 +7,7 @@
 #include "NiagaraDataChannelAccessor.h"
 
 class UNiagaraDataChannelLibrary : public UBlueprintFunctionLibrary {
-    OOOVIO_DECLARE_CLASS(UNiagaraDataChannelLibrary, UBlueprintFunctionLibrary, Niagara)
+    OOO_DECLARE_CLASS(UNiagaraDataChannelLibrary, UBlueprintFunctionLibrary, Niagara)
 public:
     static UNiagaraDataChannelWriter* WriteToNiagaraDataChannel_WithContext(
         const UObject* WorldContextObject,

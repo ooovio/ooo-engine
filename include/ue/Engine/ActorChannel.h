@@ -35,7 +35,7 @@ public:
 };
 
 class UChannel : public UObject {
-    OOOVIO_DECLARE_CLASS(UChannel, UObject, Engine)
+    OOO_DECLARE_CLASS(UChannel, UObject, Engine)
 public:
     int32 ChIndex = INDEX_NONE;
     bool bBroken = false;
@@ -46,7 +46,7 @@ public:
 };
 
 class UActorChannel : public UChannel {
-    OOOVIO_DECLARE_CLASS(UActorChannel, UChannel, Engine)
+    OOO_DECLARE_CLASS(UActorChannel, UChannel, Engine)
 public:
     AActor* Actor = nullptr;
     TArray<UObject*> ReplicatedSubObjects;

@@ -1,10 +1,10 @@
-#include "ooovio/umap_loader.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/vio_streaming.h"
+#include "ooo/umap_loader.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/vio_streaming.h"
 #include "ue/Components/StaticMeshComponent.h"
 #include "ue/Components/SkeletalMeshComponent.h"
 #include "ue/Components/DirectionalLightComponent.h"
@@ -28,7 +28,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -887,4 +887,4 @@ UMapLoadResult LoadLevelIntoWorld(UWorld* world, const std::string& level_path) 
     return res;
 }
 
-} // namespace ooovio
+} // namespace ooo

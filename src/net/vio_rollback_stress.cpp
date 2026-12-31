@@ -8,10 +8,10 @@
 #pragma STDC FP_CONTRACT OFF
 #endif
 
-#include "ooovio/vio_rollback_stress.h"
+#include "ooo/vio_rollback_stress.h"
 
-#include "ooovio/telemetry.h"
-#include "ooovio/vio_net.h"
+#include "ooo/telemetry.h"
+#include "ooo/vio_net.h"
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/Actor.h"
 
@@ -25,7 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -304,7 +304,7 @@ bool DecodeInputRpc(const std::vector<uint8_t>& buf, FVioPlayerFrameInput& out) 
 
 Uuid7 MakeCanonicalRollbackWorldUuid() {
     // Valid RFC 9562 UUIDv7 (version nibble 0x7 at byte 6, variant 0b10 at byte 8)
-    OoovioUuid7 raw{{
+    OooUuid7 raw{{
         0x01, 0x94, 0x00, 0x00, 0x00, 0x17,
         0x70, 0x00,
         0x80, 0x00,
@@ -314,7 +314,7 @@ Uuid7 MakeCanonicalRollbackWorldUuid() {
 }
 
 Uuid7 MakeCanonicalRollbackPlayerUuid(uint32_t player_index) {
-    OoovioUuid7 raw{{
+    OooUuid7 raw{{
         0x01, 0x94, 0x00, 0x00, 0x00, 0x17,
         0x70, 0x01,
         0x80, 0x00,
@@ -619,4 +619,4 @@ std::string SerializeRollbackReportJson(const FVioCrossOsRollbackReport& r) {
     return oss.str();
 }
 
-} // namespace ooovio
+} // namespace ooo

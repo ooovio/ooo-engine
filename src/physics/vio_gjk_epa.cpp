@@ -1,4 +1,4 @@
-#include "ooovio/vio_physics_advanced.h"
+#include "ooo/vio_physics_advanced.h"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace ooovio {
+namespace ooo {
 
 // ============================================================================
 // Convex Hull Utilities & 3D Incremental Quickhull
@@ -1130,4 +1130,4 @@ bool VioSweepCastToi(const FVioColliderShape& a, const FTransform& start_a, cons
     return false;
 }
 
-} // namespace ooovio
+} // namespace ooo

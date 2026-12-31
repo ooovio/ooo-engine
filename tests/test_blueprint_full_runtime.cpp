@@ -1,12 +1,12 @@
 #include "test_framework.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/uasset_data_decoders.h"
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_dynamic_mesh.h"
-#include "ooovio/vio_script_vm.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/engine_host.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/uasset_data_decoders.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_dynamic_mesh.h"
+#include "ooo/vio_script_vm.h"
 #include "ue/AI/BehaviorTree.h"
 #include "ue/Engine/World.h"
 #include "ue/EnhancedInput.h"
@@ -20,9 +20,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-ooovio::VioScriptProgram MakeCallProgram(const std::string& fn_name,
-                                         const std::vector<ooovio::VioScriptInstruction>& arg_insts) {
-    using namespace ooovio;
+ooo::VioScriptProgram MakeCallProgram(const std::string& fn_name,
+                                         const std::vector<ooo::VioScriptInstruction>& arg_insts) {
+    using namespace ooo;
     VioScriptProgram prog;
     prog.program_id = Uuid7::New();
     for (const auto& a : arg_insts) prog.instructions.push_back(a);
@@ -38,45 +38,45 @@ ooovio::VioScriptProgram MakeCallProgram(const std::string& fn_name,
     return prog;
 }
 
-ooovio::VioScriptInstruction MakeStrInst(const std::string& s) {
-    ooovio::VioScriptInstruction i;
-    i.op = ooovio::EExprToken::EX_StringConst;
+ooo::VioScriptInstruction MakeStrInst(const std::string& s) {
+    ooo::VioScriptInstruction i;
+    i.op = ooo::EExprToken::EX_StringConst;
     i.str_val = s;
     return i;
 }
 
-ooovio::VioScriptInstruction MakeIntInst(int64_t v) {
-    ooovio::VioScriptInstruction i;
-    i.op = ooovio::EExprToken::EX_IntConst;
+ooo::VioScriptInstruction MakeIntInst(int64_t v) {
+    ooo::VioScriptInstruction i;
+    i.op = ooo::EExprToken::EX_IntConst;
     i.int_val = v;
     return i;
 }
 
-ooovio::VioScriptInstruction MakeDoubleInst(double v) {
-    ooovio::VioScriptInstruction i;
-    i.op = ooovio::EExprToken::EX_DoubleConst;
+ooo::VioScriptInstruction MakeDoubleInst(double v) {
+    ooo::VioScriptInstruction i;
+    i.op = ooo::EExprToken::EX_DoubleConst;
     i.double_val = v;
     return i;
 }
 
-ooovio::VioScriptInstruction MakeBoolInst(bool v) {
-    ooovio::VioScriptInstruction i;
-    i.op = v ? ooovio::EExprToken::EX_BoolTrue : ooovio::EExprToken::EX_BoolFalse;
+ooo::VioScriptInstruction MakeBoolInst(bool v) {
+    ooo::VioScriptInstruction i;
+    i.op = v ? ooo::EExprToken::EX_BoolTrue : ooo::EExprToken::EX_BoolFalse;
     i.bool_val = v;
     return i;
 }
 
-ooovio::VioScriptInstruction MakeVecInst(const FVector& v) {
-    ooovio::VioScriptInstruction i;
-    i.op = ooovio::EExprToken::EX_VectorConst;
+ooo::VioScriptInstruction MakeVecInst(const FVector& v) {
+    ooo::VioScriptInstruction i;
+    i.op = ooo::EExprToken::EX_VectorConst;
     i.vector_val = v;
     return i;
 }
 
 } // namespace
 
-OOOVIO_TEST(BPFull_LatentActionsAndBlueprintMacros) {
-    using namespace ooovio;
+OOO_TEST(BPFull_LatentActionsAndBlueprintMacros) {
+    using namespace ooo;
     FVioLatentActionManager::Get().ClearAll();
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("BPFullLatentWorld"));
     AActor* actor = world->SpawnActor<AActor>(FVector(10.0, 20.0, 30.0), FRotator::ZeroRotator);
@@ -209,8 +209,8 @@ OOOVIO_TEST(BPFull_LatentActionsAndBlueprintMacros) {
     FVioLatentActionManager::Get().ClearWorld(world);
 }
 
-OOOVIO_TEST(BPFull_UmgButtonBlueprintDispatchAndClickWidget) {
-    using namespace ooovio;
+OOO_TEST(BPFull_UmgButtonBlueprintDispatchAndClickWidget) {
+    using namespace ooo;
     ClearUIViewport();
 
     int clicked_from_bp = 0;
@@ -259,8 +259,8 @@ OOOVIO_TEST(BPFull_UmgButtonBlueprintDispatchAndClickWidget) {
     ClearUIViewport();
 }
 
-OOOVIO_TEST(BPFull_BehaviorTreeBlueprintTaskAndService) {
-    using namespace ooovio;
+OOO_TEST(BPFull_BehaviorTreeBlueprintTaskAndService) {
+    using namespace ooo;
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("BPFullBTWorld"));
     auto* aic = world->SpawnActor<AAIController>(FVector::ZeroVector, FRotator::ZeroRotator);
     auto* pawn = world->SpawnActor<APawn>(FVector::ZeroVector, FRotator::ZeroRotator);
@@ -321,8 +321,8 @@ OOOVIO_TEST(BPFull_BehaviorTreeBlueprintTaskAndService) {
     CHECK(aic->LastTreeResult == EBTNodeResult::Succeeded);
 }
 
-OOOVIO_TEST(BPFull_DynamicMeshComponentAndK2Natives) {
-    using namespace ooovio;
+OOO_TEST(BPFull_DynamicMeshComponentAndK2Natives) {
+    using namespace ooo;
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("BPFullDynMeshWorld"));
     AActor* island = world->SpawnActor<AActor>(FVector::ZeroVector, FRotator::ZeroRotator);
     auto* dm = NewObject<UVioDynamicMeshComponent>(island, TEXT("IslandMesh"));
@@ -362,12 +362,12 @@ OOOVIO_TEST(BPFull_DynamicMeshComponentAndK2Natives) {
     CHECK(hit.bBlockingHit);
 }
 
-OOOVIO_TEST(BPFull_CropoutRealAssetsVerification) {
-    using namespace ooovio;
-    const std::string root = ooovio_test::CropoutRoot();
+OOO_TEST(BPFull_CropoutRealAssetsVerification) {
+    using namespace ooo;
+    const std::string root = ooo_test::CropoutRoot();
     std::error_code ec;
     if (!fs::exists(root + "/CropoutSampleProject.uproject", ec)) {
-        OOOVIO_SKIP_TEST("optional sample project not present");
+        OOO_SKIP_TEST("optional sample project not present");
     }
 
     // 1. Verify DataTables (DT_Buidables & DT_Jobs)
@@ -406,8 +406,8 @@ OOOVIO_TEST(BPFull_CropoutRealAssetsVerification) {
     CHECK(GetUIViewportWidgetsSummary().size() >= 2u);
 }
 
-OOOVIO_TEST(BPFull_ExecuteUbergraphEntryPointAndRenderTarget2D) {
-    using namespace ooovio;
+OOO_TEST(BPFull_ExecuteUbergraphEntryPointAndRenderTarget2D) {
+    using namespace ooo;
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("UbergraphTestWorld"));
     AActor* actor = world->SpawnActor<AActor>(FVector::ZeroVector, FRotator::ZeroRotator);
 

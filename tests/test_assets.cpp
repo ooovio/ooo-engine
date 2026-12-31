@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/vio_lz.h"
-#include "ooovio/uasset_reader.h"
+#include "ooo/vio_lz.h"
+#include "ooo/uasset_reader.h"
 #include "ue/CoreMinimal.h"
 #include "ue/Misc/FileHelper.h"
 #include "ue/Misc/Paths.h"
@@ -36,7 +36,7 @@ static bool ExtractFirstTrailerPayload(const TArray<uint8>& file_bytes, const ui
 }
 
 static fs::path DiscoverSampleProjectDir() {
-    if (const char* env = std::getenv("OOOVIO_SAMPLE_PROJECT_DIR"); env && env[0] != '\0') {
+    if (const char* env = std::getenv("OOO_SAMPLE_PROJECT_DIR"); env && env[0] != '\0') {
         std::error_code ec;
         fs::path p(env);
         if (fs::is_directory(p / "Content" / "Generated", ec)) return p;
@@ -44,7 +44,7 @@ static fs::path DiscoverSampleProjectDir() {
     return {};
 }
 
-OOOVIO_TEST(vio_lz_blake3_verified_sample_assets) {
+OOO_TEST(vio_lz_blake3_verified_sample_assets) {
     fs::path proj_dir = DiscoverSampleProjectDir();
     if (proj_dir.empty()) return;
     fs::path gen_dir = proj_dir / "Content" / "Generated";
@@ -62,9 +62,9 @@ OOOVIO_TEST(vio_lz_blake3_verified_sample_assets) {
         CHECK(ExtractFirstTrailerPayload(raw_file, pay, pay_sz));
         if (!pay) continue;
         std::vector<uint8_t> decomp;
-        ooovio::CompressedBufferInfo info{};
+        ooo::CompressedBufferInfo info{};
         std::string err;
-        bool ok = ooovio::DecompressCompressedBuffer(pay, pay_sz, decomp, &info, true, &err);
+        bool ok = ooo::DecompressCompressedBuffer(pay, pay_sz, decomp, &info, true, &err);
         if (!ok) {
             std::fprintf(stderr, "  VioLZ error on %s: %s\n", path.c_str(), err.c_str());
         }
@@ -87,7 +87,7 @@ OOOVIO_TEST(vio_lz_blake3_verified_sample_assets) {
             if (pay_sz < 4 || pay[0] != 0xB7 || pay[1] != 0x75 || pay[2] != 0x63 || pay[3] != 0x62) continue;
             std::vector<uint8_t> decomp;
             std::string err;
-            bool ok = ooovio::DecompressCompressedBuffer(pay, pay_sz, decomp, nullptr, true, &err);
+            bool ok = ooo::DecompressCompressedBuffer(pay, pay_sz, decomp, nullptr, true, &err);
             if (!ok) {
                 std::fprintf(stderr, "  VioLZ sweep error on %s: %s\n", it->path().string().c_str(), err.c_str());
             }
@@ -100,18 +100,18 @@ OOOVIO_TEST(vio_lz_blake3_verified_sample_assets) {
     std::printf("  [vio_lz] verified %d real v1018 VioLZ payloads via BLAKE3\n", tested);
 }
 
-OOOVIO_TEST(uasset_reader_real_sample_assets) {
+OOO_TEST(uasset_reader_real_sample_assets) {
     fs::path proj_dir = DiscoverSampleProjectDir();
-    if (proj_dir.empty()) OOOVIO_SKIP_TEST("optional sample project not present");
+    if (proj_dir.empty()) OOO_SKIP_TEST("optional sample project not present");
     const std::string base = (proj_dir / "Content" / "Generated").string();
     std::error_code ec;
-    if (!fs::is_directory(base, ec)) OOOVIO_SKIP_TEST("optional sample project Content/Generated not present");
+    if (!fs::is_directory(base, ec)) OOO_SKIP_TEST("optional sample project Content/Generated not present");
 
     // 1. StaticMesh (GuestWalk)
     {
-        ooovio::ParsedUAsset a;
+        ooo::ParsedUAsset a;
         std::string err;
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v44/Habitat/GuestWalk.uasset", a, true, &err));
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v44/Habitat/GuestWalk.uasset", a, true, &err));
         CHECK(a.asset_id.IsValid());
         CHECK_EQ(a.package_format_version, 1018);
         CHECK_EQ(a.primary_class, std::string("StaticMesh"));
@@ -122,14 +122,14 @@ OOOVIO_TEST(uasset_reader_real_sample_assets) {
         CHECK_EQ(a.mesh.indices.size(), 5568u);
         CHECK_EQ(a.mesh.material_slots.size(), 3u);
         CHECK(a.mesh.bounds.IsValid != 0);
-        std::printf("  [StaticMesh] %s\n", ooovio::FormatUAssetInspectJson(a).c_str());
+        std::printf("  [StaticMesh] %s\n", ooo::FormatUAssetInspectJson(a).c_str());
     }
 
     // 2. SkeletalMesh (SK_Acorn)
     {
-        ooovio::ParsedUAsset a;
+        ooo::ParsedUAsset a;
         std::string err;
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v2/Acorn/SK_Acorn.uasset", a, true, &err));
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v2/Acorn/SK_Acorn.uasset", a, true, &err));
         CHECK_EQ(a.primary_class, std::string("SkeletalMesh"));
         CHECK(a.has_skeletal_mesh);
         CHECK_EQ(a.mesh.raw_vertex_count, 63231u);
@@ -146,13 +146,13 @@ OOOVIO_TEST(uasset_reader_real_sample_assets) {
             CHECK(uniq_bones.size() >= 20u);
             CHECK(multi_bone > 1000u);
         }
-        std::printf("  [SkeletalMesh] %s\n", ooovio::FormatUAssetInspectJson(a).c_str());
+        std::printf("  [SkeletalMesh] %s\n", ooo::FormatUAssetInspectJson(a).c_str());
     }
 
     // 2b. Verify multi-bone skin weights on multi-material SK_Mabel & material vertex-color / WarmBalance inheritance
     if (fs::is_regular_file(base + "/Fidelity_v29/Mabel/SK_Mabel.uasset", ec)) {
-        ooovio::ParsedUAsset mabel;
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v29/Mabel/SK_Mabel.uasset", mabel, true));
+        ooo::ParsedUAsset mabel;
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v29/Mabel/SK_Mabel.uasset", mabel, true));
         CHECK(mabel.has_skeletal_mesh);
         std::unordered_set<uint16_t> uniq_bones;
         size_t multi_bone = 0;
@@ -182,8 +182,8 @@ OOOVIO_TEST(uasset_reader_real_sample_assets) {
 
     // 3. Skeleton (SK_Acorn_Skeleton)
     {
-        ooovio::ParsedUAsset a;
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v2/Acorn/SK_Acorn_Skeleton.uasset", a, true));
+        ooo::ParsedUAsset a;
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v2/Acorn/SK_Acorn_Skeleton.uasset", a, true));
         CHECK(a.has_skeleton);
         CHECK_EQ(a.bones.size(), 45u);
         CHECK_EQ(a.bones[0].name, std::string("ARM_Acorn"));
@@ -192,19 +192,19 @@ OOOVIO_TEST(uasset_reader_real_sample_assets) {
 
     // 4. SkeletalMesh with MorphTargets (SK_Maple)
     {
-        ooovio::ParsedUAsset a;
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v46/Maple/SK_Maple.uasset", a, true));
+        ooo::ParsedUAsset a;
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v46/Maple/SK_Maple.uasset", a, true));
         CHECK(a.has_skeletal_mesh);
         CHECK(a.morph_targets.size() >= 2u);
         CHECK(a.morph_targets[0].deltas.size() > 1000u);
         CHECK(a.bones.size() >= 20u);
-        std::printf("  [SkeletalMesh+Morph] %s\n", ooovio::FormatUAssetInspectJson(a).c_str());
+        std::printf("  [SkeletalMesh+Morph] %s\n", ooo::FormatUAssetInspectJson(a).c_str());
     }
 
     // 5. Texture2D (SerowVelvet_Albedo) — verify TSCF_UEDELTA row-delta decoding across multiple stripes
     {
-        ooovio::ParsedUAsset a;
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v44/Image/SerowVelvet_Albedo.uasset", a, true));
+        ooo::ParsedUAsset a;
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v44/Image/SerowVelvet_Albedo.uasset", a, true));
         CHECK(a.has_texture);
         CHECK_EQ(a.texture.width, 2048);
         CHECK_EQ(a.texture.height, 2048);
@@ -214,13 +214,13 @@ OOOVIO_TEST(uasset_reader_real_sample_assets) {
             size_t idx = (static_cast<size_t>(row) * 2048u + 17u) * 4u;
             CHECK_EQ(a.texture.rgba8_pixels[idx + 3], 255u);
         }
-        std::printf("  [Texture2D] %s\n", ooovio::FormatUAssetInspectJson(a).c_str());
+        std::printf("  [Texture2D] %s\n", ooo::FormatUAssetInspectJson(a).c_str());
     }
 
     // 5b. Multi-material slot-to-material binding (SK_Basil slot 0 must bind Skin, not alphabetical OrchidGold)
     if (fs::is_regular_file(base + "/Fidelity_v32/Basil/SK_Basil.uasset", ec)) {
-        ooovio::ParsedUAsset basil;
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v32/Basil/SK_Basil.uasset", basil, true));
+        ooo::ParsedUAsset basil;
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v32/Basil/SK_Basil.uasset", basil, true));
         CHECK(basil.has_skeletal_mesh);
         CHECK(basil.mesh_material_paths.size() >= 12u);
         CHECK(basil.mesh_material_paths[0].find("Skin") != std::string::npos);
@@ -229,19 +229,19 @@ OOOVIO_TEST(uasset_reader_real_sample_assets) {
 
     // 6. MaterialInstanceConstant & Material (MI_Leaves, M_Glasswing)
     {
-        ooovio::ParsedUAsset mi, mat;
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v1/MI_Leaves.uasset", mi, true));
+        ooo::ParsedUAsset mi, mat;
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v1/MI_Leaves.uasset", mi, true));
         CHECK(mi.has_material);
         CHECK(mi.material.is_instance);
         CHECK(!mi.material.parent_asset_path.empty());
         CHECK(mi.material.scalar_params.size() >= 3u);
-        std::printf("  [MIC] %s\n", ooovio::FormatUAssetInspectJson(mi).c_str());
+        std::printf("  [MIC] %s\n", ooo::FormatUAssetInspectJson(mi).c_str());
 
-        CHECK(ooovio::LoadUAssetFile(base + "/Fidelity_v1/M_Glasswing.uasset", mat, true));
+        CHECK(ooo::LoadUAssetFile(base + "/Fidelity_v1/M_Glasswing.uasset", mat, true));
         CHECK(mat.has_material);
         CHECK(!mat.material.is_instance);
         CHECK_EQ(mat.material.blend_mode, std::string("BLEND_Translucent"));
-        std::printf("  [Material] %s\n", ooovio::FormatUAssetInspectJson(mat).c_str());
+        std::printf("  [Material] %s\n", ooo::FormatUAssetInspectJson(mat).c_str());
     }
 
     // 7. LoadObject<> via UUIDv7 AssetRegistry (built-in /Engine/ + /Game/)

@@ -17,7 +17,7 @@ Produces a 45-second, `1920x1080`, `60fps` MP4 with synchronized flythrough foot
 ## Prerequisites
 
 - **Unreal Engine 5.x** installed (pass `--ue-dir <path>` or set `UE_ROOT`)
-- Built **`ooo-engine`** binary (`ooovio` / `ooo`, auto-detected from newest `build*` directory or pass `--ooovio <path>`)
+- Built **`ooo-engine`** binary (`ooo` / `ooo`, auto-detected from newest `build*` directory or pass `--ooo <path>`)
 - **`ffmpeg`** and **`ffprobe`** on `PATH`
 - **Python 3.10+** with `numpy`, `pillow`, `scipy`, `psutil`
 
@@ -40,7 +40,7 @@ First run automatically:
 
 Useful flags:
 - `--rhi {auto,dx12,metal,vulkan,cuda}` — override graphics backend
-- `--ue-dir <path>` / `--ooovio <path>` — explicit engine locations
+- `--ue-dir <path>` / `--ooo <path>` — explicit engine locations
 - `--skip-download`, `--skip-map-build`, `--skip-cook`, `--skip-render` — reuse previous stages
 - `--allow-visual-mismatch` — bypass the automated visual parity gate failure
 

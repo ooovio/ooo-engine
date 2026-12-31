@@ -5,7 +5,7 @@
 struct UStruct;
 
 class UStateTreeSchema : public UObject {
-    OOOVIO_DECLARE_CLASS(UStateTreeSchema, UObject, StateTreeModule)
+    OOO_DECLARE_CLASS(UStateTreeSchema, UObject, StateTreeModule)
 public:
     virtual bool IsStructAllowed(const UScriptStruct* InScriptStruct) const {
         (void)InScriptStruct;
@@ -24,7 +24,7 @@ public:
 };
 
 class UStateTreeComponentSchema : public UStateTreeSchema {
-    OOOVIO_DECLARE_CLASS(UStateTreeComponentSchema, UStateTreeSchema, GameplayStateTreeModule)
+    OOO_DECLARE_CLASS(UStateTreeComponentSchema, UStateTreeSchema, GameplayStateTreeModule)
 public:
     UClass* ContextActorClass = nullptr;
 

@@ -1,7 +1,7 @@
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_lz.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/telemetry.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_lz.h"
+#include "ooo/texture_decode.h"
+#include "ooo/telemetry.h"
 #include "ue/Misc/Paths.h"
 #include "ue/Misc/FileHelper.h"
 #include "ue/Serialization/JsonSerializer.h"
@@ -20,7 +20,7 @@
 #include <unistd.h>
 #endif
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 class BinReader {
@@ -243,7 +243,7 @@ static bool FindFStringToken(const uint8_t* data, size_t size, size_t search_fro
     return false;
 }
 
-// Helper to parse standard ooovio TAttributesSet bulk attribute array:
+// Helper to parse standard ooo TAttributesSet bulk attribute array:
 // After attribute name FString:
 //   int32 attr_type, int32 tuple_size, int32 num_elements, int32 num_channels,
 //   [for each channel: int32 tuple_or_1, int32 elem_byte_size, int32 count, raw bytes...]
@@ -282,7 +282,7 @@ static bool ParseFMeshDescription(const std::vector<uint8_t>& raw, ParsedMeshDat
     if (!FindFStringToken(d, n, pos_vi, "Triangles", pos_tris)) return false;
     FindFStringToken(d, n, pos_tris, "PolygonGroups", pos_pg);
 
-    // 1. Vertices -> Position (FVector3f) — ooovio uses "Position " (with trailing space)
+    // 1. Vertices -> Position (FVector3f) — ooo uses "Position " (with trailing space)
     std::vector<FVector3f> raw_positions;
     size_t attr_pos = 0;
     if (FindFStringToken(d, pos_vi, pos_verts, "Position ", attr_pos) ||
@@ -613,7 +613,7 @@ static bool ParseReferenceSkeleton(BinReader& r, size_t end_off, const std::vect
     }
     int32_t pose_cnt = r.Read<int32_t>();
     if (pose_cnt != bone_cnt) return false;
-    // ooovio LWC FTransform: FQuat4d (32B) + FVector3d (24B) + FVector3d (24B) = 80B each
+    // ooo LWC FTransform: FQuat4d (32B) + FVector3d (24B) + FVector3d (24B) = 80B each
     // Or FQuat4f + FVector3f + FVector3f = 40B each; detect by checking remaining size & unit quat norm!
     size_t pos_before = r.Pos();
     bool try_double = (pos_before + static_cast<size_t>(pose_cnt) * 80 <= end_off);
@@ -5267,4 +5267,4 @@ std::string FormatUAssetInspectJson(const ParsedUAsset& a) {
     return oss.str();
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -3,7 +3,7 @@
 #include "Curves/CurveFloat.h"
 
 class UCurveLinearColor : public UObject {
-    OOOVIO_DECLARE_CLASS(UCurveLinearColor, UObject, Engine)
+    OOO_DECLARE_CLASS(UCurveLinearColor, UObject, Engine)
 public:
     FRichCurve FloatCurves[4]; // R, G, B, A
 

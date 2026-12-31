@@ -1,8 +1,8 @@
 #include "test_framework.h"
 
-#include "ooovio/vio_net.h"
-#include "ooovio/vio_net_advanced.h"
-#include "ooovio/vio_net_replay.h"
+#include "ooo/vio_net.h"
+#include "ooo/vio_net_advanced.h"
+#include "ooo/vio_net_replay.h"
 #include "../src/third_party/monocypher/monocypher.h"
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/Actor.h"
@@ -17,7 +17,7 @@
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
 std::vector<uint8_t> HexToBytesI1(const char* hex) {
     const size_t n = std::strlen(hex);
@@ -40,7 +40,7 @@ std::vector<uint8_t> HexToBytesI1(const char* hex) {
 // ============================================================================
 // 1. Audited Monocypher 4.0.3 RFC 8439 ChaCha20-Poly1305 & RFC 7748 X25519 KATs
 // ============================================================================
-OOOVIO_TEST(Issue1_MonocypherRfc8439AndX25519KnownAnswers) {
+OOO_TEST(Issue1_MonocypherRfc8439AndX25519KnownAnswers) {
     // RFC 8439 Section 2.8.2 AEAD test vector
     const auto key = HexToBytesI1(
         "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
@@ -107,7 +107,7 @@ OOOVIO_TEST(Issue1_MonocypherRfc8439AndX25519KnownAnswers) {
 // ============================================================================
 // 2. Directional Key Isolation, Anti-Reflection, AAD Context & Version Checks
 // ============================================================================
-OOOVIO_TEST(Issue1_DirectionalKeysAntiReflectionAndAadContext) {
+OOO_TEST(Issue1_DirectionalKeysAntiReflectionAndAadContext) {
     uint8_t key_c2s[VioNetCrypto::kKeyBytes]{};
     uint8_t key_s2c[VioNetCrypto::kKeyBytes]{};
     for (size_t i = 0; i < VioNetCrypto::kKeyBytes; ++i) {
@@ -171,7 +171,7 @@ OOOVIO_TEST(Issue1_DirectionalKeysAntiReflectionAndAadContext) {
 // ============================================================================
 // 3. Rekey Epoch Lifecycle, No Same-Key Nonce Reset, Nonce Cap & Audit Gate
 // ============================================================================
-OOOVIO_TEST(Issue1_RekeyEpochLifecycleAndNonceExhaustion) {
+OOO_TEST(Issue1_RekeyEpochLifecycleAndNonceExhaustion) {
     // Production gate must stay false until an independent external security audit completes
     CHECK(!VioNetCrypto::IsProductionTransportApproved());
 
@@ -240,7 +240,7 @@ OOOVIO_TEST(Issue1_RekeyEpochLifecycleAndNonceExhaustion) {
 // ============================================================================
 // 4. UVioNetSession Forward Secrecy, Reconnect Isolation, Live Rekey & AAD
 // ============================================================================
-OOOVIO_TEST(Issue1_SessionForwardSecrecyReconnectRekeyAndTamper) {
+OOO_TEST(Issue1_SessionForwardSecrecyReconnectRekeyAndTamper) {
     uint8_t sharedKey[VioNetCrypto::kKeyBytes]{};
     for (size_t i = 0; i < sizeof(sharedKey); ++i) sharedKey[i] = static_cast<uint8_t>(0x60u + i);
 
@@ -327,7 +327,7 @@ OOOVIO_TEST(Issue1_SessionForwardSecrecyReconnectRekeyAndTamper) {
 // ============================================================================
 // 5. UVioNetDriver Directional Key Separation & Reflection Rejection over UDP
 // ============================================================================
-OOOVIO_TEST(Issue1_DriverDirectionalIsolationAndAntiReflection) {
+OOO_TEST(Issue1_DriverDirectionalIsolationAndAntiReflection) {
     uint8_t key[32]{};
     for (size_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0xB0u + i);
 

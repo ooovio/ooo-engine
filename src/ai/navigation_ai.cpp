@@ -4,10 +4,10 @@
 #include "ue/BehaviorTree/BehaviorTreeTypes.h"
 #include "ue/GameFramework/Character.h"
 #include "ue/ProceduralMeshComponent.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uasset_data_decoders.h"
-#include "ooovio/vio_dynamic_mesh.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uasset_data_decoders.h"
+#include "ooo/vio_dynamic_mesh.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,8 +32,8 @@ void UNavigationSystemV1::BuildColumnSpans(UWorld* World, int32 GX, int32 GY) {
     const double clearance_bottom = Config.MaxStepHeight * 0.5 + 5.0;
     const double clearance_height = std::max(10.0, Config.AgentHeight - clearance_bottom);
     const double clearance_half_z = clearance_height * 0.5;
-    ooovio::CollisionShapeDesc clear_shape;
-    clear_shape.kind = ooovio::CollisionShapeKind::Box;
+    ooo::CollisionShapeDesc clear_shape;
+    clear_shape.kind = ooo::CollisionShapeKind::Box;
     clear_shape.extent = FVector(Config.AgentRadius, Config.AgentRadius, clearance_half_z);
 
     // Iterative downward ray-marching to discover all stacked walkable surfaces (bridges, overpasses, floors)
@@ -44,7 +44,7 @@ void UNavigationSystemV1::BuildColumnSpans(UWorld* World, int32 GX, int32 GY) {
     std::vector<RawHit> hits;
     double cur_z = Config.BoundsMax.Z;
     for (int iter = 0; iter < 16 && cur_z > Config.BoundsMin.Z + 1.0; ++iter) {
-        ooovio::BVHRayHit hit;
+        ooo::BVHRayHit hit;
         if (!World->Collision.LineTraceSingle(FVector(cx, cy, cur_z),
                                               FVector(cx, cy, Config.BoundsMin.Z),
                                               channel_bit, kNoIgnored, kNoIgnored, hit)) {
@@ -367,9 +367,9 @@ void UNavigationSystemV1::RebuildNavMeshRegion(UWorld* World, const FBox& DirtyB
     RebuildPolygonsAndRegions();
 }
 
-ooovio::Uuid7 UNavigationSystemV1::AddDynamicObstacle(const FBox& Bounds, bool bBlocksPath, float CostMultiplier) {
+ooo::Uuid7 UNavigationSystemV1::AddDynamicObstacle(const FBox& Bounds, bool bBlocksPath, float CostMultiplier) {
     FNavDynamicObstacle obs;
-    obs.ObstacleId = ooovio::Uuid7::New();
+    obs.ObstacleId = ooo::Uuid7::New();
     obs.Bounds = Bounds;
     obs.bBlocksPath = bBlocksPath;
     obs.CostMultiplier = std::max(1.0f, CostMultiplier);
@@ -381,7 +381,7 @@ ooovio::Uuid7 UNavigationSystemV1::AddDynamicObstacle(const FBox& Bounds, bool b
     return obs.ObstacleId;
 }
 
-bool UNavigationSystemV1::UpdateDynamicObstacle(const ooovio::Uuid7& ObstacleId, const FBox& NewBounds) {
+bool UNavigationSystemV1::UpdateDynamicObstacle(const ooo::Uuid7& ObstacleId, const FBox& NewBounds) {
     for (auto& obs : DynamicObstacles_) {
         if (obs.ObstacleId == ObstacleId) {
             obs.Bounds = NewBounds;
@@ -395,7 +395,7 @@ bool UNavigationSystemV1::UpdateDynamicObstacle(const ooovio::Uuid7& ObstacleId,
     return false;
 }
 
-bool UNavigationSystemV1::RemoveDynamicObstacle(const ooovio::Uuid7& ObstacleId) {
+bool UNavigationSystemV1::RemoveDynamicObstacle(const ooo::Uuid7& ObstacleId) {
     for (auto it = DynamicObstacles_.begin(); it != DynamicObstacles_.end(); ++it) {
         if (it->ObstacleId == ObstacleId) {
             DynamicObstacles_.erase(it);
@@ -409,10 +409,10 @@ bool UNavigationSystemV1::RemoveDynamicObstacle(const ooovio::Uuid7& ObstacleId)
     return false;
 }
 
-ooovio::Uuid7 UNavigationSystemV1::AddNavLink(const FVector& Start, const FVector& End,
+ooo::Uuid7 UNavigationSystemV1::AddNavLink(const FVector& Start, const FVector& End,
                                               bool bBidirectional, double TraversalCost) {
     FNavOffMeshLink link;
-    link.LinkId = ooovio::Uuid7::New();
+    link.LinkId = ooo::Uuid7::New();
     link.Start = Start;
     link.End = End;
     link.bBidirectional = bBidirectional;
@@ -421,7 +421,7 @@ ooovio::Uuid7 UNavigationSystemV1::AddNavLink(const FVector& Start, const FVecto
     return link.LinkId;
 }
 
-bool UNavigationSystemV1::RemoveNavLink(const ooovio::Uuid7& LinkId) {
+bool UNavigationSystemV1::RemoveNavLink(const ooo::Uuid7& LinkId) {
     for (auto it = OffMeshLinks_.begin(); it != OffMeshLinks_.end(); ++it) {
         if (it->LinkId == LinkId) {
             OffMeshLinks_.erase(it);
@@ -969,7 +969,7 @@ void UBTTask_BlueprintBase::FinishExecute(bool bSuccess) {
 
 EBTNodeResult UBTTask_BlueprintBase::Execute(FBTExecutionContext& Context) {
     if (!BlueprintAsset) return EBTNodeResult::Failed;
-    ooovio::RegisterBlueprintRuntimeNatives();
+    ooo::RegisterBlueprintRuntimeNatives();
 
     AAIController* aic = Context.OwnerController;
     APawn* pawn = aic ? aic->GetPawn() : nullptr;
@@ -988,19 +988,19 @@ EBTNodeResult UBTTask_BlueprintBase::Execute(FBTExecutionContext& Context) {
             bExecuting = false;
             return EBTNodeResult::Failed;
         }
-        std::vector<ooovio::FVioScriptValue> args = {
-            ooovio::FVioScriptValue::MakeObject(aic),
-            ooovio::FVioScriptValue::MakeObject(pawn)
+        std::vector<ooo::FVioScriptValue> args = {
+            ooo::FVioScriptValue::MakeObject(aic),
+            ooo::FVioScriptValue::MakeObject(pawn)
         };
         it->second.ExecuteOnVM(vm_ctx, nullptr, args);
     } else {
         auto it = BlueprintAsset->functions.find(TickFuncName);
         if (it != BlueprintAsset->functions.end()) {
             ++TickExecCount;
-            std::vector<ooovio::FVioScriptValue> args = {
-                ooovio::FVioScriptValue::MakeObject(aic),
-                ooovio::FVioScriptValue::MakeObject(pawn),
-                ooovio::FVioScriptValue::MakeDouble(static_cast<double>(Context.DeltaSeconds))
+            std::vector<ooo::FVioScriptValue> args = {
+                ooo::FVioScriptValue::MakeObject(aic),
+                ooo::FVioScriptValue::MakeObject(pawn),
+                ooo::FVioScriptValue::MakeDouble(static_cast<double>(Context.DeltaSeconds))
             };
             it->second.ExecuteOnVM(vm_ctx, nullptr, args);
         }
@@ -1032,14 +1032,14 @@ EBTNodeResult UBTService_BlueprintBase::Execute(FBTExecutionContext& Context) {
             if (ElapsedSinceTick >= interval) ElapsedSinceTick = std::fmod(ElapsedSinceTick, interval);
             auto it = BlueprintAsset->functions.find(TickFuncName);
             if (it != BlueprintAsset->functions.end()) {
-                ooovio::RegisterBlueprintRuntimeNatives();
+                ooo::RegisterBlueprintRuntimeNatives();
                 AAIController* aic = Context.OwnerController;
                 APawn* pawn = aic ? aic->GetPawn() : nullptr;
                 UObject* vm_ctx = aic ? static_cast<UObject*>(aic) : static_cast<UObject*>(pawn);
-                std::vector<ooovio::FVioScriptValue> args = {
-                    ooovio::FVioScriptValue::MakeObject(aic),
-                    ooovio::FVioScriptValue::MakeObject(pawn),
-                    ooovio::FVioScriptValue::MakeDouble(static_cast<double>(Context.DeltaSeconds))
+                std::vector<ooo::FVioScriptValue> args = {
+                    ooo::FVioScriptValue::MakeObject(aic),
+                    ooo::FVioScriptValue::MakeObject(pawn),
+                    ooo::FVioScriptValue::MakeDouble(static_cast<double>(Context.DeltaSeconds))
                 };
                 it->second.ExecuteOnVM(vm_ctx, nullptr, args);
                 ++ServiceTickCount;
@@ -1178,7 +1178,7 @@ void AAIController::Tick(float DeltaSeconds) {
     }
 }
 
-namespace ooovio {
+namespace ooo {
 
 UBehaviorTree* LoadBehaviorTreeFromUAsset(UObject* outer, const std::string& asset_path) {
     std::string disk = ResolveContentPackagePathToDisk(asset_path, ".uasset");
@@ -1269,4 +1269,4 @@ UBehaviorTree* LoadBehaviorTreeFromUAsset(UObject* outer, const std::string& ass
     return bt;
 }
 
-} // namespace ooovio
+} // namespace ooo

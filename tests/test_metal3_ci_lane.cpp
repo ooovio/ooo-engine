@@ -1,7 +1,7 @@
 #include "test_framework.h"
 
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
 #include "ue/Engine/World.h"
 
 #include <cstdint>
@@ -12,22 +12,22 @@
 // Issue #12: Bare-Metal Apple Silicon Metal 3 CI Lane & Explicit SKIP Coverage
 // ============================================================================
 
-OOOVIO_TEST(Metal3CiLane_BareMetalHardwareAndRenderSmoke) {
+OOO_TEST(Metal3CiLane_BareMetalHardwareAndRenderSmoke) {
 #if !defined(__APPLE__)
-    const ooovio::GpuDeviceCapabilitySummary probe = ooovio::ProbeMetalDeviceCapabilities();
+    const ooo::GpuDeviceCapabilitySummary probe = ooo::ProbeMetalDeviceCapabilities();
     CHECK(!probe.available);
     CHECK(!probe.supports_metal3);
-    OOOVIO_SKIP_TEST("macOS Metal 3 bare-metal check only applies on Apple platforms");
+    OOO_SKIP_TEST("macOS Metal 3 bare-metal check only applies on Apple platforms");
 #else
-    const ooovio::GpuDeviceCapabilitySummary probe = ooovio::ProbeMetalDeviceCapabilities();
+    const ooo::GpuDeviceCapabilitySummary probe = ooo::ProbeMetalDeviceCapabilities();
     if (!probe.available) {
-        OOOVIO_SKIP_TEST("Metal device unavailable in current execution environment");
+        OOO_SKIP_TEST("Metal device unavailable in current execution environment");
     }
     if (probe.is_paravirtual) {
-        OOOVIO_SKIP_TEST("Apple Paravirtual VM GPU detected (" + probe.device_name + ")");
+        OOO_SKIP_TEST("Apple Paravirtual VM GPU detected (" + probe.device_name + ")");
     }
     if (!probe.supports_metal3) {
-        OOOVIO_SKIP_TEST("Metal 3 GPU family unsupported (" + probe.device_name + ")");
+        OOO_SKIP_TEST("Metal 3 GPU family unsupported (" + probe.device_name + ")");
     }
 
     CHECK(!probe.device_name.empty());
@@ -35,14 +35,14 @@ OOOVIO_TEST(Metal3CiLane_BareMetalHardwareAndRenderSmoke) {
     CHECK(probe.supports_indirect_draw);
     CHECK(probe.supports_visibility_buffer);
 
-    ooovio::Renderer renderer;
+    ooo::Renderer renderer;
     const bool init_ok = renderer.Initialize(256, 144, true, nullptr);
     CHECK(init_ok);
     if (!init_ok || !renderer.Device()) {
         return;
     }
 
-    const ooovio::GpuDeviceCapabilitySummary cap = renderer.Device()->GetCapabilitySummary();
+    const ooo::GpuDeviceCapabilitySummary cap = renderer.Device()->GetCapabilitySummary();
     CHECK(cap.available);
     CHECK(!cap.is_paravirtual);
     CHECK(cap.supports_metal3);
@@ -52,7 +52,7 @@ OOOVIO_TEST(Metal3CiLane_BareMetalHardwareAndRenderSmoke) {
     CHECK(cap.supports_visibility_buffer);
 
     UWorld* world = NewObject<UWorld>();
-    ooovio::FrameMetrics metrics{};
+    ooo::FrameMetrics metrics{};
     CHECK(renderer.RenderWorld(world, nullptr, nullptr, metrics));
 
     std::vector<uint8_t> rgba;
@@ -65,10 +65,10 @@ OOOVIO_TEST(Metal3CiLane_BareMetalHardwareAndRenderSmoke) {
 #endif
 }
 
-OOOVIO_TEST(Metal3CiLane_ExplicitSkipJsonReporting) {
+OOO_TEST(Metal3CiLane_ExplicitSkipJsonReporting) {
     // Verify that tests skipped due to paravirtual/missing GPU emit explicit SKIP
     // outcomes with skip_reason in JSON output rather than silently reporting PASS.
-    std::vector<ooovio_test::TestCase> synthetic;
+    std::vector<ooo_test::TestCase> synthetic;
     synthetic.push_back({
         "Synthetic_CpuBaseline",
         "unit",
@@ -77,13 +77,13 @@ OOOVIO_TEST(Metal3CiLane_ExplicitSkipJsonReporting) {
     synthetic.push_back({
         "Synthetic_ParavirtualMetalSkip",
         "gpu",
-        []() { OOOVIO_SKIP_TEST("Apple Paravirtual VM GPU detected"); },
+        []() { OOO_SKIP_TEST("Apple Paravirtual VM GPU detected"); },
     });
 
-    ooovio_test::TestRunOptions opts{};
+    ooo_test::TestRunOptions opts{};
     opts.quiet = true;
-    ooovio_test::TestRunSummary summary{};
-    const int rc = ooovio_test::RunRegisteredTests(synthetic, opts, &summary);
+    ooo_test::TestRunSummary summary{};
+    const int rc = ooo_test::RunRegisteredTests(synthetic, opts, &summary);
     CHECK_EQ(rc, 0);
     CHECK_EQ(summary.matched, 2);
     CHECK_EQ(summary.passed, 1);
@@ -91,7 +91,7 @@ OOOVIO_TEST(Metal3CiLane_ExplicitSkipJsonReporting) {
     CHECK_EQ(summary.failed, 0);
     CHECK(!summary.unmatched_filter);
 
-    const std::string json = ooovio_test::FormatTestRunJson(summary);
+    const std::string json = ooo_test::FormatTestRunJson(summary);
     CHECK(json.find("\"outcome\":\"PASS\"") != std::string::npos);
     CHECK(json.find("\"outcome\":\"SKIP\"") != std::string::npos);
     CHECK(json.find("Apple Paravirtual VM GPU detected") != std::string::npos);

@@ -5,7 +5,7 @@
 #include "AI/BehaviorTree.h"
 
 class UBlackboardData : public UObject {
-    OOOVIO_DECLARE_CLASS(UBlackboardData, UObject, AIModule)
+    OOO_DECLARE_CLASS(UBlackboardData, UObject, AIModule)
 public:
     UBlackboardData* Parent = nullptr;
     TArray<FName> KeyNames;

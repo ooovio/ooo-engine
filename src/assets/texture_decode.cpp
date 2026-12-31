@@ -1,5 +1,5 @@
-#include "ooovio/texture_decode.h"
-#include "ooovio/job_system.h"
+#include "ooo/texture_decode.h"
+#include "ooo/job_system.h"
 
 #include <algorithm>
 #include <array>
@@ -7,7 +7,7 @@
 #include <cstring>
 #include <zlib.h>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -1587,4 +1587,4 @@ bool BuildCompressedMipChain(ECompressedTexFormat fmt,
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -6,7 +6,7 @@
 #include <unordered_map>
 
 class UCurveTable : public UObject {
-    OOOVIO_DECLARE_CLASS(UCurveTable, UObject, Engine)
+    OOO_DECLARE_CLASS(UCurveTable, UObject, Engine)
 public:
     std::unordered_map<std::string, FRichCurve> RowMap;
 

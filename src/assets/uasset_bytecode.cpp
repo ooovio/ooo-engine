@@ -1,8 +1,8 @@
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/acl_decoder.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_audio_codec.h"
-#include "ooovio/vio_lz.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/acl_decoder.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_audio_codec.h"
+#include "ooo/vio_lz.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +13,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 class ByteStream {
@@ -3701,4 +3701,4 @@ bool ExtractUAssetSoundWave(const std::string& file_path,
     return false;
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -4,8 +4,8 @@
 
 namespace UE::Net {
 
-#ifndef OOOVIO_EFRAGMENT_REGISTRATION_FLAGS_DEFINED
-#define OOOVIO_EFRAGMENT_REGISTRATION_FLAGS_DEFINED
+#ifndef OOO_EFRAGMENT_REGISTRATION_FLAGS_DEFINED
+#define OOO_EFRAGMENT_REGISTRATION_FLAGS_DEFINED
 enum class EFragmentRegistrationFlags : uint32 {
     None = 0u,
     InitializeDefaultStateFromClassDefaults = 1u << 0,
@@ -37,18 +37,18 @@ inline constexpr bool EnumHasAnyFlags(EFragmentRegistrationFlags Flags,
 
 class FReplicationFragment {
 public:
-    ooovio::Uuid7 FragmentId;
+    ooo::Uuid7 FragmentId;
     UObject* OwnerObject = nullptr;
     EFragmentRegistrationFlags RegistrationFlags = EFragmentRegistrationFlags::None;
 
-    FReplicationFragment() : FragmentId(ooovio::Uuid7::New()) {}
+    FReplicationFragment() : FragmentId(ooo::Uuid7::New()) {}
     virtual ~FReplicationFragment() = default;
 };
 
 class FFragmentRegistrationContext {
 public:
     TArray<FReplicationFragment*> RegisteredFragments;
-    TArray<ooovio::Uuid7> RegisteredObjectIds;
+    TArray<ooo::Uuid7> RegisteredObjectIds;
     EFragmentRegistrationFlags Flags = EFragmentRegistrationFlags::None;
 
     void RegisterReplicationFragment(FReplicationFragment* Fragment, const UObject* Owner = nullptr) {

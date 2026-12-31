@@ -1,4 +1,4 @@
-#include "ooovio/vio_net_advanced.h"
+#include "ooo/vio_net_advanced.h"
 #include "Hash/Blake3.h"
 #include "ue/GameFramework/Character.h"
 #include "ue/AbilitySystemComponent.h"
@@ -202,18 +202,18 @@ bool FVioHermiteInterpolator::Evaluate(double render_time_s, FVector& out_locati
 // FFastArraySerializer — UUIDv7-Keyed Delta-Replicated Dynamic Array
 // ============================================================================
 
-ooovio::Uuid7 FFastArraySerializer::AddItem(const std::vector<uint8_t>& payload) {
+ooo::Uuid7 FFastArraySerializer::AddItem(const std::vector<uint8_t>& payload) {
     FFastArraySerializerItem item;
-    item.ItemId = ooovio::Uuid7::New();
+    item.ItemId = ooo::Uuid7::New();
     item.ReplicationKey = 1;
     item.Payload = payload;
-    const ooovio::Uuid7 id = item.ItemId;
+    const ooo::Uuid7 id = item.ItemId;
     Items_.emplace(id, std::move(item));
     ++ArrayReplicationKey_;
     return id;
 }
 
-bool FFastArraySerializer::UpdateItem(const ooovio::Uuid7& item_id, const std::vector<uint8_t>& payload) {
+bool FFastArraySerializer::UpdateItem(const ooo::Uuid7& item_id, const std::vector<uint8_t>& payload) {
     auto it = Items_.find(item_id);
     if (it == Items_.end()) return false;
     it->second.Payload = payload;
@@ -222,13 +222,13 @@ bool FFastArraySerializer::UpdateItem(const ooovio::Uuid7& item_id, const std::v
     return true;
 }
 
-bool FFastArraySerializer::RemoveItem(const ooovio::Uuid7& item_id) {
+bool FFastArraySerializer::RemoveItem(const ooo::Uuid7& item_id) {
     if (Items_.erase(item_id) == 0) return false;
     ++ArrayReplicationKey_;
     return true;
 }
 
-bool FFastArraySerializer::MarkItemDirty(const ooovio::Uuid7& item_id) {
+bool FFastArraySerializer::MarkItemDirty(const ooo::Uuid7& item_id) {
     auto it = Items_.find(item_id);
     if (it == Items_.end()) return false;
     ++it->second.ReplicationKey;
@@ -236,13 +236,13 @@ bool FFastArraySerializer::MarkItemDirty(const ooovio::Uuid7& item_id) {
     return true;
 }
 
-const FFastArraySerializerItem* FFastArraySerializer::FindItem(const ooovio::Uuid7& item_id) const {
+const FFastArraySerializerItem* FFastArraySerializer::FindItem(const ooo::Uuid7& item_id) const {
     auto it = Items_.find(item_id);
     return (it != Items_.end()) ? &it->second : nullptr;
 }
 
 size_t FFastArraySerializer::NetDeltaSerializeWrite(FNetBitWriter& out,
-                                                    std::unordered_map<ooovio::Uuid7, int32_t>& io_client_keys) const {
+                                                    std::unordered_map<ooo::Uuid7, int32_t>& io_client_keys) const {
     std::vector<const FFastArraySerializerItem*> dirty_items;
     for (const auto& [id, item] : Items_) {
         auto cit = io_client_keys.find(id);
@@ -255,7 +255,7 @@ size_t FFastArraySerializer::NetDeltaSerializeWrite(FNetBitWriter& out,
                   return a->ItemId < b->ItemId;
               });
 
-    std::vector<ooovio::Uuid7> removed_ids;
+    std::vector<ooo::Uuid7> removed_ids;
     for (const auto& [cid, key] : io_client_keys) {
         (void)key;
         if (Items_.find(cid) == Items_.end()) removed_ids.push_back(cid);
@@ -272,7 +272,7 @@ size_t FFastArraySerializer::NetDeltaSerializeWrite(FNetBitWriter& out,
     }
 
     out.WriteUInt32(static_cast<uint32_t>(removed_ids.size()));
-    for (const ooovio::Uuid7& rid : removed_ids) {
+    for (const ooo::Uuid7& rid : removed_ids) {
         out.WriteUuid(rid);
         io_client_keys.erase(rid);
     }
@@ -280,13 +280,13 @@ size_t FFastArraySerializer::NetDeltaSerializeWrite(FNetBitWriter& out,
 }
 
 bool FFastArraySerializer::NetDeltaSerializeRead(FNetBitReader& in,
-                                                 std::vector<ooovio::Uuid7>* out_added,
-                                                 std::vector<ooovio::Uuid7>* out_changed,
-                                                 std::vector<ooovio::Uuid7>* out_removed) {
+                                                 std::vector<ooo::Uuid7>* out_added,
+                                                 std::vector<ooo::Uuid7>* out_changed,
+                                                 std::vector<ooo::Uuid7>* out_removed) {
     const uint32_t dirty_cnt = in.ReadUInt32();
     if (in.HasError() || dirty_cnt > 65536u) return false;
     for (uint32_t i = 0; i < dirty_cnt; ++i) {
-        const ooovio::Uuid7 id = in.ReadUuid();
+        const ooo::Uuid7 id = in.ReadUuid();
         const int32_t rep_key = in.ReadInt32();
         const uint32_t plen = in.ReadUInt32();
         if (in.HasError() || plen > (1u << 20)) return false;
@@ -314,7 +314,7 @@ bool FFastArraySerializer::NetDeltaSerializeRead(FNetBitReader& in,
     const uint32_t rem_cnt = in.ReadUInt32();
     if (in.HasError() || rem_cnt > 65536u) return false;
     for (uint32_t i = 0; i < rem_cnt; ++i) {
-        const ooovio::Uuid7 rid = in.ReadUuid();
+        const ooo::Uuid7 rid = in.ReadUuid();
         if (in.HasError()) return false;
         if (Items_.erase(rid) > 0) {
             if (out_removed) out_removed->push_back(rid);
@@ -376,7 +376,7 @@ void FVioReplicationGraph::RegisterActor(const FVioRepNode& node) {
     Nodes_.emplace(node.actor_id, std::move(entry));
 }
 
-bool FVioReplicationGraph::UpdateActorPosition(const ooovio::Uuid7& actor_id, const FVector& new_pos) {
+bool FVioReplicationGraph::UpdateActorPosition(const ooo::Uuid7& actor_id, const FVector& new_pos) {
     auto it = Nodes_.find(actor_id);
     if (it == Nodes_.end()) return false;
 
@@ -400,7 +400,7 @@ bool FVioReplicationGraph::UpdateActorPosition(const ooovio::Uuid7& actor_id, co
     return true;
 }
 
-bool FVioReplicationGraph::RemoveActor(const ooovio::Uuid7& actor_id) {
+bool FVioReplicationGraph::RemoveActor(const ooo::Uuid7& actor_id) {
     auto it = Nodes_.find(actor_id);
     if (it == Nodes_.end()) return false;
 
@@ -426,7 +426,7 @@ bool FVioReplicationGraph::RemoveActor(const ooovio::Uuid7& actor_id) {
     return true;
 }
 
-const FVioRepNode* FVioReplicationGraph::FindNode(const ooovio::Uuid7& actor_id) const {
+const FVioRepNode* FVioReplicationGraph::FindNode(const ooo::Uuid7& actor_id) const {
     auto it = Nodes_.find(actor_id);
     return it != Nodes_.end() ? &it->second.node : nullptr;
 }
@@ -434,17 +434,17 @@ const FVioRepNode* FVioReplicationGraph::FindNode(const ooovio::Uuid7& actor_id)
 void FVioReplicationGraph::GatherRelevantActorsForClient(const FVector& client_pos,
                                                          uint64_t current_frame,
                                                          size_t max_actors,
-                                                         std::vector<ooovio::Uuid7>& out_ids) {
+                                                         std::vector<ooo::Uuid7>& out_ids) {
     out_ids.clear();
     if (max_actors == 0 || Nodes_.empty()) return;
 
     struct Candidate {
-        ooovio::Uuid7 id;
+        ooo::Uuid7 id;
         double score = 0.0;
     };
 
     std::vector<Candidate> candidates;
-    auto evaluateActor = [&](const ooovio::Uuid7& actor_id) {
+    auto evaluateActor = [&](const ooo::Uuid7& actor_id) {
         auto it = Nodes_.find(actor_id);
         if (it == Nodes_.end()) return;
         const FVioRepNode& n = it->second.node;
@@ -477,7 +477,7 @@ void FVioReplicationGraph::GatherRelevantActorsForClient(const FVector& client_p
             for (int64_t cx = min_cx; cx <= max_cx; ++cx) {
                 auto bucket = Grid_.find(CellCoord{cx, cy});
                 if (bucket == Grid_.end()) continue;
-                for (const ooovio::Uuid7& actor_id : bucket->second) {
+                for (const ooo::Uuid7& actor_id : bucket->second) {
                     evaluateActor(actor_id);
                 }
             }
@@ -485,7 +485,7 @@ void FVioReplicationGraph::GatherRelevantActorsForClient(const FVector& client_p
     }
 
     // Evaluate global / large-radius actors
-    for (const ooovio::Uuid7& actor_id : GlobalNodes_) {
+    for (const ooo::Uuid7& actor_id : GlobalNodes_) {
         evaluateActor(actor_id);
     }
 
@@ -497,7 +497,7 @@ void FVioReplicationGraph::GatherRelevantActorsForClient(const FVector& client_p
     const size_t count = std::min(max_actors, candidates.size());
     out_ids.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        const ooovio::Uuid7& selected_id = candidates[i].id;
+        const ooo::Uuid7& selected_id = candidates[i].id;
         out_ids.push_back(selected_id);
         auto it = Nodes_.find(selected_id);
         if (it != Nodes_.end()) {
@@ -510,7 +510,7 @@ void FVioReplicationGraph::GatherRelevantActorsForClient(const FVector& client_p
 // Authenticated Datagram Cipher (Audited Monocypher 4.0.3 RFC 8439 AEAD)
 // ============================================================================
 
-namespace ooovio {
+namespace ooo {
 
 bool FillCryptoRandomBytes(uint8_t* out, size_t len) {
     if (len == 0) return true;
@@ -560,7 +560,7 @@ bool FillCryptoRandomBytes(uint8_t* out, size_t len) {
 #endif
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 namespace {
 
@@ -680,7 +680,7 @@ void VioNetCrypto::DeriveNonceIv(const uint8_t key[kKeyBytes],
                                  uint8_t out_iv[kAeadNonceBytes]) {
     crypto_blake2b_ctx ctx;
     crypto_blake2b_keyed_init(&ctx, kAeadNonceBytes, key, kKeyBytes);
-    static constexpr char kIvDomain[] = "ooovio-vionet-iv-v2";
+    static constexpr char kIvDomain[] = "ooo-vionet-iv-v2";
     crypto_blake2b_update(&ctx, reinterpret_cast<const uint8_t*>(kIvDomain), sizeof(kIvDomain) - 1);
     uint8_t meta[6]{};
     meta[0] = kProtocolVersion;
@@ -744,7 +744,7 @@ bool VioNetCrypto::Rekey(const uint8_t* extra_entropy, size_t entropy_len) {
     uint8_t next_key[kKeyBytes]{};
     crypto_blake2b_ctx ctx;
     crypto_blake2b_keyed_init(&ctx, kKeyBytes, Key_, kKeyBytes);
-    static constexpr char kRekeyDomain[] = "ooovio-vionet-rekey-v2";
+    static constexpr char kRekeyDomain[] = "ooo-vionet-rekey-v2";
     crypto_blake2b_update(&ctx, reinterpret_cast<const uint8_t*>(kRekeyDomain), sizeof(kRekeyDomain) - 1);
     uint8_t meta[6]{};
     meta[0] = kProtocolVersion;
@@ -807,7 +807,7 @@ bool VioNetCrypto::DeriveSubkey(const uint8_t master_key[kKeyBytes],
 
 bool VioNetCrypto::GenerateX25519Keypair(uint8_t out_secret[32], uint8_t out_public[32]) {
     if (!out_secret || !out_public) return false;
-    if (!ooovio::FillCryptoRandomBytes(out_secret, 32)) return false;
+    if (!ooo::FillCryptoRandomBytes(out_secret, 32)) return false;
     crypto_x25519_public_key(out_public, out_secret);
     return true;
 }
@@ -1042,7 +1042,7 @@ bool FVioNetAdjustRpc::Deserialize(FNetBitReader& in) {
     return !in.HasError();
 }
 
-void FVioAuthoritativeMovementSession::BindCharacter(const ooovio::Uuid7& character_id,
+void FVioAuthoritativeMovementSession::BindCharacter(const ooo::Uuid7& character_id,
                                                      ACharacter* character,
                                                      const FVioKinematicConfig& cfg) {
     if (!character_id.IsValid()) return;
@@ -1061,7 +1061,7 @@ void FVioAuthoritativeMovementSession::BindCharacter(const ooovio::Uuid7& charac
     Entries_[character_id] = std::move(e);
 }
 
-bool FVioAuthoritativeMovementSession::ClientPredictAndBuildMoveRpc(const ooovio::Uuid7& character_id,
+bool FVioAuthoritativeMovementSession::ClientPredictAndBuildMoveRpc(const ooo::Uuid7& character_id,
                                                                     const FVector& move_input,
                                                                     bool jump,
                                                                     float dt,
@@ -1177,7 +1177,7 @@ bool FVioAuthoritativeMovementSession::ClientApplyAdjustRpc(const std::vector<ui
     return true;
 }
 
-bool FVioAuthoritativeMovementSession::GetCharacterState(const ooovio::Uuid7& character_id,
+bool FVioAuthoritativeMovementSession::GetCharacterState(const ooo::Uuid7& character_id,
                                                          FVector& out_pos,
                                                          FVector& out_vel,
                                                          bool& out_grounded) const {
@@ -1192,17 +1192,17 @@ bool FVioAuthoritativeMovementSession::GetCharacterState(const ooovio::Uuid7& ch
     return true;
 }
 
-double FVioAuthoritativeMovementSession::GetLastReconciliationErrorCm(const ooovio::Uuid7& character_id) const {
+double FVioAuthoritativeMovementSession::GetLastReconciliationErrorCm(const ooo::Uuid7& character_id) const {
     auto it = Entries_.find(character_id);
     return (it != Entries_.end()) ? it->second.predictor.GetReconciliationErrorCm() : 0.0;
 }
 
-uint32_t FVioAuthoritativeMovementSession::GetServerLastSeq(const ooovio::Uuid7& character_id) const {
+uint32_t FVioAuthoritativeMovementSession::GetServerLastSeq(const ooo::Uuid7& character_id) const {
     auto it = Entries_.find(character_id);
     return (it != Entries_.end()) ? it->second.server_last_seq : 0u;
 }
 
-bool FVioAuthoritativeMovementSession::SampleHistoricalPosition(const ooovio::Uuid7& character_id,
+bool FVioAuthoritativeMovementSession::SampleHistoricalPosition(const ooo::Uuid7& character_id,
                                                                 double query_time_s,
                                                                 FVector& out_pos) const {
     auto it = Entries_.find(character_id);
@@ -1264,7 +1264,7 @@ bool FVioNetGasStateRpc::Deserialize(FNetBitReader& in) {
     return !in.HasError();
 }
 
-void FVioAuthoritativeCombatSession::RegisterCombatant(const ooovio::Uuid7& actor_id,
+void FVioAuthoritativeCombatSession::RegisterCombatant(const ooo::Uuid7& actor_id,
                                                        ACharacter* character,
                                                        UAbilitySystemComponent* asc,
                                                        float initial_health,
@@ -1282,8 +1282,8 @@ void FVioAuthoritativeCombatSession::RegisterCombatant(const ooovio::Uuid7& acto
     Combatants_[actor_id] = std::move(c);
 }
 
-bool FVioAuthoritativeCombatSession::ClientBuildFireAbilityRpc(const ooovio::Uuid7& attacker_id,
-                                                               const ooovio::Uuid7& ability_id,
+bool FVioAuthoritativeCombatSession::ClientBuildFireAbilityRpc(const ooo::Uuid7& attacker_id,
+                                                               const ooo::Uuid7& ability_id,
                                                                const FVector& origin,
                                                                const FVector& dir,
                                                                float damage,
@@ -1305,7 +1305,7 @@ bool FVioAuthoritativeCombatSession::ClientBuildFireAbilityRpc(const ooovio::Uui
 
 bool FVioAuthoritativeCombatSession::ServerValidateAndApplyHit(const std::vector<uint8_t>& fire_rpc,
                                                                std::vector<uint8_t>& out_gas_state_rpc,
-                                                               ooovio::Uuid7* out_hit_target_id) {
+                                                               ooo::Uuid7* out_hit_target_id) {
     if (fire_rpc.empty()) return false;
     FNetBitReader r(fire_rpc.data(), fire_rpc.size());
     FVioNetFireAbilityRpc rpc{};
@@ -1319,7 +1319,7 @@ bool FVioAuthoritativeCombatSession::ServerValidateAndApplyHit(const std::vector
     if (ray_dir.IsNearlyZero()) return false;
 
     // Authoritative server-side capsule/sphere ray test against all non-attacker combatants
-    ooovio::Uuid7 best_target;
+    ooo::Uuid7 best_target;
     double best_t = static_cast<double>(rpc.max_range_cm);
     const double kHitRadius = 90.0;
     for (auto& [cid, comb] : Combatants_) {
@@ -1376,7 +1376,7 @@ bool FVioAuthoritativeCombatSession::ClientApplyGasStateRpc(const std::vector<ui
     return true;
 }
 
-float FVioAuthoritativeCombatSession::GetCombatantHealth(const ooovio::Uuid7& actor_id) const {
+float FVioAuthoritativeCombatSession::GetCombatantHealth(const ooo::Uuid7& actor_id) const {
     auto it = Combatants_.find(actor_id);
     if (it == Combatants_.end()) return -1.0f;
     if (it->second.asc) return it->second.asc->GetNumericAttribute(FName(TEXT("Health")));
@@ -1392,7 +1392,7 @@ float FVioAuthoritativeCombatSession::GetCombatantHealth(const ooovio::Uuid7& ac
 // ----------------------------------------------------------------------------
 
 FVioSpatialInterestGrid::FVioSpatialInterestGrid(double cell_size_cm)
-    : GridId_(ooovio::Uuid7::New()),
+    : GridId_(ooo::Uuid7::New()),
       CellSizeCm_(std::max(1.0, cell_size_cm)) {}
 
 FVioSpatialInterestGrid::CellCoord FVioSpatialInterestGrid::PositionToCell(const FVector& pos) const {
@@ -1402,7 +1402,7 @@ FVioSpatialInterestGrid::CellCoord FVioSpatialInterestGrid::PositionToCell(const
     };
 }
 
-void FVioSpatialInterestGrid::UpdateActor(const ooovio::Uuid7& actor_id,
+void FVioSpatialInterestGrid::UpdateActor(const ooo::Uuid7& actor_id,
                                           const FVector& pos,
                                           const FVector& vel,
                                           bool always_relevant,
@@ -1463,7 +1463,7 @@ void FVioSpatialInterestGrid::UpdateActor(const ooovio::Uuid7& actor_id,
     }
 }
 
-void FVioSpatialInterestGrid::RemoveActor(const ooovio::Uuid7& actor_id) {
+void FVioSpatialInterestGrid::RemoveActor(const ooo::Uuid7& actor_id) {
     auto it = Actors_.find(actor_id);
     if (it == Actors_.end()) return;
 
@@ -1481,12 +1481,12 @@ void FVioSpatialInterestGrid::RemoveActor(const ooovio::Uuid7& actor_id) {
     Actors_.erase(it);
 }
 
-void FVioSpatialInterestGrid::ClearClientState(const ooovio::Uuid7& client_id) {
+void FVioSpatialInterestGrid::ClearClientState(const ooo::Uuid7& client_id) {
     if (!client_id.IsValid()) return;
     ClientPreviousRelevant_.erase(client_id);
 }
 
-FVioInterestQueryResult FVioSpatialInterestGrid::QueryRelevantActors(const ooovio::Uuid7& client_id,
+FVioInterestQueryResult FVioSpatialInterestGrid::QueryRelevantActors(const ooo::Uuid7& client_id,
                                                                      const FVector& viewer_pos,
                                                                      double relevancy_radius_cm,
                                                                      size_t max_actors) {
@@ -1497,14 +1497,14 @@ FVioInterestQueryResult FVioSpatialInterestGrid::QueryRelevantActors(const ooovi
     const double radius_sq = radius * radius;
 
     struct Candidate {
-        ooovio::Uuid7 id;
+        ooo::Uuid7 id;
         bool always_relevant = false;
         double score = 0.0;
     };
 
     std::vector<Candidate> candidates;
     if (max_actors > 0 && !Actors_.empty()) {
-        auto evaluateCandidate = [&](const ooovio::Uuid7& actor_id, bool bypass_radius) {
+        auto evaluateCandidate = [&](const ooo::Uuid7& actor_id, bool bypass_radius) {
             auto ait = Actors_.find(actor_id);
             if (ait == Actors_.end()) return;
             const FVioInterestActorEntry& e = ait->second.entry;
@@ -1520,7 +1520,7 @@ FVioInterestQueryResult FVioSpatialInterestGrid::QueryRelevantActors(const ooovi
         };
 
         // 1. Always-relevant actors are unconditionally evaluated
-        for (const ooovio::Uuid7& aid : AlwaysRelevantActors_) {
+        for (const ooo::Uuid7& aid : AlwaysRelevantActors_) {
             evaluateCandidate(aid, true);
         }
 
@@ -1538,7 +1538,7 @@ FVioInterestQueryResult FVioSpatialInterestGrid::QueryRelevantActors(const ooovi
                     for (int64_t cx = min_cx; cx <= max_cx; ++cx) {
                         auto bucket = Grid_.find(CellCoord{cx, cy});
                         if (bucket == Grid_.end()) continue;
-                        for (const ooovio::Uuid7& aid : bucket->second) {
+                        for (const ooo::Uuid7& aid : bucket->second) {
                             evaluateCandidate(aid, false);
                         }
                     }
@@ -1547,7 +1547,7 @@ FVioInterestQueryResult FVioSpatialInterestGrid::QueryRelevantActors(const ooovi
                 for (const auto& kv : Grid_) {
                     const CellCoord& c = kv.first;
                     if (c.x < min_cx || c.x > max_cx || c.y < min_cy || c.y > max_cy) continue;
-                    for (const ooovio::Uuid7& aid : kv.second) {
+                    for (const ooo::Uuid7& aid : kv.second) {
                         evaluateCandidate(aid, false);
                     }
                 }
@@ -1569,17 +1569,17 @@ FVioInterestQueryResult FVioSpatialInterestGrid::QueryRelevantActors(const ooovi
 
     // Diff against per-client previous relevant set
     if (client_id.IsValid()) {
-        std::unordered_set<ooovio::Uuid7>& prev_set = ClientPreviousRelevant_[client_id];
-        std::unordered_set<ooovio::Uuid7> curr_set;
+        std::unordered_set<ooo::Uuid7>& prev_set = ClientPreviousRelevant_[client_id];
+        std::unordered_set<ooo::Uuid7> curr_set;
         curr_set.reserve(result.relevant_actors.size());
 
-        for (const ooovio::Uuid7& id : result.relevant_actors) {
+        for (const ooo::Uuid7& id : result.relevant_actors) {
             curr_set.insert(id);
             if (prev_set.find(id) == prev_set.end()) {
                 result.entered_actors.push_back(id);
             }
         }
-        for (const ooovio::Uuid7& old_id : prev_set) {
+        for (const ooo::Uuid7& old_id : prev_set) {
             if (curr_set.find(old_id) == curr_set.end()) {
                 result.exited_actors.push_back(old_id);
             }
@@ -1986,10 +1986,10 @@ bool IntersectRayFiniteCapsule(const FVector& origin,
 } // namespace
 
 FVioLagCompensatedHitscan::FVioLagCompensatedHitscan(double max_history_s)
-    : SystemId_(ooovio::Uuid7::New()),
+    : SystemId_(ooo::Uuid7::New()),
       MaxHistoryS_(std::max(0.01, max_history_s)) {}
 
-void FVioLagCompensatedHitscan::RecordSnapshot(const ooovio::Uuid7& actor_id,
+void FVioLagCompensatedHitscan::RecordSnapshot(const ooo::Uuid7& actor_id,
                                                const FVioHitboxSnapshot& snap) {
     if (!actor_id.IsValid()) return;
 
@@ -2021,11 +2021,11 @@ void FVioLagCompensatedHitscan::RecordSnapshot(const ooovio::Uuid7& actor_id,
     }
 }
 
-void FVioLagCompensatedHitscan::RemoveActor(const ooovio::Uuid7& actor_id) {
+void FVioLagCompensatedHitscan::RemoveActor(const ooo::Uuid7& actor_id) {
     History_.erase(actor_id);
 }
 
-bool FVioLagCompensatedHitscan::SampleRewoundHitbox(const ooovio::Uuid7& actor_id,
+bool FVioLagCompensatedHitscan::SampleRewoundHitbox(const ooo::Uuid7& actor_id,
                                                     double target_time_s,
                                                     FVioHitboxSnapshot& out_snap) const {
     auto it = History_.find(actor_id);
@@ -2068,7 +2068,7 @@ bool FVioLagCompensatedHitscan::SampleRewoundHitbox(const ooovio::Uuid7& actor_i
     return true;
 }
 
-FVioLagCompHitResult FVioLagCompensatedHitscan::EvaluateRewoundHitscan(const ooovio::Uuid7& attacker_id,
+FVioLagCompHitResult FVioLagCompensatedHitscan::EvaluateRewoundHitscan(const ooo::Uuid7& attacker_id,
                                                                        const FVector& ray_origin,
                                                                        const FVector& ray_dir,
                                                                        double max_range_cm,
@@ -2090,7 +2090,7 @@ FVioLagCompHitResult FVioLagCompensatedHitscan::EvaluateRewoundHitscan(const ooo
 
     double best_t = max_range_cm;
     for (const auto& kv : History_) {
-        const ooovio::Uuid7& actor_id = kv.first;
+        const ooo::Uuid7& actor_id = kv.first;
         if (actor_id == attacker_id) continue;
 
         FVioHitboxSnapshot snap{};
@@ -2162,7 +2162,7 @@ void FVioDeterministicRollbackManager::Initialize(UWorld* world,
                                                   float fixed_dt,
                                                   uint32_t max_rollback_frames) {
     if (!SessionId.IsValid()) {
-        SessionId = ooovio::Uuid7::New();
+        SessionId = ooo::Uuid7::New();
     }
     world_ = world;
     rng_seed_ = seed;
@@ -2178,10 +2178,10 @@ void FVioDeterministicRollbackManager::Initialize(UWorld* world,
     simulated_inputs_.clear();
     frame_hashes_.clear();
 
-    initial_checkpoint_ = ooovio::FVioWorldCheckpointManager::CaptureSnapshot(world_, nullptr, rng_seed_);
+    initial_checkpoint_ = ooo::FVioWorldCheckpointManager::CaptureSnapshot(world_, nullptr, rng_seed_);
 }
 
-AActor* FVioDeterministicRollbackManager::FindActorById(const ooovio::Uuid7& actor_id) const {
+AActor* FVioDeterministicRollbackManager::FindActorById(const ooo::Uuid7& actor_id) const {
     if (!world_ || !actor_id.IsValid()) return nullptr;
     for (AActor* act : world_->Actors) {
         if (act && !act->IsActorBeingDestroyed() && act->ObjectId == actor_id) {
@@ -2191,7 +2191,7 @@ AActor* FVioDeterministicRollbackManager::FindActorById(const ooovio::Uuid7& act
     return nullptr;
 }
 
-void FVioDeterministicRollbackManager::RegisterPlayer(const ooovio::Uuid7& player_id, AActor* actor) {
+void FVioDeterministicRollbackManager::RegisterPlayer(const ooo::Uuid7& player_id, AActor* actor) {
     if (!player_id.IsValid()) return;
 
     registered_players_.insert(player_id);
@@ -2223,7 +2223,7 @@ void FVioDeterministicRollbackManager::RegisterPlayer(const ooovio::Uuid7& playe
     player_kinematics_[player_id] = ks;
 
     if (current_frame_ == 0u && world_) {
-        initial_checkpoint_ = ooovio::FVioWorldCheckpointManager::CaptureSnapshot(world_, nullptr, rng_seed_);
+        initial_checkpoint_ = ooo::FVioWorldCheckpointManager::CaptureSnapshot(world_, nullptr, rng_seed_);
     }
 }
 
@@ -2236,7 +2236,7 @@ void FVioDeterministicRollbackManager::CaptureFrameCheckpoint(uint32_t frame) {
     CheckpointSlot& slot = ring_buffer_[static_cast<size_t>(frame % max_rollback_frames_)];
     slot.frame = frame;
     slot.valid = true;
-    slot.world_checkpoint = ooovio::FVioWorldCheckpointManager::CaptureSnapshot(
+    slot.world_checkpoint = ooo::FVioWorldCheckpointManager::CaptureSnapshot(
         world_, nullptr, DeriveFrameRng(rng_seed_, frame));
     slot.kinematic_states = player_kinematics_;
 }
@@ -2246,7 +2246,7 @@ std::vector<FVioPlayerFrameInput> FVioDeterministicRollbackManager::ResolveInput
     out.reserve(registered_players_.size());
 
     // registered_players_ is a std::set<Uuid7>, already sorted in deterministic UUIDv7 byte order
-    for (const ooovio::Uuid7& pid : registered_players_) {
+    for (const ooo::Uuid7& pid : registered_players_) {
         FVioPlayerFrameInput resolved{};
         resolved.frame = frame;
         resolved.player_id = pid;
@@ -2334,7 +2334,7 @@ bool FVioDeterministicRollbackManager::StepLocalFrame(const std::vector<FVioPlay
     if (!world_) return false;
 
     if (current_frame_ == 0u) {
-        initial_checkpoint_ = ooovio::FVioWorldCheckpointManager::CaptureSnapshot(world_, nullptr, rng_seed_);
+        initial_checkpoint_ = ooo::FVioWorldCheckpointManager::CaptureSnapshot(world_, nullptr, rng_seed_);
     }
 
     // Record local confirmed inputs for current_frame_
@@ -2362,7 +2362,7 @@ bool FVioDeterministicRollbackManager::StepLocalFrame(const std::vector<FVioPlay
     ExecuteStep(current_frame_, resolved_inputs);
 
     // Record post-step deterministic BLAKE3 state hash
-    const std::string state_hash = ooovio::ComputeWorldStateHashHex(world_, nullptr);
+    const std::string state_hash = ooo::ComputeWorldStateHashHex(world_, nullptr);
     if (frame_hashes_.size() <= static_cast<size_t>(current_frame_)) {
         frame_hashes_.resize(static_cast<size_t>(current_frame_) + 1u);
     }
@@ -2415,13 +2415,13 @@ bool FVioDeterministicRollbackManager::SubmitRemoteInputAndRollbackIfNeeded(
         return false;
     }
 
-    if (!ooovio::FVioWorldCheckpointManager::RestoreSnapshot(
+    if (!ooo::FVioWorldCheckpointManager::RestoreSnapshot(
             ring_buffer_[slot_idx].world_checkpoint, world_, nullptr)) {
         ++stats_.desync_count;
         return false;
     }
     player_kinematics_ = ring_buffer_[slot_idx].kinematic_states;
-    for (const ooovio::Uuid7& pid : registered_players_) {
+    for (const ooo::Uuid7& pid : registered_players_) {
         auto kit = player_kinematics_.find(pid);
         if (kit != player_kinematics_.end()) {
             if (AActor* act = FindActorById(pid)) {
@@ -2445,7 +2445,7 @@ bool FVioDeterministicRollbackManager::SubmitRemoteInputAndRollbackIfNeeded(
         std::vector<FVioPlayerFrameInput> frame_inputs = ResolveInputsForFrame(f);
         simulated_inputs_[static_cast<size_t>(f)] = frame_inputs;
         ExecuteStep(f, frame_inputs);
-        frame_hashes_[static_cast<size_t>(f)] = ooovio::ComputeWorldStateHashHex(world_, nullptr);
+        frame_hashes_[static_cast<size_t>(f)] = ooo::ComputeWorldStateHashHex(world_, nullptr);
     }
 
     ++stats_.rollback_count;
@@ -2470,10 +2470,10 @@ std::string FVioDeterministicRollbackManager::GetFrameHash(uint32_t frame) const
     return (idx < frame_hashes_.size()) ? frame_hashes_[idx] : std::string{};
 }
 
-ooovio::FVioDeterministicReplayRecord FVioDeterministicRollbackManager::ExportReplay(
+ooo::FVioDeterministicReplayRecord FVioDeterministicRollbackManager::ExportReplay(
     const std::string& failure_reason) const {
-    ooovio::FVioDeterministicReplayRecord rec;
-    rec.replay_id = ooovio::Uuid7::New();
+    ooo::FVioDeterministicReplayRecord rec;
+    rec.replay_id = ooo::Uuid7::New();
     rec.rng_seed = rng_seed_;
     rec.fixed_dt = fixed_dt_;
     rec.initial_checkpoint = initial_checkpoint_;
@@ -2483,7 +2483,7 @@ ooovio::FVioDeterministicReplayRecord FVioDeterministicRollbackManager::ExportRe
     for (uint32_t f = 0; f < current_frame_ && static_cast<size_t>(f) < simulated_inputs_.size(); ++f) {
         const auto& frame_list = simulated_inputs_[static_cast<size_t>(f)];
         for (const FVioPlayerFrameInput& inp : frame_list) {
-            ooovio::FVioReplayFrameInput r;
+            ooo::FVioReplayFrameInput r;
             r.frame = inp.frame;
             r.player_id = inp.player_id;
             r.move_axis = inp.move_axis;
@@ -2497,7 +2497,7 @@ ooovio::FVioDeterministicReplayRecord FVioDeterministicRollbackManager::ExportRe
 }
 
 bool FVioDeterministicRollbackManager::VerifyDeterminismAgainstReplay(
-    const ooovio::FVioDeterministicReplayRecord& expected,
+    const ooo::FVioDeterministicReplayRecord& expected,
     uint32_t* out_first_diverge_frame) const {
     const size_t min_len = std::min(frame_hashes_.size(), expected.frame_state_hashes.size());
     for (size_t i = 0; i < min_len; ++i) {

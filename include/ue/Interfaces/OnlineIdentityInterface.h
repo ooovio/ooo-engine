@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "ooovio/vio_online.h"
+#include "ooo/vio_online.h"
 
 #include <memory>
 
@@ -14,10 +14,10 @@ enum Type : uint8 {
 } // namespace ELoginStatus
 
 struct FUniqueNetId {
-    ooovio::Uuid7 Id = ooovio::Uuid7::New();
+    ooo::Uuid7 Id = ooo::Uuid7::New();
 
     FUniqueNetId() = default;
-    explicit FUniqueNetId(const ooovio::Uuid7& InId) : Id(InId) {}
+    explicit FUniqueNetId(const ooo::Uuid7& InId) : Id(InId) {}
 
     bool IsValid() const { return Id.IsValid(); }
     FString ToString() const { return FString(Id.ToString()); }
@@ -36,12 +36,12 @@ struct FOnlineAccountCredentials {
 
 class IOnlineIdentity {
 public:
-    explicit IOnlineIdentity(ooovio::FVioOnlineSubsystem* InBackend = &ooovio::FVioOnlineSubsystem::Get())
+    explicit IOnlineIdentity(ooo::FVioOnlineSubsystem* InBackend = &ooo::FVioOnlineSubsystem::Get())
         : Backend_(InBackend) {}
 
     bool Login(int32 LocalUserNum, const FOnlineAccountCredentials& AccountCredentials) {
         if (!Backend_) return false;
-        ooovio::Uuid7 uid = Backend_->Login(AccountCredentials.Id.Std(), AccountCredentials.Token.Std());
+        ooo::Uuid7 uid = Backend_->Login(AccountCredentials.Id.Std(), AccountCredentials.Token.Std());
         if (!uid.IsValid()) return false;
         LocalUsers_[LocalUserNum] = uid;
         return true;
@@ -71,14 +71,14 @@ public:
         if (!Backend_) return FString();
         auto it = LocalUsers_.find(LocalUserNum);
         if (it == LocalUsers_.end()) return FString();
-        ooovio::FVioOnlineUser user;
+        ooo::FVioOnlineUser user;
         if (!Backend_->FindUser(it->second, user)) return FString();
         return FString(user.display_name);
     }
 
 private:
-    ooovio::FVioOnlineSubsystem* Backend_ = nullptr;
-    std::unordered_map<int32, ooovio::Uuid7> LocalUsers_;
+    ooo::FVioOnlineSubsystem* Backend_ = nullptr;
+    std::unordered_map<int32, ooo::Uuid7> LocalUsers_;
 };
 
 using IOnlineIdentityPtr = TSharedPtr<IOnlineIdentity>;

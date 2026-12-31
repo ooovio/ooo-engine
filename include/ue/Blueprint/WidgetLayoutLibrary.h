@@ -6,7 +6,7 @@
 #include <cmath>
 
 class UWidgetLayoutLibrary : public UObject {
-    OOOVIO_DECLARE_CLASS(UWidgetLayoutLibrary, UObject, UMG)
+    OOO_DECLARE_CLASS(UWidgetLayoutLibrary, UObject, UMG)
 public:
     static bool ProjectWorldLocationToWidgetPosition(APlayerController* PlayerController,
                                                      FVector WorldLocation,
@@ -131,13 +131,13 @@ public:
         if constexpr (requires { Widget->Slot; }) {
             return Cast<UCanvasPanelSlot>(Widget->Slot);
         } else {
-            return Cast<UCanvasPanelSlot>(::ooovio::ui_detail::GetSlotForObject(Widget));
+            return Cast<UCanvasPanelSlot>(::ooo::ui_detail::GetSlotForObject(Widget));
         }
     }
 
     static void RemoveAllWidgets(UObject* WorldContextObject) {
         (void)WorldContextObject;
-        ooovio::ClearUIViewport();
+        ooo::ClearUIViewport();
     }
 
 private:

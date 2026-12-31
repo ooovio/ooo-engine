@@ -28,7 +28,7 @@ struct FInputActionBinding {
 };
 
 class UInputComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UInputComponent, UActorComponent, Engine)
+    OOO_DECLARE_CLASS(UInputComponent, UActorComponent, Engine)
 public:
     TArray<FInputActionBinding> ActionBindings;
 
@@ -49,7 +49,7 @@ public:
 };
 
 class AController : public AActor {
-    OOOVIO_DECLARE_CLASS(AController, AActor, Engine)
+    OOO_DECLARE_CLASS(AController, AActor, Engine)
 public:
     class APawn* PawnPrivate = nullptr;
     class APlayerState* PlayerState = nullptr;
@@ -81,7 +81,7 @@ public:
 };
 
 class APawn : public AActor {
-    OOOVIO_DECLARE_CLASS(APawn, AActor, Engine)
+    OOO_DECLARE_CLASS(APawn, AActor, Engine)
 public:
     AController* Controller = nullptr;
     APlayerState* PlayerStatePrivate = nullptr;

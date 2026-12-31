@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/mcp_server.h"
+#include "ooo/telemetry.h"
+#include "ooo/mcp_server.h"
 #include "ue/Dom/JsonObject.h"
 #include "ue/Serialization/JsonSerializer.h"
 
@@ -19,7 +19,7 @@ static TSharedPtr<FJsonObject> ParseObj(const std::string& s) {
     return o;
 }
 
-static TSharedPtr<FJsonObject> CallToolAndParseText(ooovio::McpServer& srv, int id,
+static TSharedPtr<FJsonObject> CallToolAndParseText(ooo::McpServer& srv, int id,
                                                     const std::string& name,
                                                     const std::string& args_json,
                                                     bool* out_has_image = nullptr) {
@@ -58,9 +58,9 @@ static TSharedPtr<FJsonObject> CallToolAndParseText(ooovio::McpServer& srv, int 
 
 } // namespace
 
-OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
-    ooovio::McpServer srv;
-    ooovio::McpServerConfig cfg;
+OOO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
+    ooo::McpServer srv;
+    ooo::McpServerConfig cfg;
     cfg.width = 320;
     cfg.height = 180;
     cfg.headless = true;
@@ -132,7 +132,7 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
         CHECK((*rres_obj)->TryGetArrayField(TEXT("resources"), res_arr));
         CHECK_EQ(res_arr->Num(), 8);
         auto rr = ParseObj(srv.HandleJsonRpcMessage(
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"ooovio://rhi/info\"}}"));
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"ooo://rhi/info\"}}"));
         CHECK(rr.IsValid());
         CHECK(rr->HasField(TEXT("result")));
 
@@ -151,8 +151,8 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     CHECK(box_res.IsValid());
     FString box_id;
     CHECK(box_res->TryGetStringField(TEXT("actor_id"), box_id));
-    ooovio::Uuid7 parsed_box_id;
-    CHECK(ooovio::Uuid7::FromString(box_id.Std(), parsed_box_id));
+    ooo::Uuid7 parsed_box_id;
+    CHECK(ooo::Uuid7::FromString(box_id.Std(), parsed_box_id));
 
     auto decal_res = CallToolAndParseText(srv, 12, "actor_spawn",
         "{\"kind\":\"decal\",\"location\":[0,0,5],\"decal_size\":[180,180,40],\"color\":[0.2,0.5,0.9,0.75]}");
@@ -194,10 +194,10 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     CHECK(cam_res.IsValid());
 
     if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
-        std::string out_png = ooovio_test::TempFilePath("ooovio_mcp_unit_test.png");
+        std::string out_png = ooo_test::TempFilePath("ooo_mcp_unit_test.png");
         bool has_img = false;
         auto ren = CallToolAndParseText(srv, 19, "render_frame_and_capture",
-            "{\"output_path\":\"" + ooovio::Telemetry::EscapeJson(out_png) + "\",\"return_base64\":true}", &has_img);
+            "{\"output_path\":\"" + ooo::Telemetry::EscapeJson(out_png) + "\",\"return_base64\":true}", &has_img);
         CHECK(ren.IsValid());
         CHECK(has_img);
         CHECK(fs::exists(out_png) && fs::file_size(out_png) > 1000);
@@ -383,8 +383,8 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
         "{\"label\":\"NightProps\",\"actor_id\":\"" + box_id.Std() + "\",\"state\":\"unloaded\"}");
     CHECK(dl.IsValid());
 
-    const std::string sg_dir = ooovio_test::TempFilePath("ooovio_mcp_test_saves");
-    const std::string sg_dir_j = ooovio::Telemetry::EscapeJson(sg_dir);
+    const std::string sg_dir = ooo_test::TempFilePath("ooo_mcp_test_saves");
+    const std::string sg_dir_j = ooo::Telemetry::EscapeJson(sg_dir);
     auto sg_save = CallToolAndParseText(srv, 56, "savegame_slot",
         "{\"action\":\"save\",\"directory\":\"" + sg_dir_j + "\",\"slot\":\"mcp_slot\",\"value\":\"VioVerified\",\"score\":999}");
     CHECK(sg_save.IsValid());
@@ -395,13 +395,13 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     CHECK(sg_load->TryGetStringField(TEXT("value"), sg_val) && sg_val == TEXT("VioVerified"));
 
     auto loc = CallToolAndParseText(srv, 58, "localization_set",
-        "{\"culture\":\"es\",\"en_text\":\"Hello {0}\",\"es_text\":\"Hola {0}\",\"arg0\":\"ooovio\"}");
+        "{\"culture\":\"es\",\"en_text\":\"Hello {0}\",\"es_text\":\"Hola {0}\",\"arg0\":\"ooo\"}");
     CHECK(loc.IsValid());
     FString loc_fmt;
-    CHECK(loc->TryGetStringField(TEXT("formatted"), loc_fmt) && loc_fmt == TEXT("Hola ooovio"));
+    CHECK(loc->TryGetStringField(TEXT("formatted"), loc_fmt) && loc_fmt == TEXT("Hola ooo"));
 
     auto uiw = CallToolAndParseText(srv, 59, "ui_create_widget",
-        "{\"title\":\"OOOVIO SDF UI\",\"rich_text\":\"Mode: <color=#55FF99>READY</>\",\"slider_value\":0.75,\"checked\":true}");
+        "{\"title\":\"OOO SDF UI\",\"rich_text\":\"Mode: <color=#55FF99>READY</>\",\"slider_value\":0.75,\"checked\":true}");
     CHECK(uiw.IsValid());
 
     // Track 10 new MCP tools (73-78): profile_gpu_passes, profile_memory_breakdown, replay_record/play/assert_visual, project_hot_reload
@@ -423,7 +423,7 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     CHECK(hr_res.IsValid());
 
     // Read new MCP resources
-    for (const char* uri : {"ooovio://world/datalayers", "ooovio://ai/perception", "ooovio://audio/submix", "ooovio://net/session"}) {
+    for (const char* uri : {"ooo://world/datalayers", "ooo://ai/perception", "ooo://audio/submix", "ooo://net/session"}) {
         auto r = ParseObj(srv.HandleJsonRpcMessage(
             std::string("{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"resources/read\",\"params\":{\"uri\":\"") + uri + "\"}}"));
         CHECK(r.IsValid() && r->HasField(TEXT("result")));
@@ -437,24 +437,24 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     srv.Shutdown();
 }
 
-OOOVIO_TEST(mcp_framing_and_jsonrpc_conformance) {
+OOO_TEST(mcp_framing_and_jsonrpc_conformance) {
     // 1. Bounded incremental decoder: chunked byte-by-byte + concatenated frames
     {
-        ooovio::McpFrameDecoder dec(1024u, 256u);
+        ooo::McpFrameDecoder dec(1024u, 256u);
         const std::string m1 = R"({"jsonrpc":"2.0","id":1,"method":"ping"})";
         const std::string m2 = R"({"jsonrpc":"2.0","id":"two","method":"ping"})";
         const std::string stream =
             "Content-Length: " + std::to_string(m1.size()) + "\r\n\r\n" + m1 +
             m2 + "\n";
 
-        std::vector<ooovio::McpDecodedFrame> frames;
+        std::vector<ooo::McpDecodedFrame> frames;
         for (char c : stream) {
             dec.Feed(&c, 1u);
-            ooovio::McpDecodedFrame f;
+            ooo::McpDecodedFrame f;
             std::string err;
             const auto st = dec.NextFrame(false, f, err);
-            CHECK(st != ooovio::McpFrameDecoder::PollStatus::ProtocolError);
-            if (st == ooovio::McpFrameDecoder::PollStatus::Frame) {
+            CHECK(st != ooo::McpFrameDecoder::PollStatus::ProtocolError);
+            if (st == ooo::McpFrameDecoder::PollStatus::Frame) {
                 frames.push_back(std::move(f));
             }
         }
@@ -469,7 +469,7 @@ OOOVIO_TEST(mcp_framing_and_jsonrpc_conformance) {
 
     // 2. Malformed headers recover cleanly to the next valid frame
     {
-        ooovio::McpFrameDecoder dec(512u, 128u);
+        ooo::McpFrameDecoder dec(512u, 128u);
         const std::string ok = R"({"jsonrpc":"2.0","id":9,"method":"ping"})";
         const std::string bad_stream =
             "Content-Length: abc\r\n\r\n"
@@ -483,11 +483,11 @@ OOOVIO_TEST(mcp_framing_and_jsonrpc_conformance) {
         int errs = 0;
         std::vector<std::string> good;
         while (true) {
-            ooovio::McpDecodedFrame f;
+            ooo::McpDecodedFrame f;
             std::string err;
             const auto st = dec.NextFrame(true, f, err);
-            if (st == ooovio::McpFrameDecoder::PollStatus::NeedMoreData) break;
-            if (st == ooovio::McpFrameDecoder::PollStatus::ProtocolError) ++errs;
+            if (st == ooo::McpFrameDecoder::PollStatus::NeedMoreData) break;
+            if (st == ooo::McpFrameDecoder::PollStatus::ProtocolError) ++errs;
             else good.push_back(f.payload);
         }
         CHECK_EQ(errs, 6);
@@ -497,18 +497,18 @@ OOOVIO_TEST(mcp_framing_and_jsonrpc_conformance) {
 
     // 3. Truncated body at EOF yields ProtocolError and NEVER dispatches a partial frame
     {
-        ooovio::McpFrameDecoder dec(1024u, 256u);
+        ooo::McpFrameDecoder dec(1024u, 256u);
         const std::string trunc = "Content-Length: 50\r\n\r\n{\"jsonrpc\":\"2.0\"";
         dec.Feed(trunc.data(), trunc.size());
-        ooovio::McpDecodedFrame f;
+        ooo::McpDecodedFrame f;
         std::string err;
-        CHECK(dec.NextFrame(true, f, err) == ooovio::McpFrameDecoder::PollStatus::ProtocolError);
+        CHECK(dec.NextFrame(true, f, err) == ooo::McpFrameDecoder::PollStatus::ProtocolError);
         CHECK(f.payload.empty());
     }
 
     // 4. Envelope validation, notification semantics, lifecycle gating, params validation, Unicode
-    ooovio::McpServer srv;
-    ooovio::McpServerConfig cfg;
+    ooo::McpServer srv;
+    ooo::McpServerConfig cfg;
     cfg.headless = true;
     cfg.width = 64;
     cfg.height = 64;

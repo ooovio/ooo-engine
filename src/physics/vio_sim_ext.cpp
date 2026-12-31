@@ -1,5 +1,5 @@
-#include "ooovio/vio_sim_ext.h"
-#include "ooovio/vio_anim_ext.h"
+#include "ooo/vio_sim_ext.h"
+#include "ooo/vio_anim_ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -130,11 +130,11 @@ void UVioClothComponent::SetPin(size_t Index, bool bPinned) {
     Sim.SetPin(Index, bPinned);
 }
 
-ooovio::Uuid7 UVioClothComponent::AddSphereCollider(const FVector& Center, double Radius) {
+ooo::Uuid7 UVioClothComponent::AddSphereCollider(const FVector& Center, double Radius) {
     return Sim.AddSphereCollider(Center, Radius);
 }
 
-ooovio::Uuid7 UVioClothComponent::AddCapsuleCollider(const FVector& P0, const FVector& P1, double Radius) {
+ooo::Uuid7 UVioClothComponent::AddCapsuleCollider(const FVector& P0, const FVector& P1, double Radius) {
     return Sim.AddCapsuleCollider(P0, P1, Radius);
 }
 
@@ -164,7 +164,7 @@ void UVioClothComponent::TickCloth(float Dt, UWorld* World) {
 
 namespace {
 
-static FBox ComputeLocalChunkBounds(const ooovio::FVioFractureChunk& Chunk) {
+static FBox ComputeLocalChunkBounds(const ooo::FVioFractureChunk& Chunk) {
     FBox box;
     for (const FVector& v : Chunk.vertices) {
         box += v;
@@ -210,7 +210,7 @@ void UVioDestructibleComponent::BuildFracturedBox(const FVector& HalfExtentsCm,
     Chunks.clear();
 
     const int cells = std::max(1, NumCells);
-    std::vector<ooovio::FVioFractureChunk> rawChunks = ooovio::VioFractureBox(HalfExtentsCm, cells, Seed);
+    std::vector<ooo::FVioFractureChunk> rawChunks = ooo::VioFractureBox(HalfExtentsCm, cells, Seed);
     if (rawChunks.empty()) return;
 
     const double maxExtent = std::max({std::fabs(HalfExtentsCm.X),
@@ -224,8 +224,8 @@ void UVioDestructibleComponent::BuildFracturedBox(const FVector& HalfExtentsCm,
     for (size_t i = 0; i < rawChunks.size(); ++i) {
         FVioDestructibleChunkState& st = Chunks[i];
         st.LocalChunk = std::move(rawChunks[i]);
-        st.ChunkId = st.LocalChunk.chunk_id.IsValid() ? st.LocalChunk.chunk_id : ooovio::Uuid7::New();
-        st.RigidBodyId = ooovio::Uuid7::Nil();
+        st.ChunkId = st.LocalChunk.chunk_id.IsValid() ? st.LocalChunk.chunk_id : ooo::Uuid7::New();
+        st.RigidBodyId = ooo::Uuid7::Nil();
         st.bDetached = false;
         st.bExpired = false;
         st.AccumulatedDamage = 0.0f;
@@ -341,8 +341,8 @@ void UVioDestructibleComponent::DetachChunk(size_t ChunkIndex,
         relBox += rv;
     }
 
-    ooovio::FVioArticulatedBody body;
-    body.type = ooovio::VioBodyType::Dynamic;
+    ooo::FVioArticulatedBody body;
+    body.type = ooo::VioBodyType::Dynamic;
     body.position = worldCentroid;
     body.rotation = compXf.GetRotation().GetNormalized();
 
@@ -354,15 +354,15 @@ void UVioDestructibleComponent::DetachChunk(size_t ChunkIndex,
     body.linear_damping = 0.03;
     body.angular_damping = 0.06;
 
-    ooovio::FVioConvexHull centeredHull = ooovio::MakeConvexHullFromPoints(relVerts);
+    ooo::FVioConvexHull centeredHull = ooo::MakeConvexHullFromPoints(relVerts);
     if (centeredHull.vertices.size() >= 4 && centeredHull.volume > 1e-4) {
-        body.shape = ooovio::FVioColliderShape::MakeConvexHull(centeredHull);
+        body.shape = ooo::FVioColliderShape::MakeConvexHull(centeredHull);
     } else {
         FVector ext = relBox.IsValid ? relBox.GetExtent() : FVector(5.0, 5.0, 5.0);
         ext.X = std::max(ext.X, 1.0);
         ext.Y = std::max(ext.Y, 1.0);
         ext.Z = std::max(ext.Z, 1.0);
-        body.shape = ooovio::FVioColliderShape::MakeBox(ext);
+        body.shape = ooo::FVioColliderShape::MakeBox(ext);
     }
 
     auto& phys = World->GetArticulatedPhysics();
@@ -493,7 +493,7 @@ void UVioDestructibleComponent::TickDestructible(float Dt, UWorld* World) {
             }
             if (World && chunk.RigidBodyId.IsValid()) {
                 World->GetArticulatedPhysics().RemoveBody(chunk.RigidBodyId);
-                chunk.RigidBodyId = ooovio::Uuid7::Nil();
+                chunk.RigidBodyId = ooo::Uuid7::Nil();
             }
             bAnyExpired = true;
             continue;
@@ -501,7 +501,7 @@ void UVioDestructibleComponent::TickDestructible(float Dt, UWorld* World) {
 
         if (!World || !chunk.RigidBodyId.IsValid()) continue;
 
-        const ooovio::FVioArticulatedBody* body = World->GetArticulatedPhysics().FindBody(chunk.RigidBodyId);
+        const ooo::FVioArticulatedBody* body = World->GetArticulatedPhysics().FindBody(chunk.RigidBodyId);
         if (!body) continue;
 
         const FVector localBodyPos = compXf.InverseTransformPosition(body->position);
@@ -551,7 +551,7 @@ int32 UVioDestructibleComponent::GetDetachedChunkCount() const {
     return count;
 }
 
-FVioDestructibleChunkState* UVioDestructibleComponent::FindChunkById(const ooovio::Uuid7& Id) {
+FVioDestructibleChunkState* UVioDestructibleComponent::FindChunkById(const ooo::Uuid7& Id) {
     if (!Id.IsValid()) return nullptr;
     for (auto& c : Chunks) {
         if (c.ChunkId == Id) return &c;
@@ -559,7 +559,7 @@ FVioDestructibleChunkState* UVioDestructibleComponent::FindChunkById(const ooovi
     return nullptr;
 }
 
-const FVioDestructibleChunkState* UVioDestructibleComponent::FindChunkById(const ooovio::Uuid7& Id) const {
+const FVioDestructibleChunkState* UVioDestructibleComponent::FindChunkById(const ooo::Uuid7& Id) const {
     if (!Id.IsValid()) return nullptr;
     for (const auto& c : Chunks) {
         if (c.ChunkId == Id) return &c;
@@ -572,7 +572,7 @@ const FVioDestructibleChunkState* UVioDestructibleComponent::FindChunkById(const
 // ============================================================================
 
 UVioWaterBodyComponent::UVioWaterBodyComponent()
-    : WaterBodyId(ooovio::Uuid7::New()) {
+    : WaterBodyId(ooo::Uuid7::New()) {
     // 4 default multi-directional ocean/lake Gerstner waves
     Waves.Add(FVioGerstnerWave(FVector2D(1.0, 0.2),   14.0f, 950.0f, 0.35f, 1.0f));
     Waves.Add(FVioGerstnerWave(FVector2D(0.3, 1.0),    9.0f, 620.0f, 0.30f, 1.1f));
@@ -894,16 +894,16 @@ void UVioWaterBodyComponent::TickWater(float Dt) {
 // UVioBuoyancyComponent
 // ============================================================================
 
-ooovio::Uuid7 UVioBuoyancyComponent::AddPontoon(const FVector& LocalOffset,
+ooo::Uuid7 UVioBuoyancyComponent::AddPontoon(const FVector& LocalOffset,
                                                 float RadiusCm,
                                                 float BuoyancyCoefficient) {
     FVioBuoyancyPontoon p(LocalOffset, RadiusCm, BuoyancyCoefficient);
-    const ooovio::Uuid7 id = p.PontoonId;
+    const ooo::Uuid7 id = p.PontoonId;
     Pontoons.Add(std::move(p));
     return id;
 }
 
-FVioBuoyancyPontoon* UVioBuoyancyComponent::FindPontoonById(const ooovio::Uuid7& Id) {
+FVioBuoyancyPontoon* UVioBuoyancyComponent::FindPontoonById(const ooo::Uuid7& Id) {
     if (!Id.IsValid()) return nullptr;
     for (int32 i = 0; i < Pontoons.Num(); ++i) {
         if (Pontoons[i].PontoonId == Id) return &Pontoons[i];
@@ -911,7 +911,7 @@ FVioBuoyancyPontoon* UVioBuoyancyComponent::FindPontoonById(const ooovio::Uuid7&
     return nullptr;
 }
 
-const FVioBuoyancyPontoon* UVioBuoyancyComponent::FindPontoonById(const ooovio::Uuid7& Id) const {
+const FVioBuoyancyPontoon* UVioBuoyancyComponent::FindPontoonById(const ooo::Uuid7& Id) const {
     if (!Id.IsValid()) return nullptr;
     for (int32 i = 0; i < Pontoons.Num(); ++i) {
         if (Pontoons[i].PontoonId == Id) return &Pontoons[i];
@@ -926,7 +926,7 @@ void UVioBuoyancyComponent::TickBuoyancy(float Dt,
 
     const double dt = static_cast<double>(Dt);
 
-    ooovio::FVioArticulatedBody* linkedBody = nullptr;
+    ooo::FVioArticulatedBody* linkedBody = nullptr;
     if (World && LinkedRigidBodyId.IsValid()) {
         linkedBody = World->GetArticulatedPhysics().FindBody(LinkedRigidBodyId);
     }

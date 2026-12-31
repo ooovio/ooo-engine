@@ -3,7 +3,7 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "GameplayEffect.h"
-#include "ooovio/vio_anim_ext.h"
+#include "ooo/vio_anim_ext.h"
 
 #include <cmath>
 #include <functional>
@@ -20,10 +20,10 @@ class UAbilityTask;
 // ============================================================================
 
 struct FGameplayAbilitySpecHandle {
-    ooovio::Uuid7 HandleId = ooovio::Uuid7::Nil();
+    ooo::Uuid7 HandleId = ooo::Uuid7::Nil();
 
     FGameplayAbilitySpecHandle() = default;
-    explicit FGameplayAbilitySpecHandle(const ooovio::Uuid7& InId) : HandleId(InId) {}
+    explicit FGameplayAbilitySpecHandle(const ooo::Uuid7& InId) : HandleId(InId) {}
 
     bool IsValid() const { return HandleId.IsValid(); }
     bool operator==(const FGameplayAbilitySpecHandle& Other) const { return HandleId == Other.HandleId; }
@@ -38,18 +38,18 @@ struct FGameplayAbilityActorInfo {
 };
 
 struct FGameplayAbilityActivationInfo {
-    ooovio::Uuid7 ActivationId = ooovio::Uuid7::New();
+    ooo::Uuid7 ActivationId = ooo::Uuid7::New();
     bool bCanBeEndedByOtherInstance = true;
 };
 
 struct FPredictionKey {
-    ooovio::Uuid7 KeyId = ooovio::Uuid7::Nil();
+    ooo::Uuid7 KeyId = ooo::Uuid7::Nil();
     bool bConfirmed = false;
     bool bRejected = false;
 
     static FPredictionKey CreateNew() {
         FPredictionKey k;
-        k.KeyId = ooovio::Uuid7::New();
+        k.KeyId = ooo::Uuid7::New();
         return k;
     }
     bool IsValid() const { return KeyId.IsValid(); }
@@ -90,12 +90,12 @@ struct FGameplayCueParameters {
 // ============================================================================
 
 class UAttributeSet : public UObject {
-    OOOVIO_DECLARE_CLASS(UAttributeSet, UObject, GameplayAbilities)
+    OOO_DECLARE_CLASS(UAttributeSet, UObject, GameplayAbilities)
 public:
-    ooovio::Uuid7 AttributeSetId;
+    ooo::Uuid7 AttributeSetId;
     UAbilitySystemComponent* OwningAbilitySystemComponent = nullptr;
 
-    UAttributeSet() : AttributeSetId(ooovio::Uuid7::New()) {}
+    UAttributeSet() : AttributeSetId(ooo::Uuid7::New()) {}
 
     virtual void PreAttributeChange(const FName& AttributeName, float& NewValue);
     virtual void PostGameplayEffectExecute(const FGameplayEffectModCallbackData& Data);
@@ -108,18 +108,18 @@ public:
 // ============================================================================
 
 class UGameplayCueManager : public UObject {
-    OOOVIO_DECLARE_CLASS(UGameplayCueManager, UObject, GameplayAbilities)
+    OOO_DECLARE_CLASS(UGameplayCueManager, UObject, GameplayAbilities)
 public:
     using CueHandlerFn = std::function<void(AActor*, const FGameplayTag&, EGameplayCueEvent, const FGameplayCueParameters&)>;
 
-    ooovio::Uuid7 ManagerId;
+    ooo::Uuid7 ManagerId;
 
-    UGameplayCueManager() : ManagerId(ooovio::Uuid7::New()) {}
+    UGameplayCueManager() : ManagerId(ooo::Uuid7::New()) {}
 
     static UGameplayCueManager& Get();
 
-    ooovio::Uuid7 RegisterCueHandler(const FGameplayTag& CueTag, CueHandlerFn Handler);
-    bool UnregisterCueHandler(const ooovio::Uuid7& HandlerId);
+    ooo::Uuid7 RegisterCueHandler(const FGameplayTag& CueTag, CueHandlerFn Handler);
+    bool UnregisterCueHandler(const ooo::Uuid7& HandlerId);
     size_t GetHandlerCount() const { return Handlers_.size(); }
 
     int32 HandleGameplayCue(AActor* TargetActor,
@@ -131,12 +131,12 @@ public:
 
 private:
     struct CueHandlerEntry {
-        ooovio::Uuid7 HandlerId;
+        ooo::Uuid7 HandlerId;
         FGameplayTag CueTag;
         CueHandlerFn Callback;
     };
 
-    std::unordered_map<ooovio::Uuid7, CueHandlerEntry> Handlers_;
+    std::unordered_map<ooo::Uuid7, CueHandlerEntry> Handlers_;
 };
 
 // ============================================================================
@@ -144,9 +144,9 @@ private:
 // ============================================================================
 
 class UGameplayAbility : public UObject {
-    OOOVIO_DECLARE_CLASS(UGameplayAbility, UObject, GameplayAbilities)
+    OOO_DECLARE_CLASS(UGameplayAbility, UObject, GameplayAbilities)
 public:
-    ooovio::Uuid7 AbilityId;
+    ooo::Uuid7 AbilityId;
     FGameplayTagContainer AbilityTags;
     FGameplayTagContainer ActivationOwnedTags;
     FGameplayTagContainer ActivationRequiredTags;
@@ -168,7 +168,7 @@ public:
     std::function<void(UGameplayAbility*, const FGameplayAbilitySpecHandle, const FGameplayAbilityActorInfo*)> OnActivatedCallback;
     std::function<void(UGameplayAbility*, bool)> OnEndedCallback;
 
-    UGameplayAbility() : AbilityId(ooovio::Uuid7::New()) {}
+    UGameplayAbility() : AbilityId(ooo::Uuid7::New()) {}
 
     bool IsActive() const { return bIsActive; }
     UAbilitySystemComponent* GetAbilitySystemComponentFromActorInfo() const {
@@ -213,16 +213,16 @@ struct FGameplayAbilitySpec {
 // ============================================================================
 
 class UAbilityTask : public UObject {
-    OOOVIO_DECLARE_CLASS(UAbilityTask, UObject, GameplayAbilities)
+    OOO_DECLARE_CLASS(UAbilityTask, UObject, GameplayAbilities)
 public:
-    ooovio::Uuid7 TaskId;
+    ooo::Uuid7 TaskId;
     UGameplayAbility* Ability = nullptr;
     UAbilitySystemComponent* AbilitySystemComponent = nullptr;
     FName InstanceName = NAME_None;
     bool bIsActive = false;
     bool bIsFinished = false;
 
-    UAbilityTask() : TaskId(ooovio::Uuid7::New()) {}
+    UAbilityTask() : TaskId(ooo::Uuid7::New()) {}
 
     virtual void ReadyForActivation();
     virtual void Activate();
@@ -234,7 +234,7 @@ public:
 };
 
 class UAbilityTask_WaitDelay : public UAbilityTask {
-    OOOVIO_DECLARE_CLASS(UAbilityTask_WaitDelay, UAbilityTask, GameplayAbilities)
+    OOO_DECLARE_CLASS(UAbilityTask_WaitDelay, UAbilityTask, GameplayAbilities)
 public:
     float TargetDelay = 0.0f;
     float ElapsedTime = 0.0f;
@@ -247,11 +247,11 @@ public:
 };
 
 class UAbilityTask_PlayMontageAndWait : public UAbilityTask {
-    OOOVIO_DECLARE_CLASS(UAbilityTask_PlayMontageAndWait, UAbilityTask, GameplayAbilities)
+    OOO_DECLARE_CLASS(UAbilityTask_PlayMontageAndWait, UAbilityTask, GameplayAbilities)
 public:
     UAnimMontage* MontageToPlay = nullptr;
     float PlayRate = 1.0f;
-    ooovio::Uuid7 StartSectionId = ooovio::Uuid7::Nil();
+    ooo::Uuid7 StartSectionId = ooo::Uuid7::Nil();
     FMontagePlayState PlayState;
     bool bBlendOutTriggered = false;
 
@@ -265,7 +265,7 @@ public:
         FName TaskInstanceName,
         UAnimMontage* MontageToPlay,
         float Rate = 1.0f,
-        const ooovio::Uuid7& StartSectionId = ooovio::Uuid7::Nil());
+        const ooo::Uuid7& StartSectionId = ooo::Uuid7::Nil());
 
     virtual void Activate() override;
     virtual void TickTask(float DeltaTime) override;
@@ -280,14 +280,14 @@ public:
 // ============================================================================
 
 class UAbilitySystemComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UAbilitySystemComponent, UActorComponent, GameplayAbilities)
+    OOO_DECLARE_CLASS(UAbilitySystemComponent, UActorComponent, GameplayAbilities)
 public:
     std::unordered_map<std::string, float> Attributes;
     FGameplayTagContainer OwnedTags;
     TArray<FGameplayEffectSpec> ActiveEffects;
     TArray<UAttributeSet*> SpawnedAttributes;
-    std::unordered_map<ooovio::Uuid7, FGameplayAbilitySpec> ActivatableAbilities;
-    std::unordered_map<ooovio::Uuid7, UAbilityTask*> ActiveTasks;
+    std::unordered_map<ooo::Uuid7, FGameplayAbilitySpec> ActivatableAbilities;
+    std::unordered_map<ooo::Uuid7, UAbilityTask*> ActiveTasks;
     FGameplayAbilityActorInfo AbilityActorInfo;
 
     void InitAbilityActorInfo(AActor* InOwnerActor, AActor* InAvatarActor);
@@ -301,8 +301,8 @@ public:
     FGameplayTagContainer GetOwnedGameplayTags() const;
     bool HasMatchingGameplayTag(const FGameplayTag& Tag) const;
 
-    ooovio::Uuid7 ApplyGameplayEffectToSelf(const UGameplayEffect* Effect, float Level = 1.0f);
-    bool RemoveActiveGameplayEffect(const ooovio::Uuid7& SpecId);
+    ooo::Uuid7 ApplyGameplayEffectToSelf(const UGameplayEffect* Effect, float Level = 1.0f);
+    bool RemoveActiveGameplayEffect(const ooo::Uuid7& SpecId);
     void TickEffects(float DeltaSeconds);
 
     FGameplayAbilitySpecHandle GiveAbility(UGameplayAbility* Ability, int32 Level = 1);
@@ -311,15 +311,15 @@ public:
     const FGameplayAbilitySpec* FindAbilitySpecFromHandle(const FGameplayAbilitySpecHandle& Handle) const;
     bool TryActivateAbility(const FGameplayAbilitySpecHandle& Handle);
     FPredictionKey TryActivateAbilitySpeculative(const FGameplayAbilitySpecHandle& Handle);
-    bool ConfirmPredictionKey(const ooovio::Uuid7& KeyId);
-    bool RejectPredictionKey(const ooovio::Uuid7& KeyId);
+    bool ConfirmPredictionKey(const ooo::Uuid7& KeyId);
+    bool RejectPredictionKey(const ooo::Uuid7& KeyId);
     size_t GetPendingPredictionCount() const { return PendingPredictions_.size(); }
     bool CancelAbilityHandle(const FGameplayAbilitySpecHandle& Handle);
     void CancelAbilities(const FGameplayTagContainer* WithTags);
 
     void RegisterActiveTask(UAbilityTask* Task);
-    void UnregisterActiveTask(const ooovio::Uuid7& TaskId);
-    void EndTasksForAbility(const ooovio::Uuid7& AbilityId, bool bWasCancelled);
+    void UnregisterActiveTask(const ooo::Uuid7& TaskId);
+    void EndTasksForAbility(const ooo::Uuid7& AbilityId, bool bWasCancelled);
     void TickTasks(float DeltaSeconds);
 
     int32 ExecuteGameplayCue(const FGameplayTag& CueTag,
@@ -333,10 +333,10 @@ private:
         FPredictionKey Key;
         FGameplayAbilitySpecHandle AbilityHandle;
         std::unordered_map<std::string, float> SavedAttributes;
-        std::vector<ooovio::Uuid7> AddedEffectIds;
+        std::vector<ooo::Uuid7> AddedEffectIds;
         FGameplayTagContainer SavedOwnedTags;
     };
 
     FGameplayTagContainer LooseTags_;
-    std::unordered_map<ooovio::Uuid7, FSpeculativeSnapshot> PendingPredictions_;
+    std::unordered_map<ooo::Uuid7, FSpeculativeSnapshot> PendingPredictions_;
 };

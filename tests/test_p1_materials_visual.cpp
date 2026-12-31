@@ -1,13 +1,13 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_virtual_texture.h"
-#include "ooovio/vio_groom.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/renderer.h"
+#include "ooo/material_compiler.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_virtual_texture.h"
+#include "ooo/vio_groom.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/renderer.h"
 #include "ue/CoreMinimal.h"
 #include "ue/Camera/CameraActor.h"
 #include "ue/Components/StaticMeshComponent.h"
@@ -28,8 +28,8 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(P1_All26NewMaterialExpressionsWpoSubstrateAndHairCompile) {
-    using namespace ooovio;
+OOO_TEST(P1_All26NewMaterialExpressionsWpoSubstrateAndHairCompile) {
+    using namespace ooo;
 
     // 1. Build a rich graph exercising all 26 new EMaterialExprKind nodes + WPO + LayeredSubstrate
     UMaterialGraph g;
@@ -164,8 +164,8 @@ OOOVIO_TEST(P1_All26NewMaterialExpressionsWpoSubstrateAndHairCompile) {
     CHECK(hair_msl.ok);
 
     // 3. Live Metal 3 PSO compilation of BOTH shaders (verifies 0 MSL syntax/type errors on Apple Silicon GPU!)
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("P1_MaterialPsoCompile");
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("P1_MaterialPsoCompile");
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     if (rhi && rhi->Initialize(128, 128, true, nullptr)) {
 #ifdef _WIN32
         FCompiledMaterialShader g_sh = CompileMaterialGraphFullPbrHlsl(g);
@@ -181,13 +181,13 @@ OOOVIO_TEST(P1_All26NewMaterialExpressionsWpoSubstrateAndHairCompile) {
     }
 }
 
-OOOVIO_TEST(P1_RealActionRoguelikeChestMaterialAndMaterialFunctionInlining) {
-    using namespace ooovio;
-    const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
+OOO_TEST(P1_RealActionRoguelikeChestMaterialAndMaterialFunctionInlining) {
+    using namespace ooo;
+    const std::string ar_root = ooo_test::ActionRoguelikeRoot();
     const std::string chest_mat = ar_root + "/Content/ExampleContent/Materials/M_Treasure_Chest.uasset";
     const std::string mf_path   = ar_root + "/Content/ActionRoguelike/Materials/MF_HitFlashDemo.uasset";
     std::error_code ec;
-    if (!fs::is_regular_file(chest_mat, ec)) OOOVIO_SKIP_TEST("optional sample project not present");
+    if (!fs::is_regular_file(chest_mat, ec)) OOO_SKIP_TEST("optional sample project not present");
 
     FPaths::SetProjectDir(FString(ar_root));
 
@@ -233,7 +233,7 @@ OOOVIO_TEST(P1_RealActionRoguelikeChestMaterialAndMaterialFunctionInlining) {
     world->FirstPlayerController = pc;
 
     Renderer renderer;
-    if (renderer.Initialize(256, 144, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
+    if (renderer.Initialize(256, 144, true, nullptr, ooo_test::PlatformTestBackendPref())) {
         FrameMetrics fm{};
         CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
         if (renderer.PendingAsyncShaderCount() > 0) {
@@ -260,8 +260,8 @@ OOOVIO_TEST(P1_RealActionRoguelikeChestMaterialAndMaterialFunctionInlining) {
     }
 }
 
-OOOVIO_TEST(P1_VirtualTexturePoolTilingLruAndRvtBaking) {
-    using namespace ooovio;
+OOO_TEST(P1_VirtualTexturePoolTilingLruAndRvtBaking) {
+    using namespace ooo;
 
     FVioVirtualTexturePool pool(4, 4, 128); // 16 physical tiles (512x512 atlas)
     Uuid7 vt_id = pool.RegisterVirtualTexture(16384, 16384, true);
@@ -298,8 +298,8 @@ OOOVIO_TEST(P1_VirtualTexturePoolTilingLruAndRvtBaking) {
     CHECK(stats.eviction_count >= 5u);
 }
 
-OOOVIO_TEST(P1_GroomHairStrandsPhysicsAndTranslucentRefractionRender) {
-    using namespace ooovio;
+OOO_TEST(P1_GroomHairStrandsPhysicsAndTranslucentRefractionRender) {
+    using namespace ooo;
 
     auto* groom_asset = NewObject<UVioGroomAsset>(nullptr, TEXT("TestGroom"));
     groom_asset->GenerateProceduralGroom(48, 8, 28.0f, 12.0f);
@@ -353,7 +353,7 @@ OOOVIO_TEST(P1_GroomHairStrandsPhysicsAndTranslucentRefractionRender) {
     world->FirstPlayerController = pc;
 
     Renderer renderer;
-    if (renderer.Initialize(256, 144, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
+    if (renderer.Initialize(256, 144, true, nullptr, ooo_test::PlatformTestBackendPref())) {
         FrameMetrics fm{};
         CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
         CHECK(fm.draw_calls >= 2u);
@@ -362,8 +362,8 @@ OOOVIO_TEST(P1_GroomHairStrandsPhysicsAndTranslucentRefractionRender) {
     }
 }
 
-OOOVIO_TEST(P1_CustomCodeNamedInputsHlslToMslAndRootFailureCache) {
-    using namespace ooovio;
+OOO_TEST(P1_CustomCodeNamedInputsHlslToMslAndRootFailureCache) {
+    using namespace ooo;
 
     // 1. Verify CustomCode with named inputs (Coord, Fur) + HLSL ddx/ddy/frac/lerp compiles cleanly on Metal 3
     UMaterialGraph g;
@@ -394,7 +394,7 @@ OOOVIO_TEST(P1_CustomCodeNamedInputsHlslToMslAndRootFailureCache) {
     CHECK(msl.source.find("float3 Fur") != std::string::npos);
 
     Renderer renderer;
-    if (renderer.Initialize(128, 128, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
+    if (renderer.Initialize(128, 128, true, nullptr, ooo_test::PlatformTestBackendPref())) {
 #ifdef _WIN32
         FCompiledMaterialShader plat_sh = CompileMaterialGraphFullPbrHlsl(g);
         CHECK(plat_sh.ok);
@@ -445,8 +445,8 @@ OOOVIO_TEST(P1_CustomCodeNamedInputsHlslToMslAndRootFailureCache) {
     }
 }
 
-OOOVIO_TEST(P1_PhotorealismIblContactShadowsFoliageAndHlslAttributes) {
-    using namespace ooovio;
+OOO_TEST(P1_PhotorealismIblContactShadowsFoliageAndHlslAttributes) {
+    using namespace ooo;
 
     // 1. Verify HLSL [unroll] + scalar .x swizzles (Fur.x, Seconds.x, Clock.x) compile cleanly to Metal 3
     UMaterialGraph g;
@@ -481,7 +481,7 @@ OOOVIO_TEST(P1_PhotorealismIblContactShadowsFoliageAndHlslAttributes) {
     CHECK(msl.source.find("Fur.x") == std::string::npos);
 
     Renderer renderer;
-    if (renderer.Initialize(256, 144, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
+    if (renderer.Initialize(256, 144, true, nullptr, ooo_test::PlatformTestBackendPref())) {
 #ifdef _WIN32
         FCompiledMaterialShader plat_sh = CompileMaterialGraphFullPbrHlsl(g);
         CHECK(plat_sh.ok);
@@ -651,8 +651,8 @@ OOOVIO_TEST(P1_PhotorealismIblContactShadowsFoliageAndHlslAttributes) {
     }
 }
 
-OOOVIO_TEST(P1_ZeroBytePackedTangentsAndSkinnedTangentParity) {
-    using namespace ooovio;
+OOO_TEST(P1_ZeroBytePackedTangentsAndSkinnedTangentParity) {
+    using namespace ooo;
 
     static_assert(sizeof(GpuVertex) == 32, "GpuVertex must stay 32 bytes");
     static_assert(sizeof(GpuSkinVertex) == 64, "GpuSkinVertex must stay 64 bytes");
@@ -715,8 +715,8 @@ OOOVIO_TEST(P1_ZeroBytePackedTangentsAndSkinnedTangentParity) {
     std::vector<GpuVertex> cpu_out(kVerts), gpu_out(kVerts);
     CpuReferenceSkinAndMorph(in_verts.data(), kVerts, &bone, 1, nullptr, 0, cpu_out.data());
 
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("P1_GpuSkinAndMorph");
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("P1_GpuSkinAndMorph");
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     if (rhi && rhi->Initialize(128, 128, true, nullptr)) {
         CHECK(rhi->ComputeSkinAndMorph(in_verts.data(), kVerts, &bone, 1, nullptr, 0, gpu_out.data()));
         for (uint32_t i = 0; i < kVerts; ++i) {
@@ -735,8 +735,8 @@ OOOVIO_TEST(P1_ZeroBytePackedTangentsAndSkinnedTangentParity) {
     }
 }
 
-OOOVIO_TEST(P1_MultiTextureCustomMaterialAndMicOverride) {
-    using namespace ooovio;
+OOO_TEST(P1_MultiTextureCustomMaterialAndMicOverride) {
+    using namespace ooo;
 
     auto makeSolidTex = [](const TCHAR* name, uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
         auto* tex = NewObject<UTexture2D>(nullptr, name);
@@ -888,8 +888,8 @@ OOOVIO_TEST(P1_MultiTextureCustomMaterialAndMicOverride) {
     }
 }
 
-OOOVIO_TEST(P1_MaskedAlphaCutoutShadowCasting) {
-    using namespace ooovio;
+OOO_TEST(P1_MaskedAlphaCutoutShadowCasting) {
+    using namespace ooo;
 
     // 16x16 half-opaque (u < 0.5, alpha=255) / half-cutout (u >= 0.5, alpha=0) texture
     auto* mask_tex = NewObject<UTexture2D>(nullptr, TEXT("T_HalfMask"));
@@ -1017,8 +1017,8 @@ OOOVIO_TEST(P1_MaskedAlphaCutoutShadowCasting) {
     }
 }
 
-OOOVIO_TEST(P1_PointLightShadowCubemapAndLtcRectLight) {
-    using namespace ooovio;
+OOO_TEST(P1_PointLightShadowCubemapAndLtcRectLight) {
+    using namespace ooo;
 
     auto* wall_mat = NewObject<UMaterial>(nullptr, TEXT("M_PtShadowWall"));
     wall_mat->VectorParameters.Add(FName(TEXT("BaseColor")), FLinearColor(0.85f, 0.85f, 0.85f, 1.f));
@@ -1173,8 +1173,8 @@ OOOVIO_TEST(P1_PointLightShadowCubemapAndLtcRectLight) {
     }
 }
 
-OOOVIO_TEST(P1_SurfaceCacheGiIndoorSkyOcclusion) {
-    using namespace ooovio;
+OOO_TEST(P1_SurfaceCacheGiIndoorSkyOcclusion) {
+    using namespace ooo;
 
     // Build an enclosed dark box room around (-400..0, -200..200, 0..300) in CollisionWorld,
     // leaving (+200..+600) completely open sky outdoors!
@@ -1334,8 +1334,8 @@ OOOVIO_TEST(P1_SurfaceCacheGiIndoorSkyOcclusion) {
     }
 }
 
-OOOVIO_TEST(P1_LiveMpcGpuUniformsAndCropoutMaterialFunctions) {
-    using namespace ooovio;
+OOO_TEST(P1_LiveMpcGpuUniformsAndCropoutMaterialFunctions) {
+    using namespace ooo;
 
     // 1. Live GPU MPC uniform update WITHOUT recompiling the custom PSO
     UMaterialParameterCollection mpc;
@@ -1437,7 +1437,7 @@ OOOVIO_TEST(P1_LiveMpcGpuUniformsAndCropoutMaterialFunctions) {
         CHECK(rgba[cidx + 2] > rgba[cidx + 0] + 40); // Blue after live MPC update!
 
         // 2. Guarded real Cropout UE 5.3 MPC + MaterialFunction + M_BaseTemplate / M_Grass compilation check
-        const std::string cropout_root = ooovio_test::CropoutRoot();
+        const std::string cropout_root = ooo_test::CropoutRoot();
         if (std::filesystem::exists(cropout_root + "/CropoutSampleProject.uproject")) {
             FPaths::SetProjectDir(FString(cropout_root));
 

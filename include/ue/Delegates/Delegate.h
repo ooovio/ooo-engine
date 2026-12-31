@@ -12,29 +12,29 @@
 // Modern v1018 Delegates & Multicast Delegates (UUIDv7-backed handles)
 
 struct FDelegateHandle {
-    ooovio::Uuid7 HandleId;
+    ooo::Uuid7 HandleId;
 
     bool IsValid() const { return HandleId.IsValid(); }
-    void Reset() { HandleId = ooovio::Uuid7::Nil(); }
+    void Reset() { HandleId = ooo::Uuid7::Nil(); }
     bool operator==(const FDelegateHandle& O) const { return HandleId == O.HandleId; }
     bool operator!=(const FDelegateHandle& O) const { return HandleId != O.HandleId; }
 
     static FDelegateHandle GenerateNew() {
         FDelegateHandle h;
-        h.HandleId = ooovio::Uuid7::New();
+        h.HandleId = ooo::Uuid7::New();
         return h;
     }
 };
 
 inline uint32 GetTypeHash(const FDelegateHandle& H) {
-    return static_cast<uint32>(std::hash<ooovio::Uuid7>{}(H.HandleId));
+    return static_cast<uint32>(std::hash<ooo::Uuid7>{}(H.HandleId));
 }
 
 namespace std {
 template <>
 struct hash<FDelegateHandle> {
     size_t operator()(const FDelegateHandle& H) const noexcept {
-        return std::hash<ooovio::Uuid7>{}(H.HandleId);
+        return std::hash<ooo::Uuid7>{}(H.HandleId);
     }
 };
 } // namespace std
@@ -48,7 +48,7 @@ public:
     bool IsBound() const {
         if (!static_cast<bool>(Func)) return false;
         if (BoundObjectId.IsValid()) {
-            UObject* obj = ooovio::ObjectRegistry::Get().FindObjectById(BoundObjectId);
+            UObject* obj = ooo::ObjectRegistry::Get().FindObjectById(BoundObjectId);
             if (!IsValid(obj)) return false;
         }
         return true;
@@ -56,7 +56,7 @@ public:
 
     void Unbind() {
         Func = nullptr;
-        BoundObjectId = ooovio::Uuid7::Nil();
+        BoundObjectId = ooo::Uuid7::Nil();
         Handle.Reset();
     }
     void Clear() { Unbind(); }
@@ -65,14 +65,14 @@ public:
 
     template <typename Functor>
     void BindLambda(Functor&& F) {
-        BoundObjectId = ooovio::Uuid7::Nil();
+        BoundObjectId = ooo::Uuid7::Nil();
         Handle = FDelegateHandle::GenerateNew();
         Func = std::forward<Functor>(F);
     }
 
     template <typename... ParamTypes, typename... VarTypes>
     void BindStatic(RetType (*StaticFn)(Args..., ParamTypes...), VarTypes&&... Vars) {
-        BoundObjectId = ooovio::Uuid7::Nil();
+        BoundObjectId = ooo::Uuid7::Nil();
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [StaticFn, Captured = std::move(Captured)](Args... args) -> RetType {
@@ -85,7 +85,7 @@ public:
     template <typename ObjType, typename BaseType, typename... ParamTypes, typename... VarTypes,
               typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
     void BindRaw(ObjType* Obj, RetType (BaseType::*Method)(Args..., ParamTypes...), VarTypes&&... Vars) {
-        BoundObjectId = ooovio::Uuid7::Nil();
+        BoundObjectId = ooo::Uuid7::Nil();
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [Obj, Method, Captured = std::move(Captured)](Args... args) -> RetType {
@@ -98,7 +98,7 @@ public:
     template <typename ObjType, typename BaseType, typename... ParamTypes, typename... VarTypes,
               typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
     void BindRaw(const ObjType* Obj, RetType (BaseType::*Method)(Args..., ParamTypes...) const, VarTypes&&... Vars) {
-        BoundObjectId = ooovio::Uuid7::Nil();
+        BoundObjectId = ooo::Uuid7::Nil();
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [Obj, Method, Captured = std::move(Captured)](Args... args) -> RetType {
@@ -111,7 +111,7 @@ public:
     template <typename ObjType, typename BaseType, typename... ParamTypes, typename... VarTypes,
               typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
     void BindUObject(ObjType* Obj, RetType (BaseType::*Method)(Args..., ParamTypes...), VarTypes&&... Vars) {
-        BoundObjectId = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
+        BoundObjectId = Obj ? Obj->GetObjectId() : ooo::Uuid7::Nil();
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [Obj, Method, Captured = std::move(Captured)](Args... args) -> RetType {
@@ -124,7 +124,7 @@ public:
     template <typename ObjType, typename BaseType, typename... ParamTypes, typename... VarTypes,
               typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
     void BindUObject(const ObjType* Obj, RetType (BaseType::*Method)(Args..., ParamTypes...) const, VarTypes&&... Vars) {
-        BoundObjectId = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
+        BoundObjectId = Obj ? Obj->GetObjectId() : ooo::Uuid7::Nil();
         Handle = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Func = [Obj, Method, Captured = std::move(Captured)](Args... args) -> RetType {
@@ -150,7 +150,7 @@ public:
     template <typename Functor>
     static TDelegate CreateWeakLambda(const UObject* InUserObject, Functor&& F) {
         TDelegate D;
-        D.BoundObjectId = InUserObject ? InUserObject->GetObjectId() : ooovio::Uuid7::Nil();
+        D.BoundObjectId = InUserObject ? InUserObject->GetObjectId() : ooo::Uuid7::Nil();
         D.Handle = FDelegateHandle::GenerateNew();
         D.Func = std::forward<Functor>(F);
         return D;
@@ -212,7 +212,7 @@ public:
 private:
     FDelegateHandle Handle;
     std::function<RetType(Args...)> Func;
-    ooovio::Uuid7 BoundObjectId;
+    ooo::Uuid7 BoundObjectId;
 };
 
 template <typename RetType, typename... Args>
@@ -234,7 +234,7 @@ class TMulticastDelegate {
 public:
     struct Entry {
         FDelegateHandle Handle;
-        ooovio::Uuid7 BoundObjectId;
+        ooo::Uuid7 BoundObjectId;
         const void* UserObject = nullptr;
         const char* DynamicFuncName = nullptr;
         std::function<void(Args...)> Func;
@@ -243,7 +243,7 @@ public:
     template <typename Functor>
     FDelegateHandle AddLambda(Functor&& F) {
         FDelegateHandle h = FDelegateHandle::GenerateNew();
-        Entries.push_back({h, ooovio::Uuid7::Nil(), nullptr, nullptr, std::forward<Functor>(F)});
+        Entries.push_back({h, ooo::Uuid7::Nil(), nullptr, nullptr, std::forward<Functor>(F)});
         return h;
     }
 
@@ -262,7 +262,7 @@ public:
     FDelegateHandle AddRaw(ObjType* Obj, void (BaseType::*Method)(Args..., ParamTypes...), VarTypes&&... Vars) {
         FDelegateHandle h = FDelegateHandle::GenerateNew();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
-        Entries.push_back({h, ooovio::Uuid7::Nil(), static_cast<const void*>(Obj), nullptr,
+        Entries.push_back({h, ooo::Uuid7::Nil(), static_cast<const void*>(Obj), nullptr,
             [Obj, Method, Captured = std::move(Captured)](Args... args) {
                 std::apply([&](const auto&... boundVars) {
                     (Obj->*Method)(std::forward<Args>(args)..., boundVars...);
@@ -275,7 +275,7 @@ public:
               typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
     FDelegateHandle AddUObject(ObjType* Obj, void (BaseType::*Method)(Args..., ParamTypes...), VarTypes&&... Vars) {
         FDelegateHandle h = FDelegateHandle::GenerateNew();
-        ooovio::Uuid7 oid = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
+        ooo::Uuid7 oid = Obj ? Obj->GetObjectId() : ooo::Uuid7::Nil();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Entries.push_back({h, oid, static_cast<const void*>(Obj), nullptr,
             [Obj, Method, Captured = std::move(Captured)](Args... args) {
@@ -290,7 +290,7 @@ public:
               typename = std::enable_if_t<std::is_base_of_v<BaseType, ObjType>>>
     FDelegateHandle AddUObject(const ObjType* Obj, void (BaseType::*Method)(Args..., ParamTypes...) const, VarTypes&&... Vars) {
         FDelegateHandle h = FDelegateHandle::GenerateNew();
-        ooovio::Uuid7 oid = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
+        ooo::Uuid7 oid = Obj ? Obj->GetObjectId() : ooo::Uuid7::Nil();
         auto Captured = std::make_tuple(std::forward<VarTypes>(Vars)...);
         Entries.push_back({h, oid, static_cast<const void*>(Obj), nullptr,
             [Obj, Method, Captured = std::move(Captured)](Args... args) {
@@ -317,7 +317,7 @@ public:
     template <typename ObjType>
     void __Internal_AddDynamic(ObjType* Obj, void (ObjType::*Method)(Args...), const TCHAR* FuncName) {
         FDelegateHandle h = FDelegateHandle::GenerateNew();
-        ooovio::Uuid7 oid = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
+        ooo::Uuid7 oid = Obj ? Obj->GetObjectId() : ooo::Uuid7::Nil();
         Entries.push_back({h, oid, static_cast<const void*>(Obj), FuncName,
             [Obj, Method](Args... args) { (Obj->*Method)(std::forward<Args>(args)...); }});
     }
@@ -375,7 +375,7 @@ public:
         for (const auto& e : snapshot) {
             if (!e.Func) continue;
             if (e.BoundObjectId.IsValid()) {
-                UObject* obj = ooovio::ObjectRegistry::Get().FindObjectById(e.BoundObjectId);
+                UObject* obj = ooo::ObjectRegistry::Get().FindObjectById(e.BoundObjectId);
                 if (!IsValid(obj)) continue;
             }
             e.Func(args...);
@@ -479,7 +479,7 @@ DECLARE_DELEGATE_TwoParams(FLoadSoftObjectPathAsyncDelegate, const FSoftObjectPa
 DECLARE_DELEGATE_ThreeParams(FLoadAssetAsyncDelegate, const FTopLevelAssetPath&, UObject*, EAsyncLoadingResult::Type);
 
 inline int32 LoadAssetAsync(const FTopLevelAssetPath& InAssetPath, FLoadAssetAsyncDelegate InDelegate) {
-    UObject* Loaded = ooovio::LoadAssetObject(UObject::StaticClass(), nullptr, *InAssetPath.ToString());
+    UObject* Loaded = ooo::LoadAssetObject(UObject::StaticClass(), nullptr, *InAssetPath.ToString());
     InDelegate.ExecuteIfBound(InAssetPath, Loaded, Loaded ? EAsyncLoadingResult::Succeeded : EAsyncLoadingResult::Failed);
     return Loaded ? 1 : 0;
 }

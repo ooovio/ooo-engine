@@ -4,8 +4,8 @@
 #include "Engine/World.h"
 #include "AI/NavigationSystem.h"
 
-#ifndef OOOVIO_FNAVLOCATION_DEFINED
-#define OOOVIO_FNAVLOCATION_DEFINED
+#ifndef OOO_FNAVLOCATION_DEFINED
+#define OOO_FNAVLOCATION_DEFINED
 struct FNavLocation {
     FVector Location = FVector::ZeroVector;
     uint64 NodeRef = 0;
@@ -23,7 +23,7 @@ struct FNavigationQueryFilter {
 };
 
 class ANavigationData : public AActor {
-    OOOVIO_DECLARE_CLASS(ANavigationData, AActor, NavigationSystem)
+    OOO_DECLARE_CLASS(ANavigationData, AActor, NavigationSystem)
 public:
 };
 

@@ -1,18 +1,18 @@
-#include "ooovio/rhi_cuda.h"
+#include "ooo/rhi_cuda.h"
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
 
 namespace {
 
-using ooovio::BVHNode;
-using ooovio::BVHTriangle;
-using ooovio::CudaDirectDrawDesc;
-using ooovio::CudaDirectRenderStats;
-using ooovio::CudaHudQuadGpu;
-using ooovio::GpuFrameConstants;
-using ooovio::GpuMat4;
-using ooovio::GpuVertex;
+using ooo::BVHNode;
+using ooo::BVHTriangle;
+using ooo::CudaDirectDrawDesc;
+using ooo::CudaDirectRenderStats;
+using ooo::CudaHudQuadGpu;
+using ooo::GpuFrameConstants;
+using ooo::GpuMat4;
+using ooo::GpuVertex;
 
 struct float3_d { float x, y, z; };
 struct float4_d { float x, y, z, w; };
@@ -340,7 +340,7 @@ __global__ void cuda_shadow_raster_kernel(const GpuFrameConstants* __restrict__ 
     uint32_t d_idx = 0, t_idx = 0;
     if (!locate_draw_tri(draws, draw_count, gtri, d_idx, t_idx)) return;
     const CudaDirectDrawDesc& dr = draws[d_idx];
-    if ((dr.flags & ooovio::kCudaDrawFlagCastShadow) == 0u || !dr.d_verts || !dr.d_indices) return;
+    if ((dr.flags & ooo::kCudaDrawFlagCastShadow) == 0u || !dr.d_verts || !dr.d_indices) return;
 
     float sx[3], sy[3], sz[3];
     float4_d cp[3];
@@ -433,7 +433,7 @@ __global__ void cuda_visbuf_raster_kernel(const GpuFrameConstants* __restrict__ 
     float sign = (area > 0.0f) ? 1.0f : -1.0f;
     float inv_area = 1.0f / (area * sign);
     float iw0_c = 1.0f / cp[0].w, iw1_c = 1.0f / cp[1].w, iw2_c = 1.0f / cp[2].w;
-    bool masked = (dr.flags & ooovio::kCudaDrawFlagMasked) != 0u && dr.d_albedo_rgba8 != nullptr;
+    bool masked = (dr.flags & ooo::kCudaDrawFlagMasked) != 0u && dr.d_albedo_rgba8 != nullptr;
 
     // Incremental edge step constants
     float e0_dx = (sy[2] - sy[1]) * sign, e0_dy = -(sx[2] - sx[1]) * sign;
@@ -504,7 +504,7 @@ __global__ void cuda_visbuf_large_tri_kernel(const GpuFrameConstants* __restrict
     float sign = (area > 0.0f) ? 1.0f : -1.0f;
     float inv_area = 1.0f / (area * sign);
     float iw0_c = 1.0f / cp[0].w, iw1_c = 1.0f / cp[1].w, iw2_c = 1.0f / cp[2].w;
-    bool masked = (dr.flags & ooovio::kCudaDrawFlagMasked) != 0u && dr.d_albedo_rgba8 != nullptr;
+    bool masked = (dr.flags & ooo::kCudaDrawFlagMasked) != 0u && dr.d_albedo_rgba8 != nullptr;
 
     int min_x = max(0, int(floorf(fminf(sx[0], fminf(sx[1], sx[2])))));
     int max_x = min(width - 1, int(ceilf(fmaxf(sx[0], fmaxf(sx[1], sx[2])))));
@@ -864,7 +864,7 @@ __global__ void cuda_hud_overlay_kernel(const CudaHudQuadGpu* __restrict__ quads
 
 } // namespace
 
-extern "C" int ooovio_cuda_direct_render_frame(
+extern "C" int ooo_cuda_direct_render_frame(
     const GpuFrameConstants* d_frame,
     const CudaDirectDrawDesc* d_draws,
     uint32_t draw_count,
@@ -933,7 +933,7 @@ extern "C" int ooovio_cuda_direct_render_frame(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ooovio_cuda_hud_overlay(
+extern "C" int ooo_cuda_hud_overlay(
     const CudaHudQuadGpu* d_quads,
     uint32_t quad_count,
     uint8_t* d_color_rgba8,

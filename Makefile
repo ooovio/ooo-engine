@@ -43,12 +43,12 @@ CXXFLAGS         := -O2 -std=c++20 -MMD -MP -Wall -Wextra -Wno-unused-parameter 
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 
 ifeq ($(USE_CUDA),1)
-  CXXFLAGS += -DOOOVIO_ENABLE_CUDA=1
+  CXXFLAGS += -DOOO_ENABLE_CUDA=1
   PLATFORM_LDFLAGS += -lcudart -lcuda
 endif
 
 ifeq ($(USE_VULKAN),1)
-  CXXFLAGS += -DOOOVIO_ENABLE_VULKAN=1
+  CXXFLAGS += -DOOO_ENABLE_VULKAN=1
   PLATFORM_LDFLAGS += -lvulkan
 endif
 
@@ -73,8 +73,8 @@ CORE_CPP_SRCS := \
 	$(wildcard src/rhi/cuda/*.cpp) \
 	src/rhi/dx12/rhi_dx12.cpp \
 	src/rhi/vulkan/rhi_vulkan.cpp \
-	$(wildcard src/tools/ooovio_uht.cpp) \
-	$(wildcard src/tools/ooovio_build.cpp) \
+	$(wildcard src/tools/ooo_uht.cpp) \
+	$(wildcard src/tools/ooo_build.cpp) \
 	$(wildcard src/tools/hot_reload.cpp) \
 	$(wildcard src/tools/agent_api.cpp) \
 	$(wildcard src/tools/mcp_server.cpp)
@@ -98,7 +98,7 @@ LIB_OBJS := \
 	$(patsubst src/%.mm,$(OBJ_DIR)/%.o,$(OBJCPP_SRCS)) \
 	$(patsubst src/%.cu,$(OBJ_DIR)/%.cu.o,$(CUDA_SRCS))
 
-CLI_SRCS := $(wildcard src/tools/ooovio_cli.cpp)
+CLI_SRCS := $(wildcard src/tools/ooo_cli.cpp)
 CLI_OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(CLI_SRCS))
 
 TEST_SRCS := $(wildcard tests/*.cpp)
@@ -123,13 +123,13 @@ run-tests: $(TEST_TARGET)
 
 validate-shaders:
 ifeq ($(UNAME_S),Darwin)
-	xcrun -sdk macosx metal -std=metal3.0 -Wall -c src/rhi/metal/shaders/ooovio_metal.metal -o $(BUILD_DIR)/ooovio_metal_check.air && rm -f $(BUILD_DIR)/ooovio_metal_check.air
+	xcrun -sdk macosx metal -std=metal3.0 -Wall -c src/rhi/metal/shaders/ooo_metal.metal -o $(BUILD_DIR)/ooo_metal_check.air && rm -f $(BUILD_DIR)/ooo_metal_check.air
 endif
 	@VALIDATOR=""; \
 	if [ -x third_party/vulkan/bin/glslangValidator ]; then VALIDATOR="third_party/vulkan/bin/glslangValidator"; \
 	elif command -v glslangValidator >/dev/null 2>&1; then VALIDATOR="glslangValidator"; fi; \
 	if [ -n "$$VALIDATOR" ]; then \
-		python3 -c 'import re, subprocess, sys; val = sys.argv[1]; src = open("src/rhi/vulkan/shaders/ooovio_vulkan.glsl").read(); stages = sorted(set(re.findall(r"OOOVIO_STAGE_LIVE_[A-Z0-9_]+", src))); fail = [s for s in stages if subprocess.run([val, "-V", "--target-env", "vulkan1.3", "-S", "vert" if s.endswith("_VS") else ("frag" if s.endswith("_FS") else ("task" if s.endswith("_TS") else ("mesh" if s.endswith("_MS") else "comp"))), "-D"+s, "src/rhi/vulkan/shaders/ooovio_vulkan.glsl", "-o", "/tmp/ooovio_vk_check.spv"], capture_output=True).returncode != 0]; print(f"Vulkan 1.3 GLSL stages passed: {len(stages)-len(fail)}/{len(stages)}"); sys.exit(1 if fail else 0)' "$$VALIDATOR" && rm -f /tmp/ooovio_vk_check.spv; \
+		python3 -c 'import re, subprocess, sys; val = sys.argv[1]; src = open("src/rhi/vulkan/shaders/ooo_vulkan.glsl").read(); stages = sorted(set(re.findall(r"OOO_STAGE_LIVE_[A-Z0-9_]+", src))); fail = [s for s in stages if subprocess.run([val, "-V", "--target-env", "vulkan1.3", "-S", "vert" if s.endswith("_VS") else ("frag" if s.endswith("_FS") else ("task" if s.endswith("_TS") else ("mesh" if s.endswith("_MS") else "comp"))), "-D"+s, "src/rhi/vulkan/shaders/ooo_vulkan.glsl", "-o", "/tmp/ooo_vk_check.spv"], capture_output=True).returncode != 0]; print(f"Vulkan 1.3 GLSL stages passed: {len(stages)-len(fail)}/{len(stages)}"); sys.exit(1 if fail else 0)' "$$VALIDATOR" && rm -f /tmp/ooo_vk_check.spv; \
 	else \
 		echo "glslangValidator not found; skipping Vulkan GLSL validation"; \
 	fi

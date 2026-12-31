@@ -1,4 +1,4 @@
-#include "ooovio/rdg.h"
+#include "ooo/rdg.h"
 
 #include <algorithm>
 #include <chrono>
@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -309,4 +309,4 @@ std::string FRDGBuilder::DumpGraphJson() const {
     return os.str();
 }
 
-} // namespace ooovio
+} // namespace ooo

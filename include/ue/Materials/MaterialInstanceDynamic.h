@@ -3,7 +3,7 @@
 #include "Materials/MaterialInterface.h"
 
 class UMaterialInstanceDynamic : public UMaterialInterface {
-    OOOVIO_DECLARE_CLASS(UMaterialInstanceDynamic, UMaterialInterface, Engine)
+    OOO_DECLARE_CLASS(UMaterialInstanceDynamic, UMaterialInterface, Engine)
 public:
     static UMaterialInstanceDynamic* Create(UMaterialInterface* Parent, UObject* InOuter, FName Name = NAME_None) {
         auto* MID = NewObject<UMaterialInstanceDynamic>(InOuter, Name);

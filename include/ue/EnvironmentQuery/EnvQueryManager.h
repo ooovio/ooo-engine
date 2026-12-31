@@ -3,7 +3,7 @@
 #include "CoreMinimal.h"
 #include "Engine/World.h"
 #include "AI/NavigationSystem.h"
-#include "ooovio/vio_ai_ext.h"
+#include "ooo/vio_ai_ext.h"
 #include "EnvironmentQuery/EnvQuery.h"
 #include "EnvironmentQuery/EnvQueryTypes.h"
 
@@ -14,7 +14,7 @@
 struct FEnvQueryRequest;
 
 class UEnvQueryManager : public UWorldSubsystem {
-    OOOVIO_DECLARE_CLASS(UEnvQueryManager, UWorldSubsystem, AIModule)
+    OOO_DECLARE_CLASS(UEnvQueryManager, UWorldSubsystem, AIModule)
 public:
     int32 NextQueryID = 1;
 

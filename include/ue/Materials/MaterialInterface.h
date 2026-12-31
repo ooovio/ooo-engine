@@ -3,15 +3,15 @@
 #include "CoreMinimal.h"
 #include <memory>
 
-namespace ooovio { struct UMaterialGraph; }
+namespace ooo { struct UMaterialGraph; }
 
 class UTexture2D : public UObject {
-    OOOVIO_DECLARE_CLASS(UTexture2D, UObject, Engine)
+    OOO_DECLARE_CLASS(UTexture2D, UObject, Engine)
 public:
     int32 SizeX = 0;
     int32 SizeY = 0;
     std::vector<uint8> RGBA8Pixels;
-    ooovio::Uuid7 GpuTextureId;
+    ooo::Uuid7 GpuTextureId;
     std::string DdcTexKey;
     uint32_t DdcTexFormat = 0;
     std::string SourceDiskPath;
@@ -28,7 +28,7 @@ enum EBlendMode : uint8 {
 };
 
 class UMaterialInterface : public UObject {
-    OOOVIO_DECLARE_CLASS(UMaterialInterface, UObject, Engine)
+    OOO_DECLARE_CLASS(UMaterialInterface, UObject, Engine)
 public:
     UMaterialInterface* ParentMaterial = nullptr;
     EBlendMode BlendMode = BLEND_Opaque;
@@ -51,10 +51,10 @@ public:
         float Defaults[4] = {0.f, 0.f, 0.f, 1.f};
     };
 
-    ooovio::Uuid7 CustomShaderId;
+    ooo::Uuid7 CustomShaderId;
     std::vector<std::pair<std::string, std::string>> CustomTextureSlots;
     std::vector<FCustomMatParamSlotDesc> CustomParamSlots; // slot -> (param_name, default_texture_path)
-    std::shared_ptr<ooovio::UMaterialGraph> ExpressionGraph;
+    std::shared_ptr<ooo::UMaterialGraph> ExpressionGraph;
 
     float GetEffectiveScalar(FName ParamName, float DefaultVal = 0.f) const {
         if (const float* V = ScalarParameters.Find(ParamName)) return *V;
@@ -169,10 +169,10 @@ public:
         return BLEND_Opaque;
     }
 
-    ooovio::Uuid7 GetEffectiveCustomShaderId() const {
+    ooo::Uuid7 GetEffectiveCustomShaderId() const {
         if (CustomShaderId.IsValid()) return CustomShaderId;
         if (ParentMaterial) return ParentMaterial->GetEffectiveCustomShaderId();
-        return ooovio::Uuid7::Nil();
+        return ooo::Uuid7::Nil();
     }
 
     const std::vector<std::pair<std::string, std::string>>& GetEffectiveCustomTextureSlots() const {
@@ -189,9 +189,9 @@ public:
 };
 
 class UMaterial : public UMaterialInterface {
-    OOOVIO_DECLARE_CLASS(UMaterial, UMaterialInterface, Engine)
+    OOO_DECLARE_CLASS(UMaterial, UMaterialInterface, Engine)
 };
 
 class UMaterialInstanceConstant : public UMaterialInterface {
-    OOOVIO_DECLARE_CLASS(UMaterialInstanceConstant, UMaterialInterface, Engine)
+    OOO_DECLARE_CLASS(UMaterialInstanceConstant, UMaterialInterface, Engine)
 };

@@ -1,7 +1,7 @@
-#include "ooovio/pak_vfs.h"
-#include "ooovio/zen_package.h"
-#include "ooovio/vio_lz.h"
-#include "ooovio/vio_net_replay.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/zen_package.h"
+#include "ooo/vio_lz.h"
+#include "ooo/vio_net_replay.h"
 
 #include <zlib.h>
 #include <algorithm>
@@ -11,12 +11,12 @@
 #include <fstream>
 #include <mutex>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
 constexpr uint32_t kPakMagic = 0x5A6F12E1u; // Pak footer magic
-constexpr uint32_t kPakVersionOoovioV11 = 11u;
+constexpr uint32_t kPakVersionOooV11 = 11u;
 static const char kIoStoreMagic[16] = {'-','=','=','-','-','=','=','-','-','=','=','-','-','=','=','-'};
 constexpr uint32_t kIoStoreTocVersion = 3u;
 constexpr uint32_t kIoStoreTocHeaderSize = 144u;
@@ -311,7 +311,7 @@ bool PakVFS::WritePakArchive(const std::string& pak_path,
     uint64_t index_size = index_end - index_offset;
 
     WritePod(f, kPakMagic);
-    WritePod(f, kPakVersionOoovioV11);
+    WritePod(f, kPakVersionOooV11);
     WritePod(f, index_offset);
     WritePod(f, index_size);
     return static_cast<bool>(f);
@@ -992,4 +992,4 @@ bool PakVFS::CookDirectoryToIoStore(const std::string& src_dir,
     return WriteIoStoreArchive(out_utoc_path, files, compression_method, 65536u, nullptr, out_err);
 }
 
-} // namespace ooovio
+} // namespace ooo

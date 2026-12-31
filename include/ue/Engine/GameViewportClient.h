@@ -5,7 +5,7 @@
 #include "Engine/GameInstance.h"
 
 class UGameViewportClient : public UObject {
-    OOOVIO_DECLARE_CLASS(UGameViewportClient, UObject, Engine)
+    OOO_DECLARE_CLASS(UGameViewportClient, UObject, Engine)
 public:
     UWorld* World = nullptr;
     UGameInstance* GameInstance = nullptr;

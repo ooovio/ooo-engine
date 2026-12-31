@@ -5,7 +5,7 @@
 #include "StaticMeshComponentLODInfo.h"
 
 class UStaticMeshComponent : public UPrimitiveComponent {
-    OOOVIO_DECLARE_CLASS(UStaticMeshComponent, UPrimitiveComponent, Engine)
+    OOO_DECLARE_CLASS(UStaticMeshComponent, UPrimitiveComponent, Engine)
 public:
     UStaticMesh* StaticMesh = nullptr;
     TArray<FStaticMeshComponentLODInfo> LODData;

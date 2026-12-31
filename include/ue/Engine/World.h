@@ -6,8 +6,8 @@
 #include "DrawDebugHelpers.h"
 #include "TimerManager.h"
 #include "Subsystems/Subsystem.h"
-#include "ooovio/bvh.h"
-#include "ooovio/vio_physics.h"
+#include "ooo/bvh.h"
+#include "ooo/vio_physics.h"
 
 #include <unordered_set>
 
@@ -28,7 +28,7 @@ class UVioCameraModifierStack;
 class FVioDataLayerManager;
 class UVioReplayDriver;
 
-namespace ooovio {
+namespace ooo {
 class VioArticulatedWorld;
 class FVioIrradianceProbeGrid;
 class FVioGlobalSDF;
@@ -109,18 +109,18 @@ struct UEngineTypes {
 };
 
 struct FCollisionShape {
-    ooovio::CollisionShapeDesc Desc;
+    ooo::CollisionShapeDesc Desc;
 
     void SetSphere(float Radius) {
-        Desc.kind = ooovio::CollisionShapeKind::Sphere;
+        Desc.kind = ooo::CollisionShapeKind::Sphere;
         Desc.extent = FVector(Radius, Radius, Radius);
     }
     void SetBox(const FVector& HalfExtent) {
-        Desc.kind = ooovio::CollisionShapeKind::Box;
+        Desc.kind = ooo::CollisionShapeKind::Box;
         Desc.extent = HalfExtent;
     }
     void SetCapsule(float Radius, float HalfHeight) {
-        Desc.kind = ooovio::CollisionShapeKind::Capsule;
+        Desc.kind = ooo::CollisionShapeKind::Capsule;
         Desc.extent = FVector(Radius, Radius, HalfHeight);
     }
 
@@ -219,7 +219,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_SixParams(FComponentBeginOverlapSignature, UP
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FComponentEndOverlapSignature, UPrimitiveComponent*, OverlappedComponent, AActor*, OtherActor, UPrimitiveComponent*, OtherComp, int32, OtherBodyIndex);
 
 class UActorComponent : public UObject {
-    OOOVIO_DECLARE_CLASS(UActorComponent, UObject, Engine)
+    OOO_DECLARE_CLASS(UActorComponent, UObject, Engine)
 public:
     AActor* OwnerPrivate = nullptr;
     FActorComponentTickFunction PrimaryComponentTick;
@@ -269,7 +269,7 @@ public:
 };
 
 class USceneComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(USceneComponent, UActorComponent, Engine)
+    OOO_DECLARE_CLASS(USceneComponent, UActorComponent, Engine)
 public:
     USceneComponent* AttachParent = nullptr;
     TArray<USceneComponent*> AttachChildren;
@@ -344,7 +344,7 @@ enum class EPrimitiveKind : uint8 {
 };
 
 class UPrimitiveComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(UPrimitiveComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(UPrimitiveComponent, USceneComponent, Engine)
 public:
     EPrimitiveKind PrimitiveKind = EPrimitiveKind::Generic;
     ECollisionEnabled::Type CollisionEnabled = ECollisionEnabled::QueryAndPhysics;
@@ -357,7 +357,7 @@ public:
     FName CollisionProfileName = NAME_None;
     TArray<UMaterialInterface*> OverrideMaterials;
     UPhysicalMaterial* PhysMaterial = nullptr;
-    ooovio::Uuid7 CollisionBodyId;
+    ooo::Uuid7 CollisionBodyId;
     FComponentHitSignature OnComponentHit;
     FComponentBeginOverlapSignature OnComponentBeginOverlap;
     FComponentEndOverlapSignature OnComponentEndOverlap;
@@ -415,7 +415,7 @@ public:
 };
 
 class AActor : public UObject {
-    OOOVIO_DECLARE_CLASS(AActor, UObject, Engine)
+    OOO_DECLARE_CLASS(AActor, UObject, Engine)
 public:
     UWorld* WorldPrivate = nullptr;
     USceneComponent* RootComponent = nullptr;
@@ -582,7 +582,7 @@ public:
 };
 
 class UWorld : public UObject {
-    OOOVIO_DECLARE_CLASS(UWorld, UObject, Engine)
+    OOO_DECLARE_CLASS(UWorld, UObject, Engine)
 public:
     AGameModeBase* AuthorityGameMode = nullptr;
     AGameStateBase* GameStatePrivate = nullptr;
@@ -597,14 +597,14 @@ public:
     TArray<AActor*> Actors;
     TArray<UPrimitiveComponent*> PrimitiveComponents;
     TArray<USceneComponent*> SceneComponents;
-    ooovio::CollisionWorld Collision;
-    ooovio::VioPhysicsWorld PhysicsSim;
-    std::unique_ptr<ooovio::VioArticulatedWorld> ArticulatedPhysics;
+    ooo::CollisionWorld Collision;
+    ooo::VioPhysicsWorld PhysicsSim;
+    std::unique_ptr<ooo::VioArticulatedWorld> ArticulatedPhysics;
     std::unique_ptr<FVioAIPerceptionSystem> AIPerception;
     std::unique_ptr<UVioCameraModifierStack> CameraModifiers;
     std::unique_ptr<FVioDataLayerManager> DataLayerManager;
-    std::unique_ptr<ooovio::FVioIrradianceProbeGrid> IrradianceGrid;
-    std::unique_ptr<ooovio::FVioGlobalSDF> GlobalSDF;
+    std::unique_ptr<ooo::FVioIrradianceProbeGrid> IrradianceGrid;
+    std::unique_ptr<ooo::FVioGlobalSDF> GlobalSDF;
     UVioReplayDriver* ActiveReplayDriver = nullptr;
     TArray<UVioSequencePlayer*> ActiveSequencePlayers;
     UVioWorldStreamer* WorldStreamer = nullptr;
@@ -617,12 +617,12 @@ public:
     UWorld();
     virtual ~UWorld() override;
 
-    ooovio::VioArticulatedWorld& GetArticulatedPhysics();
+    ooo::VioArticulatedWorld& GetArticulatedPhysics();
     FVioAIPerceptionSystem& GetAIPerception();
     UVioCameraModifierStack& GetCameraModifiers();
     FVioDataLayerManager& GetDataLayerManager();
-    ooovio::FVioIrradianceProbeGrid& GetIrradianceGrid();
-    ooovio::FVioGlobalSDF& GetGlobalSDF();
+    ooo::FVioIrradianceProbeGrid& GetIrradianceGrid();
+    ooo::FVioGlobalSDF& GetGlobalSDF();
     void RegisterSequencePlayer(UVioSequencePlayer* Player);
     void UnregisterSequencePlayer(UVioSequencePlayer* Player);
 
@@ -759,7 +759,7 @@ public:
                                      const FCollisionQueryParams& Params = FCollisionQueryParams(),
                                      const FTraceDelegate* InDelegate = nullptr, uint32 UserData = 0) {
         (void)TraceType;
-        FTraceHandle H(ooovio::Uuid7::New().Hash());
+        FTraceHandle H(ooo::Uuid7::New().Hash());
         FTraceDatum Datum;
         Datum.Start = Start;
         Datum.End = End;

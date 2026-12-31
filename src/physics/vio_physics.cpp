@@ -1,10 +1,10 @@
-#include "ooovio/vio_physics.h"
+#include "ooo/vio_physics.h"
 
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 
 static double EffectiveRadius(const CollisionShapeDesc& s) {
     switch (s.kind) {
@@ -185,4 +185,4 @@ void VioPhysicsWorld::Step(double dt, const CollisionWorld* static_world, int su
     }
 }
 
-} // namespace ooovio
+} // namespace ooo

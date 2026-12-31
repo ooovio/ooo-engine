@@ -1,12 +1,12 @@
 #pragma once
 
 #include "ProceduralMeshComponent.h"
-#include "ooovio/uuid7.h"
+#include "ooo/uuid7.h"
 
 #include <vector>
 
 struct FLandscapeChunk {
-    ooovio::Uuid7 ChunkId;
+    ooo::Uuid7 ChunkId;
     int32 SectionIndex = INDEX_NONE;
     int32 StartX = 0;
     int32 StartY = 0;
@@ -15,15 +15,15 @@ struct FLandscapeChunk {
     int32 CurrentStride = 1;
     FBox LocalBounds;
 
-    FLandscapeChunk() : ChunkId(ooovio::Uuid7::New()) {}
+    FLandscapeChunk() : ChunkId(ooo::Uuid7::New()) {}
 };
 
 class ULandscapeComponent : public UProceduralMeshComponent {
-    OOOVIO_DECLARE_CLASS(ULandscapeComponent, UProceduralMeshComponent, Engine)
+    OOO_DECLARE_CLASS(ULandscapeComponent, UProceduralMeshComponent, Engine)
 public:
-    ooovio::Uuid7 LandscapeId;
+    ooo::Uuid7 LandscapeId;
 
-    ULandscapeComponent() : LandscapeId(ooovio::Uuid7::New()) {}
+    ULandscapeComponent() : LandscapeId(ooo::Uuid7::New()) {}
 
     void CreateFromHeightmap(int32 InSizeX,
                              int32 InSizeY,

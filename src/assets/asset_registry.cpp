@@ -1,17 +1,17 @@
-#include "ooovio/uasset_reader.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/asset_importer.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/uasset_data_decoders.h"
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/uasset_physics.h"
-#include "ooovio/ddc.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_audio_ext.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/material_compiler.h"
+#include "ooo/asset_importer.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/uasset_data_decoders.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/uasset_physics.h"
+#include "ooo/ddc.h"
+#include "ooo/texture_decode.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/telemetry.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_audio_ext.h"
 #include "ue/CoreMinimal.h"
 #include "ue/Misc/Paths.h"
 #include "ue/Engine/DataTable.h"
@@ -37,7 +37,7 @@
 #include "ue/Components/Image.h"
 #include "ue/Misc/FileHelper.h"
 #include "ue/Serialization/JsonSerializer.h"
-#include "ooovio/vio_ui.h"
+#include "ooo/vio_ui.h"
 
 #include <algorithm>
 #include <chrono>
@@ -50,7 +50,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 struct AssetCacheState {
@@ -1369,7 +1369,7 @@ UObject* MaterializeParsedAsset(const ParsedUAsset& parsed, UClass* expected_cla
         std::unordered_map<std::string, FReflectedPropValue> props;
         if (ExtractUAssetObjectProperties(parsed.file_path, props)) {
             if (auto it = props.find("FloatCurve"); it != props.end() && it->second.kind == EReflectedValueKind::Map) {
-                FRichCurve::_ooovio_apply_struct_props(cf->FloatCurve, it->second.map_val);
+                FRichCurve::_ooo_apply_struct_props(cf->FloatCurve, it->second.map_val);
             }
         }
         if (cf->FloatCurve.Keys.IsEmpty()) {
@@ -1774,11 +1774,11 @@ UObject* LoadAssetObject(UClass* ExpectedClass, UObject*, const TCHAR* Name) {
                         for (const auto& kv : ro->Values) {
                             if (!kv.second) continue;
                             if (kv.second->Type == EJson::Number) {
-                                pm[kv.first.Std()] = ooovio::FReflectedPropValue::MakeDouble(kv.second->AsNumber());
+                                pm[kv.first.Std()] = ooo::FReflectedPropValue::MakeDouble(kv.second->AsNumber());
                             } else if (kv.second->Type == EJson::Boolean) {
-                                pm[kv.first.Std()] = ooovio::FReflectedPropValue::MakeBool(kv.second->AsBool());
+                                pm[kv.first.Std()] = ooo::FReflectedPropValue::MakeBool(kv.second->AsBool());
                             } else if (kv.second->Type == EJson::String) {
-                                pm[kv.first.Std()] = ooovio::FReflectedPropValue::MakeString(kv.second->AsString().Std());
+                                pm[kv.first.Std()] = ooo::FReflectedPropValue::MakeString(kv.second->AsString().Std());
                             }
                         }
                     }
@@ -2260,7 +2260,7 @@ UObject* LoadAssetObject(UClass* ExpectedClass, UObject*, const TCHAR* Name) {
                         }
                     }
                 } else {
-                    Telemetry::Get().EmitLog("LogOoovioAssets", LogSeverity::Warning,
+                    Telemetry::Get().EmitLog("LogOooAssets", LogSeverity::Warning,
                                              "Failed to load " + disk_path + ": " + err);
                 }
             }
@@ -2279,7 +2279,7 @@ UObject* LoadAssetObject(UClass* ExpectedClass, UObject*, const TCHAR* Name) {
                 }
             }
             if (found_in_pak) {
-                std::string tmp_path = (fs::temp_directory_path(ec) / ("ooovio_pak_" + Uuid7::New().ToString() + ".uasset")).string();
+                std::string tmp_path = (fs::temp_directory_path(ec) / ("ooo_pak_" + Uuid7::New().ToString() + ".uasset")).string();
                 {
                     std::ofstream tf(tmp_path, std::ios::binary);
                     if (tf) tf.write(reinterpret_cast<const char*>(pak_bytes.data()), static_cast<std::streamsize>(pak_bytes.size()));
@@ -2316,4 +2316,4 @@ bool LoadMeshFromDdcOrDisk(const std::string& ddc_key, const std::string& disk_p
     return false;
 }
 
-} // namespace ooovio
+} // namespace ooo

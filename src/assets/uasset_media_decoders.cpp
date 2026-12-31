@@ -1,6 +1,6 @@
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/uasset_reader.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/uasset_reader.h"
 #include "ue/Materials/MaterialInterface.h"
 #include "ue/Misc/Paths.h"
 
@@ -12,7 +12,7 @@
 #include <fstream>
 #include <unordered_map>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -1663,7 +1663,7 @@ static bool ExtractUAssetWidgetBlueprintImpl(const std::string& file_path,
 
     user_widget->SetRootWidget(root_w);
     user_widget->ConstructWidgetInternal();
-    ooovio::BindUserWidgetEventsToBlueprint(user_widget, file_path);
+    ooo::BindUserWidgetEventsToBlueprint(user_widget, file_path);
     out_widget = user_widget;
 
     if (out_report) {
@@ -1852,4 +1852,4 @@ bool ExtractUAssetAudioGraph(const std::string& file_path,
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo

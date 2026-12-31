@@ -1,9 +1,9 @@
 #include "test_platform_helpers.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
+#include "ooo/engine_paths.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -27,28 +27,28 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio_test {
+namespace ooo_test {
 
-std::unique_ptr<ooovio::IRHIDevice> CreatePlatformTestRHIDevice() {
+std::unique_ptr<ooo::IRHIDevice> CreatePlatformTestRHIDevice() {
 #if defined(__APPLE__)
-    return ooovio::CreateMetalRHIDevice();
+    return ooo::CreateMetalRHIDevice();
 #elif defined(_WIN32)
-    return ooovio::CreateDX12RHIDevice();
+    return ooo::CreateDX12RHIDevice();
 #else
     return nullptr;
 #endif
 }
 
-ooovio::RHIBackendPreference PlatformTestBackendPref() {
+ooo::RHIBackendPreference PlatformTestBackendPref() {
 #if defined(__APPLE__)
-    return ooovio::RHIBackendPreference::Metal3;
+    return ooo::RHIBackendPreference::Metal3;
 #else
-    return ooovio::RHIBackendPreference::Auto;
+    return ooo::RHIBackendPreference::Auto;
 #endif
 }
 
 bool RequireLiveGpu() {
-    const char* v = std::getenv("OOOVIO_REQUIRE_GPU");
+    const char* v = std::getenv("OOO_REQUIRE_GPU");
     return v && v[0] == '1';
 }
 
@@ -68,7 +68,7 @@ bool HasLivePlatformGpu() {
 bool HasLiveHardwareGpu() {
     if (!HasLivePlatformGpu()) return false;
 #if defined(_WIN32)
-    return ooovio::QueryDX12DeviceInfo().available;
+    return ooo::QueryDX12DeviceInfo().available;
 #else
     return true;
 #endif
@@ -77,7 +77,7 @@ bool HasLiveHardwareGpu() {
 bool HasLiveVulkanHardware() {
     static int s_cached = -1;
     if (s_cached >= 0) return s_cached != 0;
-    const bool ok = ooovio::QueryVulkanDeviceInfo().available;
+    const bool ok = ooo::QueryVulkanDeviceInfo().available;
     s_cached = ok ? 1 : 0;
     return ok;
 }
@@ -129,7 +129,7 @@ std::string EngineCliBinaryPath() {
     tryPath("./build_dx12/Release/ooo.exe");
     tryPath("./build_dx12_cuda/Release/ooo.exe");
     {
-        const fs::path engine_root = ooovio::ResolveEngineRootPath();
+        const fs::path engine_root = ooo::ResolveEngineRootPath();
         tryPath(engine_root / "build_cmake" / "Release" / "ooo.exe");
         tryPath(engine_root / "build_dx12" / "Release" / "ooo.exe");
         tryPath(engine_root / "build_dx12_cuda" / "Release" / "ooo.exe");
@@ -149,7 +149,7 @@ std::string EngineCliBinaryPath() {
     tryPath("./build_cmake/ooo");
     tryPath("./build/ooo");
     {
-        const fs::path engine_root = ooovio::ResolveEngineRootPath();
+        const fs::path engine_root = ooo::ResolveEngineRootPath();
         tryPath(engine_root / "build_cmake" / "ooo");
         tryPath(engine_root / "build" / "ooo");
     }
@@ -165,7 +165,7 @@ std::string EngineCliBinaryPath() {
     tryPath("./build_cmake/ooo");
     tryPath("./build/ooo");
     {
-        const fs::path engine_root = ooovio::ResolveEngineRootPath();
+        const fs::path engine_root = ooo::ResolveEngineRootPath();
         tryPath(engine_root / "build_cmake" / "ooo");
         tryPath(engine_root / "build" / "ooo");
     }
@@ -295,7 +295,7 @@ bool RunMcpSubprocess(const std::vector<std::string>& requests,
     tryPath("./build_cmake/ooo");
     tryPath("./build/ooo");
     {
-        const fs::path engine_root = ooovio::ResolveEngineRootPath();
+        const fs::path engine_root = ooo::ResolveEngineRootPath();
         tryPath(engine_root / "build_cmake" / "ooo");
         tryPath(engine_root / "build" / "ooo");
     }
@@ -347,4 +347,4 @@ bool RunMcpSubprocess(const std::vector<std::string>& requests,
 #endif
 }
 
-} // namespace ooovio_test
+} // namespace ooo_test

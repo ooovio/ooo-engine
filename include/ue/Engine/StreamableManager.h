@@ -11,19 +11,19 @@
 #include <utility>
 
 // FStreamableDelegate is defined in Delegates/Delegate.h (with variadic CreateUObject/CreateRaw/CreateLambda/CreateStatic)
-#ifndef OOOVIO_FSTREAMABLEHANDLE_SECTION
-#define OOOVIO_FSTREAMABLEHANDLE_SECTION 1
+#ifndef OOO_FSTREAMABLEHANDLE_SECTION
+#define OOO_FSTREAMABLEHANDLE_SECTION 1
 #endif
 
 struct FStreamableHandle {
-    ooovio::Uuid7 HandleId;
+    ooo::Uuid7 HandleId;
     TArray<UObject*> LoadedAssets;
     FStreamableDelegate CompleteDelegate;
     std::atomic<bool> bCompleted{false};
     bool bCanceled = false;
     bool bReleased = false;
 
-    FStreamableHandle() : HandleId(ooovio::Uuid7::New()) {}
+    FStreamableHandle() : HandleId(ooo::Uuid7::New()) {}
 
     bool HasLoadCompleted() const { return bCompleted.load(); }
     bool IsLoadingInProgress() const { return !bCompleted.load() && !bCanceled && !bReleased; }

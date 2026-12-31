@@ -1,10 +1,10 @@
-#include "ooovio/acl_decoder.h"
+#include "ooo/acl_decoder.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 struct AclRawBufferHeader {
@@ -753,4 +753,4 @@ bool EncodeAclCompressedTracks(const UAnimSequence& anim,
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo

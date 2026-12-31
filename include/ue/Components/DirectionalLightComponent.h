@@ -3,7 +3,7 @@
 #include "Engine/World.h"
 
 class UDirectionalLightComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(UDirectionalLightComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(UDirectionalLightComponent, USceneComponent, Engine)
 public:
     float Intensity = 3.14f;
     FLinearColor LightColor = FLinearColor::White;

@@ -4,11 +4,11 @@
 #include "NiagaraDataChannelAccessContext.h"
 
 class UNiagaraDataChannel : public UObject {
-    OOOVIO_DECLARE_CLASS(UNiagaraDataChannel, UObject, Niagara)
+    OOO_DECLARE_CLASS(UNiagaraDataChannel, UObject, Niagara)
 public:
-    ooovio::Uuid7 ChannelId;
+    ooo::Uuid7 ChannelId;
 
-    UNiagaraDataChannel() : ChannelId(ooovio::Uuid7::New()) {}
+    UNiagaraDataChannel() : ChannelId(ooo::Uuid7::New()) {}
 
     FNDCAccessContextInst GetTransientAccessContext() const {
         return FNDCAccessContextInst::Make<FNDCAccessContextLegacy>();
@@ -16,7 +16,7 @@ public:
 };
 
 class UNiagaraDataChannelAsset : public UObject {
-    OOOVIO_DECLARE_CLASS(UNiagaraDataChannelAsset, UObject, Niagara)
+    OOO_DECLARE_CLASS(UNiagaraDataChannelAsset, UObject, Niagara)
 public:
     mutable UNiagaraDataChannel* DataChannel = nullptr;
 

@@ -1,9 +1,9 @@
-#include "ooovio/vio_xr.h"
+#include "ooo/vio_xr.h"
 
 #include <algorithm>
 #include <cmath>
 
-namespace ooovio {
+namespace ooo {
 
 FVioXRSystem::FVioXRSystem() {
     // Realistic asymmetric stereo frustum defaults (wider temporal than nasal FOV)
@@ -246,4 +246,4 @@ void FVioXRSystem::TickHaptics(float dt) {
     }
 }
 
-} // namespace ooovio
+} // namespace ooo

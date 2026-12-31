@@ -27,7 +27,7 @@ Legacy engine baggage (UTF-16 `TCHAR`, legacy DX9/10/11, OpenGL, and pre-v1018 s
 
 - **Native MCP Server & AI QA (`ooo MCP`):** JSON-RPC 2.0 stdio server (`Content-Length` and newline framing, stderr-isolated logs) exposing **120 live engine tools**, **8 resources**, and **2 prompts** — headless & interactive windowed modes (`--headless` / `--windowed`), live `.uproject` loading, input injection, composition & lighting telemetry (`scene_analyze_composition_and_lighting`), autonomous multi-world playtest QA swarm (`qa_run_autonomous_playtest_swarm`), GPU scene SoA inspector, JIT benchmarking, rollback determinism tests, and uber-material visibility buffer controls.
 - **Hybrid AAA Rendering & Uber-VisBuf:** **Uber-Material `VioVisBuf`** (16×16 tile classification, 32-slot bindless textures, 9-tap CSM shadows, clustered lights, 128-tri SW micro-triangle rasterizer + HW+SW depth resolve), **Spatial-Hashed Sparse Brick SDF GI** (O(1) 2048-bucket GPU probe hash, C1 cubic falloff, soft SDF penumbra, 5×5 À-Trous bilateral denoiser), **Persistent GPU-Resident Scene SoA** (100k+ instances, dirty-bit range coalescing), 3-cascade 2048×2048×3 PCF CSM, 4-slot local spot & 24-face omnidirectional cubemap point shadows, 1,024 Clustered Forward+ lights, Pure-GPU 3D Fluid & Stockham FFT Ocean, HWRT BLAS/TLAS + ReSTIR + SVGF, VSM, RVT, Half-Res GTAO, Dual-Kawase Bloom, and `VioTAA` / `MetalFX` / Vulkan TAAU (per-OS runtime tier tracked in [docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md)).
-- **Cross-Platform RHI Backends:** Bit-identical compact GPU PODs (`32B GpuVertex`, `64B GpuSkinVertex`, `64B FVioMeshlet`, `32B BVHNode`, `128B FVioGpuSceneInstance`); **Metal 3** (`-std=metal3.0 -Wall`, bare-metal Apple Silicon verified), **Vulkan 1.3** (`46` GLSL stages validated by `glslangValidator`, Wayland/Xlib WSI dispatch), **Direct3D 12** (SM 6.5/6.6 HLSL `dxc`-validated + RTX 4070 SUPER verified), and **NVIDIA CUDA** (optional compute companion with reusable CUDA Graphs & upscaler hook, `OOOVIO_ENABLE_CUDA=OFF` by default).
+- **Cross-Platform RHI Backends:** Bit-identical compact GPU PODs (`32B GpuVertex`, `64B GpuSkinVertex`, `64B FVioMeshlet`, `32B BVHNode`, `128B FVioGpuSceneInstance`); **Metal 3** (`-std=metal3.0 -Wall`, bare-metal Apple Silicon verified), **Vulkan 1.3** (`46` GLSL stages validated by `glslangValidator`, Wayland/Xlib WSI dispatch), **Direct3D 12** (SM 6.5/6.6 HLSL `dxc`-validated + RTX 4070 SUPER verified), and **NVIDIA CUDA** (optional compute companion with reusable CUDA Graphs & upscaler hook, `OOO_ENABLE_CUDA=OFF` by default).
 - **ARM64 NEON JIT & VioScript VM:** Native ARM64 & NEON SIMD machine-code JIT compiler for register-VM scripts and PCG batch graphs (`PcgHashNoiseBatch`, `PcgDensityFilterAndTransformBatch`), sub-millisecond hot-reloadable `FVioArm64JitHotCache`, and ~7× verified speedup over scalar PCG evaluation.
 - **Physics, Live GPU Cloth/Groom & Sim:** 32B binned-SAH BVH, 3D GJK+EPA, swept CCD, 6-type joint solver, Featherstone ABA articulated bodies, XPBD tetrahedral soft bodies, **live GPU XPBD cloth & GPU groom hair stepping** integrated into `Renderer::RenderWorld` (`r.Physics.GpuClothHair`), 3D Voronoi destruction, Gerstner/FFT water + multi-pontoon buoyancy, Pacejka 4-wheel vehicles, and cubic Hermite splines.
 - **Procedural Geometry, PCG & Streaming:** Watertight `48×48` procedural island welding & stylized coastal elevation-band scatter, 9-node `UVioPCGGraph` DAG with NEON JIT execution, Streaming Data Layers & HLOD proxies (`FVioDataLayerManager`, `FVioHLODProxy`), async `UVioAssetManager`, `UVioGameFeatureSubsystem`, localization, and BLAKE3-verified save games.
@@ -133,10 +133,10 @@ The unit test suite is self-contained and includes clean-room CC0-1.0 redistribu
 
 | Environment Variable | Purpose | Default |
 | :--- | :--- | :--- |
-| `OOOVIO_TEST_ARTIFACT_DIR` | Directory where visual test PNGs are written | `<temp_dir>/ooovio-test-artifacts` |
-| `OOOVIO_ACTIONROGUELIKE_DIR` | Optional ActionRoguelike sample root | `$HOME/ActionRoguelike` (skipped if absent) |
-| `OOOVIO_SAMPLE_UPROJECT` | Optional sample `.uproject` path | Skipped if unset |
-| `OOOVIO_CROPOUT_DIR` | Optional Cropout sample root | `$HOME/CropoutSampleProject53` or `/tmp/CropoutSampleProject53` (skipped if absent) |
+| `OOO_TEST_ARTIFACT_DIR` | Directory where visual test PNGs are written | `<temp_dir>/ooo-test-artifacts` |
+| `OOO_ACTIONROGUELIKE_DIR` | Optional ActionRoguelike sample root | `$HOME/ActionRoguelike` (skipped if absent) |
+| `OOO_SAMPLE_UPROJECT` | Optional sample `.uproject` path | Skipped if unset |
+| `OOO_CROPOUT_DIR` | Optional Cropout sample root | `$HOME/CropoutSampleProject53` or `/tmp/CropoutSampleProject53` (skipped if absent) |
 
 ---
 

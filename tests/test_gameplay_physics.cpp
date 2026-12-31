@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/job_system.h"
-#include "ooovio/vio_physics.h"
+#include "ooo/job_system.h"
+#include "ooo/vio_physics.h"
 #include "ue/EnhancedInput.h"
 #include "ue/GameFramework/Character.h"
 #include "ue/Animation/AnimSequence.h"
@@ -12,10 +12,10 @@
 #include <cmath>
 #include <vector>
 
-OOOVIO_TEST(job_system_parallel_for) {
+OOO_TEST(job_system_parallel_for) {
     constexpr size_t N = 20000;
     std::vector<int> data(N, 0);
-    ooovio::JobSystem::Get().ParallelFor(N, 512, [&](size_t b, size_t e) {
+    ooo::JobSystem::Get().ParallelFor(N, 512, [&](size_t b, size_t e) {
         for (size_t i = b; i < e; ++i) data[i] = static_cast<int>(i * 3 + 1);
     });
     for (size_t i = 0; i < N; ++i) {
@@ -23,7 +23,7 @@ OOOVIO_TEST(job_system_parallel_for) {
     }
 }
 
-OOOVIO_TEST(enhanced_input_and_character_movement) {
+OOO_TEST(enhanced_input_and_character_movement) {
     UWorld* W = NewObject<UWorld>();
     auto* PC = W->SpawnActor<APlayerController>();
     W->FirstPlayerController = PC;
@@ -142,7 +142,7 @@ OOOVIO_TEST(enhanced_input_and_character_movement) {
     CHECK_NEAR(Char->GetActorLocation().X - prevX, 50.0, 1.0);
 }
 
-OOOVIO_TEST(animation_state_machine_and_ik_solvers) {
+OOO_TEST(animation_state_machine_and_ik_solvers) {
     USkeletalMesh* sk = NewObject<USkeletalMesh>();
     sk->RefSkeleton.RefBoneInfo.Add({FName(TEXT("root")), INDEX_NONE});
     sk->RefSkeleton.RefBonePose.Add(FTransform::Identity);
@@ -184,7 +184,7 @@ OOOVIO_TEST(animation_state_machine_and_ik_solvers) {
     FVector jOut, eOut;
     FVector rootP(0, 0, 0), jointP(0, 0, 50), endP(0, 0, 100);
     FVector target(60, 0, 40), pole(0, 0, 100);
-    ooovio::SolveTwoBoneIK(rootP, jointP, endP, target, pole, jOut, eOut);
+    ooo::SolveTwoBoneIK(rootP, jointP, endP, target, pole, jOut, eOut);
     CHECK_NEAR((eOut - target).Size(), 0.0, 1e-3);
     CHECK_NEAR((jOut - rootP).Size(), 50.0, 1e-3);
     CHECK_NEAR((eOut - jOut).Size(), 50.0, 1e-3);
@@ -192,7 +192,7 @@ OOOVIO_TEST(animation_state_machine_and_ik_solvers) {
     // FABRIK 4-joint chain reaches target while preserving segment lengths
     std::vector<FVector> chain = {{0,0,0}, {0,0,30}, {0,0,60}, {0,0,90}};
     FVector fTarget(45, 20, 40);
-    ooovio::SolveFABRIK(chain, fTarget, 24, 1e-3);
+    ooo::SolveFABRIK(chain, fTarget, 24, 1e-3);
     CHECK_NEAR((chain.back() - fTarget).Size(), 0.0, 0.05);
     CHECK_NEAR((chain[0] - FVector(0,0,0)).Size(), 0.0, 1e-6);
     CHECK_NEAR((chain[1] - chain[0]).Size(), 30.0, 1e-3);
@@ -200,7 +200,7 @@ OOOVIO_TEST(animation_state_machine_and_ik_solvers) {
     CHECK_NEAR((chain[3] - chain[2]).Size(), 30.0, 1e-3);
 }
 
-OOOVIO_TEST(viophysics_rigid_body_and_sweeps) {
+OOO_TEST(viophysics_rigid_body_and_sweeps) {
     UWorld* W = NewObject<UWorld>();
     AActor* Ground = W->SpawnActor<AActor>();
     auto* Root = NewObject<USceneComponent>(Ground);
@@ -221,9 +221,9 @@ OOOVIO_TEST(viophysics_rigid_body_and_sweeps) {
     CHECK(sh.Location.Z >= 18.0 && sh.Location.Z <= 22.0);
 
     // Dynamic rigid-body sphere drops under gravity, bounces off floor, and settles
-    ooovio::VioRigidBody desc;
-    desc.type = ooovio::VioBodyType::Dynamic;
-    desc.shape = {ooovio::CollisionShapeKind::Sphere, FVector(20.0, 20.0, 20.0)};
+    ooo::VioRigidBody desc;
+    desc.type = ooo::VioBodyType::Dynamic;
+    desc.shape = {ooo::CollisionShapeKind::Sphere, FVector(20.0, 20.0, 20.0)};
     desc.position = FVector(0.0, 0.0, 200.0);
     desc.mass = 2.0;
     desc.restitution = 0.5;
@@ -237,13 +237,13 @@ OOOVIO_TEST(viophysics_rigid_body_and_sweeps) {
     CHECK(ball->position.Z >= 19.5 && ball->position.Z <= 25.0);
 
     // Distance constraint holds two bodies at rest_length=100
-    ooovio::VioRigidBody anchor;
-    anchor.type = ooovio::VioBodyType::Static;
-    anchor.shape = {ooovio::CollisionShapeKind::Sphere, FVector(10.0, 10.0, 10.0)};
+    ooo::VioRigidBody anchor;
+    anchor.type = ooo::VioBodyType::Static;
+    anchor.shape = {ooo::CollisionShapeKind::Sphere, FVector(10.0, 10.0, 10.0)};
     anchor.position = FVector(500.0, 0.0, 500.0);
     auto aId = W->PhysicsSim.AddBody(anchor);
 
-    ooovio::VioRigidBody bob = desc;
+    ooo::VioRigidBody bob = desc;
     bob.position = FVector(650.0, 0.0, 500.0);
     auto bId = W->PhysicsSim.AddBody(bob);
     W->PhysicsSim.AddDistanceConstraint(aId, bId, 100.0, 0.9);

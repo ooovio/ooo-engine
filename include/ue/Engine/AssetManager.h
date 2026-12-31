@@ -10,7 +10,7 @@
 #include <unordered_map>
 
 class UAssetManager : public UObject {
-    OOOVIO_DECLARE_CLASS(UAssetManager, UObject, Engine)
+    OOO_DECLARE_CLASS(UAssetManager, UObject, Engine)
 public:
     FStreamableManager StreamableManager;
 
@@ -30,12 +30,12 @@ public:
     FStreamableManager& GetStreamableManager() { return StreamableManager; }
     const FStreamableManager& GetStreamableManager() const { return StreamableManager; }
 
-    ooovio::Uuid7 RegisterPrimaryAsset(const FPrimaryAssetId& PrimaryId, UObject* Asset) {
+    ooo::Uuid7 RegisterPrimaryAsset(const FPrimaryAssetId& PrimaryId, UObject* Asset) {
         return RegisterPrimaryAssetLoader(PrimaryId, [Asset]() -> UObject* { return Asset; });
     }
 
-    ooovio::Uuid7 RegisterPrimaryAssetLoader(const FPrimaryAssetId& PrimaryId, std::function<UObject*()> LoaderFn) {
-        const ooovio::Uuid7 EntryId = ooovio::Uuid7::New();
+    ooo::Uuid7 RegisterPrimaryAssetLoader(const FPrimaryAssetId& PrimaryId, std::function<UObject*()> LoaderFn) {
+        const ooo::Uuid7 EntryId = ooo::Uuid7::New();
         FAssetEntry Entry;
         Entry.EntryId = EntryId;
         Entry.PrimaryId = PrimaryId;
@@ -121,7 +121,7 @@ public:
 
 private:
     struct FAssetEntry {
-        ooovio::Uuid7 EntryId;
+        ooo::Uuid7 EntryId;
         FPrimaryAssetId PrimaryId;
         std::function<UObject*()> LoaderFn;
         UObject* LoadedObject = nullptr;
@@ -195,8 +195,8 @@ private:
         return nullptr;
     }
 
-    std::unordered_map<ooovio::Uuid7, FAssetEntry> EntriesById_;
-    std::unordered_map<uint64, ooovio::Uuid7> PrimaryKeyToUuid_;
+    std::unordered_map<ooo::Uuid7, FAssetEntry> EntriesById_;
+    std::unordered_map<uint64, ooo::Uuid7> PrimaryKeyToUuid_;
     std::string ContentStemCacheRoot_;
     std::unordered_map<std::string, std::string> ContentStemToGamePath_;
 };

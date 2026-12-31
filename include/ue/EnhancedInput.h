@@ -76,7 +76,7 @@ struct FInputTriggerSpec {
 };
 
 class UInputAction : public UObject {
-    OOOVIO_DECLARE_CLASS(UInputAction, UObject, EnhancedInput)
+    OOO_DECLARE_CLASS(UInputAction, UObject, EnhancedInput)
 public:
     EInputActionValueType ValueType = EInputActionValueType::Boolean;
 };
@@ -89,7 +89,7 @@ struct FEnhancedActionKeyMapping {
 };
 
 class UInputMappingContext : public UObject {
-    OOOVIO_DECLARE_CLASS(UInputMappingContext, UObject, EnhancedInput)
+    OOO_DECLARE_CLASS(UInputMappingContext, UObject, EnhancedInput)
 public:
     TArray<FEnhancedActionKeyMapping> Mappings;
 
@@ -123,10 +123,10 @@ struct FInputActionInstance {
 };
 
 class UEnhancedInputComponent : public UInputComponent {
-    OOOVIO_DECLARE_CLASS(UEnhancedInputComponent, UInputComponent, EnhancedInput)
+    OOO_DECLARE_CLASS(UEnhancedInputComponent, UInputComponent, EnhancedInput)
 public:
     struct ActionBinding {
-        ooovio::Uuid7 ActionId;
+        ooo::Uuid7 ActionId;
         ETriggerEvent TriggerEvent = ETriggerEvent::Triggered;
         std::function<void(const FInputActionValue&)> Callback;
     };
@@ -163,7 +163,7 @@ public:
 };
 
 class UEnhancedInputLocalPlayerSubsystem : public UWorldSubsystem {
-    OOOVIO_DECLARE_CLASS(UEnhancedInputLocalPlayerSubsystem, UWorldSubsystem, EnhancedInput)
+    OOO_DECLARE_CLASS(UEnhancedInputLocalPlayerSubsystem, UWorldSubsystem, EnhancedInput)
 public:
     struct ContextEntry {
         UInputMappingContext* Context = nullptr;
@@ -175,7 +175,7 @@ public:
     };
 
     TArray<ContextEntry> ActiveContexts;
-    std::unordered_map<ooovio::Uuid7, ActionState> States;
+    std::unordered_map<ooo::Uuid7, ActionState> States;
 
     void AddMappingContext(UInputMappingContext* Context, int32 Priority = 0);
     void RemoveMappingContext(UInputMappingContext* Context);

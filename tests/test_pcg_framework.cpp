@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/vio_pcg.h"
-#include "ooovio/vio_framework_ext.h"
+#include "ooo/vio_pcg.h"
+#include "ooo/vio_framework_ext.h"
 #include "ue/ProceduralMeshComponent.h"
 
 #include <cstring>
@@ -18,7 +18,7 @@
 namespace {
 
 class UTestCustomSaveGame : public UVioSaveGame {
-    OOOVIO_DECLARE_CLASS(UTestCustomSaveGame, UVioSaveGame, VioTest)
+    OOO_DECLARE_CLASS(UTestCustomSaveGame, UVioSaveGame, VioTest)
 public:
     int32 PlayerLevel = 0;
     float HealthPct = 0.f;
@@ -98,7 +98,7 @@ AActor* SpawnBoxActorWithCollision(UWorld* World, const FVector& Location) {
 // 1. PCG Full Pipeline -> ISM Spawning, Determinism & Cycle Detection
 // ============================================================================
 
-OOOVIO_TEST(pcg_full_pipeline_and_ism_spawning) {
+OOO_TEST(pcg_full_pipeline_and_ism_spawning) {
     UWorld* World = NewObject<UWorld>();
     CHECK(World != nullptr);
     SpawnFlatTerrain(World, 2000.0, 0.0);
@@ -118,7 +118,7 @@ OOOVIO_TEST(pcg_full_pipeline_and_ism_spawning) {
     surfaceNode.MaxSlopeDegrees = 40.f;
     surfaceNode.JitterRatio = 0.2f;
     surfaceNode.Seed = 4242u;
-    const ooovio::Uuid7 surfaceId = Graph->AddNode(surfaceNode);
+    const ooo::Uuid7 surfaceId = Graph->AddNode(surfaceNode);
 
     // 2. SplineSampler road corridor down Y=0 from X=-1000 to X=1000 (used as Difference Pin 1)
     FVioPCGNode splineNode;
@@ -131,7 +131,7 @@ OOOVIO_TEST(pcg_full_pipeline_and_ism_spawning) {
     splineNode.SampleSpacingCm = 100.0;
     splineNode.bClosedLoop = false;
     splineNode.bAlignToTangent = true;
-    const ooovio::Uuid7 splineId = Graph->AddNode(splineNode);
+    const ooo::Uuid7 splineId = Graph->AddNode(splineNode);
 
     // Widen spline bounds so it excludes a 160cm-wide road corridor
     FVioPCGNode splineBoundsNode;
@@ -139,7 +139,7 @@ OOOVIO_TEST(pcg_full_pipeline_and_ism_spawning) {
     splineBoundsNode.BoundsMin = FVector(-80.0, -80.0, -200.0);
     splineBoundsNode.BoundsMax = FVector( 80.0,  80.0,  200.0);
     splineBoundsNode.BoundsScale = FVector::OneVector;
-    const ooovio::Uuid7 splineBoundsId = Graph->AddNode(splineBoundsNode);
+    const ooo::Uuid7 splineBoundsId = Graph->AddNode(splineBoundsNode);
 
     // 3. DensityNoise (deterministic 3D Perlin fBm)
     FVioPCGNode noiseNode;
@@ -147,27 +147,27 @@ OOOVIO_TEST(pcg_full_pipeline_and_ism_spawning) {
     noiseNode.NoiseScale = 0.004;
     noiseNode.Octaves = 3;
     noiseNode.Seed = 777u;
-    const ooovio::Uuid7 noiseId = Graph->AddNode(noiseNode);
+    const ooo::Uuid7 noiseId = Graph->AddNode(noiseNode);
 
     // 4. DensityFilter
     FVioPCGNode filterNode;
     filterNode.Type = EVioPCGNodeType::DensityFilter;
     filterNode.MinDensity = 0.35f;
     filterNode.MaxDensity = 1.0f;
-    const ooovio::Uuid7 filterId = Graph->AddNode(filterNode);
+    const ooo::Uuid7 filterId = Graph->AddNode(filterNode);
 
     // 5. BoundsModifier scaling existing bounds
     FVioPCGNode boundsModNode;
     boundsModNode.Type = EVioPCGNodeType::BoundsModifier;
     boundsModNode.BoundsScale = FVector(1.5, 1.5, 1.5);
-    const ooovio::Uuid7 boundsModId = Graph->AddNode(boundsModNode);
+    const ooo::Uuid7 boundsModId = Graph->AddNode(boundsModNode);
 
     // 6. Difference (box + sphere + spline corridor pin 1)
     FVioPCGNode diffNode;
     diffNode.Type = EVioPCGNodeType::Difference;
     diffNode.ExclusionBoxes.push_back(FBox(FVector(400.0, 400.0, -100.0), FVector(900.0, 900.0, 100.0)));
     diffNode.ExclusionSpheres.push_back({FVector(-600.0, -600.0, 0.0), 300.0});
-    const ooovio::Uuid7 diffId = Graph->AddNode(diffNode);
+    const ooo::Uuid7 diffId = Graph->AddNode(diffNode);
 
     // 7. TransformPoints (deterministic jitter + yaw + uniform scale)
     FVioPCGNode xformNode;
@@ -180,20 +180,20 @@ OOOVIO_TEST(pcg_full_pipeline_and_ism_spawning) {
     xformNode.ScaleMax = FVector(1.4, 1.4, 1.4);
     xformNode.bUniformScale = true;
     xformNode.Seed = 999u;
-    const ooovio::Uuid7 xformId = Graph->AddNode(xformNode);
+    const ooo::Uuid7 xformId = Graph->AddNode(xformNode);
 
     // 8. SelfPruning (O(N) 3D spatial hash keeping higher density points)
     FVioPCGNode pruneNode;
     pruneNode.Type = EVioPCGNodeType::SelfPruning;
     pruneNode.MinDistanceCm = 150.0;
-    const ooovio::Uuid7 pruneId = Graph->AddNode(pruneNode);
+    const ooo::Uuid7 pruneId = Graph->AddNode(pruneNode);
 
     // 9. StaticMeshSpawner
     FVioPCGNode spawnerNode;
     spawnerNode.Type = EVioPCGNodeType::StaticMeshSpawner;
     spawnerNode.Mesh = MeshAsset;
     spawnerNode.OverrideMaterial = MatAsset;
-    const ooovio::Uuid7 spawnerId = Graph->AddNode(spawnerNode);
+    const ooo::Uuid7 spawnerId = Graph->AddNode(spawnerNode);
 
     CHECK(Graph->Connect(surfaceId, noiseId, 0));
     CHECK(Graph->Connect(noiseId, filterId, 0));
@@ -263,8 +263,8 @@ OOOVIO_TEST(pcg_full_pipeline_and_ism_spawning) {
     auto* CyclicGraph = NewObject<UVioPCGGraph>();
     FVioPCGNode aNode; aNode.Type = EVioPCGNodeType::DensityFilter;
     FVioPCGNode bNode; bNode.Type = EVioPCGNodeType::DensityFilter;
-    const ooovio::Uuid7 aId = CyclicGraph->AddNode(aNode);
-    const ooovio::Uuid7 bId = CyclicGraph->AddNode(bNode);
+    const ooo::Uuid7 aId = CyclicGraph->AddNode(aNode);
+    const ooo::Uuid7 bId = CyclicGraph->AddNode(bNode);
     CHECK(CyclicGraph->Connect(aId, bId, 0));
     CHECK(CyclicGraph->Connect(bId, aId, 0));
     std::vector<FVioPCGPoint> cyclicOut;
@@ -275,11 +275,11 @@ OOOVIO_TEST(pcg_full_pipeline_and_ism_spawning) {
 // 2. Streaming Data Layers & HLOD Runtime
 // ============================================================================
 
-OOOVIO_TEST(data_layers_and_hlod_runtime) {
+OOO_TEST(data_layers_and_hlod_runtime) {
     UWorld* World = NewObject<UWorld>();
     FVioDataLayerManager Mgr;
 
-    const ooovio::Uuid7 LayerId = Mgr.CreateDataLayer(FString(TEXT("CombatArena")));
+    const ooo::Uuid7 LayerId = Mgr.CreateDataLayer(FString(TEXT("CombatArena")));
     CHECK(LayerId.IsValid());
     CHECK(Mgr.HasDataLayer(LayerId));
     CHECK_EQ(Mgr.GetDataLayerState(LayerId), EVioDataLayerState::Unloaded);
@@ -317,7 +317,7 @@ OOOVIO_TEST(data_layers_and_hlod_runtime) {
     Hlod.SwapDistanceCm = 5000.0;
     Hlod.ProxyActor = ProxyActor;
     Hlod.DetailActors = {DetailA, DetailB};
-    const ooovio::Uuid7 ProxyId = Mgr.RegisterHLODProxy(Hlod);
+    const ooo::Uuid7 ProxyId = Mgr.RegisterHLODProxy(Hlod);
     CHECK(ProxyId.IsValid());
 
     // Viewer far away (10000 cm > 5000 cm): Proxy visible, Details hidden
@@ -339,7 +339,7 @@ OOOVIO_TEST(data_layers_and_hlod_runtime) {
 // 3. Asset Manager & Async Streaming
 // ============================================================================
 
-OOOVIO_TEST(asset_manager_async_bundle_and_refcount) {
+OOO_TEST(asset_manager_async_bundle_and_refcount) {
     auto* Mgr = NewObject<UVioAssetManager>();
     CHECK(Mgr != nullptr);
 
@@ -347,19 +347,19 @@ OOOVIO_TEST(asset_manager_async_bundle_and_refcount) {
     std::atomic<int32> loadCountB{0};
     std::atomic<int32> loadCountC{0};
 
-    FVioPrimaryAssetId IdA{ooovio::Uuid7::New(), FName(TEXT("StaticMesh")), FName(TEXT("RockMesh"))};
-    FVioPrimaryAssetId IdB{ooovio::Uuid7::New(), FName(TEXT("StaticMesh")), FName(TEXT("TreeMesh"))};
-    FVioPrimaryAssetId IdC{ooovio::Uuid7::New(), FName(TEXT("Material")),   FName(TEXT("BarkMat"))};
+    FVioPrimaryAssetId IdA{ooo::Uuid7::New(), FName(TEXT("StaticMesh")), FName(TEXT("RockMesh"))};
+    FVioPrimaryAssetId IdB{ooo::Uuid7::New(), FName(TEXT("StaticMesh")), FName(TEXT("TreeMesh"))};
+    FVioPrimaryAssetId IdC{ooo::Uuid7::New(), FName(TEXT("Material")),   FName(TEXT("BarkMat"))};
 
-    const ooovio::Uuid7 AssetA = Mgr->RegisterAsset(IdA, [&]() -> UObject* {
+    const ooo::Uuid7 AssetA = Mgr->RegisterAsset(IdA, [&]() -> UObject* {
         loadCountA.fetch_add(1, std::memory_order_relaxed);
         return NewObject<UStaticMesh>();
     });
-    const ooovio::Uuid7 AssetB = Mgr->RegisterAsset(IdB, [&]() -> UObject* {
+    const ooo::Uuid7 AssetB = Mgr->RegisterAsset(IdB, [&]() -> UObject* {
         loadCountB.fetch_add(1, std::memory_order_relaxed);
         return NewObject<UStaticMesh>();
     });
-    const ooovio::Uuid7 AssetC = Mgr->RegisterAsset(IdC, [&]() -> UObject* {
+    const ooo::Uuid7 AssetC = Mgr->RegisterAsset(IdC, [&]() -> UObject* {
         loadCountC.fetch_add(1, std::memory_order_relaxed);
         return NewObject<UMaterialInterface>();
     });
@@ -374,7 +374,7 @@ OOOVIO_TEST(asset_manager_async_bundle_and_refcount) {
     std::mutex doneMtx;
     std::condition_variable doneCv;
     bool callbackFired = false;
-    ooovio::Uuid7 callbackHandleId;
+    ooo::Uuid7 callbackHandleId;
 
     auto handle = Mgr->LoadBundleAsync({AssetA, AssetB, AssetC}, [&](std::shared_ptr<FVioStreamableHandle> h) {
         std::lock_guard<std::mutex> lk(doneMtx);
@@ -423,7 +423,7 @@ OOOVIO_TEST(asset_manager_async_bundle_and_refcount) {
 // 4. Modular Game Feature Plugins
 // ============================================================================
 
-OOOVIO_TEST(game_feature_plugin_lifecycle) {
+OOO_TEST(game_feature_plugin_lifecycle) {
     UWorld* World = NewObject<UWorld>();
     auto* Subsys = World->GetSubsystem<UVioGameFeatureSubsystem>();
     CHECK(Subsys != nullptr);
@@ -443,7 +443,7 @@ OOOVIO_TEST(game_feature_plugin_lifecycle) {
         capturedWorld = W;
     };
 
-    const ooovio::Uuid7 FeatureId = Subsys->RegisterFeature(Spec);
+    const ooo::Uuid7 FeatureId = Subsys->RegisterFeature(Spec);
     CHECK(FeatureId.IsValid());
     CHECK(Subsys->HasFeature(FeatureId));
     CHECK_EQ(Subsys->GetFeatureState(FeatureId), EVioGameFeatureState::Registered);
@@ -473,17 +473,17 @@ OOOVIO_TEST(game_feature_plugin_lifecycle) {
 // 5. Localization Culture Switching & Formatting
 // ============================================================================
 
-OOOVIO_TEST(localization_culture_fallback_and_formatting) {
+OOO_TEST(localization_culture_fallback_and_formatting) {
     auto* Loc = NewObject<UVioLocalizationManager>();
     CHECK(Loc != nullptr);
     CHECK(Loc->GetActiveCulture().Equals(FString(TEXT("en")), ESearchCase::IgnoreCase));
 
-    const ooovio::Uuid7 TableId = Loc->RegisterStringTable(FString(TEXT("en")));
+    const ooo::Uuid7 TableId = Loc->RegisterStringTable(FString(TEXT("en")));
     CHECK(TableId.IsValid());
 
-    const ooovio::Uuid7 KeyGreeting = ooovio::Uuid7::New();
-    const ooovio::Uuid7 KeyOnlyEn = ooovio::Uuid7::New();
-    const ooovio::Uuid7 KeyMissing = ooovio::Uuid7::New();
+    const ooo::Uuid7 KeyGreeting = ooo::Uuid7::New();
+    const ooo::Uuid7 KeyOnlyEn = ooo::Uuid7::New();
+    const ooo::Uuid7 KeyMissing = ooo::Uuid7::New();
 
     CHECK(Loc->AddEntry(TableId, FString(TEXT("en")), KeyGreeting, FString(TEXT("Hello, {0}! Score: {1}"))));
     CHECK(Loc->AddEntry(TableId, FString(TEXT("fr")), KeyGreeting, FString(TEXT("Bonjour, {0}! Score: {1}"))));
@@ -524,10 +524,10 @@ OOOVIO_TEST(localization_culture_fallback_and_formatting) {
 // 6. Compressed Integrity-Verified SaveGame & BLAKE3 Tamper Rejection
 // ============================================================================
 
-OOOVIO_TEST(savegame_compressed_roundtrip_and_blake3_tamper_rejection) {
+OOO_TEST(savegame_compressed_roundtrip_and_blake3_tamper_rejection) {
     UTestCustomSaveGame::RegisterReflectedProps();
 
-    const std::string TempDir = ooovio_test::TempFilePath("ooovio_save_test_" + ooovio::Uuid7::New().ToString());
+    const std::string TempDir = ooo_test::TempFilePath("ooo_save_test_" + ooo::Uuid7::New().ToString());
     const std::string SlotA = "slot_hero_01";
     const std::string SlotB = "slot_hero_02";
 
@@ -620,9 +620,9 @@ OOOVIO_TEST(savegame_compressed_roundtrip_and_blake3_tamper_rejection) {
     std::filesystem::remove_all(TempDir, ec);
 }
 
-OOOVIO_TEST(SaveGameAtomicWritePreservesLastKnownGoodAndBoundsLoad) {
+OOO_TEST(SaveGameAtomicWritePreservesLastKnownGoodAndBoundsLoad) {
     UTestCustomSaveGame::RegisterReflectedProps();
-    const std::string TempDir = ooovio_test::TempFilePath("ooovio_savegame_atomic_test");
+    const std::string TempDir = ooo_test::TempFilePath("ooo_savegame_atomic_test");
     std::error_code ec;
     std::filesystem::remove_all(TempDir, ec);
 
@@ -752,7 +752,7 @@ OOOVIO_TEST(SaveGameAtomicWritePreservesLastKnownGoodAndBoundsLoad) {
 // 7. Camera Shakes, Trauma Decay & Camera Fade Ramp
 // ============================================================================
 
-OOOVIO_TEST(camera_shake_oscillation_decay_trauma_and_fade) {
+OOO_TEST(camera_shake_oscillation_decay_trauma_and_fade) {
     auto* Stack = NewObject<UVioCameraModifierStack>();
     CHECK(Stack != nullptr);
 
@@ -767,7 +767,7 @@ OOOVIO_TEST(camera_shake_oscillation_decay_trauma_and_fade) {
     Shake->BlendOutTime = 0.2f;
     Shake->Scale = 1.f;
 
-    const ooovio::Uuid7 ShakeId = Stack->StartCameraShake(Shake, 1.f);
+    const ooo::Uuid7 ShakeId = Stack->StartCameraShake(Shake, 1.f);
     CHECK(ShakeId.IsValid());
     CHECK_EQ(Stack->GetActiveShakeCount(), 1u);
 
@@ -797,7 +797,7 @@ OOOVIO_TEST(camera_shake_oscillation_decay_trauma_and_fade) {
     CHECK_NEAR(AfterEnd.FovOffset, 0.f, 1e-6);
 
     // Manual StopCameraShake by UUIDv7
-    const ooovio::Uuid7 ShakeId2 = Stack->StartCameraShake(Shake, 1.f);
+    const ooo::Uuid7 ShakeId2 = Stack->StartCameraShake(Shake, 1.f);
     CHECK_EQ(Stack->GetActiveShakeCount(), 1u);
     CHECK(Stack->StopCameraShake(ShakeId2, true));
     CHECK_EQ(Stack->GetActiveShakeCount(), 0u);

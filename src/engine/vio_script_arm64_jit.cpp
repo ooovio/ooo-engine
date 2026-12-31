@@ -1,4 +1,4 @@
-#include "ooovio/vio_script_arm64_jit.h"
+#include "ooo/vio_script_arm64_jit.h"
 
 #include <algorithm>
 #include <chrono>
@@ -9,16 +9,16 @@
 #include <sstream>
 
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-#define OOOVIO_ARM64_JIT_HOST 1
+#define OOO_ARM64_JIT_HOST 1
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #else
-#define OOOVIO_ARM64_JIT_HOST 0
+#define OOO_ARM64_JIT_HOST 0
 #endif
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 constexpr uint32_t kRegX0  = 0u;
@@ -1242,7 +1242,7 @@ bool FVioArm64Emitter::PatchBranch19(size_t branch_word_idx, size_t target_word_
 // FVioArm64JitBlock
 // ============================================================================
 void FVioArm64JitBlock::Release() {
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     if (code_ptr != nullptr && mapped_bytes > 0u) {
         munmap(code_ptr, mapped_bytes);
     }
@@ -1327,7 +1327,7 @@ std::string FVioArm64JitBlock::DisassembleSummary() const {
 // FVioArm64JitCompiler
 // ============================================================================
 bool FVioArm64JitCompiler::IsSupportedOnHost() {
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     return true;
 #else
     return false;
@@ -1878,7 +1878,7 @@ std::shared_ptr<FVioArm64JitBlock> FVioArm64JitCompiler::CompileForMode(const FV
     }
 
     const size_t code_bytes = e.WordCount() * sizeof(uint32_t);
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     const long raw_page_sz = sysconf(_SC_PAGESIZE);
     const size_t page_sz = (raw_page_sz > 0) ? static_cast<size_t>(raw_page_sz) : 16384u;
     const size_t mapped_bytes = ((code_bytes + page_sz - 1u) / page_sz) * page_sz;
@@ -1926,7 +1926,7 @@ bool FVioArm64JitCompiler::ExecuteInt64(const FVioArm64JitBlock& block,
                                         int64_t& out_status) {
     out_result = 0;
     out_status = -1;
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     if (block.code_ptr == nullptr || block.is_double_mode || block.is_neon_batch || block.is_pcg_kernel) {
         return false;
     }
@@ -1954,7 +1954,7 @@ bool FVioArm64JitCompiler::ExecuteDouble(const FVioArm64JitBlock& block,
                                          int64_t& out_status) {
     out_result = 0.0;
     out_status = -1;
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     if (block.code_ptr == nullptr || !block.is_double_mode || block.is_neon_batch || block.is_pcg_kernel) {
         return false;
     }
@@ -2147,7 +2147,7 @@ std::shared_ptr<FVioArm64JitBlock> FVioArm64JitCompiler::CompileVectorBatchOp(EV
     e.EmitRet(kRegLR);
 
     const size_t code_bytes = e.WordCount() * sizeof(uint32_t);
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     const long raw_page_sz = sysconf(_SC_PAGESIZE);
     const size_t page_sz = (raw_page_sz > 0) ? static_cast<size_t>(raw_page_sz) : 16384u;
     const size_t mapped_bytes = ((code_bytes + page_sz - 1u) / page_sz) * page_sz;
@@ -2198,7 +2198,7 @@ bool FVioArm64JitCompiler::ExecuteVectorBatch(const FVioArm64JitBlock& blk,
                                               float* out_scalars,
                                               size_t count,
                                               float scalar_param) {
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     if (blk.code_ptr == nullptr || !blk.is_neon_batch || blk.is_pcg_kernel || blk.neon_op != op) {
         return false;
     }
@@ -2493,7 +2493,7 @@ std::shared_ptr<FVioArm64JitBlock> FVioArm64JitCompiler::CompilePcgKernel(EVioPc
     }
 
     const size_t code_bytes = e.WordCount() * sizeof(uint32_t);
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     const long raw_page_sz = sysconf(_SC_PAGESIZE);
     const size_t page_sz = (raw_page_sz > 0) ? static_cast<size_t>(raw_page_sz) : 16384u;
     const size_t mapped_bytes = ((code_bytes + page_sz - 1u) / page_sz) * page_sz;
@@ -2544,7 +2544,7 @@ bool FVioArm64JitCompiler::ExecutePcgHashNoiseBatch(const FVioArm64JitBlock& blk
                                                     float* io_densities,
                                                     size_t count,
                                                     const FVioPcgJitParams* params) {
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     if (blk.code_ptr == nullptr || !blk.is_pcg_kernel ||
         blk.pcg_op != EVioPcgJitKernelOp::PcgHashNoiseBatch) {
         return false;
@@ -2577,7 +2577,7 @@ bool FVioArm64JitCompiler::ExecutePcgTransformFilterBatch(const FVioArm64JitBloc
                                                           const FVioPcgJitParams* params,
                                                           size_t* out_kept_count) {
     if (out_kept_count) *out_kept_count = 0u;
-#if OOOVIO_ARM64_JIT_HOST
+#if OOO_ARM64_JIT_HOST
     if (blk.code_ptr == nullptr || !blk.is_pcg_kernel ||
         blk.pcg_op != EVioPcgJitKernelOp::PcgDensityFilterAndTransformBatch) {
         return false;
@@ -2692,4 +2692,4 @@ void FVioArm64JitHotCache::Clear() {
     entries_.clear();
 }
 
-} // namespace ooovio
+} // namespace ooo

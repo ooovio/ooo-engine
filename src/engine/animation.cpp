@@ -5,12 +5,12 @@
 #include "Engine/World.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/GameplayFrameworkExt.h"
-#include "ooovio/uasset_physics.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_joints.h"
-#include "ooovio/vio_script_vm.h"
+#include "ooo/uasset_physics.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_joints.h"
+#include "ooo/vio_script_vm.h"
 
 #include <algorithm>
 #include <cctype>
@@ -301,7 +301,7 @@ void UBlendSpace::EvaluatePose(FVector2D BlendInput, float NormalizedTime, const
     }
 }
 
-namespace ooovio {
+namespace ooo {
 
 void SolveTwoBoneIK(const FVector& RootPos, const FVector& JointPos, const FVector& EndPos,
                     const FVector& TargetPos, const FVector& JointTargetPos,
@@ -375,14 +375,14 @@ void SolveFABRIK(std::vector<FVector>& JointPositions, const FVector& TargetPos,
     }
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 // ============================================================================
 // UAnimStateMachine & UAnimInstance & USkeletalMeshComponent
 // ============================================================================
-ooovio::Uuid7 UAnimStateMachine::AddState(FName Name, UAnimSequence* Seq, float PlayRate, bool bLoop) {
+ooo::Uuid7 UAnimStateMachine::AddState(FName Name, UAnimSequence* Seq, float PlayRate, bool bLoop) {
     FAnimStateNode n;
-    n.StateId = ooovio::Uuid7::New();
+    n.StateId = ooo::Uuid7::New();
     n.StateName = Name;
     n.Sequence = Seq;
     n.PlayRate = PlayRate;
@@ -392,14 +392,14 @@ ooovio::Uuid7 UAnimStateMachine::AddState(FName Name, UAnimSequence* Seq, float 
     return States.Last().StateId;
 }
 
-void UAnimStateMachine::AddTransition(const ooovio::Uuid7& FromId, const ooovio::Uuid7& ToId,
+void UAnimStateMachine::AddTransition(const ooo::Uuid7& FromId, const ooo::Uuid7& ToId,
                                       float CrossfadeDuration, std::function<bool()> CanEnter) {
     Transitions.Add({FromId, ToId, std::max(0.f, CrossfadeDuration), std::move(CanEnter)});
 }
 
-void UAnimStateMachine::SetInitialState(const ooovio::Uuid7& StateId) {
+void UAnimStateMachine::SetInitialState(const ooo::Uuid7& StateId) {
     CurrentStateId = StateId;
-    PreviousStateId = ooovio::Uuid7::Nil();
+    PreviousStateId = ooo::Uuid7::Nil();
     CurrentStateTime = 0.f;
     BlendAlpha = 1.f;
 }
@@ -409,7 +409,7 @@ void UAnimStateMachine::Update(float DeltaSeconds) {
     if (PreviousStateId.IsValid() && BlendAlpha < 1.f) {
         PreviousStateTime += DeltaSeconds;
         BlendAlpha = (BlendDuration > 1e-5f) ? FMath::Clamp(BlendAlpha + DeltaSeconds / BlendDuration, 0.f, 1.f) : 1.f;
-        if (BlendAlpha >= 1.f) PreviousStateId = ooovio::Uuid7::Nil();
+        if (BlendAlpha >= 1.f) PreviousStateId = ooo::Uuid7::Nil();
     }
 
     for (const auto& tr : Transitions) {
@@ -427,7 +427,7 @@ void UAnimStateMachine::Update(float DeltaSeconds) {
 
 void UAnimStateMachine::Evaluate(const FReferenceSkeleton& RefSkeleton, TArray<FTransform>& OutLocalPose,
                                  TMap<FName, float>* OutMorphWeights) const {
-    auto findNode = [&](const ooovio::Uuid7& id) -> const FAnimStateNode* {
+    auto findNode = [&](const ooo::Uuid7& id) -> const FAnimStateNode* {
         for (const auto& s : States) if (s.StateId == id) return &s;
         return nullptr;
     };
@@ -575,13 +575,13 @@ void UAnimInstance::EvaluatePose(const FReferenceSkeleton& RefSkeleton, TArray<F
     }
 }
 
-ooovio::Uuid7 UAnimInstance::Montage_PlayInSlot(UAnimMontage* Montage,
+ooo::Uuid7 UAnimInstance::Montage_PlayInSlot(UAnimMontage* Montage,
                                                 FName SlotName,
                                                 float InPlayRate,
                                                 FName BranchRootBone,
                                                 int32 BlendDepth,
-                                                const ooovio::Uuid7& StartSectionId) {
-    if (!Montage || !Montage->Sequence) return ooovio::Uuid7::Nil();
+                                                const ooo::Uuid7& StartSectionId) {
+    if (!Montage || !Montage->Sequence) return ooo::Uuid7::Nil();
     // Replace any existing montage in the same slot
     ActiveSlotMontages.erase(
         std::remove_if(ActiveSlotMontages.begin(), ActiveSlotMontages.end(),
@@ -602,12 +602,12 @@ ooovio::Uuid7 UAnimInstance::Montage_PlayInSlot(UAnimMontage* Montage,
     entry.bPlaying = st.bPlaying;
     entry.bBlendingOut = st.bBlendingOut;
     entry.BlendOutElapsed = st.BlendOutElapsed;
-    const ooovio::Uuid7 eid = entry.EntryId;
+    const ooo::Uuid7 eid = entry.EntryId;
     ActiveSlotMontages.push_back(std::move(entry));
     return eid;
 }
 
-bool UAnimInstance::Montage_JumpToSection(const ooovio::Uuid7& SectionId, FName SlotName) {
+bool UAnimInstance::Montage_JumpToSection(const ooo::Uuid7& SectionId, FName SlotName) {
     for (auto& slot : ActiveSlotMontages) {
         if (!slot.bPlaying || !slot.Montage) continue;
         if (!SlotName.IsNone() && slot.SlotName != SlotName) continue;
@@ -622,8 +622,8 @@ bool UAnimInstance::Montage_JumpToSection(const ooovio::Uuid7& SectionId, FName 
     return false;
 }
 
-bool UAnimInstance::Montage_SetNextSection(const ooovio::Uuid7& FromSectionId,
-                                           const ooovio::Uuid7& NextSectionId,
+bool UAnimInstance::Montage_SetNextSection(const ooo::Uuid7& FromSectionId,
+                                           const ooo::Uuid7& NextSectionId,
                                            FName SlotName) {
     for (auto& slot : ActiveSlotMontages) {
         if (!slot.bPlaying || !slot.Montage) continue;
@@ -776,11 +776,11 @@ float USkeletalMeshComponent::GetMorphTarget(FName MorphTargetName) const {
 namespace {
 struct FNativeAnimBPInstance {
     bool bound = false;
-    ooovio::ParsedAnimBPGraph graph;
+    ooo::ParsedAnimBPGraph graph;
     std::unordered_map<std::string, UAnimSequence*> state_sequences;
     std::unordered_map<std::string, UBlendSpace*> state_blendspaces;
-    std::shared_ptr<ooovio::FVioBlueprintAsset> kismet_asset;
-    std::unordered_map<std::string, ooovio::FVioScriptValue> anim_vars;
+    std::shared_ptr<ooo::FVioBlueprintAsset> kismet_asset;
+    std::unordered_map<std::string, ooo::FVioScriptValue> anim_vars;
     std::string active_state;
     std::string prev_state;
     float state_time = 0.0f;
@@ -792,8 +792,8 @@ struct FNativeAnimBPInstance {
 };
 
 struct FComponentLiveAnimSidecar {
-    ooovio::FVioAnimGraphParams params{};
-    ooovio::FVioFootIKTelemetry foot_ik{};
+    ooo::FVioAnimGraphParams params{};
+    ooo::FVioFootIKTelemetry foot_ik{};
     FNativeAnimBPInstance native_bp{};
     bool has_manual_aim = false;
     float manual_aim_yaw = 0.0f;
@@ -802,8 +802,8 @@ struct FComponentLiveAnimSidecar {
     bool foot_ik_enabled = true;
 };
 std::mutex& LiveAnimSidecarMutex() { static std::mutex M; return M; }
-std::unordered_map<ooovio::Uuid7, FComponentLiveAnimSidecar>& LiveAnimSidecarMap() {
-    static std::unordered_map<ooovio::Uuid7, FComponentLiveAnimSidecar> S;
+std::unordered_map<ooo::Uuid7, FComponentLiveAnimSidecar>& LiveAnimSidecarMap() {
+    static std::unordered_map<ooo::Uuid7, FComponentLiveAnimSidecar> S;
     return S;
 }
 
@@ -812,8 +812,8 @@ static std::string ToLowerAsciiAnim(std::string s) {
     return s;
 }
 
-static bool EvaluateNativeTransitionRule(const ooovio::ParsedAnimTransitionRule& tr,
-                                         const std::unordered_map<std::string, ooovio::FVioScriptValue>& vars,
+static bool EvaluateNativeTransitionRule(const ooo::ParsedAnimTransitionRule& tr,
+                                         const std::unordered_map<std::string, ooo::FVioScriptValue>& vars,
                                          float state_time) {
     auto lookupBool = [&](const std::string& name, bool& found, bool& val) {
         auto it = vars.find(name);
@@ -914,7 +914,7 @@ static double NormalizeAngleDegAnim(double deg) {
     return a - 180.0;
 }
 
-namespace ooovio {
+namespace ooo {
 FVioAnimGraphParams GetAnimGraphParameters(const Uuid7& comp_id) {
     std::lock_guard<std::mutex> lk(LiveAnimSidecarMutex());
     auto it = LiveAnimSidecarMap().find(comp_id);
@@ -1032,7 +1032,7 @@ FVioNativeAnimBPTelemetry GetNativeAnimBPTelemetry(const Uuid7& comp_id) {
     out.slot_names = bp.graph.slot_names;
     return out;
 }
-} // namespace ooovio
+} // namespace ooo
 
 namespace {
 
@@ -1046,7 +1046,7 @@ struct FPendingRagdollImpulse {
 
 struct FActiveSkeletalRagdoll {
     UWorld* World = nullptr;
-    ooovio::FVioRagdollHandle Handle;
+    ooo::FVioRagdollHandle Handle;
     std::vector<FPendingRagdollImpulse> PendingImpulses;
     std::vector<FTransform> InitialPoseCS;
     std::unordered_map<int32, double> SavedInvMass;
@@ -1055,17 +1055,17 @@ struct FActiveSkeletalRagdoll {
     double GroundZ = 0.0;
 };
 
-std::unordered_map<ooovio::Uuid7, FActiveSkeletalRagdoll>& GetRagdollRegistry() {
-    static std::unordered_map<ooovio::Uuid7, FActiveSkeletalRagdoll> S;
+std::unordered_map<ooo::Uuid7, FActiveSkeletalRagdoll>& GetRagdollRegistry() {
+    static std::unordered_map<ooo::Uuid7, FActiveSkeletalRagdoll> S;
     return S;
 }
 
-void ApplyImpulseToRagdollBody(ooovio::VioArticulatedWorld& pw,
-                               const ooovio::FVioRagdollHandle& handle,
+void ApplyImpulseToRagdollBody(ooo::VioArticulatedWorld& pw,
+                               const ooo::FVioRagdollHandle& handle,
                                const FReferenceSkeleton& ref_skel,
                                const FPendingRagdollImpulse& imp) {
     if (handle.bone_to_body.empty()) return;
-    ooovio::Uuid7 target_body;
+    ooo::Uuid7 target_body;
     if (!imp.BoneName.IsNone()) {
         int32 bi = ref_skel.FindBoneIndex(imp.BoneName);
         if (bi != INDEX_NONE) {
@@ -1122,7 +1122,7 @@ void DestroyRagdollEntry(FActiveSkeletalRagdoll& entry) {
         // Verify world is still registered/alive in ObjectRegistry before touching ArticulatedPhysics
         bool world_alive = false;
         std::vector<UObject*> all_objs;
-        ooovio::ObjectRegistry::Get().GetAllObjects(all_objs);
+        ooo::ObjectRegistry::Get().GetAllObjects(all_objs);
         for (UObject* o : all_objs) {
             if (o == entry.World && !o->IsGarbage()) { world_alive = true; break; }
         }
@@ -1426,21 +1426,21 @@ void USkeletalMeshComponent::TickAnimation(float DeltaSeconds) {
                 // Prefer parsed UE5 UPhysicsAsset on the USkeletalMesh; synthesize multi-body ragdoll if absent
                 auto* skm = Cast<USkeletalMesh>(SkinnedAsset);
                 if (skm && skm->PhysicsAsset && !skm->PhysicsAsset->bodies.empty()) {
-                    entry.Handle = ooovio::SpawnRagdollFromPhysicsAsset(pw, *skm->PhysicsAsset, RefSkel, comp_to_world);
+                    entry.Handle = ooo::SpawnRagdollFromPhysicsAsset(pw, *skm->PhysicsAsset, RefSkel, comp_to_world);
                 } else {
-                    ooovio::FVioPhysicsAssetData synth;
+                    ooo::FVioPhysicsAssetData synth;
                     synth.asset_name = "SynthRagdoll";
                     const int32 step = std::max(1, NumBones / 10);
                     for (int32 b = 0; b < NumBones; b += step) {
-                        ooovio::FVioBodySetupData bd;
+                        ooo::FVioBodySetupData bd;
                         bd.bone_name = RefSkel.RefBoneInfo[b].Name.ToString().Std();
-                        ooovio::FVioBodySphylElem cap;
+                        ooo::FVioBodySphylElem cap;
                         cap.radius = 12.0;
                         cap.length = 22.0;
                         bd.capsules.push_back(cap);
                         synth.bodies.push_back(std::move(bd));
                     }
-                    entry.Handle = ooovio::SpawnRagdollFromPhysicsAsset(pw, synth, RefSkel, comp_to_world);
+                    entry.Handle = ooo::SpawnRagdollFromPhysicsAsset(pw, synth, RefSkel, comp_to_world);
                 }
                 entry.bSpawned = !entry.Handle.bone_to_body.empty();
 
@@ -1617,7 +1617,7 @@ void USkeletalMeshComponent::TickAnimation(float DeltaSeconds) {
         }
     }
     // Auto-drive live AnimGraph parameters from owning ACharacter (velocity, falling, aim delta)
-    ooovio::FVioAnimGraphParams live_params{};
+    ooo::FVioAnimGraphParams live_params{};
     float live_dir_deg = 0.0f;
     bool foot_ik_allowed = false;
     if (auto* ch = Cast<ACharacter>(GetOwner())) {
@@ -1640,7 +1640,7 @@ void USkeletalMeshComponent::TickAnimation(float DeltaSeconds) {
         live_params.aim_pitch_deg = static_cast<float>(std::clamp(NormalizeAngleDegAnim(ctrl_rot.Pitch), -60.0, 60.0));
     }
     bool has_native_bp = false;
-    std::vector<ooovio::ParsedLayeredBoneFilter> native_bone_filters;
+    std::vector<ooo::ParsedLayeredBoneFilter> native_bone_filters;
     {
         std::lock_guard<std::mutex> lk(LiveAnimSidecarMutex());
         auto& st = LiveAnimSidecarMap()[ObjectId];
@@ -1655,24 +1655,24 @@ void USkeletalMeshComponent::TickAnimation(float DeltaSeconds) {
             auto& bp = st.native_bp;
             native_bone_filters = bp.graph.layered_bone_filters;
             // Sync live locomotion variables + any dynamic properties set on this component or owner
-            bp.anim_vars["GroundSpeed"] = ooovio::FVioScriptValue::MakeDouble(live_params.ground_speed);
-            bp.anim_vars["Speed"] = ooovio::FVioScriptValue::MakeDouble(live_params.ground_speed);
-            bp.anim_vars["bShouldMove"] = ooovio::FVioScriptValue::MakeBool(live_params.should_move);
-            bp.anim_vars["ShouldMove"] = ooovio::FVioScriptValue::MakeBool(live_params.should_move);
-            bp.anim_vars["bIsMoving"] = ooovio::FVioScriptValue::MakeBool(live_params.should_move);
-            bp.anim_vars["IsMoving"] = ooovio::FVioScriptValue::MakeBool(live_params.should_move);
-            bp.anim_vars["bIsFalling"] = ooovio::FVioScriptValue::MakeBool(live_params.is_falling);
-            bp.anim_vars["IsFalling"] = ooovio::FVioScriptValue::MakeBool(live_params.is_falling);
-            bp.anim_vars["bIsInAir"] = ooovio::FVioScriptValue::MakeBool(live_params.is_falling);
-            bp.anim_vars["IsInAir"] = ooovio::FVioScriptValue::MakeBool(live_params.is_falling);
-            bp.anim_vars["Direction"] = ooovio::FVioScriptValue::MakeDouble(live_dir_deg);
-            bp.anim_vars["AimYaw"] = ooovio::FVioScriptValue::MakeDouble(live_params.aim_yaw_deg);
-            bp.anim_vars["AimPitch"] = ooovio::FVioScriptValue::MakeDouble(live_params.aim_pitch_deg);
-            for (const auto& [k, v] : ooovio::VioScriptVM::Get().GetAllDynamicProperties(ObjectId)) {
+            bp.anim_vars["GroundSpeed"] = ooo::FVioScriptValue::MakeDouble(live_params.ground_speed);
+            bp.anim_vars["Speed"] = ooo::FVioScriptValue::MakeDouble(live_params.ground_speed);
+            bp.anim_vars["bShouldMove"] = ooo::FVioScriptValue::MakeBool(live_params.should_move);
+            bp.anim_vars["ShouldMove"] = ooo::FVioScriptValue::MakeBool(live_params.should_move);
+            bp.anim_vars["bIsMoving"] = ooo::FVioScriptValue::MakeBool(live_params.should_move);
+            bp.anim_vars["IsMoving"] = ooo::FVioScriptValue::MakeBool(live_params.should_move);
+            bp.anim_vars["bIsFalling"] = ooo::FVioScriptValue::MakeBool(live_params.is_falling);
+            bp.anim_vars["IsFalling"] = ooo::FVioScriptValue::MakeBool(live_params.is_falling);
+            bp.anim_vars["bIsInAir"] = ooo::FVioScriptValue::MakeBool(live_params.is_falling);
+            bp.anim_vars["IsInAir"] = ooo::FVioScriptValue::MakeBool(live_params.is_falling);
+            bp.anim_vars["Direction"] = ooo::FVioScriptValue::MakeDouble(live_dir_deg);
+            bp.anim_vars["AimYaw"] = ooo::FVioScriptValue::MakeDouble(live_params.aim_yaw_deg);
+            bp.anim_vars["AimPitch"] = ooo::FVioScriptValue::MakeDouble(live_params.aim_pitch_deg);
+            for (const auto& [k, v] : ooo::VioScriptVM::Get().GetAllDynamicProperties(ObjectId)) {
                 bp.anim_vars[k] = v;
             }
             if (GetOwner()) {
-                for (const auto& [k, v] : ooovio::VioScriptVM::Get().GetAllDynamicProperties(GetOwner()->ObjectId)) {
+                for (const auto& [k, v] : ooo::VioScriptVM::Get().GetAllDynamicProperties(GetOwner()->ObjectId)) {
                     bp.anim_vars[k] = v;
                 }
             }
@@ -1681,11 +1681,11 @@ void USkeletalMeshComponent::TickAnimation(float DeltaSeconds) {
                 for (const auto& fn_name : bp.graph.kismet_update_functions) {
                     auto fit = bp.kismet_asset->functions.find(fn_name);
                     if (fit != bp.kismet_asset->functions.end() && !fit->second.bytecode.IsEmpty()) {
-                        std::vector<ooovio::FVioScriptValue> fn_args;
+                        std::vector<ooo::FVioScriptValue> fn_args;
                         if (fn_name == "BlueprintUpdateAnimation") {
-                            fn_args.push_back(ooovio::FVioScriptValue::MakeDouble(DeltaSeconds));
+                            fn_args.push_back(ooo::FVioScriptValue::MakeDouble(DeltaSeconds));
                         }
-                        ooovio::VioScriptVM::Get().SetTolerantUnknownCalls(true);
+                        ooo::VioScriptVM::Get().SetTolerantUnknownCalls(true);
                         fit->second.ExecuteOnVM(this, nullptr, fn_args);
                         bp.kismet_evaluated = true;
                     }
@@ -1722,7 +1722,7 @@ void USkeletalMeshComponent::TickAnimation(float DeltaSeconds) {
                 const std::string cur_low = ToLowerAsciiAnim(bp.active_state);
                 for (const auto& candidate : bp.graph.states) {
                     if (candidate.name == bp.active_state) continue;
-                    ooovio::ParsedAnimTransitionRule synth;
+                    ooo::ParsedAnimTransitionRule synth;
                     synth.from_state = bp.active_state;
                     synth.to_state = candidate.name;
                     synth.crossfade_duration = 0.15f;
@@ -1909,7 +1909,7 @@ void USkeletalMeshComponent::TickAnimation(float DeltaSeconds) {
                     GetWorld(), GetComponentTransform(), RefSkel, ComponentSpaceTransforms,
                     pelvis, l_thigh, l_calf, l_foot, r_thigh, r_calf, r_foot, 55.0, 75.0);
 
-                ooovio::FVioFootIKTelemetry telem{};
+                ooo::FVioFootIKTelemetry telem{};
                 telem.applied = ik_applied;
                 if (ik_applied) {
                     telem.pelvis_offset_z = static_cast<float>(ComponentSpaceTransforms[pelvis].Translation.Z - pre_pelvis_z);
@@ -2008,7 +2008,7 @@ FTransform USkeletalMeshComponent::GetSocketTransform(FName InSocketName) const 
     return CompXf;
 }
 
-namespace ooovio {
+namespace ooo {
 namespace {
 struct FSkinnedAnimThrottleState {
     uint8_t divisor = 1u;
@@ -2069,4 +2069,4 @@ FAnimThrottleHistogram GetSkinnedAnimThrottleHistogram() {
     }
     return h;
 }
-} // namespace ooovio
+} // namespace ooo

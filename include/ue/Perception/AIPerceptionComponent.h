@@ -3,7 +3,7 @@
 #include "CoreMinimal.h"
 #include "Engine/World.h"
 #include "Delegates/Delegate.h"
-#include "ooovio/vio_ai_ext.h"
+#include "ooo/vio_ai_ext.h"
 
 struct FAIStimulus {
     float Age = 0.0f;
@@ -31,7 +31,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FActorPerceptionUpdatedDelegate, AA
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FPerceptionUpdatedDelegate, const TArray<AActor*>&, UpdatedActors);
 
 class UAIPerceptionComponent : public UVioAIPerceptionComponent {
-    OOOVIO_DECLARE_CLASS(UAIPerceptionComponent, UVioAIPerceptionComponent, AIModule)
+    OOO_DECLARE_CLASS(UAIPerceptionComponent, UVioAIPerceptionComponent, AIModule)
 public:
     FPerceptionUpdatedDelegate OnPerceptionUpdated;
     FActorPerceptionUpdatedDelegate OnTargetPerceptionForgotten;
@@ -69,9 +69,9 @@ public:
             EVioSenseType::Damage
         };
         for (EVioSenseType Sense : kSenses) {
-            const std::vector<ooovio::Uuid7> ActorIds = GetPerceivedActors(Sense);
-            for (const ooovio::Uuid7& ActorId : ActorIds) {
-                if (AActor* Actor = Cast<AActor>(ooovio::ObjectRegistry::Get().FindObjectById(ActorId))) {
+            const std::vector<ooo::Uuid7> ActorIds = GetPerceivedActors(Sense);
+            for (const ooo::Uuid7& ActorId : ActorIds) {
+                if (AActor* Actor = Cast<AActor>(ooo::ObjectRegistry::Get().FindObjectById(ActorId))) {
                     OutActors.AddUnique(Actor);
                 }
             }

@@ -5,7 +5,7 @@
 #include "AI/BehaviorTree.h"
 
 class UBrainComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UBrainComponent, UActorComponent, AIModule)
+    OOO_DECLARE_CLASS(UBrainComponent, UActorComponent, AIModule)
 public:
     UBlackboardComponent* BlackboardComp = nullptr;
     AAIController* AIOwner = nullptr;

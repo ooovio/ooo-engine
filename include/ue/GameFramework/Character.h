@@ -14,7 +14,7 @@ enum EMovementMode : uint8 {
 };
 
 class UCapsuleComponent : public UPrimitiveComponent {
-    OOOVIO_DECLARE_CLASS(UCapsuleComponent, UPrimitiveComponent, Engine)
+    OOO_DECLARE_CLASS(UCapsuleComponent, UPrimitiveComponent, Engine)
 public:
     float CapsuleHalfHeight = 88.f;
     float CapsuleRadius = 34.f;
@@ -43,7 +43,7 @@ public:
 };
 
 class UCharacterMovementComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UCharacterMovementComponent, UActorComponent, Engine)
+    OOO_DECLARE_CLASS(UCharacterMovementComponent, UActorComponent, Engine)
 public:
     class ACharacter* CharacterOwner = nullptr;
     EMovementMode MovementMode = MOVE_Walking;
@@ -85,7 +85,7 @@ public:
 };
 
 class ACharacter : public APawn {
-    OOOVIO_DECLARE_CLASS(ACharacter, APawn, Engine)
+    OOO_DECLARE_CLASS(ACharacter, APawn, Engine)
 public:
     static inline FName MeshComponentName = FName(TEXT("CharacterMesh0"));
     static inline FName CharacterMovementComponentName = FName(TEXT("CharMoveComp"));

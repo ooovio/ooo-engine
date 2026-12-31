@@ -1,16 +1,16 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/mcp_server.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_control_rig.h"
-#include "ooovio/vio_net_advanced.h"
-#include "ooovio/vio_script_arm64_jit.h"
-#include "ooovio/vio_script_x64_jit.h"
-#include "ooovio/vio_script_jit.h"
+#include "ooo/mcp_server.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_control_rig.h"
+#include "ooo/vio_net_advanced.h"
+#include "ooo/vio_script_arm64_jit.h"
+#include "ooo/vio_script_x64_jit.h"
+#include "ooo/vio_script_jit.h"
 
 #include "ue/Dom/JsonObject.h"
 #include "ue/Engine/SkeletalMesh.h"
@@ -32,9 +32,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave7ArtifactDirB = ooovio_test::ArtifactDir();
+static const std::string kWave7ArtifactDirB = ooo_test::ArtifactDir();
 
 GpuMat4 MulMat4W7B(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -257,9 +257,9 @@ TSharedPtr<FJsonObject> CallMcpW7(McpServer& srv, int id, const std::string& nam
 // ============================================================================
 // 9. Wave 7 Track 5: GPU Compute XPBD Cloth & Groom Hair Solver + 1280x720 Render
 // ============================================================================
-OOOVIO_TEST(Wave7_Track5_GpuXpbdClothAndGroomHair) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track5_GpuXpbdClothAndGroomHair");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+OOO_TEST(Wave7_Track5_GpuXpbdClothAndGroomHair) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track5_GpuXpbdClothAndGroomHair");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(1280, 720, true, nullptr));
 
@@ -494,7 +494,7 @@ OOOVIO_TEST(Wave7_Track5_GpuXpbdClothAndGroomHair) {
 // ============================================================================
 // 10. Wave 7 Track 6: ARM64 NEON 128-bit SIMD Batch Kernels + Math Intrinsics
 // ============================================================================
-OOOVIO_TEST(Wave7_Track6_Arm64NeonSimdBatchAndMathIntrinsics) {
+OOO_TEST(Wave7_Track6_Arm64NeonSimdBatchAndMathIntrinsics) {
     constexpr size_t kN = 4096u;
     std::vector<FVioSimdVec4> a(kN), b(kN), out_v(kN);
     std::vector<float> out_s(kN, 0.0f);
@@ -604,7 +604,7 @@ OOOVIO_TEST(Wave7_Track6_Arm64NeonSimdBatchAndMathIntrinsics) {
 // ============================================================================
 // 11. Wave 7 Track 7a: Orientation Warping & Stride Warping
 // ============================================================================
-OOOVIO_TEST(Wave7_Track7_OrientationAndStrideWarping) {
+OOO_TEST(Wave7_Track7_OrientationAndStrideWarping) {
     int32 pelvis, s1, s2, chest, lt, lc, lf, rt, rc, rf, lua, lfa, lh, rua, rfa, rh;
     FReferenceSkeleton skel = BuildHumanoidSkelW7B(pelvis, s1, s2, chest, lt, lc, lf, rt, rc, rf, lua, lfa, lh, rua, rfa, rh);
 
@@ -653,7 +653,7 @@ OOOVIO_TEST(Wave7_Track7_OrientationAndStrideWarping) {
 // ============================================================================
 // 12. Wave 7 Track 7b: Predictive Foot Lock on 15Â° Ramp + 4-Effector Full-Body IK + 1280x720 Render
 // ============================================================================
-OOOVIO_TEST(Wave7_Track7_PredictiveFootLockAndFullBodyIK) {
+OOO_TEST(Wave7_Track7_PredictiveFootLockAndFullBodyIK) {
     int32 pelvis, s1, s2, chest, lt, lc, lf, rt, rc, rf, lua, lfa, lh, rua, rfa, rh;
     FReferenceSkeleton skel = BuildHumanoidSkelW7B(pelvis, s1, s2, chest, lt, lc, lf, rt, rc, rf, lua, lfa, lh, rua, rfa, rh);
 
@@ -718,8 +718,8 @@ OOOVIO_TEST(Wave7_Track7_PredictiveFootLockAndFullBodyIK) {
     CHECK(res.max_position_error_cm < 1.0);
 
     // 3. Render 1280x720 3D visualization of sloped ramp + FBIK articulated rig + effector target spheres
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track7_PredictiveFootLockAndFullBodyIK");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track7_PredictiveFootLockAndFullBodyIK");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(1280, 720, true, nullptr));
 
@@ -778,7 +778,7 @@ OOOVIO_TEST(Wave7_Track7_PredictiveFootLockAndFullBodyIK) {
 // ============================================================================
 // 13. Wave 7 Track 8a: Spatial Interest Grid + Quantized Transform Delta Codec
 // ============================================================================
-OOOVIO_TEST(Wave7_Track8_SpatialInterestGridAndQuantizedDelta) {
+OOO_TEST(Wave7_Track8_SpatialInterestGridAndQuantizedDelta) {
     FVioSpatialInterestGrid grid(1000.0);
     const Uuid7 client_id = Uuid7::New();
     const Uuid7 boss_id = Uuid7::New();
@@ -833,7 +833,7 @@ OOOVIO_TEST(Wave7_Track8_SpatialInterestGridAndQuantizedDelta) {
 // ============================================================================
 // 14. Wave 7 Track 8b: Server Rewind Lag-Compensated Hitscan
 // ============================================================================
-OOOVIO_TEST(Wave7_Track8_LagCompensatedHitscanRewind) {
+OOO_TEST(Wave7_Track8_LagCompensatedHitscanRewind) {
     FVioLagCompensatedHitscan lc(0.6);
     const Uuid7 attacker = Uuid7::New();
     const Uuid7 target = Uuid7::New();
@@ -872,7 +872,7 @@ OOOVIO_TEST(Wave7_Track8_LagCompensatedHitscanRewind) {
 // ============================================================================
 // 15. Wave 7 Track 8c: 4 New Wave 7 MCP Tools & Exact 114 Tool Count
 // ============================================================================
-OOOVIO_TEST(Wave7_Track8_NewMcpToolsAnd114Count) {
+OOO_TEST(Wave7_Track8_NewMcpToolsAnd114Count) {
     McpServer srv;
     McpServerConfig cfg;
     cfg.headless = true;
@@ -921,13 +921,13 @@ OOOVIO_TEST(Wave7_Track8_NewMcpToolsAnd114Count) {
     CHECK(nt->TryGetNumberField(TEXT("delta_compression_ratio"), d_ratio) && d_ratio >= 2.5);
 
     // 4. render_capture_gbuffer_views
-    if (ooovio_test::HasLivePlatformGpu()) {
+    if (ooo_test::HasLivePlatformGpu()) {
         auto gb = CallMcpW7(srv, 5, "render_capture_gbuffer_views", R"({"render_first":true,"include_base64":false})");
         CHECK(gb.IsValid());
         double gw = 0, gh = 0;
         CHECK(gb->TryGetNumberField(TEXT("width"), gw) && gw == 480.0);
         CHECK(gb->TryGetNumberField(TEXT("height"), gh) && gh == 270.0);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 
@@ -937,8 +937,8 @@ OOOVIO_TEST(Wave7_Track8_NewMcpToolsAnd114Count) {
 // ============================================================================
 // 16. Wave 7 Track 8d: 2x2 Diagnostic G-Buffer Contact Sheet (1280x720 PNG)
 // ============================================================================
-OOOVIO_TEST(Wave7_Track8_GBufferContactSheetCapture) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track8_GBufferContactSheetCapture");
+OOO_TEST(Wave7_Track8_GBufferContactSheetCapture) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track8_GBufferContactSheetCapture");
     McpServer srv;
     McpServerConfig cfg;
     cfg.headless = true;

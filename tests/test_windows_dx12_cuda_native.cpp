@@ -2,21 +2,21 @@
 
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/audio.h"
-#include "ooovio/bvh.h"
-#include "ooovio/hot_reload.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/vio_gpu_scene.h"
-#include "ooovio/vio_media.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_pcg.h"
-#include "ooovio/vio_script_x64_jit.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/vio_vsm.h"
-#include "ooovio/window.h"
+#include "ooo/audio.h"
+#include "ooo/bvh.h"
+#include "ooo/hot_reload.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/vio_gpu_scene.h"
+#include "ooo/vio_media.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_pcg.h"
+#include "ooo/vio_script_x64_jit.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/vio_vsm.h"
+#include "ooo/window.h"
 
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/PlayerController.h"
@@ -54,7 +54,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
 static GpuMat4 WinMakeIdentity() {
     GpuMat4 m{};
@@ -106,11 +106,11 @@ static void WinMakeCube(float half, uint8_t r, uint8_t g, uint8_t b,
 // ============================================================================
 // 1. DirectX 12 SM 6.5 Hardware Adapter, Capabilities, AAA Pipeline & Readbacks
 // ============================================================================
-OOOVIO_TEST(WindowsNative_Dx12CapabilitiesAndAAAFeatures) {
+OOO_TEST(WindowsNative_Dx12CapabilitiesAndAAAFeatures) {
     DX12DeviceInfo info = QueryDX12DeviceInfo();
     const bool hw_gpu = info.available;
     if (!hw_gpu) {
-        if (ooovio_test::RequireLiveGpu()) {
+        if (ooo_test::RequireLiveGpu()) {
             CHECK(false);
             return;
         }
@@ -122,7 +122,7 @@ OOOVIO_TEST(WindowsNative_Dx12CapabilitiesAndAAAFeatures) {
         CHECK(info.dedicated_video_mem >= 1024ull * 1024ull * 1024ull);
     }
 
-    const std::string cache_dir = ooovio_test::TempFilePath("ooovio_win_native_dxil_cache");
+    const std::string cache_dir = ooo_test::TempFilePath("ooo_win_native_dxil_cache");
     std::error_code ec;
     fs::remove_all(cache_dir, ec);
 
@@ -313,7 +313,7 @@ OOOVIO_TEST(WindowsNative_Dx12CapabilitiesAndAAAFeatures) {
     CHECK_EQ(sw, 1280); CHECK_EQ(sh, 720);
     CHECK_EQ(sheet.size(), static_cast<size_t>(1280u * 720u * 4u));
 
-    const std::string png_out = ooovio_test::ArtifactDir() + "/win_native_dx12_1280x720.png";
+    const std::string png_out = ooo_test::ArtifactDir() + "/win_native_dx12_1280x720.png";
     CHECK(dev->SaveLastFramePNG(png_out));
     CHECK(fs::is_regular_file(png_out, ec) && fs::file_size(png_out) > 8000u);
 
@@ -333,8 +333,8 @@ OOOVIO_TEST(WindowsNative_Dx12CapabilitiesAndAAAFeatures) {
 // ============================================================================
 // 2. Real NVIDIA CUDA 13.5 Kernel Parity (sm_89) & Zero-Copy DX12<->CUDA Interop
 // ============================================================================
-#ifdef OOOVIO_ENABLE_CUDA
-OOOVIO_TEST(WindowsNative_CudaRealKernelsAndInterop) {
+#ifdef OOO_ENABLE_CUDA
+OOO_TEST(WindowsNative_CudaRealKernelsAndInterop) {
     CudaDeviceInfo cinfo = QueryCudaDeviceInfo();
     CHECK(cinfo.available);
     CHECK(cinfo.device_count >= 1);
@@ -489,7 +489,7 @@ OOOVIO_TEST(WindowsNative_CudaRealKernelsAndInterop) {
 // ============================================================================
 // 3. Windows Native Subsystems: WASAPI, Media Foundation, Win32, Watcher, x64 JIT
 // ============================================================================
-OOOVIO_TEST(WindowsNative_AudioMediaWindowWatcherJit) {
+OOO_TEST(WindowsNative_AudioMediaWindowWatcherJit) {
     // 1. WASAPI backend query + safe start/stop
     auto backends = AudioEngine::QueryAvailableBackends();
     bool found_wasapi = false;
@@ -520,7 +520,7 @@ OOOVIO_TEST(WindowsNative_AudioMediaWindowWatcherJit) {
                 }
             }
         }
-        const std::string mp4 = ooovio_test::TempFilePath("ooovio_win_mf_roundtrip.mp4");
+        const std::string mp4 = ooo_test::TempFilePath("ooo_win_mf_roundtrip.mp4");
         std::error_code ec;
         fs::remove(mp4, ec);
         if (EncodeTestMp4VideoHardware(mp4, src, 30.0f)) {
@@ -531,7 +531,7 @@ OOOVIO_TEST(WindowsNative_AudioMediaWindowWatcherJit) {
             CHECK(dec.size() >= 3u);
             CHECK_EQ(dec[0].Width, VW);
             CHECK_EQ(dec[0].Height, VH);
-        } else if (ooovio_test::RequireLiveGpu()) {
+        } else if (ooo_test::RequireLiveGpu()) {
             CHECK(false);
         } else {
             std::printf("  [SKIP] Media Foundation H.264 MFT unavailable on host\n");
@@ -542,7 +542,7 @@ OOOVIO_TEST(WindowsNative_AudioMediaWindowWatcherJit) {
     // 3. Win32 PlatformWindow + XInput gamepad mapping
     {
         PlatformWindow win;
-        CHECK(win.Create("ooovio-win-test", 320, 180, true));
+        CHECK(win.Create("ooo-win-test", 320, 180, true));
         UWorld* w = NewObject<UWorld>(nullptr, TEXT("WinInputWorld"));
         APlayerController* pc = w->SpawnActor<APlayerController>();
         GamepadInputState gs{};
@@ -556,7 +556,7 @@ OOOVIO_TEST(WindowsNative_AudioMediaWindowWatcherJit) {
 
     // 4. Windows kernel directory watcher
     {
-        const std::string fpath = ooovio_test::TempFilePath("ooovio_win_watcher_test.hlsl");
+        const std::string fpath = ooo_test::TempFilePath("ooo_win_watcher_test.hlsl");
         { std::ofstream f(fpath, std::ios::trunc); f << "// v1\n"; }
         FVioHotReloader hr;
         CHECK(hr.WatchFile(fpath));
@@ -620,10 +620,10 @@ OOOVIO_TEST(WindowsNative_AudioMediaWindowWatcherJit) {
     }
 }
 
-OOOVIO_TEST(WindowsNative_Dx12VisBufSm66BindlessAndPersistentPerf) {
+OOO_TEST(WindowsNative_Dx12VisBufSm66BindlessAndPersistentPerf) {
     DX12DeviceInfo info = QueryDX12DeviceInfo();
     if (!info.available) {
-        OOOVIO_SKIP_TEST("WindowsNative_Dx12VisBufSm66BindlessAndPersistentPerf: no live hardware DX12 GPU");
+        OOO_SKIP_TEST("WindowsNative_Dx12VisBufSm66BindlessAndPersistentPerf: no live hardware DX12 GPU");
     }
 
     auto dev = CreateDX12RHIDevice();
@@ -753,10 +753,10 @@ OOOVIO_TEST(WindowsNative_Dx12VisBufSm66BindlessAndPersistentPerf) {
     dev->Shutdown();
 }
 
-OOOVIO_TEST(WindowsNative_Dx12GpuSceneRing100kDirtyStreaming) {
+OOO_TEST(WindowsNative_Dx12GpuSceneRing100kDirtyStreaming) {
     DX12DeviceInfo info = QueryDX12DeviceInfo();
     if (!info.available) {
-        OOOVIO_SKIP_TEST("WindowsNative_Dx12GpuSceneRing100kDirtyStreaming: no live hardware DX12 GPU");
+        OOO_SKIP_TEST("WindowsNative_Dx12GpuSceneRing100kDirtyStreaming: no live hardware DX12 GPU");
     }
 
     auto dev = CreateDX12RHIDevice();
@@ -816,8 +816,8 @@ OOOVIO_TEST(WindowsNative_Dx12GpuSceneRing100kDirtyStreaming) {
     dev->Shutdown();
 }
 
-OOOVIO_TEST(WindowsNative_Vulkan13Win32SwapchainAndCudaInterop) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("WindowsNative_Vulkan13Win32SwapchainAndCudaInterop");
+OOO_TEST(WindowsNative_Vulkan13Win32SwapchainAndCudaInterop) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("WindowsNative_Vulkan13Win32SwapchainAndCudaInterop");
     // 1. Live NVIDIA Vulkan 1.3 SPIR-V + VK_KHR_win32_surface swapchain presentation
     PlatformWindow win;
     const bool win_ok = win.Create("ooo-engine Vulkan Win32 Test", 320, 180, false);
@@ -842,7 +842,7 @@ OOOVIO_TEST(WindowsNative_Vulkan13Win32SwapchainAndCudaInterop) {
     vk->Shutdown();
     win.Destroy();
 
-#ifdef OOOVIO_ENABLE_CUDA
+#ifdef OOO_ENABLE_CUDA
     // 2. Zero-copy Vulkan 1.3 <-> CUDA external memory + timeline semaphore interop
     float max_err = 999.0f;
     CHECK(VerifyVulkanCudaExternalInterop(128u, &max_err));
@@ -852,11 +852,11 @@ OOOVIO_TEST(WindowsNative_Vulkan13Win32SwapchainAndCudaInterop) {
 #endif
 }
 
-OOOVIO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
+OOO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
     // 1. Windowed PlatformWindow: Raw Input (mouse/keyboard/HID gamepad), XInput, WGI probe, hot-plug messages
     {
         PlatformWindow win;
-        const bool created = win.Create("ooovio-win-input-diag", 320, 180, false);
+        const bool created = win.Create("ooo-win-input-diag", 320, 180, false);
         CHECK(created);
         if (created) {
             const PlatformInputDiagnostics d0 = win.GetInputDiagnostics();
@@ -900,7 +900,7 @@ OOOVIO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
 
     // 2. 3x consecutive BuildProject + FVioModuleHotReloader::ReloadProjectModule (shadow DLL + PDB copy, zero locks)
     {
-        const fs::path proj_dir = ooovio_test::TempFilePath("ooovio_win_hotreload_3x");
+        const fs::path proj_dir = ooo_test::TempFilePath("ooo_win_hotreload_3x");
         std::error_code ec;
         fs::remove_all(proj_dir, ec);
         const fs::path src_dir = proj_dir / "Source" / "HotMod";
@@ -934,7 +934,7 @@ OOOVIO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
             CHECK(rep.restored_actors >= 1u);
             CHECK(!rep.active_dylib_path.empty());
             CHECK(seen_paths.insert(rep.active_dylib_path).second);
-            CHECK(rep.active_dylib_path.find(".ooovio_shadow") != std::string::npos);
+            CHECK(rep.active_dylib_path.find(".ooo_shadow") != std::string::npos);
 
             fs::path shadow_pdb = fs::path(rep.active_dylib_path);
             shadow_pdb.replace_extension(".pdb");
@@ -992,7 +992,7 @@ OOOVIO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
                 }
             }
         }
-        const std::string mp4 = ooovio_test::TempFilePath("ooovio_win_mf_b2_roundtrip.mp4");
+        const std::string mp4 = ooo_test::TempFilePath("ooo_win_mf_b2_roundtrip.mp4");
         std::error_code ec;
         fs::remove(mp4, ec);
         if (EncodeTestMp4VideoHardware(mp4, src, 30.0f)) {
@@ -1005,7 +1005,7 @@ OOOVIO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
             CHECK_EQ(dec[0].Height, VH);
             std::printf("  [Win32 MediaFoundation] encoded+decoded %zu frames (%dx%d %.1ffps)\n",
                         dec.size(), dec[0].Width, dec[0].Height, fps);
-        } else if (ooovio_test::RequireLiveGpu()) {
+        } else if (ooo_test::RequireLiveGpu()) {
             CHECK(false);
         } else {
             std::printf("  [SKIP] Media Foundation H.264 MFT unavailable on host\n");
@@ -1017,31 +1017,31 @@ OOOVIO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
 // ============================================================================
 // Issue #13: DX12 Debug Layer, GPU-Based Validation (GBV) & Agility SDK Audit
 // ============================================================================
-OOOVIO_TEST(WindowsNative_Dx12DebugLayerAndGbvValidation) {
+OOO_TEST(WindowsNative_Dx12DebugLayerAndGbvValidation) {
     auto saveEnv = [](const char* name) -> std::string {
         const char* v = std::getenv(name);
         return v ? std::string(v) : std::string();
     };
-    const bool had_dbg = (std::getenv("OOOVIO_DX12_DEBUG") != nullptr);
-    const bool had_gbv = (std::getenv("OOOVIO_DX12_GBV") != nullptr);
-    const bool had_req = (std::getenv("OOOVIO_DX12_REQUIRE_DEBUG") != nullptr);
-    const std::string prev_dbg = saveEnv("OOOVIO_DX12_DEBUG");
-    const std::string prev_gbv = saveEnv("OOOVIO_DX12_GBV");
-    const std::string prev_req = saveEnv("OOOVIO_DX12_REQUIRE_DEBUG");
+    const bool had_dbg = (std::getenv("OOO_DX12_DEBUG") != nullptr);
+    const bool had_gbv = (std::getenv("OOO_DX12_GBV") != nullptr);
+    const bool had_req = (std::getenv("OOO_DX12_REQUIRE_DEBUG") != nullptr);
+    const std::string prev_dbg = saveEnv("OOO_DX12_DEBUG");
+    const std::string prev_gbv = saveEnv("OOO_DX12_GBV");
+    const std::string prev_req = saveEnv("OOO_DX12_REQUIRE_DEBUG");
 
     struct EnvGuard {
         bool hd, hg, hr;
         std::string pd, pg, pr;
         ~EnvGuard() {
-            _putenv_s("OOOVIO_DX12_DEBUG", hd ? pd.c_str() : "");
-            _putenv_s("OOOVIO_DX12_GBV", hg ? pg.c_str() : "");
-            _putenv_s("OOOVIO_DX12_REQUIRE_DEBUG", hr ? pr.c_str() : "");
+            _putenv_s("OOO_DX12_DEBUG", hd ? pd.c_str() : "");
+            _putenv_s("OOO_DX12_GBV", hg ? pg.c_str() : "");
+            _putenv_s("OOO_DX12_REQUIRE_DEBUG", hr ? pr.c_str() : "");
         }
     } guard{had_dbg, had_gbv, had_req, prev_dbg, prev_gbv, prev_req};
 
-    _putenv_s("OOOVIO_DX12_DEBUG", "1");
-    _putenv_s("OOOVIO_DX12_GBV", "1");
-    _putenv_s("OOOVIO_DX12_REQUIRE_DEBUG", "");
+    _putenv_s("OOO_DX12_DEBUG", "1");
+    _putenv_s("OOO_DX12_GBV", "1");
+    _putenv_s("OOO_DX12_REQUIRE_DEBUG", "");
 
     auto dev = CreateDX12RHIDevice();
     CHECK(dev != nullptr);
@@ -1103,7 +1103,7 @@ OOOVIO_TEST(WindowsNative_Dx12DebugLayerAndGbvValidation) {
         std::snprintf(msg, sizeof(msg),
                       "DX12 Debug Layer unavailable (hr=0x%08X); install Windows Graphics Tools or Agility SDK debug layer",
                       init_diag.last_debug_hresult);
-        OOOVIO_SKIP_TEST(msg);
+        OOO_SKIP_TEST(msg);
     }
 }
 

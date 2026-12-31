@@ -1,4 +1,4 @@
-#include "ooovio/zen_package.h"
+#include "ooo/zen_package.h"
 #include "Hash/Blake3.h"
 
 #include <algorithm>
@@ -6,7 +6,7 @@
 #include <cstring>
 #include <unordered_map>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -672,4 +672,4 @@ bool FVioUnversionedSchemaRegistry::DecodeWithSchema(UObject* obj, const uint8_t
     return DecodeUnversionedProperties(obj, data, size, out_consumed);
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -1,14 +1,14 @@
 #include "test_framework.h"
-#include "ooovio/uht.h"
-#include "ooovio/builder.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/umap_loader.h"
-#include "ooovio/uuid7.h"
-#include "ooovio/job_system.h"
-#include "ooovio/engine_host.h"
+#include "ooo/uht.h"
+#include "ooo/builder.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/texture_decode.h"
+#include "ooo/material_compiler.h"
+#include "ooo/umap_loader.h"
+#include "ooo/uuid7.h"
+#include "ooo/job_system.h"
+#include "ooo/engine_host.h"
 #include "ue/Animation/AnimSequence.h"
 #include "ue/Camera/CameraActor.h"
 #include "ue/GameFramework/GameModeBase.h"
@@ -232,8 +232,8 @@ static void AppendClassicProp(BinWriter& pw, int32_t name_idx, int32_t type_idx,
 
 } // namespace
 
-OOOVIO_TEST(uht_interface_rpc_struct_and_gen_cpp) {
-    fs::path dir = fs::temp_directory_path() / ("ooovio_uht_ar_" + ooovio::Uuid7::New().ToString());
+OOO_TEST(uht_interface_rpc_struct_and_gen_cpp) {
+    fs::path dir = fs::temp_directory_path() / ("ooo_uht_ar_" + ooo::Uuid7::New().ToString());
     fs::create_directories(dir);
     fs::path hdr = dir / "SampleCombat.h";
     fs::path gen = dir / "SampleCombat.generated.h";
@@ -275,7 +275,7 @@ OOOVIO_TEST(uht_interface_rpc_struct_and_gen_cpp) {
           << "};\n";
     }
 
-    auto res = ooovio::RunUhtOnHeader(hdr.string(), gen.string(), "SampleMod");
+    auto res = ooo::RunUhtOnHeader(hdr.string(), gen.string(), "SampleMod");
     CHECK(res.ok);
     CHECK(res.generated);
     CHECK(!res.gen_cpp_path.empty());
@@ -293,13 +293,13 @@ OOOVIO_TEST(uht_interface_rpc_struct_and_gen_cpp) {
     CHECK(gtxt.find("ServerApplyHit_Implementation") != std::string::npos);
     CHECK(gtxt.find("MulticastHitFx_Implementation") != std::string::npos);
     CHECK(gtxt.find("OnDiedEvent") != std::string::npos);
-    CHECK(gtxt.find("_ooovio_create_inst") != std::string::npos);
+    CHECK(gtxt.find("_ooo_create_inst") != std::string::npos);
 
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
-OOOVIO_TEST(build_skips_editor_modules) {
-    fs::path dir = fs::temp_directory_path() / ("ooovio bld ed " + ooovio::Uuid7::New().ToString());
+OOO_TEST(build_skips_editor_modules) {
+    fs::path dir = fs::temp_directory_path() / ("ooo bld ed " + ooo::Uuid7::New().ToString());
     fs::create_directories(dir / "Source" / "TestRuntimeMod");
     fs::create_directories(dir / "Source" / "TestEditorMod");
     fs::path uproj = dir / "EditorSkipTest.uproject";
@@ -341,10 +341,10 @@ OOOVIO_TEST(build_skips_editor_modules) {
         }
     } cwd_guard(fs::temp_directory_path());
 
-    ooovio::BuildOptions bo;
+    ooo::BuildOptions bo;
     bo.uproject_path = uproj.string();
     bo.clean = true;
-    auto br = ooovio::BuildProject(bo);
+    auto br = ooo::BuildProject(bo);
     CHECK(br.ok);
     CHECK_EQ(br.built_modules.size(), static_cast<size_t>(1));
     if (!br.built_modules.empty()) {
@@ -354,8 +354,8 @@ OOOVIO_TEST(build_skips_editor_modules) {
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
-OOOVIO_TEST(uasset_multiversion_headers_and_properties) {
-    fs::path dir = fs::temp_directory_path() / ("ooovio_mv_uasset_" + ooovio::Uuid7::New().ToString());
+OOO_TEST(uasset_multiversion_headers_and_properties) {
+    fs::path dir = fs::temp_directory_path() / ("ooo_mv_uasset_" + ooo::Uuid7::New().ToString());
     fs::create_directories(dir);
 
     const std::vector<std::string> names = {
@@ -388,9 +388,9 @@ OOOVIO_TEST(uasset_multiversion_headers_and_properties) {
 
         fs::path p = dir / "pkg_v1018.uasset";
         CHECK(WriteSyntheticPackage(p.string(), -9, 522, 1018, names, imports, {{-2, 0, 0, 0, 14, pw.buf}}));
-        ooovio::ParsedUAsset asset;
-        std::vector<ooovio::ParsedExportProps> props;
-        CHECK(ooovio::LoadLevelPackageProps(p.string(), asset, props));
+        ooo::ParsedUAsset asset;
+        std::vector<ooo::ParsedExportProps> props;
+        CHECK(ooo::LoadLevelPackageProps(p.string(), asset, props));
         CHECK_EQ(asset.package_format_version, 1018);
         CHECK_EQ(props.size(), static_cast<size_t>(1));
         CHECK(props[0].has_location);
@@ -411,9 +411,9 @@ OOOVIO_TEST(uasset_multiversion_headers_and_properties) {
 
         fs::path p = dir / "pkg_v1009.uasset";
         CHECK(WriteSyntheticPackage(p.string(), -8, 522, 1009, names, imports, {{-2, 0, 0, 0, 14, pw.buf}}));
-        ooovio::ParsedUAsset asset;
-        std::vector<ooovio::ParsedExportProps> props;
-        CHECK(ooovio::LoadLevelPackageProps(p.string(), asset, props));
+        ooo::ParsedUAsset asset;
+        std::vector<ooo::ParsedExportProps> props;
+        CHECK(ooo::LoadLevelPackageProps(p.string(), asset, props));
         CHECK_EQ(asset.legacy_file_version, -8);
         CHECK_EQ(asset.package_format_version, 1009);
         CHECK_EQ(props.size(), static_cast<size_t>(1));
@@ -432,9 +432,9 @@ OOOVIO_TEST(uasset_multiversion_headers_and_properties) {
 
         fs::path p = dir / "pkg_v522.uasset";
         CHECK(WriteSyntheticPackage(p.string(), -7, 522, 0, names, imports, {{-2, 0, 0, 0, 14, pw.buf}}));
-        ooovio::ParsedUAsset asset;
-        std::vector<ooovio::ParsedExportProps> props;
-        CHECK(ooovio::LoadLevelPackageProps(p.string(), asset, props));
+        ooo::ParsedUAsset asset;
+        std::vector<ooo::ParsedExportProps> props;
+        CHECK(ooo::LoadLevelPackageProps(p.string(), asset, props));
         CHECK_EQ(asset.legacy_file_version, -7);
         CHECK_EQ(asset.package_format_version, 0);
         CHECK_EQ(props.size(), static_cast<size_t>(1));
@@ -447,8 +447,8 @@ OOOVIO_TEST(uasset_multiversion_headers_and_properties) {
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
-OOOVIO_TEST(umap_binary_loader_transforms_lights_and_player_start) {
-    fs::path dir = fs::temp_directory_path() / ("ooovio_umap_bin_" + ooovio::Uuid7::New().ToString());
+OOO_TEST(umap_binary_loader_transforms_lights_and_player_start) {
+    fs::path dir = fs::temp_directory_path() / ("ooo_umap_bin_" + ooo::Uuid7::New().ToString());
     fs::create_directories(dir);
 
     const std::vector<std::string> names = {
@@ -565,7 +565,7 @@ OOOVIO_TEST(umap_binary_loader_transforms_lights_and_player_start) {
     }));
 
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("SynthUmapWorld"));
-    auto lr = ooovio::LoadLevelIntoWorld(world, map_path.string());
+    auto lr = ooo::LoadLevelIntoWorld(world, map_path.string());
     CHECK(lr.ok);
     CHECK_EQ(lr.meshes_bound, 2);
     CHECK_EQ(lr.lights_spawned, 2);
@@ -603,8 +603,8 @@ OOOVIO_TEST(umap_binary_loader_transforms_lights_and_player_start) {
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
-OOOVIO_TEST(blueprint_parent_resolution_and_material_tint) {
-    fs::path dir = fs::temp_directory_path() / ("ooovio_bp_res_" + ooovio::Uuid7::New().ToString());
+OOO_TEST(blueprint_parent_resolution_and_material_tint) {
+    fs::path dir = fs::temp_directory_path() / ("ooo_bp_res_" + ooo::Uuid7::New().ToString());
     fs::create_directories(dir);
 
     const std::vector<std::string> names = {
@@ -638,8 +638,8 @@ OOOVIO_TEST(blueprint_parent_resolution_and_material_tint) {
         {-4, 0, 0, 0, 12, e2.buf},
     }));
 
-    ooovio::ParsedBlueprintInfo info;
-    CHECK(ooovio::InspectBlueprintAsset(bp_path.string(), info));
+    ooo::ParsedBlueprintInfo info;
+    CHECK(ooo::InspectBlueprintAsset(bp_path.string(), info));
     CHECK_EQ(info.native_parent_script_path, std::string("/Script/Engine.GameModeBase"));
     auto it = info.component_templates.find("MeshComp");
     CHECK(it != info.component_templates.end());
@@ -664,7 +664,7 @@ OOOVIO_TEST(blueprint_parent_resolution_and_material_tint) {
     fs::remove_all(dir, ec);
 }
 
-OOOVIO_TEST(png_decoder_zlib_roundtrip) {
+OOO_TEST(png_decoder_zlib_roundtrip) {
     // Build a 6x5 RGBA8 image exercising all 5 PNG scanline filters (0..4) and split IDAT chunks
     constexpr int W = 6, H = 5;
     std::vector<uint8_t> expected(W * H * 4);
@@ -738,14 +738,14 @@ OOOVIO_TEST(png_decoder_zlib_roundtrip) {
 
     int dw = 0, dh = 0;
     std::vector<uint8_t> decoded;
-    CHECK(ooovio::DecodePngToRGBA8(png.data(), png.size(), dw, dh, decoded));
+    CHECK(ooo::DecodePngToRGBA8(png.data(), png.size(), dw, dh, decoded));
     CHECK_EQ(dw, W);
     CHECK_EQ(dh, H);
     CHECK_EQ(decoded.size(), expected.size());
     CHECK(decoded == expected);
 
     // Also verify UE4 chunked-zlib bulk-data Texture2D decoding via LoadUAssetFile
-    fs::path dir = fs::temp_directory_path() / ("ooovio_png_uasset_" + ooovio::Uuid7::New().ToString());
+    fs::path dir = fs::temp_directory_path() / ("ooo_png_uasset_" + ooo::Uuid7::New().ToString());
     fs::create_directories(dir);
     uLongf csz = compressBound(static_cast<uLong>(png.size()));
     std::vector<uint8_t> cpng(csz);
@@ -768,8 +768,8 @@ OOOVIO_TEST(png_decoder_zlib_roundtrip) {
     fs::path upath = dir / "TestPngTex.uasset";
     CHECK(WriteSyntheticPackage(upath.string(), -7, 522, 0, names, imports, {{-2, 0, 0, 0, 5, tex_exp.buf}}));
 
-    ooovio::ParsedUAsset parsed;
-    CHECK(ooovio::LoadUAssetFile(upath.string(), parsed, true));
+    ooo::ParsedUAsset parsed;
+    CHECK(ooo::LoadUAssetFile(upath.string(), parsed, true));
     CHECK(parsed.has_texture);
     CHECK_EQ(parsed.texture.width, W);
     CHECK_EQ(parsed.texture.height, H);
@@ -780,16 +780,16 @@ OOOVIO_TEST(png_decoder_zlib_roundtrip) {
     fs::remove_all(dir, ec);
 }
 
-OOOVIO_TEST(material_triplanar_grid_and_editor_only_pins) {
+OOO_TEST(material_triplanar_grid_and_editor_only_pins) {
     // 1. WorldTriplanarGrid MSL + HLSL compilation with per-instance parameter overrides
-    ooovio::UMaterialGraph grid_graph;
+    ooo::UMaterialGraph grid_graph;
     grid_graph.name = "M_PrototypeGrid_Test";
-    ooovio::FMaterialExprNode grid_n;
-    grid_n.kind = ooovio::EMaterialExprKind::WorldTriplanarGrid;
+    ooo::FMaterialExprNode grid_n;
+    grid_n.kind = ooo::EMaterialExprKind::WorldTriplanarGrid;
     grid_graph.BaseColor = grid_graph.AddNode(grid_n);
 
-    ooovio::FMaterialExprNode rough_n;
-    rough_n.kind = ooovio::EMaterialExprKind::ScalarParam;
+    ooo::FMaterialExprNode rough_n;
+    rough_n.kind = ooo::EMaterialExprKind::ScalarParam;
     rough_n.param_name = "Roughness";
     rough_n.scalar_value = 0.8f;
     grid_graph.Roughness = grid_graph.AddNode(rough_n);
@@ -800,7 +800,7 @@ OOOVIO_TEST(material_triplanar_grid_and_editor_only_pins) {
         {"TopSurfaceColor", {0.0998f, 0.1802f, 0.2823f, 1.0f}}
     };
 
-    auto msl = ooovio::CompileMaterialGraphFullPbrMsl(grid_graph, &scalar_ov, &vec_ov);
+    auto msl = ooo::CompileMaterialGraphFullPbrMsl(grid_graph, &scalar_ov, &vec_ov);
     CHECK(msl.ok);
     CHECK(msl.source.find("kDefaultMatParams") != std::string::npos);
     CHECK(msl.source.find("0.5781f") != std::string::npos);
@@ -808,50 +808,50 @@ OOOVIO_TEST(material_triplanar_grid_and_editor_only_pins) {
     CHECK(msl.source.find("fwidth(") != std::string::npos);
     CHECK(msl.source.find("CustomSampleCascadeShadow") != std::string::npos);
 
-    auto hlsl = ooovio::CompileMaterialGraph(grid_graph, ooovio::EShaderTargetLang::DirectX12HLSL);
+    auto hlsl = ooo::CompileMaterialGraph(grid_graph, ooo::EShaderTargetLang::DirectX12HLSL);
     CHECK(hlsl.ok);
     CHECK(hlsl.source.find("frac(") != std::string::npos);
     CHECK(hlsl.source.find("lerp(") != std::string::npos);
 
     // 2. Channel swizzle (TextureSample.g -> Lerp.Alpha) + unconnected Multiply B constant fallback
-    ooovio::UMaterialGraph coin_graph;
+    ooo::UMaterialGraph coin_graph;
     coin_graph.name = "M_Coin_Test";
-    ooovio::FMaterialExprNode c_gold;
-    c_gold.kind = ooovio::EMaterialExprKind::Constant3;
+    ooo::FMaterialExprNode c_gold;
+    c_gold.kind = ooo::EMaterialExprKind::Constant3;
     c_gold.vec3_value[0] = 0.8f; c_gold.vec3_value[1] = 0.3f; c_gold.vec3_value[2] = 0.0f;
     auto id_gold = coin_graph.AddNode(c_gold);
 
-    ooovio::FMaterialExprNode c_white;
-    c_white.kind = ooovio::EMaterialExprKind::Constant3;
+    ooo::FMaterialExprNode c_white;
+    c_white.kind = ooo::EMaterialExprKind::Constant3;
     c_white.vec3_value[0] = 0.847f; c_white.vec3_value[1] = 0.847f; c_white.vec3_value[2] = 0.847f;
     auto id_white = coin_graph.AddNode(c_white);
 
-    ooovio::FMaterialExprNode tex_n;
-    tex_n.kind = ooovio::EMaterialExprKind::TextureSample;
+    ooo::FMaterialExprNode tex_n;
+    tex_n.kind = ooo::EMaterialExprKind::TextureSample;
     auto id_tex = coin_graph.AddNode(tex_n);
 
-    ooovio::FMaterialExprNode lerp_n;
-    lerp_n.kind = ooovio::EMaterialExprKind::Lerp;
+    ooo::FMaterialExprNode lerp_n;
+    lerp_n.kind = ooo::EMaterialExprKind::Lerp;
     lerp_n.input_a = id_gold;
     lerp_n.input_b = id_white;
     lerp_n.input_c = id_tex;
     lerp_n.input_c_channel = 2; // Green channel (.y)
     auto id_lerp = coin_graph.AddNode(lerp_n);
 
-    ooovio::FMaterialExprNode mul_n;
-    mul_n.kind = ooovio::EMaterialExprKind::Multiply;
+    ooo::FMaterialExprNode mul_n;
+    mul_n.kind = ooo::EMaterialExprKind::Multiply;
     mul_n.input_a = id_lerp;
     mul_n.scalar_value = 1.0f; // unconnected B defaults to ConstB
     coin_graph.BaseColor = coin_graph.AddNode(mul_n);
 
-    auto coin_msl = ooovio::CompileMaterialGraphFullPbrMsl(coin_graph);
+    auto coin_msl = ooo::CompileMaterialGraphFullPbrMsl(coin_graph);
     CHECK(coin_msl.ok);
     CHECK(coin_msl.source.find(".y)") != std::string::npos);
     CHECK(coin_msl.source.find("* float3(1.0f, 1.0f, 1.0f)") != std::string::npos);
 }
 
-OOOVIO_TEST(anim_sequence_control_rig_channel_extraction) {
-    fs::path dir = fs::temp_directory_path() / ("ooovio_cr_anim_" + ooovio::Uuid7::New().ToString());
+OOO_TEST(anim_sequence_control_rig_channel_extraction) {
+    fs::path dir = fs::temp_directory_path() / ("ooo_cr_anim_" + ooo::Uuid7::New().ToString());
     fs::create_directories(dir);
 
     const std::vector<std::string> names = {
@@ -937,7 +937,7 @@ OOOVIO_TEST(anim_sequence_control_rig_channel_extraction) {
 
     UAnimSequence* anim = nullptr;
     std::string err;
-    CHECK(ooovio::ExtractUAssetAnimSequence(anim_path.string(), anim, &err));
+    CHECK(ooo::ExtractUAssetAnimSequence(anim_path.string(), anim, &err));
     CHECK(anim != nullptr);
     if (anim) {
         CHECK_NEAR(anim->SequenceLength, 4.0, 1e-4);
@@ -959,14 +959,14 @@ OOOVIO_TEST(anim_sequence_control_rig_channel_extraction) {
     fs::remove_all(dir, ec);
 }
 
-OOOVIO_TEST(nested_parallel_for_deadlock_free) {
+OOO_TEST(nested_parallel_for_deadlock_free) {
     std::atomic<int64_t> total_iters{0};
     std::atomic<int64_t> weighted_sum{0};
     constexpr size_t kOuter = 64;
     constexpr size_t kInner = 32;
-    ooovio::JobSystem::Get().ParallelFor(kOuter, 1, [&](size_t b0, size_t e0) {
+    ooo::JobSystem::Get().ParallelFor(kOuter, 1, [&](size_t b0, size_t e0) {
         for (size_t i = b0; i < e0; ++i) {
-            ooovio::JobSystem::Get().ParallelFor(kInner, 1, [&](size_t b1, size_t e1) {
+            ooo::JobSystem::Get().ParallelFor(kInner, 1, [&](size_t b1, size_t e1) {
                 for (size_t j = b1; j < e1; ++j) {
                     total_iters.fetch_add(1, std::memory_order_relaxed);
                     weighted_sum.fetch_add(static_cast<int64_t>(i * kInner + j), std::memory_order_relaxed);
@@ -980,12 +980,12 @@ OOOVIO_TEST(nested_parallel_for_deadlock_free) {
     CHECK_EQ(weighted_sum.load(), expected_sum);
 }
 
-OOOVIO_TEST(agame_mode_and_blueprint_only_bootstrap_fallback) {
+OOO_TEST(agame_mode_and_blueprint_only_bootstrap_fallback) {
     UClass* gm_cls = AGameMode::StaticClass();
     CHECK(gm_cls != nullptr);
     CHECK(gm_cls->IsChildOf(AGameModeBase::StaticClass()));
 
-    fs::path dir = fs::temp_directory_path() / ("ooovio_bponly_" + ooovio::Uuid7::New().ToString());
+    fs::path dir = fs::temp_directory_path() / ("ooo_bponly_" + ooo::Uuid7::New().ToString());
     fs::create_directories(dir / "Config");
     fs::create_directories(dir / "Content");
     fs::path uproj = dir / "BpOnlySample.uproject";
@@ -999,8 +999,8 @@ OOOVIO_TEST(agame_mode_and_blueprint_only_bootstrap_fallback) {
           << "GlobalDefaultGameMode=/Game/Blueprints/BP_MissingGameMode.BP_MissingGameMode_C\n";
     }
 
-    ooovio::ProjectBootstrapResult boot;
-    CHECK(ooovio::BootstrapProjectWorld(uproj.string(), "", {}, 640, 360, boot));
+    ooo::ProjectBootstrapResult boot;
+    CHECK(ooo::BootstrapProjectWorld(uproj.string(), "", {}, 640, 360, boot));
     CHECK(boot.ok);
     CHECK(boot.world != nullptr);
     CHECK(boot.game_mode != nullptr);
@@ -1009,7 +1009,7 @@ OOOVIO_TEST(agame_mode_and_blueprint_only_bootstrap_fallback) {
     fs::remove_all(dir, ec);
 }
 
-OOOVIO_TEST(ue53_tscf_png_stored_deflate_and_rm_classification) {
+OOO_TEST(ue53_tscf_png_stored_deflate_and_rm_classification) {
     // Build a valid stored-deflate (zlib level 0) 4x2 RGBA PNG mirroring UE 5.3 TSCF_PNG payloads
     constexpr uint32_t kW = 4, kH = 2;
     std::vector<uint8_t> raw_scanlines;
@@ -1059,7 +1059,7 @@ OOOVIO_TEST(ue53_tscf_png_stored_deflate_and_rm_classification) {
 
     int dw = 0, dh = 0;
     std::vector<uint8_t> decoded;
-    CHECK(ooovio::DecodePngToRGBA8(png.data(), png.size(), dw, dh, decoded));
+    CHECK(ooo::DecodePngToRGBA8(png.data(), png.size(), dw, dh, decoded));
     CHECK_EQ(dw, static_cast<int>(kW));
     CHECK_EQ(dh, static_cast<int>(kH));
     CHECK_EQ(decoded.size(), static_cast<size_t>(kW * kH * 4));
@@ -1069,23 +1069,23 @@ OOOVIO_TEST(ue53_tscf_png_stored_deflate_and_rm_classification) {
     CHECK_EQ(decoded[3], static_cast<uint8_t>(255));
 }
 
-OOOVIO_TEST(cropout_ue53_real_project_validation) {
-    const fs::path proj_root = ooovio_test::CropoutRoot();
+OOO_TEST(cropout_ue53_real_project_validation) {
+    const fs::path proj_root = ooo_test::CropoutRoot();
     const fs::path uproj = proj_root / "CropoutSampleProject.uproject";
-    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
+    if (!fs::exists(uproj)) OOO_SKIP_TEST("optional sample project not present");
 
     // 1. UE 5.3 inline 136-byte FSoftSkinVertex SkeletalMeshes
     {
-        ooovio::ParsedUAsset sk_vil;
-        CHECK(ooovio::LoadUAssetFile((proj_root / "Content/Characters/Meshes/SKM_Villager.uasset").string(), sk_vil, true));
+        ooo::ParsedUAsset sk_vil;
+        CHECK(ooo::LoadUAssetFile((proj_root / "Content/Characters/Meshes/SKM_Villager.uasset").string(), sk_vil, true));
         CHECK(sk_vil.has_skeletal_mesh);
         CHECK_EQ(sk_vil.mesh.positions.size(), static_cast<size_t>(7977));
         CHECK_EQ(sk_vil.mesh.triangle_count, 14140u);
         CHECK_EQ(sk_vil.bones.size(), static_cast<size_t>(35));
         CHECK_EQ(sk_vil.mesh.skin_weights.size(), static_cast<size_t>(7977));
 
-        ooovio::ParsedUAsset sk_hat;
-        CHECK(ooovio::LoadUAssetFile((proj_root / "Content/Characters/Meshes/Hats/SKM_Gatherer.uasset").string(), sk_hat, true));
+        ooo::ParsedUAsset sk_hat;
+        CHECK(ooo::LoadUAssetFile((proj_root / "Content/Characters/Meshes/Hats/SKM_Gatherer.uasset").string(), sk_hat, true));
         CHECK(sk_hat.has_skeletal_mesh);
         CHECK_EQ(sk_hat.mesh.positions.size(), static_cast<size_t>(5498));
         CHECK_EQ(sk_hat.mesh.triangle_count, 10176u);
@@ -1095,8 +1095,8 @@ OOOVIO_TEST(cropout_ue53_real_project_validation) {
 
     // 2. UE 5.3 TSCF_PNG + TSF_BGRA8 Texture2D decoding
     {
-        ooovio::ParsedUAsset tex;
-        CHECK(ooovio::LoadUAssetFile((proj_root / "Content/Environment/Materials/Textures/House_01_A.uasset").string(), tex, true));
+        ooo::ParsedUAsset tex;
+        CHECK(ooo::LoadUAssetFile((proj_root / "Content/Environment/Materials/Textures/House_01_A.uasset").string(), tex, true));
         CHECK(tex.has_texture);
         CHECK_EQ(tex.texture.width, 4096);
         CHECK_EQ(tex.texture.height, 4096);
@@ -1115,13 +1115,13 @@ OOOVIO_TEST(cropout_ue53_real_project_validation) {
 
     // 3. StaticMesh & Overview.umap full bootstrap + focused auto-camera framing
     {
-        ooovio::ParsedUAsset sm;
-        CHECK(ooovio::LoadUAssetFile((proj_root / "Content/Environment/Meshes/Building/SM_House_01.uasset").string(), sm, true));
+        ooo::ParsedUAsset sm;
+        CHECK(ooo::LoadUAssetFile((proj_root / "Content/Environment/Meshes/Building/SM_House_01.uasset").string(), sm, true));
         CHECK(sm.has_static_mesh);
         CHECK_EQ(sm.mesh.triangle_count, 18805u);
 
-        ooovio::ProjectBootstrapResult boot;
-        CHECK(ooovio::BootstrapProjectWorld(
+        ooo::ProjectBootstrapResult boot;
+        CHECK(ooo::BootstrapProjectWorld(
             uproj.string(),
             (proj_root / "Content/PackIgnore/Overview.umap").string(),
             {}, 1280, 720, boot));

@@ -1,4 +1,4 @@
-#include "ooovio/uuid7.h"
+#include "ooo/uuid7.h"
 
 #include <string.h>
 #include <time.h>
@@ -64,14 +64,14 @@ static uint64_t current_unix_ms(void) {
 #endif
 }
 
-OoovioUuid7 ooovio_uuid7_nil(void) {
-    OoovioUuid7 u;
+OooUuid7 ooo_uuid7_nil(void) {
+    OooUuid7 u;
     memset(&u, 0, sizeof(u));
     return u;
 }
 
-OoovioUuid7 ooovio_uuid7_new(void) {
-    OoovioUuid7 u;
+OooUuid7 ooo_uuid7_new(void) {
+    OooUuid7 u;
     uint8_t rnd[10];
     fill_random_bytes(rnd, sizeof(rnd));
 
@@ -110,25 +110,25 @@ OoovioUuid7 ooovio_uuid7_new(void) {
     return u;
 }
 
-bool ooovio_uuid7_is_nil(OoovioUuid7 id) {
+bool ooo_uuid7_is_nil(OooUuid7 id) {
     uint8_t acc = 0;
     for (int i = 0; i < 16; ++i) acc |= id.bytes[i];
     return acc == 0;
 }
 
-bool ooovio_uuid7_is_rfc9562_v7(OoovioUuid7 id) {
+bool ooo_uuid7_is_rfc9562_v7(OooUuid7 id) {
     return ((id.bytes[6] >> 4) == 7u) && ((id.bytes[8] >> 6) == 2u);
 }
 
-int ooovio_uuid7_compare(OoovioUuid7 a, OoovioUuid7 b) {
+int ooo_uuid7_compare(OooUuid7 a, OooUuid7 b) {
     return memcmp(a.bytes, b.bytes, 16);
 }
 
-bool ooovio_uuid7_equal(OoovioUuid7 a, OoovioUuid7 b) {
+bool ooo_uuid7_equal(OooUuid7 a, OooUuid7 b) {
     return memcmp(a.bytes, b.bytes, 16) == 0;
 }
 
-uint64_t ooovio_uuid7_hash(OoovioUuid7 id) {
+uint64_t ooo_uuid7_hash(OooUuid7 id) {
     uint64_t lo = 0, hi = 0;
     memcpy(&lo, id.bytes, 8);
     memcpy(&hi, id.bytes + 8, 8);
@@ -142,7 +142,7 @@ uint64_t ooovio_uuid7_hash(OoovioUuid7 id) {
     return x;
 }
 
-uint64_t ooovio_uuid7_timestamp_ms(OoovioUuid7 id) {
+uint64_t ooo_uuid7_timestamp_ms(OooUuid7 id) {
     return ((uint64_t)id.bytes[0] << 40) |
            ((uint64_t)id.bytes[1] << 32) |
            ((uint64_t)id.bytes[2] << 24) |
@@ -155,7 +155,7 @@ static const char HEX_DIGITS[16] = {
     '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
 };
 
-void ooovio_uuid7_to_string(OoovioUuid7 id, char out[37]) {
+void ooo_uuid7_to_string(OooUuid7 id, char out[37]) {
     int p = 0;
     for (int i = 0; i < 16; ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10) out[p++] = '-';
@@ -172,10 +172,10 @@ static int hex_val(char c) {
     return -1;
 }
 
-bool ooovio_uuid7_from_string(const char* str, OoovioUuid7* out) {
+bool ooo_uuid7_from_string(const char* str, OooUuid7* out) {
     if (!str || !out) return false;
     const size_t len = strlen(str);
-    OoovioUuid7 tmp;
+    OooUuid7 tmp;
     if (len == 36u) {
         if (str[8] != '-' || str[13] != '-' || str[18] != '-' || str[23] != '-') {
             return false;

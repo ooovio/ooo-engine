@@ -1,8 +1,8 @@
 #include "test_framework.h"
-#include "ooovio/vio_ui.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/uasset_bytecode.h"
+#include "ooo/vio_ui.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/uasset_bytecode.h"
 #include "ue/CoreMinimal.h"
 #include "ue/Blueprint/UserWidget.h"
 #include "ue/Blueprint/UserWidgetPool.h"
@@ -22,7 +22,7 @@
 namespace {
 
 class UTestFloatingBarWidget : public UUserWidget {
-    OOOVIO_DECLARE_CLASS(UTestFloatingBarWidget, UUserWidget, Test)
+    OOO_DECLARE_CLASS(UTestFloatingBarWidget, UUserWidget, Test)
 public:
     UOverlay* ParentOverlay = nullptr;
     AActor* AttachedActor = nullptr;
@@ -45,8 +45,8 @@ public:
 
 } // namespace
 
-OOOVIO_TEST(Track1_NestedUserWidgetTickRenderTransformProjectionAndAnim) {
-    using namespace ooovio;
+OOO_TEST(Track1_NestedUserWidgetTickRenderTransformProjectionAndAnim) {
+    using namespace ooo;
     ClearUIViewport();
 
     auto world = std::make_unique<UWorld>();
@@ -150,8 +150,8 @@ OOOVIO_TEST(Track1_NestedUserWidgetTickRenderTransformProjectionAndAnim) {
     ClearUIViewport();
 }
 
-OOOVIO_TEST(Track2_KismetContainerSetMapStructOpcodesLatentMoveAndBpOverride) {
-    using namespace ooovio;
+OOO_TEST(Track2_KismetContainerSetMapStructOpcodesLatentMoveAndBpOverride) {
+    using namespace ooo;
 
     // 1. Test new VioScriptVM container opcodes (ArrayAdd/Find/Length/Remove, MapAdd/Find/Remove, SetAdd/Contains, StructSetField, MetaCast)
     FVioScriptBytecodeBuilder b;

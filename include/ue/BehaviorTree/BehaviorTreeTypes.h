@@ -30,8 +30,8 @@ struct FBlackboardKeySelector {
     FBlackboard::FKey SelectedKeyID = FBlackboard::InvalidKey;
     bool bNoneIsAllowedValue = false;
 
-    static void _ooovio_apply_struct_props(FBlackboardKeySelector& Dst,
-                                           const std::unordered_map<std::string, ::ooovio::FReflectedPropValue>& Props) {
+    static void _ooo_apply_struct_props(FBlackboardKeySelector& Dst,
+                                           const std::unordered_map<std::string, ::ooo::FReflectedPropValue>& Props) {
         if (auto it = Props.find("SelectedKeyName"); it != Props.end() && !it->second.str_val.empty()) {
             Dst.SelectedKeyName = FName(it->second.str_val.c_str());
         }
@@ -88,7 +88,7 @@ struct FBlackboardKeySelector {
 };
 
 class UBehaviorTreeComponent : public UBrainComponent {
-    OOOVIO_DECLARE_CLASS(UBehaviorTreeComponent, UBrainComponent, AIModule)
+    OOO_DECLARE_CLASS(UBehaviorTreeComponent, UBrainComponent, AIModule)
 public:
     UBehaviorTree* CurrentTree = nullptr;
 
@@ -115,7 +115,7 @@ public:
 };
 
 class UBTNode : public UObject {
-    OOOVIO_DECLARE_CLASS(UBTNode, UObject, AIModule)
+    OOO_DECLARE_CLASS(UBTNode, UObject, AIModule)
 public:
     FString NodeName;
     UBTNode* ParentNode = nullptr;
@@ -145,7 +145,7 @@ public:
 };
 
 class UBTAuxiliaryNode : public UBTNode {
-    OOOVIO_DECLARE_CLASS(UBTAuxiliaryNode, UBTNode, AIModule)
+    OOO_DECLARE_CLASS(UBTAuxiliaryNode, UBTNode, AIModule)
 public:
     uint8 bNotifyBecomeRelevant : 1;
     uint8 bNotifyCeaseRelevant : 1;

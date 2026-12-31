@@ -1,9 +1,9 @@
-#include "ooovio/vio_online.h"
+#include "ooo/vio_online.h"
 
 #include <algorithm>
 #include <chrono>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -264,4 +264,4 @@ void FVioOnlineSubsystem::Reset() {
     achievements_.clear();
 }
 
-} // namespace ooovio
+} // namespace ooo

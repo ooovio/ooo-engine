@@ -1,9 +1,9 @@
 #include "test_framework.h"
-#include "ooovio/builder.h"
-#include "ooovio/vio_online.h"
-#include "ooovio/vio_control_rig.h"
-#include "ooovio/vio_media.h"
-#include "ooovio/vio_xr.h"
+#include "ooo/builder.h"
+#include "ooo/vio_online.h"
+#include "ooo/vio_control_rig.h"
+#include "ooo/vio_media.h"
+#include "ooo/vio_xr.h"
 #include "ue/AbilitySystemComponent.h"
 #include "ue/OnlineSubsystem.h"
 #include "ue/ControlRig.h"
@@ -32,11 +32,11 @@ static inline void TestDlClose(void* h) { if (h) dlclose(h); }
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(P3_OutOfTreeBuildLeavesSourceProjectUntouched) {
-    using namespace ooovio;
+OOO_TEST(P3_OutOfTreeBuildLeavesSourceProjectUntouched) {
+    using namespace ooo;
 
-    fs::path src_dir = fs::temp_directory_path() / ("ooovio_oot_src_" + Uuid7::New().ToString());
-    fs::path out_dir = fs::temp_directory_path() / ("ooovio_oot_out_" + Uuid7::New().ToString());
+    fs::path src_dir = fs::temp_directory_path() / ("ooo_oot_src_" + Uuid7::New().ToString());
+    fs::path out_dir = fs::temp_directory_path() / ("ooo_oot_out_" + Uuid7::New().ToString());
     fs::create_directories(src_dir / "Source" / "OotMod");
     fs::path uproj = src_dir / "OotTest.uproject";
 
@@ -70,20 +70,20 @@ OOOVIO_TEST(P3_OutOfTreeBuildLeavesSourceProjectUntouched) {
     fs::remove_all(out_dir, ec);
 }
 
-OOOVIO_TEST(P3_ActionRoguelikeOutOfTreeCompiledDylibLoadsCleanly) {
-    using namespace ooovio;
+OOO_TEST(P3_ActionRoguelikeOutOfTreeCompiledDylibLoadsCleanly) {
+    using namespace ooo;
 
-    const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
-    const std::string ar_out   = ooovio_test::TempFilePath("ar_ooovio_build");
+    const std::string ar_uproj = ooo_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
+    const std::string ar_out   = ooo_test::TempFilePath("ar_ooo_build");
 #ifdef _WIN32
-    const std::string ar_dylib = ar_out + "/Binaries/Ooovio/ActionRoguelike.dll";
+    const std::string ar_dylib = ar_out + "/Binaries/Ooo/ActionRoguelike.dll";
 #elif defined(__APPLE__)
-    const std::string ar_dylib = ar_out + "/Binaries/Ooovio/libActionRoguelike.dylib";
+    const std::string ar_dylib = ar_out + "/Binaries/Ooo/libActionRoguelike.dylib";
 #else
-    const std::string ar_dylib = ar_out + "/Binaries/Ooovio/libActionRoguelike.so";
+    const std::string ar_dylib = ar_out + "/Binaries/Ooo/libActionRoguelike.so";
 #endif
     std::error_code ec;
-    if (!fs::is_regular_file(ar_uproj, ec)) OOOVIO_SKIP_TEST("optional sample project not present");
+    if (!fs::is_regular_file(ar_uproj, ec)) OOO_SKIP_TEST("optional sample project not present");
 
     void* h = nullptr;
     if (fs::is_regular_file(ar_dylib, ec)) {
@@ -100,11 +100,11 @@ OOOVIO_TEST(P3_ActionRoguelikeOutOfTreeCompiledDylibLoadsCleanly) {
         h = TestDlOpen(ar_dylib.c_str());
     }
     CHECK(h != nullptr);
-    CHECK(TestDlSym(h, "ooovio_create_primary_module") != nullptr);
+    CHECK(TestDlSym(h, "ooo_create_primary_module") != nullptr);
 }
 
-OOOVIO_TEST(P3_OnlineSubsystemControlRigMediaXrAndGasExtensions) {
-    using namespace ooovio;
+OOO_TEST(P3_OnlineSubsystemControlRigMediaXrAndGasExtensions) {
+    using namespace ooo;
 
     // 1. Online Subsystems (UUIDv7 sessions, identity, leaderboards, achievements)
     auto& online = FVioOnlineSubsystem::Get();
@@ -256,8 +256,8 @@ OOOVIO_TEST(P3_OnlineSubsystemControlRigMediaXrAndGasExtensions) {
     CHECK(delay_done);
 }
 
-OOOVIO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
-    using namespace ooovio;
+OOO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
+    using namespace ooo;
 
     // 1. Deterministic 64-hex BLAKE3 engine ABI signature
     std::string sig1 = ComputeEngineAbiSignature();
@@ -265,10 +265,10 @@ OOOVIO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
     CHECK_EQ(sig1.size(), static_cast<size_t>(64));
     CHECK_EQ(sig1, sig2);
 
-    // 2. Build out-of-tree and verify embedded ooovio_module_abi_signature() symbol + .abi sidecar
-    fs::path src_dir = fs::temp_directory_path() / ("ooovio_abi_src_" + Uuid7::New().ToString());
-    fs::path out_dir = fs::temp_directory_path() / ("ooovio_abi_out_" + Uuid7::New().ToString());
-    fs::path pkg_dir = fs::temp_directory_path() / ("ooovio_pkg_out_" + Uuid7::New().ToString());
+    // 2. Build out-of-tree and verify embedded ooo_module_abi_signature() symbol + .abi sidecar
+    fs::path src_dir = fs::temp_directory_path() / ("ooo_abi_src_" + Uuid7::New().ToString());
+    fs::path out_dir = fs::temp_directory_path() / ("ooo_abi_out_" + Uuid7::New().ToString());
+    fs::path pkg_dir = fs::temp_directory_path() / ("ooo_pkg_out_" + Uuid7::New().ToString());
     fs::create_directories(src_dir / "Source" / "AbiMod");
     fs::create_directories(src_dir / "Content");
     fs::path uproj = src_dir / "AbiSample.uproject";
@@ -284,7 +284,7 @@ OOOVIO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
     }
     {
         std::ofstream f(src_dir / "Content" / "dummy.txt");
-        f << "ooovio-package-payload";
+        f << "ooo-package-payload";
     }
 
     BuildOptions bo;
@@ -299,7 +299,7 @@ OOOVIO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
     void* h = TestDlOpen(br.output_dylib.c_str());
     CHECK(h != nullptr);
     using AbiFn = const char* (*)();
-    auto fn = reinterpret_cast<AbiFn>(TestDlSym(h, "ooovio_module_abi_signature"));
+    auto fn = reinterpret_cast<AbiFn>(TestDlSym(h, "ooo_module_abi_signature"));
     CHECK(fn != nullptr);
     if (fn) {
         CHECK_EQ(std::string(fn()), sig1);
@@ -313,7 +313,7 @@ OOOVIO_TEST(P3_AbiSignatureAutoOutOfTreeRebuildAndAppBundlePackage) {
     }
     std::string rerr;
     bool rebuilt = false;
-    std::string resolved = ResolveOrBuildProjectModules(uproj.string(), (out_dir / "Binaries" / "Ooovio").string(), &rerr, &rebuilt);
+    std::string resolved = ResolveOrBuildProjectModules(uproj.string(), (out_dir / "Binaries" / "Ooo").string(), &rerr, &rebuilt);
     CHECK(rerr.empty());
     CHECK(rebuilt);
     CHECK(!resolved.empty());

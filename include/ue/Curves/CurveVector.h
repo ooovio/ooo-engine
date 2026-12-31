@@ -3,7 +3,7 @@
 #include "Curves/CurveFloat.h"
 
 class UCurveVector : public UObject {
-    OOOVIO_DECLARE_CLASS(UCurveVector, UObject, Engine)
+    OOO_DECLARE_CLASS(UCurveVector, UObject, Engine)
 public:
     FRichCurve FloatCurves[3]; // X, Y, Z
 

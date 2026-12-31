@@ -1,10 +1,10 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/vio_texture_stream.h"
-#include "ooovio/material_compiler.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/texture_decode.h"
+#include "ooo/vio_texture_stream.h"
+#include "ooo/material_compiler.h"
 #include "ue/Camera/CameraActor.h"
 #include "ue/Components/PointLightComponent.h"
 #include "ue/Components/StaticMeshComponent.h"
@@ -19,15 +19,15 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps");
-    const std::string cache_path = ooovio_test::TempFilePath("ooovio_test_pso_cache_" + ooovio::Uuid7::New().ToString() + ".metallib");
+OOO_TEST(Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps");
+    const std::string cache_path = ooo_test::TempFilePath("ooo_test_pso_cache_" + ooo::Uuid7::New().ToString() + ".metallib");
     std::error_code ec;
     fs::remove(cache_path, ec);
 
     // Cold run: creates archive on disk
     {
-        auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+        auto dev = ooo_test::CreatePlatformTestRHIDevice();
         CHECK(dev != nullptr);
         dev->SetShaderCachePath(cache_path);
         CHECK(dev->Initialize(256, 144, true, nullptr));
@@ -38,18 +38,18 @@ OOOVIO_TEST(Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps) {
 
     // Warm run: loads existing binary archive + verifies live ReloadShaders + GPU timestamp + memory breakdown
     {
-        auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+        auto dev = ooo_test::CreatePlatformTestRHIDevice();
         CHECK(dev != nullptr);
         dev->SetShaderCachePath(cache_path);
         CHECK(dev->Initialize(256, 144, true, nullptr));
         CHECK(dev->WasLastShaderCacheHit());
         CHECK(dev->ReloadShaders());
 
-        ooovio::GpuFrameConstants frame{};
-        frame.view_proj = ooovio::MultiplyMat4(
-            ooovio::MakePerspectiveMatrixZUp(75.0f, 16.0f / 9.0f, 2.0f, 50000.0f),
-            ooovio::MakeViewMatrixZUp(FVector(-300.0, 0.0, 120.0), FRotator(-10.0, 0.0, 0.0)));
-        frame.inv_view_proj = ooovio::InvertMat4(frame.view_proj);
+        ooo::GpuFrameConstants frame{};
+        frame.view_proj = ooo::MultiplyMat4(
+            ooo::MakePerspectiveMatrixZUp(75.0f, 16.0f / 9.0f, 2.0f, 50000.0f),
+            ooo::MakeViewMatrixZUp(FVector(-300.0, 0.0, 120.0), FRotator(-10.0, 0.0, 0.0)));
+        frame.inv_view_proj = ooo::InvertMat4(frame.view_proj);
         frame.prev_view_proj = frame.view_proj;
         frame.sun_dir[2] = 1.0f; frame.sun_dir[3] = 3.0f;
         frame.sun_color[0] = frame.sun_color[1] = frame.sun_color[2] = frame.sun_color[3] = 1.0f;
@@ -65,7 +65,7 @@ OOOVIO_TEST(Bucket1_ShaderBinaryCacheReloadAndGpuTimestamps) {
     fs::remove(cache_path, ec);
 }
 
-OOOVIO_TEST(Bucket1_GpuBlockCompressionEncodersAndStreamingPool) {
+OOO_TEST(Bucket1_GpuBlockCompressionEncodersAndStreamingPool) {
     const int w = 64, h = 64;
     std::vector<uint8_t> rgba(static_cast<size_t>(w * h * 4));
     for (int y = 0; y < h; ++y) {
@@ -78,12 +78,12 @@ OOOVIO_TEST(Bucket1_GpuBlockCompressionEncodersAndStreamingPool) {
         }
     }
 
-    auto verifyCodec = [&](ooovio::ECompressedTexFormat fmt, double min_psnr_db) {
-        std::vector<ooovio::CompressedMipLevel> mips;
-        CHECK(ooovio::BuildCompressedMipChain(fmt, w, h, rgba.data(), mips));
+    auto verifyCodec = [&](ooo::ECompressedTexFormat fmt, double min_psnr_db) {
+        std::vector<ooo::CompressedMipLevel> mips;
+        CHECK(ooo::BuildCompressedMipChain(fmt, w, h, rgba.data(), mips));
         CHECK(mips.size() >= 4u);
         std::vector<uint8_t> decoded;
-        CHECK(ooovio::DecodeCompressedTextureToRGBA8(fmt, w, h, mips[0].data.data(), mips[0].data.size(), decoded));
+        CHECK(ooo::DecodeCompressedTextureToRGBA8(fmt, w, h, mips[0].data.data(), mips[0].data.size(), decoded));
         CHECK_EQ(decoded.size(), rgba.size());
         double mse = 0.0;
         for (size_t i = 0; i < rgba.size(); i += 4) {
@@ -98,44 +98,44 @@ OOOVIO_TEST(Bucket1_GpuBlockCompressionEncodersAndStreamingPool) {
         return mips;
     };
 
-    auto bc1_mips = verifyCodec(ooovio::ECompressedTexFormat::BC1_DXT1, 24.0);
-    auto bc3_mips = verifyCodec(ooovio::ECompressedTexFormat::BC3_DXT5, 24.0);
-    auto bc7_mips = verifyCodec(ooovio::ECompressedTexFormat::BC7, 24.0);
+    auto bc1_mips = verifyCodec(ooo::ECompressedTexFormat::BC1_DXT1, 24.0);
+    auto bc3_mips = verifyCodec(ooo::ECompressedTexFormat::BC3_DXT5, 24.0);
+    auto bc7_mips = verifyCodec(ooo::ECompressedTexFormat::BC7, 24.0);
 
     // Verify compressed GPU upload + VRAM reduction vs RGBA8 + FVioTextureStreamingPool LRU eviction
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_CompressedTexturesAndStreamingPool");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_CompressedTexturesAndStreamingPool");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(128, 128, true, nullptr));
     const uint64_t base_bytes = dev->AllocatedGpuBytes();
-    const ooovio::Uuid7 tex_bc1 = ooovio::Uuid7::New();
-    const ooovio::Uuid7 tex_bc3 = ooovio::Uuid7::New();
-    CHECK(dev->UploadTextureCompressed(tex_bc1, ooovio::ECompressedTexFormat::BC1_DXT1, w, h, bc1_mips));
+    const ooo::Uuid7 tex_bc1 = ooo::Uuid7::New();
+    const ooo::Uuid7 tex_bc3 = ooo::Uuid7::New();
+    CHECK(dev->UploadTextureCompressed(tex_bc1, ooo::ECompressedTexFormat::BC1_DXT1, w, h, bc1_mips));
     const uint64_t bc1_delta = dev->AllocatedGpuBytes() - base_bytes;
     // Uncompressed 64x64 RGBA8 is 16,384 bytes; BC1 mip chain is ~2,736 bytes (< 4x smaller!)
     CHECK(bc1_delta > 0 && bc1_delta < 6000u);
-    CHECK(dev->UploadTextureCompressed(tex_bc3, ooovio::ECompressedTexFormat::BC3_DXT5, w, h, bc3_mips));
+    CHECK(dev->UploadTextureCompressed(tex_bc3, ooo::ECompressedTexFormat::BC3_DXT5, w, h, bc3_mips));
     (void)bc7_mips;
 
-    ooovio::FVioTextureStreamingPool pool(1); // 1 MB budget
-    const ooovio::Uuid7 old_id = ooovio::Uuid7::New();
-    const ooovio::Uuid7 new_id = ooovio::Uuid7::New();
+    ooo::FVioTextureStreamingPool pool(1); // 1 MB budget
+    const ooo::Uuid7 old_id = ooo::Uuid7::New();
+    const ooo::Uuid7 new_id = ooo::Uuid7::New();
     pool.RegisterTexture(old_id, 700 * 1024, 512, 512, 8, 1, true);
     pool.RegisterTexture(new_id, 700 * 1024, 512, 512, 8, 10, true);
-    std::vector<ooovio::Uuid7> evicted;
+    std::vector<ooo::Uuid7> evicted;
     uint32_t ev_cnt = pool.EnforceBudget(dev.get(), 10, &evicted);
     CHECK_EQ(ev_cnt, 1u);
     CHECK_EQ(evicted.size(), 1u);
     CHECK(evicted[0] == old_id);
-    CHECK(ooovio::FVioTextureStreamingPool::ComputeDesiredMipLevel(50.0f, 100.0f, 8) == 0);
-    CHECK(ooovio::FVioTextureStreamingPool::ComputeDesiredMipLevel(5000.0f, 100.0f, 8) > 0);
+    CHECK(ooo::FVioTextureStreamingPool::ComputeDesiredMipLevel(50.0f, 100.0f, 8) == 0);
+    CHECK(ooo::FVioTextureStreamingPool::ComputeDesiredMipLevel(5000.0f, 100.0f, 8) > 0);
     dev->ReleaseTexture(tex_bc1);
     dev->ReleaseTexture(tex_bc3);
     dev->Shutdown();
 }
 
-OOOVIO_TEST(Bucket1_ClusteredLightsIndirectCullAndPrewarm) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_ClusteredLightsIndirectCullAndPrewarm");
-    ooovio::Renderer renderer;
+OOO_TEST(Bucket1_ClusteredLightsIndirectCullAndPrewarm) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Bucket1_ClusteredLightsIndirectCullAndPrewarm");
+    ooo::Renderer renderer;
     CHECK(renderer.Initialize(256, 144, true, nullptr));
 
     UWorld* world = NewObject<UWorld>(nullptr, FName(TEXT("ClusterWorld")));
@@ -155,12 +155,12 @@ OOOVIO_TEST(Bucket1_ClusteredLightsIndirectCullAndPrewarm) {
     // Attach procedural material to test PrewarmWorldMaterials
     auto* mat = NewObject<UMaterial>(floor_act, FName(TEXT("M_PrewarmTest")));
     mat->UseVertexColorOverride = 0;
-    mat->ExpressionGraph = std::make_shared<ooovio::UMaterialGraph>();
-    ooovio::FMaterialExprNode n_t_node;
-    n_t_node.kind = ooovio::EMaterialExprKind::Time;
+    mat->ExpressionGraph = std::make_shared<ooo::UMaterialGraph>();
+    ooo::FMaterialExprNode n_t_node;
+    n_t_node.kind = ooo::EMaterialExprKind::Time;
     auto n_t = mat->ExpressionGraph->AddNode(n_t_node);
-    ooovio::FMaterialExprNode n_s_node;
-    n_s_node.kind = ooovio::EMaterialExprKind::Sin;
+    ooo::FMaterialExprNode n_s_node;
+    n_s_node.kind = ooo::EMaterialExprKind::Sin;
     n_s_node.input_a = n_t;
     auto n_s = mat->ExpressionGraph->AddNode(n_s_node);
     mat->ExpressionGraph->BaseColor = n_s;
@@ -181,7 +181,7 @@ OOOVIO_TEST(Bucket1_ClusteredLightsIndirectCullAndPrewarm) {
         pl->RegisterComponent();
     }
 
-    ooovio::FrameMetrics fm{};
+    ooo::FrameMetrics fm{};
     CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
     CHECK(fm.gpu_ms > 0.0);
     bool found_cluster_pass = false;
@@ -192,16 +192,16 @@ OOOVIO_TEST(Bucket1_ClusteredLightsIndirectCullAndPrewarm) {
 
     // Verify GPU-driven indirect frustum culling on Metal 3 ICB
     CHECK(renderer.Device()->SupportsIndirectDraw());
-    ooovio::GpuFrameConstants frame{};
-    frame.view_proj = ooovio::MultiplyMat4(
-        ooovio::MakePerspectiveMatrixZUp(75.0f, 16.0f / 9.0f, 2.0f, 50000.0f),
-        ooovio::MakeViewMatrixZUp(FVector(-600.0, 0.0, 180.0), FRotator(0.0, 0.0, 0.0)));
-    std::vector<ooovio::GpuIndirectDrawRecord> recs;
+    ooo::GpuFrameConstants frame{};
+    frame.view_proj = ooo::MultiplyMat4(
+        ooo::MakePerspectiveMatrixZUp(75.0f, 16.0f / 9.0f, 2.0f, 50000.0f),
+        ooo::MakeViewMatrixZUp(FVector(-600.0, 0.0, 180.0), FRotator(0.0, 0.0, 0.0)));
+    std::vector<ooo::GpuIndirectDrawRecord> recs;
     for (int i = 0; i < 10; ++i) {
-        ooovio::GpuIndirectDrawRecord r{};
+        ooo::GpuIndirectDrawRecord r{};
         // 6 in front of camera (+X), 4 behind camera (-X)
         double x = (i < 6) ? (200.0 + i * 100.0) : (-1500.0 - i * 100.0);
-        r.model = ooovio::MakeModelMatrix(FTransform(FRotator::ZeroRotator, FVector(x, 0.0, 180.0), FVector::OneVector));
+        r.model = ooo::MakeModelMatrix(FTransform(FRotator::ZeroRotator, FVector(x, 0.0, 180.0), FVector::OneVector));
         r.bound_center_radius[3] = 50.0f;
         r.index_count = 36;
         recs.push_back(r);

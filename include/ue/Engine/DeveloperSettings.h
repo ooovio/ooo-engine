@@ -3,7 +3,7 @@
 #include "CoreMinimal.h"
 
 class UDeveloperSettings : public UObject {
-    OOOVIO_DECLARE_CLASS(UDeveloperSettings, UObject, DeveloperSettings)
+    OOO_DECLARE_CLASS(UDeveloperSettings, UObject, DeveloperSettings)
 public:
     FName CategoryName = NAME_None;
     FName SectionName = NAME_None;

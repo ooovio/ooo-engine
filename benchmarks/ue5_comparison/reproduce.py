@@ -75,14 +75,14 @@ def find_ffmpeg() -> tuple[Path, Path]:
     return ff, fp
 
 
-def find_ooovio(explicit: str | None) -> Path:
+def find_ooo(explicit: str | None) -> Path:
     if explicit:
         p = Path(explicit)
         if p.is_file():
             return p.resolve()
-        raise FileNotFoundError(f"Explicit ooovio binary not found: {p}")
+        raise FileNotFoundError(f"Explicit ooo binary not found: {p}")
     candidates: list[Path] = []
-    exe_names = ["ooo.exe", "ooovio.exe"] if sys.platform == "win32" else ["ooo", "ooovio"]
+    exe_names = ["ooo.exe", "ooo.exe"] if sys.platform == "win32" else ["ooo", "ooo"]
     for nm in exe_names:
         for build_dir in REPO_ROOT.glob("build*"):
             candidates.append(build_dir / "Release" / nm)
@@ -94,7 +94,7 @@ def find_ooovio(explicit: str | None) -> Path:
     if existing:
         existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return existing[0]
-    raise FileNotFoundError("Could not locate ooovio binary; pass --ooovio <path>")
+    raise FileNotFoundError("Could not locate ooo binary; pass --ooo <path>")
 
 
 def find_ue_root(explicit: str | None) -> Path:
@@ -405,7 +405,7 @@ def ensure_bistro_project(work_dir: Path, ue_cmd: Path, ue_ver: str, skip_downlo
             raise RuntimeError(f"build_bistro_map.py failed with exit code {rc}")
 
 
-def measure_build_cook(work_dir: Path, ue_cmd: Path, ue_root: Path, ooovio: Path, target_plat: str) -> dict[str, Any]:
+def measure_build_cook(work_dir: Path, ue_cmd: Path, ue_root: Path, ooo: Path, target_plat: str) -> dict[str, Any]:
     uproject = work_dir / "BistroShowcase.uproject"
     cooked_dir = work_dir / "Saved" / "Cooked"
     if cooked_dir.exists():
@@ -428,12 +428,12 @@ def measure_build_cook(work_dir: Path, ue_cmd: Path, ue_root: Path, ooovio: Path
     log("Stage 2b: Measuring ooo-engine fresh package/cook")
     t1 = time.perf_counter()
     proc = subprocess.run(
-        [str(ooovio), "package", str(uproject), "--out-dir", str(pkg_dir)],
+        [str(ooo), "package", str(uproject), "--out-dir", str(pkg_dir)],
         capture_output=True, text=True,
     )
     ooo_wall_s = round(time.perf_counter() - t1, 3)
     if proc.returncode != 0:
-        raise RuntimeError(f"ooovio package failed rc={proc.returncode}: {proc.stderr}\n{proc.stdout}")
+        raise RuntimeError(f"ooo package failed rc={proc.returncode}: {proc.stderr}\n{proc.stdout}")
     pkg_json: dict[str, Any] = {}
     for line in reversed(proc.stdout.strip().splitlines()):
         line = line.strip()
@@ -447,7 +447,7 @@ def measure_build_cook(work_dir: Path, ue_cmd: Path, ue_root: Path, ooovio: Path
     shutil.rmtree(pkg_dir, ignore_errors=True)
 
     ue_disk_gb = round(dir_size_bytes(ue_root) / (1024 ** 3), 2)
-    ooo_disk_mb = round(dir_size_bytes(ooovio.parent) / (1024 * 1024), 2)
+    ooo_disk_mb = round(dir_size_bytes(ooo.parent) / (1024 * 1024), 2)
     log(f"Cook complete: UE={ue_cook_s}s ({ue_cooked_mb} MB, engine {ue_disk_gb} GB) | "
         f"ooo={ooo_cook_s}s ({ooo_pkg_mb} MB, {ooo_files} files, engine {ooo_disk_mb} MB)")
     return {
@@ -730,13 +730,13 @@ def capture_ue_mrq(work_dir: Path, ue_exe: Path, ffmpeg: Path, ffprobe: Path,
             ff_log.unlink(missing_ok=True)
 
 
-def bench_ooo_uncapped(work_dir: Path, ooovio: Path, rhi: str, jsonl_path: Path,
+def bench_ooo_uncapped(work_dir: Path, ooo: Path, rhi: str, jsonl_path: Path,
                        width: int, height: int) -> dict[str, Any]:
     if jsonl_path.exists():
         jsonl_path.unlink()
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        str(ooovio), "run", str(work_dir / "BistroShowcase.uproject"),
+        str(ooo), "run", str(work_dir / "BistroShowcase.uproject"),
         "--map", "/Game/Maps/BistroPlaza", "--rhi", rhi, "--headless",
         "--width", str(width), "--height", str(height),
         "--cvar", "r.VolumetricFog.Froxels=1",
@@ -841,14 +841,14 @@ def bench_ooo_uncapped(work_dir: Path, ooovio: Path, rhi: str, jsonl_path: Path,
     return out_stats
 
 
-def capture_ooo_raw(work_dir: Path, ooovio: Path, rhi: str, ffmpeg: Path, ffprobe: Path,
+def capture_ooo_raw(work_dir: Path, ooo: Path, rhi: str, ffmpeg: Path, ffprobe: Path,
                     out_mp4: Path, width: int, height: int, fps: int, n_frames: int) -> dict[str, Any]:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     ff_log = out_mp4.with_suffix(".ffmpeg.log")
     ooo_log = out_mp4.with_suffix(".ooo.log")
     dt = 1.0 / fps
     ooo_cmd = [
-        str(ooovio), "run", str(work_dir / "BistroShowcase.uproject"),
+        str(ooo), "run", str(work_dir / "BistroShowcase.uproject"),
         "--map", "/Game/Maps/BistroPlaza", "--rhi", rhi, "--headless",
         "--width", str(width), "--height", str(height),
         "--cvar", "r.VolumetricFog.Froxels=1",
@@ -1189,7 +1189,7 @@ def main() -> None:
     ap.add_argument("--work-dir", required=True, help="Directory holding BistroShowcase UE project")
     ap.add_argument("--video-dir", required=True, help="Directory holding render.py/render.sh & captures/")
     ap.add_argument("--ue-dir", default=None, help="Path to UE 5.x root (or set UE_ROOT)")
-    ap.add_argument("--ooovio", default=None, help="Path to ooovio binary")
+    ap.add_argument("--ooo", default=None, help="Path to ooo binary")
     ap.add_argument("--rhi", default="auto", choices=["auto", "dx12", "metal", "vulkan", "cuda"])
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
@@ -1214,7 +1214,7 @@ def main() -> None:
     n_frames = args.flythrough_seconds * args.fps
 
     ffmpeg, ffprobe = find_ffmpeg()
-    ooovio = find_ooovio(args.ooovio)
+    ooo = find_ooo(args.ooo)
     ue_root = find_ue_root(args.ue_dir)
     ue_exe, ue_cmd, target_plat = ue_binaries(ue_root)
     ue_ver = read_ue_version(ue_root)
@@ -1230,7 +1230,7 @@ def main() -> None:
 
     build_info: dict[str, Any] = {}
     if not args.skip_cook:
-        build_info = measure_build_cook(work_dir, ue_cmd, ue_root, ooovio, target_plat)
+        build_info = measure_build_cook(work_dir, ue_cmd, ue_root, ooo, target_plat)
     else:
         prior_bundle = cap_dir / "telemetry_bundle.json"
         loaded_build: dict[str, Any] | None = None
@@ -1247,7 +1247,7 @@ def main() -> None:
             "ue_disk_gb": round(dir_size_bytes(ue_root) / (1024 ** 3), 2),
             "ooo_cook_s": 0.0, "ooo_packaged_mb": 0.0,
             "ooo_packaged_files": 0, "ooo_iostore_entries": 0,
-            "ooo_disk_mb": round(dir_size_bytes(ooovio.parent) / (1024 * 1024), 2),
+            "ooo_disk_mb": round(dir_size_bytes(ooo.parent) / (1024 * 1024), 2),
         }
 
     ue_mp4 = cap_dir / "ue_raw.mp4"
@@ -1275,16 +1275,16 @@ def main() -> None:
         ue_stats = prev_ue
         if args.skip_cook and prev.get("build"):
             build_info = prev["build"]
-        ooo_stats = bench_ooo_uncapped(work_dir, ooovio, rhi, cap_dir / "ooo_frames.jsonl", args.width, args.height)
+        ooo_stats = bench_ooo_uncapped(work_dir, ooo, rhi, cap_dir / "ooo_frames.jsonl", args.width, args.height)
         log_per_second_fps(ue_stats, ooo_stats, args.flythrough_seconds)
-        ooo_cap = capture_ooo_raw(work_dir, ooovio, rhi, ffmpeg, ffprobe, ooo_mp4, args.width, args.height, args.fps, n_frames)
+        ooo_cap = capture_ooo_raw(work_dir, ooo, rhi, ffmpeg, ffprobe, ooo_mp4, args.width, args.height, args.fps, n_frames)
     else:
         ue_stats = bench_ue_uncapped(work_dir, ue_exe, args.width, args.height, args.flythrough_seconds)
         ue_cap = capture_ue_mrq(work_dir, ue_exe, ffmpeg, ffprobe, ue_mp4, args.width, args.height, args.fps, n_frames)
 
-        ooo_stats = bench_ooo_uncapped(work_dir, ooovio, rhi, cap_dir / "ooo_frames.jsonl", args.width, args.height)
+        ooo_stats = bench_ooo_uncapped(work_dir, ooo, rhi, cap_dir / "ooo_frames.jsonl", args.width, args.height)
         log_per_second_fps(ue_stats, ooo_stats, args.flythrough_seconds)
-        ooo_cap = capture_ooo_raw(work_dir, ooovio, rhi, ffmpeg, ffprobe, ooo_mp4, args.width, args.height, args.fps, n_frames)
+        ooo_cap = capture_ooo_raw(work_dir, ooo, rhi, ffmpeg, ffprobe, ooo_mp4, args.width, args.height, args.fps, n_frames)
 
     sanity_jpg = Path(tempfile.gettempdir()) / "bistro_sanity.jpg"
     build_sanity_sheet(ffmpeg, ue_mp4, ooo_mp4, sanity_jpg, args.width, args.height)

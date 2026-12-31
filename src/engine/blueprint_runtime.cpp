@@ -1,15 +1,15 @@
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/umap_loader.h"
-#include "ooovio/job_system.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uasset_data_decoders.h"
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/audio.h"
-#include "ooovio/vio_dynamic_mesh.h"
-#include "ooovio/vio_particles.h"
-#include "ooovio/vio_sim_ext.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/umap_loader.h"
+#include "ooo/job_system.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uasset_data_decoders.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/material_compiler.h"
+#include "ooo/telemetry.h"
+#include "ooo/audio.h"
+#include "ooo/vio_dynamic_mesh.h"
+#include "ooo/vio_particles.h"
+#include "ooo/vio_sim_ext.h"
 #include "ue/AbilitySystemComponent.h"
 #include "ue/AI/BehaviorTree.h"
 #include "ue/Animation/AnimInstance.h"
@@ -40,7 +40,7 @@
 #include <sstream>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -6335,4 +6335,4 @@ bool InvokeBlueprintEvent(UObject* obj,
     return false;
 }
 
-} // namespace ooovio
+} // namespace ooo

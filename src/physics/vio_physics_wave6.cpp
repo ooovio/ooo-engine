@@ -1,10 +1,10 @@
-#include "ooovio/vio_physics_wave6.h"
+#include "ooo/vio_physics_wave6.h"
 
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -1434,4 +1434,4 @@ double FVioVehicleSim::ForwardSpeedKmh() const {
     return FVector::DotProduct(vel, fwd) * kCmToM * 3.6;
 }
 
-} // namespace ooovio
+} // namespace ooo

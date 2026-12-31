@@ -3,10 +3,10 @@
 #include "Components/StaticMeshComponent.h"
 
 class UInstancedStaticMeshComponent : public UStaticMeshComponent {
-    OOOVIO_DECLARE_CLASS(UInstancedStaticMeshComponent, UStaticMeshComponent, Engine)
+    OOO_DECLARE_CLASS(UInstancedStaticMeshComponent, UStaticMeshComponent, Engine)
 public:
     TArray<FTransform> PerInstanceTransforms;
-    TArray<ooovio::Uuid7> PerInstanceIds;
+    TArray<ooo::Uuid7> PerInstanceIds;
     TArray<FPrimitiveInstanceId> PerInstancePrimitiveIds;
     int32 NextPrimitiveInstanceId = 1;
     bool bAffectDistanceFieldLighting = true;
@@ -57,7 +57,7 @@ public:
             ? InstanceTransform.GetRelativeTransform(GetComponentTransform())
             : InstanceTransform;
         int32 Idx = PerInstanceTransforms.Add(LocalXf);
-        PerInstanceIds.Add(ooovio::Uuid7::New());
+        PerInstanceIds.Add(ooo::Uuid7::New());
         UpdateBounds();
         MarkRenderStateDirty();
         return Idx;
@@ -111,8 +111,8 @@ public:
         return true;
     }
 
-    ooovio::Uuid7 GetInstanceId(int32 InstanceIndex) const {
-        return PerInstanceIds.IsValidIndex(InstanceIndex) ? PerInstanceIds[InstanceIndex] : ooovio::Uuid7::Nil();
+    ooo::Uuid7 GetInstanceId(int32 InstanceIndex) const {
+        return PerInstanceIds.IsValidIndex(InstanceIndex) ? PerInstanceIds[InstanceIndex] : ooo::Uuid7::Nil();
     }
 
     virtual void UpdateBounds() override {

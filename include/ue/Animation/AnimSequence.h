@@ -19,7 +19,7 @@ struct FFloatCurveTrack {
 };
 
 class UAnimSequence : public UObject {
-    OOOVIO_DECLARE_CLASS(UAnimSequence, UObject, Engine)
+    OOO_DECLARE_CLASS(UAnimSequence, UObject, Engine)
 public:
     float SequenceLength = 1.f;
     float RateScale = 1.f;
@@ -45,7 +45,7 @@ struct FVioDelaunayTriangle {
 };
 
 class UBlendSpace : public UObject {
-    OOOVIO_DECLARE_CLASS(UBlendSpace, UObject, Engine)
+    OOO_DECLARE_CLASS(UBlendSpace, UObject, Engine)
 public:
     TArray<FBlendSample> Samples;
     mutable TArray<FVioDelaunayTriangle> CachedTriangles;
@@ -61,7 +61,7 @@ public:
                       TArray<FTransform>& OutLocalPose) const;
 };
 
-namespace ooovio {
+namespace ooo {
 
 // Analytical 2-bone IK solver (root -> joint -> effector -> target) in component space
 void SolveTwoBoneIK(const FVector& RootPos, const FVector& JointPos, const FVector& EndPos,
@@ -72,4 +72,4 @@ void SolveTwoBoneIK(const FVector& RootPos, const FVector& JointPos, const FVect
 void SolveFABRIK(std::vector<FVector>& JointPositions, const FVector& TargetPos,
                  int MaxIterations = 16, double Tolerance = 0.01);
 
-} // namespace ooovio
+} // namespace ooo

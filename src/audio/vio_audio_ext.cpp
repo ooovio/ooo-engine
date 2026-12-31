@@ -1,4 +1,4 @@
-#include "ooovio/vio_audio_ext.h"
+#include "ooo/vio_audio_ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -369,7 +369,7 @@ void FVioDynamicsCompressor::ProcessStereo(float* ioInterleaved, int FrameCount,
 // 4. AAudioVolume
 // ============================================================================
 AAudioVolume::AAudioVolume()
-    : VolumeId(ooovio::Uuid7::New()) {
+    : VolumeId(ooo::Uuid7::New()) {
     USceneComponent* root = NewObject<USceneComponent>(this);
     SetRootComponent(root);
 }
@@ -401,7 +401,7 @@ float AAudioVolume::ComputeBlendWeight(const FVector& ListenerPos) const {
 // 5. UVioAudioSubmix & FVioAudioSubmixGraph
 // ============================================================================
 UVioAudioSubmix::UVioAudioSubmix()
-    : SubmixId(ooovio::Uuid7::New()) {
+    : SubmixId(ooo::Uuid7::New()) {
     // Default submix compressor to transparent 1:1 until explicitly configured
     Compressor.ThresholdDb = 0.0f;
     Compressor.Ratio = 1.0f;
@@ -418,7 +418,7 @@ FVioAudioSubmixGraph::FVioAudioSubmixGraph(int SampleRate)
     : SampleRate_(std::max(8000, SampleRate)) {
     UVioAudioSubmix* master = NewObject<UVioAudioSubmix>();
     master->DisplayLabel = "Master";
-    master->ParentSubmixId = ooovio::Uuid7::Nil();
+    master->ParentSubmixId = ooo::Uuid7::Nil();
     master->ReverbSend = 0.0f;
     MasterId_ = master->SubmixId;
     Submixes_.emplace(MasterId_, master);
@@ -441,29 +441,29 @@ FVioAudioSubmixGraph::~FVioAudioSubmixGraph() {
     Submixes_.clear();
 }
 
-ooovio::Uuid7 FVioAudioSubmixGraph::CreateSubmix(const ooovio::Uuid7& ParentId, const std::string& DisplayLabel) {
+ooo::Uuid7 FVioAudioSubmixGraph::CreateSubmix(const ooo::Uuid7& ParentId, const std::string& DisplayLabel) {
     UVioAudioSubmix* bus = NewObject<UVioAudioSubmix>();
     bus->DisplayLabel = DisplayLabel;
     bus->ParentSubmixId = (ParentId.IsValid() && Submixes_.find(ParentId) != Submixes_.end())
                               ? ParentId
                               : MasterId_;
-    const ooovio::Uuid7 id = bus->SubmixId;
+    const ooo::Uuid7 id = bus->SubmixId;
     Submixes_.emplace(id, bus);
     return id;
 }
 
-UVioAudioSubmix* FVioAudioSubmixGraph::FindSubmix(const ooovio::Uuid7& SubmixId) {
+UVioAudioSubmix* FVioAudioSubmixGraph::FindSubmix(const ooo::Uuid7& SubmixId) {
     auto it = Submixes_.find(SubmixId);
     return it != Submixes_.end() ? it->second : nullptr;
 }
 
-const UVioAudioSubmix* FVioAudioSubmixGraph::FindSubmix(const ooovio::Uuid7& SubmixId) const {
+const UVioAudioSubmix* FVioAudioSubmixGraph::FindSubmix(const ooo::Uuid7& SubmixId) const {
     auto it = Submixes_.find(SubmixId);
     return it != Submixes_.end() ? it->second : nullptr;
 }
 
-bool FVioAudioSubmixGraph::WouldCreateCycle(const ooovio::Uuid7& ChildId, const ooovio::Uuid7& ProposedParentId) const {
-    ooovio::Uuid7 cur = ProposedParentId;
+bool FVioAudioSubmixGraph::WouldCreateCycle(const ooo::Uuid7& ChildId, const ooo::Uuid7& ProposedParentId) const {
+    ooo::Uuid7 cur = ProposedParentId;
     size_t steps = 0;
     while (cur.IsValid() && steps <= Submixes_.size()) {
         if (cur == ChildId) return true;
@@ -475,7 +475,7 @@ bool FVioAudioSubmixGraph::WouldCreateCycle(const ooovio::Uuid7& ChildId, const 
     return false;
 }
 
-bool FVioAudioSubmixGraph::SetParentSubmix(const ooovio::Uuid7& SubmixId, const ooovio::Uuid7& NewParentId) {
+bool FVioAudioSubmixGraph::SetParentSubmix(const ooo::Uuid7& SubmixId, const ooo::Uuid7& NewParentId) {
     if (SubmixId == MasterId_) return false;
     auto it = Submixes_.find(SubmixId);
     if (it == Submixes_.end()) return false;
@@ -485,12 +485,12 @@ bool FVioAudioSubmixGraph::SetParentSubmix(const ooovio::Uuid7& SubmixId, const 
     return true;
 }
 
-bool FVioAudioSubmixGraph::RemoveSubmix(const ooovio::Uuid7& SubmixId) {
+bool FVioAudioSubmixGraph::RemoveSubmix(const ooo::Uuid7& SubmixId) {
     if (SubmixId == MasterId_) return false;
     auto it = Submixes_.find(SubmixId);
     if (it == Submixes_.end()) return false;
 
-    const ooovio::Uuid7 reparentTo = it->second->ParentSubmixId.IsValid() ? it->second->ParentSubmixId : MasterId_;
+    const ooo::Uuid7 reparentTo = it->second->ParentSubmixId.IsValid() ? it->second->ParentSubmixId : MasterId_;
     for (auto& kv : Submixes_) {
         if (kv.second->ParentSubmixId == SubmixId) {
             kv.second->ParentSubmixId = reparentTo;
@@ -512,15 +512,15 @@ void FVioAudioSubmixGraph::ResetAllDsp() {
     Reverb_.Reset();
 }
 
-void FVioAudioSubmixGraph::BuildTopologicalOrder(std::vector<ooovio::Uuid7>& OutOrder) const {
+void FVioAudioSubmixGraph::BuildTopologicalOrder(std::vector<ooo::Uuid7>& OutOrder) const {
     OutOrder.clear();
     OutOrder.reserve(Submixes_.size());
 
     // Build parent -> children adjacency keyed strictly by UUIDv7
-    std::unordered_map<ooovio::Uuid7, std::vector<ooovio::Uuid7>> children;
+    std::unordered_map<ooo::Uuid7, std::vector<ooo::Uuid7>> children;
     for (const auto& kv : Submixes_) {
         if (kv.first == MasterId_) continue;
-        const ooovio::Uuid7 parentId =
+        const ooo::Uuid7 parentId =
             (kv.second->ParentSubmixId.IsValid() && Submixes_.find(kv.second->ParentSubmixId) != Submixes_.end())
                 ? kv.second->ParentSubmixId
                 : MasterId_;
@@ -528,13 +528,13 @@ void FVioAudioSubmixGraph::BuildTopologicalOrder(std::vector<ooovio::Uuid7>& Out
     }
 
     // Post-order DFS from Master so all children are processed before their parent
-    std::unordered_set<ooovio::Uuid7> visited;
-    auto dfs = [&](auto& self, const ooovio::Uuid7& id) -> void {
+    std::unordered_set<ooo::Uuid7> visited;
+    auto dfs = [&](auto& self, const ooo::Uuid7& id) -> void {
         if (!visited.insert(id).second) return;
         auto it = children.find(id);
         if (it != children.end()) {
             // Deterministic UUIDv7 sort order
-            std::vector<ooovio::Uuid7> sortedChildren = it->second;
+            std::vector<ooo::Uuid7> sortedChildren = it->second;
             std::sort(sortedChildren.begin(), sortedChildren.end());
             for (const auto& c : sortedChildren) {
                 self(self, c);
@@ -545,7 +545,7 @@ void FVioAudioSubmixGraph::BuildTopologicalOrder(std::vector<ooovio::Uuid7>& Out
     dfs(dfs, MasterId_);
 }
 
-void FVioAudioSubmixGraph::ProcessGraph(const std::unordered_map<ooovio::Uuid7, std::vector<float>>& BusInputsStereo,
+void FVioAudioSubmixGraph::ProcessGraph(const std::unordered_map<ooo::Uuid7, std::vector<float>>& BusInputsStereo,
                                         int FrameCount,
                                         const FVector& ListenerPos,
                                         const std::vector<const AAudioVolume*>& Volumes,
@@ -628,14 +628,14 @@ void FVioAudioSubmixGraph::ProcessGraph(const std::unordered_map<ooovio::Uuid7, 
     }
 
     // 2. Process submix tree in topological order (leaves -> Master)
-    std::vector<ooovio::Uuid7> order;
+    std::vector<ooo::Uuid7> order;
     BuildTopologicalOrder(order);
 
-    std::unordered_map<ooovio::Uuid7, std::vector<float>> busBuffers;
+    std::unordered_map<ooo::Uuid7, std::vector<float>> busBuffers;
     std::vector<float> reverbSendBuf(totalSamples, 0.0f);
     bool hasReverbInput = false;
 
-    for (const ooovio::Uuid7& busId : order) {
+    for (const ooo::Uuid7& busId : order) {
         UVioAudioSubmix* bus = FindSubmix(busId);
         if (!bus) continue;
 
@@ -689,7 +689,7 @@ void FVioAudioSubmixGraph::ProcessGraph(const std::unordered_map<ooovio::Uuid7, 
         if (busId == MasterId_) {
             OutMasterStereo = buf;
         } else {
-            const ooovio::Uuid7 parentId =
+            const ooo::Uuid7 parentId =
                 (bus->ParentSubmixId.IsValid() && Submixes_.find(bus->ParentSubmixId) != Submixes_.end())
                     ? bus->ParentSubmixId
                     : MasterId_;
@@ -842,9 +842,9 @@ float FVioPolySynth::NextPinkNoise(SynthVoice& Voice) {
     return FMath::Clamp(pink * 0.18f, -1.0f, 1.0f);
 }
 
-ooovio::Uuid7 FVioPolySynth::NoteOn(float FreqHz, float Velocity, const FVioSynthPatch& Patch) {
+ooo::Uuid7 FVioPolySynth::NoteOn(float FreqHz, float Velocity, const FVioSynthPatch& Patch) {
     SynthVoice v;
-    v.VoiceId = ooovio::Uuid7::New();
+    v.VoiceId = ooo::Uuid7::New();
     v.Patch = Patch;
     v.FreqHz = std::max(1.0f, FreqHz);
     v.Velocity = FMath::Clamp(Velocity, 0.0f, 1.0f);
@@ -853,12 +853,12 @@ ooovio::Uuid7 FVioPolySynth::NoteOn(float FreqHz, float Velocity, const FVioSynt
     v.NoiseState = 0x9E3779B97F4A7C15ULL ^ (VoiceSeedCounter_++ * 0xBF58476D1CE4E5B9ULL) ^ v.VoiceId.Hash();
     if (v.NoiseState == 0) v.NoiseState = 0x123456789ABCDEFULL;
 
-    const ooovio::Uuid7 id = v.VoiceId;
+    const ooo::Uuid7 id = v.VoiceId;
     Voices_.emplace(id, std::move(v));
     return id;
 }
 
-bool FVioPolySynth::NoteOff(const ooovio::Uuid7& VoiceId) {
+bool FVioPolySynth::NoteOff(const ooo::Uuid7& VoiceId) {
     auto it = Voices_.find(VoiceId);
     if (it == Voices_.end()) return false;
     if (it->second.Stage != EnvStage::Release && it->second.Stage != EnvStage::Done) {
@@ -892,7 +892,7 @@ void FVioPolySynth::RenderStereo(float* OutInterleaved, int FrameCount, int Samp
     const double sr = static_cast<double>(std::max(8000, SampleRate));
     const double dt = 1.0 / sr;
 
-    std::vector<ooovio::Uuid7> finishedVoices;
+    std::vector<ooo::Uuid7> finishedVoices;
 
     for (auto& kv : Voices_) {
         SynthVoice& v = kv.second;
@@ -1028,7 +1028,7 @@ void FVioPolySynth::RenderStereo(float* OutInterleaved, int FrameCount, int Samp
         }
     }
 
-    for (const ooovio::Uuid7& id : finishedVoices) {
+    for (const ooo::Uuid7& id : finishedVoices) {
         Voices_.erase(id);
     }
 }
@@ -1037,73 +1037,73 @@ void FVioPolySynth::RenderStereo(float* OutInterleaved, int FrameCount, int Samp
 // 8. USoundCue & FVioSoundConcurrencyManager
 // ============================================================================
 USoundCue::USoundCue()
-    : CueId(ooovio::Uuid7::New()) {}
+    : CueId(ooo::Uuid7::New()) {}
 
-ooovio::Uuid7 USoundCue::AddWavePlayerNode(const USoundWave* Wave, float Volume, float Pitch) {
+ooo::Uuid7 USoundCue::AddWavePlayerNode(const USoundWave* Wave, float Volume, float Pitch) {
     FVioSoundCueNode node;
-    node.NodeId = ooovio::Uuid7::New();
+    node.NodeId = ooo::Uuid7::New();
     node.Type = EVioSoundCueNodeType::WavePlayer;
     node.Wave = Wave;
     node.VolumeMin = node.VolumeMax = Volume;
     node.PitchMin = node.PitchMax = Pitch;
-    const ooovio::Uuid7 id = node.NodeId;
+    const ooo::Uuid7 id = node.NodeId;
     Nodes.emplace(id, std::move(node));
     return id;
 }
 
-ooovio::Uuid7 USoundCue::AddRandomNode(const std::vector<ooovio::Uuid7>& Children,
+ooo::Uuid7 USoundCue::AddRandomNode(const std::vector<ooo::Uuid7>& Children,
                                        const std::vector<float>& Weights) {
     FVioSoundCueNode node;
-    node.NodeId = ooovio::Uuid7::New();
+    node.NodeId = ooo::Uuid7::New();
     node.Type = EVioSoundCueNodeType::Random;
     node.ChildNodeIds = Children;
     node.RandomWeights = Weights;
-    const ooovio::Uuid7 id = node.NodeId;
+    const ooo::Uuid7 id = node.NodeId;
     Nodes.emplace(id, std::move(node));
     return id;
 }
 
-ooovio::Uuid7 USoundCue::AddMixerNode(const std::vector<ooovio::Uuid7>& Children) {
+ooo::Uuid7 USoundCue::AddMixerNode(const std::vector<ooo::Uuid7>& Children) {
     FVioSoundCueNode node;
-    node.NodeId = ooovio::Uuid7::New();
+    node.NodeId = ooo::Uuid7::New();
     node.Type = EVioSoundCueNodeType::Mixer;
     node.ChildNodeIds = Children;
-    const ooovio::Uuid7 id = node.NodeId;
+    const ooo::Uuid7 id = node.NodeId;
     Nodes.emplace(id, std::move(node));
     return id;
 }
 
-ooovio::Uuid7 USoundCue::AddModulatorNode(const ooovio::Uuid7& ChildId,
+ooo::Uuid7 USoundCue::AddModulatorNode(const ooo::Uuid7& ChildId,
                                           float VolumeMin, float VolumeMax,
                                           float PitchMin, float PitchMax) {
     FVioSoundCueNode node;
-    node.NodeId = ooovio::Uuid7::New();
+    node.NodeId = ooo::Uuid7::New();
     node.Type = EVioSoundCueNodeType::Modulator;
     node.ChildNodeIds.push_back(ChildId);
     node.VolumeMin = std::min(VolumeMin, VolumeMax);
     node.VolumeMax = std::max(VolumeMin, VolumeMax);
     node.PitchMin = std::min(PitchMin, PitchMax);
     node.PitchMax = std::max(PitchMin, PitchMax);
-    const ooovio::Uuid7 id = node.NodeId;
+    const ooo::Uuid7 id = node.NodeId;
     Nodes.emplace(id, std::move(node));
     return id;
 }
 
-ooovio::Uuid7 USoundCue::AddLoopingNode(const ooovio::Uuid7& ChildId,
+ooo::Uuid7 USoundCue::AddLoopingNode(const ooo::Uuid7& ChildId,
                                         bool bLoopIndefinitely,
                                         int32_t LoopCount) {
     FVioSoundCueNode node;
-    node.NodeId = ooovio::Uuid7::New();
+    node.NodeId = ooo::Uuid7::New();
     node.Type = EVioSoundCueNodeType::Looping;
     node.ChildNodeIds.push_back(ChildId);
     node.bLoopIndefinitely = bLoopIndefinitely;
     node.LoopCount = LoopCount;
-    const ooovio::Uuid7 id = node.NodeId;
+    const ooo::Uuid7 id = node.NodeId;
     Nodes.emplace(id, std::move(node));
     return id;
 }
 
-const FVioSoundCueNode* USoundCue::FindNode(const ooovio::Uuid7& NodeId) const {
+const FVioSoundCueNode* USoundCue::FindNode(const ooo::Uuid7& NodeId) const {
     auto it = Nodes.find(NodeId);
     return it != Nodes.end() ? &it->second : nullptr;
 }
@@ -1124,9 +1124,9 @@ bool USoundCue::EvaluateSoundCue(uint64_t RngSeed,
     }
 
     uint64_t rng = RngSeed ^ 0xA5A5A5A55A5A5A5AULL;
-    std::unordered_set<ooovio::Uuid7> visiting;
+    std::unordered_set<ooo::Uuid7> visiting;
 
-    auto evalNode = [&](auto& self, const ooovio::Uuid7& nodeId, float& vol, float& pitch) -> void {
+    auto evalNode = [&](auto& self, const ooo::Uuid7& nodeId, float& vol, float& pitch) -> void {
         if (!nodeId.IsValid()) return;
         const FVioSoundCueNode* node = FindNode(nodeId);
         if (!node) return;
@@ -1168,7 +1168,7 @@ bool USoundCue::EvaluateSoundCue(uint64_t RngSeed,
                 break;
             }
             case EVioSoundCueNodeType::Mixer: {
-                for (const ooovio::Uuid7& childId : node->ChildNodeIds) {
+                for (const ooo::Uuid7& childId : node->ChildNodeIds) {
                     float branchVol = vol;
                     float branchPitch = pitch;
                     self(self, childId, branchVol, branchPitch);
@@ -1180,7 +1180,7 @@ bool USoundCue::EvaluateSoundCue(uint64_t RngSeed,
                 const float rp = Uniform01(rng);
                 vol *= (node->VolumeMin + (node->VolumeMax - node->VolumeMin) * rv);
                 pitch *= (node->PitchMin + (node->PitchMax - node->PitchMin) * rp);
-                for (const ooovio::Uuid7& childId : node->ChildNodeIds) {
+                for (const ooo::Uuid7& childId : node->ChildNodeIds) {
                     self(self, childId, vol, pitch);
                 }
                 break;
@@ -1189,7 +1189,7 @@ bool USoundCue::EvaluateSoundCue(uint64_t RngSeed,
                 if (node->bLoopIndefinitely || node->LoopCount > 1) {
                     isLooping = true;
                 }
-                for (const ooovio::Uuid7& childId : node->ChildNodeIds) {
+                for (const ooo::Uuid7& childId : node->ChildNodeIds) {
                     self(self, childId, vol, pitch);
                 }
                 break;
@@ -1205,17 +1205,17 @@ bool USoundCue::EvaluateSoundCue(uint64_t RngSeed,
 }
 
 // --- FVioSoundConcurrencyManager ---
-ooovio::Uuid7 FVioSoundConcurrencyManager::CreateGroup(uint32_t MaxActiveVoices, EVioConcurrencyPolicy Policy) {
+ooo::Uuid7 FVioSoundConcurrencyManager::CreateGroup(uint32_t MaxActiveVoices, EVioConcurrencyPolicy Policy) {
     ConcurrencyGroup group;
-    group.Config.GroupId = ooovio::Uuid7::New();
+    group.Config.GroupId = ooo::Uuid7::New();
     group.Config.MaxActiveVoices = MaxActiveVoices;
     group.Config.Policy = Policy;
-    const ooovio::Uuid7 id = group.Config.GroupId;
+    const ooo::Uuid7 id = group.Config.GroupId;
     Groups_.emplace(id, std::move(group));
     return id;
 }
 
-bool FVioSoundConcurrencyManager::ConfigureGroup(const ooovio::Uuid7& GroupId,
+bool FVioSoundConcurrencyManager::ConfigureGroup(const ooo::Uuid7& GroupId,
                                                  uint32_t MaxActiveVoices,
                                                  EVioConcurrencyPolicy Policy) {
     auto it = Groups_.find(GroupId);
@@ -1225,16 +1225,16 @@ bool FVioSoundConcurrencyManager::ConfigureGroup(const ooovio::Uuid7& GroupId,
     return true;
 }
 
-bool FVioSoundConcurrencyManager::RemoveGroup(const ooovio::Uuid7& GroupId) {
+bool FVioSoundConcurrencyManager::RemoveGroup(const ooo::Uuid7& GroupId) {
     return Groups_.erase(GroupId) > 0;
 }
 
-bool FVioSoundConcurrencyManager::RequestVoiceSlot(const ooovio::Uuid7& GroupId,
-                                                   const ooovio::Uuid7& VoiceId,
+bool FVioSoundConcurrencyManager::RequestVoiceSlot(const ooo::Uuid7& GroupId,
+                                                   const ooo::Uuid7& VoiceId,
                                                    float PriorityVolume,
                                                    double NowTime,
-                                                   ooovio::Uuid7* OutEvictedVoiceId) {
-    if (OutEvictedVoiceId) *OutEvictedVoiceId = ooovio::Uuid7::Nil();
+                                                   ooo::Uuid7* OutEvictedVoiceId) {
+    if (OutEvictedVoiceId) *OutEvictedVoiceId = ooo::Uuid7::Nil();
     if (!GroupId.IsValid() || !VoiceId.IsValid()) return false;
 
     auto gIt = Groups_.find(GroupId);
@@ -1296,20 +1296,20 @@ bool FVioSoundConcurrencyManager::RequestVoiceSlot(const ooovio::Uuid7& GroupId,
     return false;
 }
 
-bool FVioSoundConcurrencyManager::ReleaseVoiceSlot(const ooovio::Uuid7& GroupId, const ooovio::Uuid7& VoiceId) {
+bool FVioSoundConcurrencyManager::ReleaseVoiceSlot(const ooo::Uuid7& GroupId, const ooo::Uuid7& VoiceId) {
     auto it = Groups_.find(GroupId);
     if (it == Groups_.end()) return false;
     return it->second.ActiveVoices.erase(VoiceId) > 0;
 }
 
-void FVioSoundConcurrencyManager::ReleaseVoiceFromAllGroups(const ooovio::Uuid7& VoiceId) {
+void FVioSoundConcurrencyManager::ReleaseVoiceFromAllGroups(const ooo::Uuid7& VoiceId) {
     for (auto& kv : Groups_) {
         kv.second.ActiveVoices.erase(VoiceId);
     }
 }
 
-bool FVioSoundConcurrencyManager::UpdateVoicePriority(const ooovio::Uuid7& GroupId,
-                                                      const ooovio::Uuid7& VoiceId,
+bool FVioSoundConcurrencyManager::UpdateVoicePriority(const ooo::Uuid7& GroupId,
+                                                      const ooo::Uuid7& VoiceId,
                                                       float NewPriorityVolume) {
     auto gIt = Groups_.find(GroupId);
     if (gIt == Groups_.end()) return false;
@@ -1319,12 +1319,12 @@ bool FVioSoundConcurrencyManager::UpdateVoicePriority(const ooovio::Uuid7& Group
     return true;
 }
 
-size_t FVioSoundConcurrencyManager::GetActiveVoiceCount(const ooovio::Uuid7& GroupId) const {
+size_t FVioSoundConcurrencyManager::GetActiveVoiceCount(const ooo::Uuid7& GroupId) const {
     auto it = Groups_.find(GroupId);
     return it != Groups_.end() ? it->second.ActiveVoices.size() : 0;
 }
 
-bool FVioSoundConcurrencyManager::IsVoiceActive(const ooovio::Uuid7& GroupId, const ooovio::Uuid7& VoiceId) const {
+bool FVioSoundConcurrencyManager::IsVoiceActive(const ooo::Uuid7& GroupId, const ooo::Uuid7& VoiceId) const {
     auto it = Groups_.find(GroupId);
     if (it == Groups_.end()) return false;
     return it->second.ActiveVoices.find(VoiceId) != it->second.ActiveVoices.end();
@@ -1334,11 +1334,11 @@ bool FVioSoundConcurrencyManager::IsVoiceActive(const ooovio::Uuid7& GroupId, co
 // 9. FVioMetaSoundGraph — Lock-Free Fixed-Capacity Zero-Alloc Audio DSP Graph
 // ============================================================================
 FVioMetaSoundGraph::FVioMetaSoundGraph()
-    : GraphId_(ooovio::Uuid7::New()) {
+    : GraphId_(ooo::Uuid7::New()) {
     for (auto& dp : DelayPools_) dp.fill(0.0f);
 }
 
-int FVioMetaSoundGraph::FindNodeIndex(const ooovio::Uuid7& NodeId) const {
+int FVioMetaSoundGraph::FindNodeIndex(const ooo::Uuid7& NodeId) const {
     if (!NodeId.IsValid()) return -1;
     for (size_t i = 0; i < NodeCount_; ++i) {
         if (Nodes_[i].NodeId == NodeId) return static_cast<int>(i);
@@ -1346,11 +1346,11 @@ int FVioMetaSoundGraph::FindNodeIndex(const ooovio::Uuid7& NodeId) const {
     return -1;
 }
 
-ooovio::Uuid7 FVioMetaSoundGraph::AddNode(EVioMetaSoundNodeType Type,
+ooo::Uuid7 FVioMetaSoundGraph::AddNode(EVioMetaSoundNodeType Type,
                                           float P0, float P1, float P2, float P3) {
-    if (NodeCount_ >= kMaxNodes || Type == EVioMetaSoundNodeType::None) return ooovio::Uuid7::Nil();
+    if (NodeCount_ >= kMaxNodes || Type == EVioMetaSoundNodeType::None) return ooo::Uuid7::Nil();
     NodeSlot& slot = Nodes_[NodeCount_];
-    slot.NodeId = ooovio::Uuid7::New();
+    slot.NodeId = ooo::Uuid7::New();
     slot.Type = Type;
     slot.Param[0].store(P0, std::memory_order_relaxed);
     slot.Param[1].store(P1, std::memory_order_relaxed);
@@ -1380,7 +1380,7 @@ ooovio::Uuid7 FVioMetaSoundGraph::AddNode(EVioMetaSoundNodeType Type,
     return slot.NodeId;
 }
 
-bool FVioMetaSoundGraph::SetWaveBuffer(const ooovio::Uuid7& NodeId, const float* PcmData, size_t FrameCount) {
+bool FVioMetaSoundGraph::SetWaveBuffer(const ooo::Uuid7& NodeId, const float* PcmData, size_t FrameCount) {
     const int idx = FindNodeIndex(NodeId);
     if (idx < 0) return false;
     Nodes_[static_cast<size_t>(idx)].WavePtr = PcmData;
@@ -1388,7 +1388,7 @@ bool FVioMetaSoundGraph::SetWaveBuffer(const ooovio::Uuid7& NodeId, const float*
     return true;
 }
 
-bool FVioMetaSoundGraph::Connect(const ooovio::Uuid7& SourceNodeId, const ooovio::Uuid7& DestNodeId, float Weight) {
+bool FVioMetaSoundGraph::Connect(const ooo::Uuid7& SourceNodeId, const ooo::Uuid7& DestNodeId, float Weight) {
     if (EdgeCount_ >= kMaxEdges) return false;
     const int src = FindNodeIndex(SourceNodeId);
     const int dst = FindNodeIndex(DestNodeId);
@@ -1397,14 +1397,14 @@ bool FVioMetaSoundGraph::Connect(const ooovio::Uuid7& SourceNodeId, const ooovio
     return true;
 }
 
-bool FVioMetaSoundGraph::SetOutputNode(const ooovio::Uuid7& NodeId) {
+bool FVioMetaSoundGraph::SetOutputNode(const ooo::Uuid7& NodeId) {
     const int idx = FindNodeIndex(NodeId);
     if (idx < 0) return false;
     OutputNodeIndex_ = idx;
     return true;
 }
 
-bool FVioMetaSoundGraph::SetParamAtomic(const ooovio::Uuid7& NodeId, int ParamIndex, float Value) {
+bool FVioMetaSoundGraph::SetParamAtomic(const ooo::Uuid7& NodeId, int ParamIndex, float Value) {
     if (ParamIndex < 0 || ParamIndex >= 4) return false;
     const int idx = FindNodeIndex(NodeId);
     if (idx < 0) return false;
@@ -1412,20 +1412,20 @@ bool FVioMetaSoundGraph::SetParamAtomic(const ooovio::Uuid7& NodeId, int ParamIn
     return true;
 }
 
-float FVioMetaSoundGraph::GetParamAtomic(const ooovio::Uuid7& NodeId, int ParamIndex) const {
+float FVioMetaSoundGraph::GetParamAtomic(const ooo::Uuid7& NodeId, int ParamIndex) const {
     if (ParamIndex < 0 || ParamIndex >= 4) return 0.0f;
     const int idx = FindNodeIndex(NodeId);
     if (idx < 0) return 0.0f;
     return Nodes_[static_cast<size_t>(idx)].Param[ParamIndex].load(std::memory_order_acquire);
 }
 
-void FVioMetaSoundGraph::TriggerNoteAtomic(const ooovio::Uuid7& AdsrNodeId) {
+void FVioMetaSoundGraph::TriggerNoteAtomic(const ooo::Uuid7& AdsrNodeId) {
     const int idx = FindNodeIndex(AdsrNodeId);
     if (idx < 0) return;
     Nodes_[static_cast<size_t>(idx)].GateState.store(1u, std::memory_order_release);
 }
 
-void FVioMetaSoundGraph::ReleaseNoteAtomic(const ooovio::Uuid7& AdsrNodeId) {
+void FVioMetaSoundGraph::ReleaseNoteAtomic(const ooo::Uuid7& AdsrNodeId) {
     const int idx = FindNodeIndex(AdsrNodeId);
     if (idx < 0) return;
     Nodes_[static_cast<size_t>(idx)].GateState.store(0u, std::memory_order_release);

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "ooovio/vio_script_vm.h"
+#include "ooo/vio_script_vm.h"
 
 #include <vector>
 
@@ -12,7 +12,7 @@ public:
     UVioScriptAsset* VioScriptOwner = nullptr;
 
     UVioScriptClass() {
-        ClassId = ooovio::Uuid7::New();
+        ClassId = ooo::Uuid7::New();
     }
 
     UFunction& AddScriptFunction(FName FuncName, TArray<uint8> Bytecode);
@@ -20,12 +20,12 @@ public:
 
     bool ExecuteEvent(UObject* Instance,
                       FName EventName,
-                      ooovio::FVioScriptValue* OutReturn = nullptr,
-                      const std::vector<ooovio::FVioScriptValue>& Args = {}) const;
+                      ooo::FVioScriptValue* OutReturn = nullptr,
+                      const std::vector<ooo::FVioScriptValue>& Args = {}) const;
 };
 
 class UVioScriptAsset : public UObject {
-    OOOVIO_DECLARE_CLASS(UVioScriptAsset, UObject, Engine)
+    OOO_DECLARE_CLASS(UVioScriptAsset, UObject, Engine)
 public:
     UClass* ParentClass = nullptr;
     TUniquePtr<UVioScriptClass> GeneratedClass;

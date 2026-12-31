@@ -252,11 +252,11 @@ def capture_mcp_telemetry(cli_bin: str, save_png_path: Optional[str]) -> Dict[st
 
 
 def capture_rollback_telemetry(test_bin: str) -> Dict[str, Any]:
-    with tempfile.NamedTemporaryFile(prefix="ooovio_rb_", suffix=".json", delete=False) as tf:
+    with tempfile.NamedTemporaryFile(prefix="ooo_rb_", suffix=".json", delete=False) as tf:
         tmp_path = Path(tf.name)
     try:
         env = dict(os.environ)
-        env["OOOVIO_ROLLBACK_TELEMETRY_OUT"] = str(tmp_path)
+        env["OOO_ROLLBACK_TELEMETRY_OUT"] = str(tmp_path)
         proc = subprocess.run(
             [test_bin, "Issue17_CanonicalRollbackStressBitExactHash"],
             env=env,
@@ -391,7 +391,7 @@ def compare_telemetry(
 
 
 def run_self_test() -> int:
-    with tempfile.TemporaryDirectory(prefix="ooovio_tele_selftest_") as td:
+    with tempfile.TemporaryDirectory(prefix="ooo_tele_selftest_") as td:
         p1 = Path(td) / "a.png"
         p2 = Path(td) / "b.png"
         p3 = Path(td) / "c.png"

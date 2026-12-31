@@ -1,13 +1,13 @@
-#include "ooovio/bvh.h"
-#include "ooovio/ddc.h"
-#include "ooovio/job_system.h"
+#include "ooo/bvh.h"
+#include "ooo/ddc.h"
+#include "ooo/job_system.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 constexpr float kInf = std::numeric_limits<float>::infinity();
@@ -1051,4 +1051,4 @@ bool CollisionWorld::OverlapBlockingTest(const FVector& pos, const FQuat& rot, c
     return false;
 }
 
-} // namespace ooovio
+} // namespace ooo

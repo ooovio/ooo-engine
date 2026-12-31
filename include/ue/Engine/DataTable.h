@@ -6,11 +6,11 @@
 #include <unordered_map>
 
 class UDataAsset : public UObject {
-    OOOVIO_DECLARE_CLASS(UDataAsset, UObject, Engine)
+    OOO_DECLARE_CLASS(UDataAsset, UObject, Engine)
 };
 
 class UPrimaryDataAsset : public UDataAsset {
-    OOOVIO_DECLARE_CLASS(UPrimaryDataAsset, UDataAsset, Engine)
+    OOO_DECLARE_CLASS(UPrimaryDataAsset, UDataAsset, Engine)
 public:
     FName AssetType;
     virtual FPrimaryAssetId GetPrimaryAssetId() const override {
@@ -24,10 +24,10 @@ struct FTableRowBase {
 };
 
 class UDataTable : public UObject {
-    OOOVIO_DECLARE_CLASS(UDataTable, UObject, Engine)
+    OOO_DECLARE_CLASS(UDataTable, UObject, Engine)
 public:
     TMap<FName, TSharedPtr<FJsonObject>> RowJsonMap;
-    std::unordered_map<std::string, std::unordered_map<std::string, ooovio::FReflectedPropValue>> RowPropMap;
+    std::unordered_map<std::string, std::unordered_map<std::string, ooo::FReflectedPropValue>> RowPropMap;
 
     bool CreateTableFromJSONString(const FString& InJson) {
         TArray<TSharedPtr<FJsonValue>> arr;
@@ -45,11 +45,11 @@ public:
             for (const auto& kv : obj->Values) {
                 if (!kv.second) continue;
                 if (kv.second->Type == EJson::Number) {
-                    pm[kv.first.Std()] = ooovio::FReflectedPropValue::MakeDouble(kv.second->AsNumber());
+                    pm[kv.first.Std()] = ooo::FReflectedPropValue::MakeDouble(kv.second->AsNumber());
                 } else if (kv.second->Type == EJson::Boolean) {
-                    pm[kv.first.Std()] = ooovio::FReflectedPropValue::MakeBool(kv.second->AsBool());
+                    pm[kv.first.Std()] = ooo::FReflectedPropValue::MakeBool(kv.second->AsBool());
                 } else if (kv.second->Type == EJson::String) {
-                    pm[kv.first.Std()] = ooovio::FReflectedPropValue::MakeString(kv.second->AsString().Std());
+                    pm[kv.first.Std()] = ooo::FReflectedPropValue::MakeString(kv.second->AsString().Std());
                 }
             }
         }
@@ -74,7 +74,7 @@ public:
             FString rowName = cols[0].TrimStartAndEnd();
             obj->Values.Add(FString(TEXT("Name")), FJsonValue::MakeString(rowName));
             auto& pm = RowPropMap[rowName.Std()];
-            pm["Name"] = ooovio::FReflectedPropValue::MakeString(rowName.Std());
+            pm["Name"] = ooo::FReflectedPropValue::MakeString(rowName.Std());
             for (int32 c = 1; c < headers.Num() && c < cols.Num(); ++c) {
                 FString h = headers[c].TrimStartAndEnd();
                 FString val = cols[c].TrimStartAndEnd();
@@ -82,10 +82,10 @@ public:
                 double num = std::strtod(*val, &endp);
                 if (endp && *endp == '\0' && !val.IsEmpty()) {
                     obj->Values.Add(h, FJsonValue::MakeNumber(num));
-                    pm[h.Std()] = ooovio::FReflectedPropValue::MakeDouble(num);
+                    pm[h.Std()] = ooo::FReflectedPropValue::MakeDouble(num);
                 } else {
                     obj->Values.Add(h, FJsonValue::MakeString(val));
-                    pm[h.Std()] = ooovio::FReflectedPropValue::MakeString(val.Std());
+                    pm[h.Std()] = ooo::FReflectedPropValue::MakeString(val.Std());
                 }
             }
             RowJsonMap.Add(FName(rowName), obj);
@@ -129,17 +129,17 @@ public:
 private:
     template <typename T>
     T* GetOrMaterializeRow(const std::string& row_key,
-                           const std::unordered_map<std::string, ooovio::FReflectedPropValue>& props) const {
+                           const std::unordered_map<std::string, ooo::FReflectedPropValue>& props) const {
         const std::string cache_key = std::string(typeid(T).name()) + "|" + row_key;
         auto it = TypedCache_.find(cache_key);
         if (it != TypedCache_.end()) {
             return static_cast<T*>(it->second.get());
         }
         auto ptr = std::make_shared<T>();
-        if constexpr (requires(T& d, const std::unordered_map<std::string, ooovio::FReflectedPropValue>& p) {
-            T::_ooovio_apply_struct_props(d, p);
+        if constexpr (requires(T& d, const std::unordered_map<std::string, ooo::FReflectedPropValue>& p) {
+            T::_ooo_apply_struct_props(d, p);
         }) {
-            T::_ooovio_apply_struct_props(*ptr, props);
+            T::_ooo_apply_struct_props(*ptr, props);
         }
         T* raw = ptr.get();
         TypedCache_.emplace(cache_key, std::move(ptr));
@@ -150,7 +150,7 @@ private:
 };
 
 class USaveGame : public UObject {
-    OOOVIO_DECLARE_CLASS(USaveGame, UObject, Engine)
+    OOO_DECLARE_CLASS(USaveGame, UObject, Engine)
 public:
     TMap<FString, FString> StringFields;
     TMap<FString, double> NumberFields;

@@ -1,10 +1,10 @@
-#include "ooovio/vio_volumetrics_fluid.h"
+#include "ooo/vio_volumetrics_fluid.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -735,4 +735,4 @@ GpuCloudUniforms FVioVolumetricCloudField::MakeGpuUniforms(bool enabled) const {
     return u;
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "ooovio/vio_ai_ext.h"
+#include "ooo/vio_ai_ext.h"
 
 struct UStruct;
 struct FStateTreeExecutionContext;
@@ -57,8 +57,8 @@ enum class EStateTreeTransitionType : uint8 {
 struct FStateTreeTransitionResult {
     EStateTreeStateChangeType ChangeType = EStateTreeStateChangeType::None;
     EStateTreeRunStatus CurrentRunStatus = EStateTreeRunStatus::Unset;
-    ooovio::Uuid7 SourceStateId;
-    ooovio::Uuid7 TargetStateId;
+    ooo::Uuid7 SourceStateId;
+    ooo::Uuid7 TargetStateId;
 };
 
 struct FStateTreeNodeBase {

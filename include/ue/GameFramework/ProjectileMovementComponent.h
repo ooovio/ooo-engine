@@ -6,7 +6,7 @@
 #include "Curves/CurveFloat.h"
 
 class UProjectileMovementComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UProjectileMovementComponent, UActorComponent, Engine)
+    OOO_DECLARE_CLASS(UProjectileMovementComponent, UActorComponent, Engine)
 public:
     float InitialSpeed = 0.0f;
     float MaxSpeed = 0.0f;

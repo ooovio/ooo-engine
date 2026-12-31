@@ -3,10 +3,10 @@
 #include "ue/Materials/MaterialInterface.h"
 #include "ue/GameFramework/GameplayFrameworkExt.h"
 #include "ue/GameFramework/GameModeBase.h"
-#include "ooovio/vio_ui.h"
-#include "ooovio/vio_font.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/vio_script_vm.h"
+#include "ooo/vio_ui.h"
+#include "ooo/vio_font.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/vio_script_vm.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,7 +20,7 @@ namespace {
 constexpr float kVioUiGlyphWidth = 10.0f;
 constexpr float kVioUiGlyphHeight = 16.0f;
 
-static void ScaleEmittedQuadsOpacity(std::vector<ooovio::GpuHudQuad>& quads, size_t start_idx, float opacity) {
+static void ScaleEmittedQuadsOpacity(std::vector<ooo::GpuHudQuad>& quads, size_t start_idx, float opacity) {
     if (opacity >= 0.999f) return;
     const float clamped = std::clamp(opacity, 0.0f, 1.0f);
     for (size_t i = start_idx; i < quads.size(); ++i) {
@@ -28,7 +28,7 @@ static void ScaleEmittedQuadsOpacity(std::vector<ooovio::GpuHudQuad>& quads, siz
     }
 }
 
-static void EmitSolidQuad(std::vector<ooovio::GpuHudQuad>& out, const FVioRect& r, const FLinearColor& c,
+static void EmitSolidQuad(std::vector<ooo::GpuHudQuad>& out, const FVioRect& r, const FLinearColor& c,
                           float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f) {
     const float w = r.GetWidth();
     const float h = r.GetHeight();
@@ -36,18 +36,18 @@ static void EmitSolidQuad(std::vector<ooovio::GpuHudQuad>& out, const FVioRect& 
     out.push_back({r.Left, r.Top, w, h, c.R, c.G, c.B, c.A, u0, v0, u1, v1, 0u});
 }
 
-static void EmitTextQuads(std::vector<ooovio::GpuHudQuad>& out, const FString& text,
+static void EmitTextQuads(std::vector<ooo::GpuHudQuad>& out, const FString& text,
                           float x, float y, float scale, const FLinearColor& color,
                           uint32_t text_mode = 1u) {
     if (text.IsEmpty() || color.A <= 0.0f || scale <= 0.0f) return;
-    const auto& atlas = ooovio::FVioFontAtlas::GetDefault();
+    const auto& atlas = ooo::FVioFontAtlas::GetDefault();
     const float cell_h = kVioUiGlyphHeight * scale;
     const float cell_w = cell_h;
     float cx = x;
     for (char ch : text) {
         int code = static_cast<unsigned char>(ch);
         if (code < 32 || code > 127) code = 32;
-        const ooovio::FVioGlyphMetrics gm = atlas.GetGlyph(code);
+        const ooo::FVioGlyphMetrics gm = atlas.GetGlyph(code);
         if (code != 32) {
             out.push_back({cx, y, cell_w, cell_h, color.R, color.G, color.B, color.A,
                            gm.u0, gm.v0, gm.u1, gm.v1, text_mode});
@@ -78,7 +78,7 @@ static bool ParseHexColor(const std::string& hex, FLinearColor& out) {
 }
 
 struct VioUiViewportEntry {
-    ooovio::Uuid7 entry_id;
+    ooo::Uuid7 entry_id;
     UUserWidget* widget = nullptr;
     int32 z_order = 0;
     uint64_t insertion_seq = 0;
@@ -86,7 +86,7 @@ struct VioUiViewportEntry {
 
 struct VioUiViewportRegistry {
     std::mutex mutex;
-    std::unordered_map<ooovio::Uuid7, VioUiViewportEntry> entries;
+    std::unordered_map<ooo::Uuid7, VioUiViewportEntry> entries;
     uint64_t next_seq = 1;
 };
 
@@ -166,7 +166,7 @@ void FVioWidget::ArrangeChildren(const FVioRect& AllottedGeometry) {
     ArrangedRect = ApplyRenderTransform(AllottedGeometry);
 }
 
-void FVioWidget::EmitQuads(std::vector<ooovio::GpuHudQuad>&) const {}
+void FVioWidget::EmitQuads(std::vector<ooo::GpuHudQuad>&) const {}
 
 bool FVioWidget::OnMouseMove(float, float) { return false; }
 
@@ -248,7 +248,7 @@ void FVioVerticalBox::ArrangeChildren(const FVioRect& AllottedGeometry) {
     }
 }
 
-void FVioVerticalBox::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioVerticalBox::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     const size_t start = OutQuads.size();
     for (const auto& s : Slots) {
@@ -356,7 +356,7 @@ void FVioHorizontalBox::ArrangeChildren(const FVioRect& AllottedGeometry) {
     }
 }
 
-void FVioHorizontalBox::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioHorizontalBox::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     const size_t start = OutQuads.size();
     for (const auto& s : Slots) {
@@ -440,7 +440,7 @@ void FVioOverlay::ArrangeChildren(const FVioRect& AllottedGeometry) {
     }
 }
 
-void FVioOverlay::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioOverlay::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     const size_t start = OutQuads.size();
     for (const auto& s : Slots) {
@@ -502,7 +502,7 @@ void FVioBorder::ArrangeChildren(const FVioRect& AllottedGeometry) {
     Content->ArrangeChildren(child_rect);
 }
 
-void FVioBorder::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioBorder::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     const size_t start = OutQuads.size();
     EmitSolidQuad(OutQuads, ArrangedRect, BorderBackgroundColor);
@@ -548,7 +548,7 @@ FVector2D FVioTextBlock::ComputeDesiredSize() const {
                      static_cast<double>(kVioUiGlyphHeight * FontScale));
 }
 
-void FVioTextBlock::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioTextBlock::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     FLinearColor col = ColorAndOpacity;
     col.A *= std::clamp(RenderOpacity, 0.0f, 1.0f);
@@ -572,7 +572,7 @@ void FVioButton::ArrangeChildren(const FVioRect& AllottedGeometry) {
     Content->ArrangeChildren(child_rect);
 }
 
-void FVioButton::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioButton::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     const size_t start = OutQuads.size();
     const FLinearColor& bg = bIsPressed ? PressedColor : (bIsHovered ? HoveredColor : NormalColor);
@@ -635,7 +635,7 @@ FVector2D FVioImage::ComputeDesiredSize() const {
     return ImageSize;
 }
 
-void FVioImage::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioImage::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     const float alpha = ColorAndOpacity.A * std::clamp(RenderOpacity, 0.0f, 1.0f);
     if (alpha <= 0.0f) return;
@@ -650,7 +650,7 @@ void FVioImage::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
     const float w = draw_rect.GetWidth();
     const float h = draw_rect.GetHeight();
     if (w <= 0.0f || h <= 0.0f) return;
-    ooovio::Uuid7 tid = TextureId;
+    ooo::Uuid7 tid = TextureId;
     if (!tid.IsValid() && TextureAsset) {
         tid = TextureAsset->GpuTextureId.IsValid() ? TextureAsset->GpuTextureId : TextureAsset->ObjectId;
     }
@@ -672,7 +672,7 @@ FVector2D FVioProgressBar::ComputeDesiredSize() const {
     return BarSize;
 }
 
-void FVioProgressBar::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioProgressBar::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     const size_t start = OutQuads.size();
     EmitSolidQuad(OutQuads, ArrangedRect, BackgroundColor);
@@ -745,7 +745,7 @@ void FVioCanvasPanel::ArrangeChildren(const FVioRect& AllottedGeometry) {
     }
 }
 
-void FVioCanvasPanel::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioCanvasPanel::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered() || RenderOpacity <= 0.001f) return;
     const size_t start = OutQuads.size();
     std::vector<int32> order;
@@ -845,7 +845,7 @@ void FVioScrollBox::ArrangeChildren(const FVioRect& AllottedGeometry) {
     }
 }
 
-void FVioScrollBox::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioScrollBox::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered()) return;
     EmitSolidQuad(OutQuads, ArrangedRect, BackgroundColor);
     for (const auto& child : Children) {
@@ -930,7 +930,7 @@ float FVioSlider::GetNormalizedValue() const {
 
 FVector2D FVioSlider::ComputeDesiredSize() const { return SliderSize; }
 
-void FVioSlider::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioSlider::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered()) return;
     float mid_y = (ArrangedRect.Top + ArrangedRect.Bottom) * 0.5f;
     float track_h = std::max(4.0f, ArrangedRect.GetHeight() * 0.25f);
@@ -990,12 +990,12 @@ void FVioCheckBox::Toggle() {
 FVector2D FVioCheckBox::ComputeDesiredSize() const {
     float text_w = Label.IsEmpty()
         ? 0.0f
-        : (8.0f + ooovio::FVioFontAtlas::GetDefault().MeasureTextWidth(Label.Std(), kVioUiGlyphHeight * FontScale));
+        : (8.0f + ooo::FVioFontAtlas::GetDefault().MeasureTextWidth(Label.Std(), kVioUiGlyphHeight * FontScale));
     return FVector2D(static_cast<double>(BoxSize + text_w),
                      static_cast<double>(std::max(BoxSize, kVioUiGlyphHeight * FontScale)));
 }
 
-void FVioCheckBox::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioCheckBox::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered()) return;
     FVioRect box(ArrangedRect.Left, ArrangedRect.Top, ArrangedRect.Left + BoxSize, ArrangedRect.Top + BoxSize);
     EmitSolidQuad(OutQuads, box, BoxColor);
@@ -1023,7 +1023,7 @@ void FVioEditableTextBox::SetText(const FString& InText) {
 
 FVector2D FVioEditableTextBox::ComputeDesiredSize() const { return BoxSize; }
 
-void FVioEditableTextBox::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioEditableTextBox::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered()) return;
     EmitSolidQuad(OutQuads, ArrangedRect, BackgroundColor);
     if (bIsFocused) {
@@ -1042,7 +1042,7 @@ void FVioEditableTextBox::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) c
     }
     if (bIsFocused) {
         std::string prefix = Text.Std().substr(0, static_cast<size_t>(FMath::Clamp(CaretIndex, 0, Text.Len())));
-        float caret_x = tx + ooovio::FVioFontAtlas::GetDefault().MeasureTextWidth(prefix, kVioUiGlyphHeight * FontScale);
+        float caret_x = tx + ooo::FVioFontAtlas::GetDefault().MeasureTextWidth(prefix, kVioUiGlyphHeight * FontScale);
         EmitSolidQuad(OutQuads, FVioRect(caret_x, ty, caret_x + 2.0f, ty + kVioUiGlyphHeight * FontScale), TextColor);
     }
 }
@@ -1152,7 +1152,7 @@ std::vector<FVioRichTextSpan> FVioRichTextBlock::ParseSpans() const {
 
 FVector2D FVioRichTextBlock::ComputeDesiredSize() const {
     const auto spans = ParseSpans();
-    const auto& atlas = ooovio::FVioFontAtlas::GetDefault();
+    const auto& atlas = ooo::FVioFontAtlas::GetDefault();
     float w = 0.0f;
     float max_h = kVioUiGlyphHeight * BaseFontScale;
     for (const auto& sp : spans) {
@@ -1163,10 +1163,10 @@ FVector2D FVioRichTextBlock::ComputeDesiredSize() const {
     return FVector2D(static_cast<double>(w), static_cast<double>(max_h));
 }
 
-void FVioRichTextBlock::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioRichTextBlock::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered()) return;
     const auto spans = ParseSpans();
-    const auto& atlas = ooovio::FVioFontAtlas::GetDefault();
+    const auto& atlas = ooo::FVioFontAtlas::GetDefault();
     float cx = ArrangedRect.Left;
     for (const auto& sp : spans) {
         EmitTextQuads(OutQuads, sp.Text, cx, ArrangedRect.Top, sp.Scale, sp.Color);
@@ -1177,7 +1177,7 @@ void FVioRichTextBlock::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) con
 // ============================================================================
 // FVioListView
 // ============================================================================
-void FVioListView::SetItems(std::vector<ooovio::Uuid7> InItemIds) {
+void FVioListView::SetItems(std::vector<ooo::Uuid7> InItemIds) {
     ItemIds = std::move(InItemIds);
     if (SelectedIndex >= static_cast<int32>(ItemIds.size())) SelectedIndex = -1;
 }
@@ -1220,7 +1220,7 @@ void FVioListView::ArrangeChildren(const FVioRect& AllottedGeometry) {
     }
 }
 
-void FVioListView::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioListView::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered()) return;
     EmitSolidQuad(OutQuads, ArrangedRect, BackgroundColor);
     for (const auto& [idx, row] : VisibleRows_) {
@@ -1265,7 +1265,7 @@ void FVioNineSliceBox::ArrangeChildren(const FVioRect& AllottedGeometry) {
     Content->ArrangeChildren(AllottedGeometry.InsetBy(BorderMargin));
 }
 
-void FVioNineSliceBox::EmitQuads(std::vector<ooovio::GpuHudQuad>& OutQuads) const {
+void FVioNineSliceBox::EmitQuads(std::vector<ooo::GpuHudQuad>& OutQuads) const {
     if (!IsRendered()) return;
     const float x0 = ArrangedRect.Left;
     const float x1 = std::min(ArrangedRect.Right, ArrangedRect.Left + BorderMargin.Left);
@@ -1303,7 +1303,7 @@ void FVioFocusManager::RegisterWidget(FVioWidget* Widget) {
     }
 }
 
-void FVioFocusManager::UnregisterWidget(const ooovio::Uuid7& WidgetId) {
+void FVioFocusManager::UnregisterWidget(const ooo::Uuid7& WidgetId) {
     for (auto it = Focusables_.begin(); it != Focusables_.end(); ++it) {
         if (*it && (*it)->GetWidgetId() == WidgetId) {
             (*it)->SetFocused(false);
@@ -1312,7 +1312,7 @@ void FVioFocusManager::UnregisterWidget(const ooovio::Uuid7& WidgetId) {
         }
     }
     if (FocusedId_ == WidgetId) {
-        FocusedId_ = ooovio::Uuid7::Nil();
+        FocusedId_ = ooo::Uuid7::Nil();
         if (!Focusables_.empty()) SetFocus(Focusables_.front()->GetWidgetId());
     }
 }
@@ -1322,10 +1322,10 @@ void FVioFocusManager::Clear() {
         if (w) w->SetFocused(false);
     }
     Focusables_.clear();
-    FocusedId_ = ooovio::Uuid7::Nil();
+    FocusedId_ = ooo::Uuid7::Nil();
 }
 
-bool FVioFocusManager::SetFocus(const ooovio::Uuid7& WidgetId) {
+bool FVioFocusManager::SetFocus(const ooo::Uuid7& WidgetId) {
     FVioWidget* target = nullptr;
     for (FVioWidget* w : Focusables_) {
         if (!w) continue;
@@ -1406,9 +1406,9 @@ UUserWidget::~UUserWidget() {
     RemoveFromParent();
 }
 
-ooovio::Uuid7 UUserWidget::BindProgressBar(const std::string& WidgetName, std::function<float()> EvalPercent) {
+ooo::Uuid7 UUserWidget::BindProgressBar(const std::string& WidgetName, std::function<float()> EvalPercent) {
     FVioWidgetBinding b;
-    b.BindingId = ooovio::Uuid7::New();
+    b.BindingId = ooo::Uuid7::New();
     b.Kind = FVioWidgetBinding::EKind::ProgressBarPercent;
     b.TargetWidgetName = WidgetName;
     b.EvalFloat = std::move(EvalPercent);
@@ -1416,9 +1416,9 @@ ooovio::Uuid7 UUserWidget::BindProgressBar(const std::string& WidgetName, std::f
     return ReactiveBindings.back().BindingId;
 }
 
-ooovio::Uuid7 UUserWidget::BindTextBlock(const std::string& WidgetName, std::function<FString()> EvalText) {
+ooo::Uuid7 UUserWidget::BindTextBlock(const std::string& WidgetName, std::function<FString()> EvalText) {
     FVioWidgetBinding b;
-    b.BindingId = ooovio::Uuid7::New();
+    b.BindingId = ooo::Uuid7::New();
     b.Kind = FVioWidgetBinding::EKind::TextBlockText;
     b.TargetWidgetName = WidgetName;
     b.EvalText = std::move(EvalText);
@@ -1426,9 +1426,9 @@ ooovio::Uuid7 UUserWidget::BindTextBlock(const std::string& WidgetName, std::fun
     return ReactiveBindings.back().BindingId;
 }
 
-ooovio::Uuid7 UUserWidget::BindVisibility(const std::string& WidgetName, std::function<EWidgetVisibility()> EvalVis) {
+ooo::Uuid7 UUserWidget::BindVisibility(const std::string& WidgetName, std::function<EWidgetVisibility()> EvalVis) {
     FVioWidgetBinding b;
-    b.BindingId = ooovio::Uuid7::New();
+    b.BindingId = ooo::Uuid7::New();
     b.Kind = FVioWidgetBinding::EKind::Visibility;
     b.TargetWidgetName = WidgetName;
     b.EvalVisibility = std::move(EvalVis);
@@ -1436,7 +1436,7 @@ ooovio::Uuid7 UUserWidget::BindVisibility(const std::string& WidgetName, std::fu
     return ReactiveBindings.back().BindingId;
 }
 
-bool UUserWidget::UnbindWidgetBinding(const ooovio::Uuid7& BindingId) {
+bool UUserWidget::UnbindWidgetBinding(const ooo::Uuid7& BindingId) {
     for (auto it = ReactiveBindings.begin(); it != ReactiveBindings.end(); ++it) {
         if (it->BindingId == BindingId) {
             ReactiveBindings.erase(it);
@@ -1481,7 +1481,7 @@ void UUserWidget::EvaluateBindings() {
             if (!w) continue;
             auto fit = BlueprintAsset->functions.find(db.FunctionName);
             if (fit == BlueprintAsset->functions.end()) continue;
-            ooovio::FVioScriptValue res;
+            ooo::FVioScriptValue res;
             if (!fit->second.ExecuteOnVM(this, &res)) continue;
             if (db.PropertyName == "Percent") {
                 if (auto pb = std::dynamic_pointer_cast<FVioProgressBar>(w)) {
@@ -1524,11 +1524,11 @@ float FVioWidgetAnimTrack::Evaluate(float TimeSec) const {
     return Keys.back().Value;
 }
 
-ooovio::Uuid7 UUserWidget::BindBlueprintDelegate(const ooovio::Uuid7& TargetWidgetId,
+ooo::Uuid7 UUserWidget::BindBlueprintDelegate(const ooo::Uuid7& TargetWidgetId,
                                                  const std::string& PropertyName,
                                                  const std::string& FunctionName) {
     FVioBlueprintWidgetDelegateBinding b;
-    b.BindingId = ooovio::Uuid7::New();
+    b.BindingId = ooo::Uuid7::New();
     b.TargetWidgetId = TargetWidgetId;
     b.PropertyName = PropertyName;
     b.FunctionName = FunctionName;
@@ -1548,7 +1548,7 @@ void UUserWidget::RegisterBlueprintDelegateBindings() {
         else if (fname.rfind("GetOpacity", 0) == 0) prop = "Opacity";
         if (prop.empty()) continue;
 
-        ooovio::Uuid7 best_id = ooovio::Uuid7::Nil();
+        ooo::Uuid7 best_id = ooo::Uuid7::Nil();
         for (const auto& [wname, wid] : WidgetNameToId) {
             auto w = FindWidgetById(wid);
             if (!w) continue;
@@ -1567,13 +1567,13 @@ void UUserWidget::RegisterBlueprintDelegateBindings() {
     }
 }
 
-ooovio::Uuid7 UUserWidget::PlayAnimation(std::shared_ptr<FVioWidgetAnimation> Animation,
+ooo::Uuid7 UUserWidget::PlayAnimation(std::shared_ptr<FVioWidgetAnimation> Animation,
                                          float StartAtTime,
                                          int32 NumLoopsToPlay,
                                          float PlaybackSpeed) {
-    if (!Animation) return ooovio::Uuid7::Nil();
+    if (!Animation) return ooo::Uuid7::Nil();
     FVioUMGSequencePlayer player;
-    player.PlayerId = ooovio::Uuid7::New();
+    player.PlayerId = ooo::Uuid7::New();
     player.Animation = std::move(Animation);
     player.CurrentTime = std::max(0.0f, StartAtTime);
     player.NumLoopsToPlay = NumLoopsToPlay;
@@ -1583,7 +1583,7 @@ ooovio::Uuid7 UUserWidget::PlayAnimation(std::shared_ptr<FVioWidgetAnimation> An
     return ActiveAnimations.back().PlayerId;
 }
 
-void UUserWidget::StopAnimation(const ooovio::Uuid7& PlayerId) {
+void UUserWidget::StopAnimation(const ooo::Uuid7& PlayerId) {
     for (auto it = ActiveAnimations.begin(); it != ActiveAnimations.end(); ++it) {
         if (it->PlayerId == PlayerId) {
             ActiveAnimations.erase(it);
@@ -1663,19 +1663,19 @@ bool TryReadNumericProp(const UObject* obj, const char* prop_name, float& out_va
     if (!obj || !obj->GetClass()) return false;
     if (const FProperty* p = obj->GetClass()->FindPropertyByName(FName(prop_name))) {
         if (p->Getter) {
-            ooovio::FReflectedPropValue rv;
+            ooo::FReflectedPropValue rv;
             if (p->Getter(obj, rv)) {
-                if (rv.kind == ooovio::EReflectedValueKind::Float) { out_val = static_cast<float>(rv.double_val); return true; }
-                if (rv.kind == ooovio::EReflectedValueKind::Double) { out_val = static_cast<float>(rv.double_val); return true; }
-                if (rv.kind == ooovio::EReflectedValueKind::Int) { out_val = static_cast<float>(rv.int_val); return true; }
-                if (rv.kind == ooovio::EReflectedValueKind::Map) {
+                if (rv.kind == ooo::EReflectedValueKind::Float) { out_val = static_cast<float>(rv.double_val); return true; }
+                if (rv.kind == ooo::EReflectedValueKind::Double) { out_val = static_cast<float>(rv.double_val); return true; }
+                if (rv.kind == ooo::EReflectedValueKind::Int) { out_val = static_cast<float>(rv.int_val); return true; }
+                if (rv.kind == ooo::EReflectedValueKind::Map) {
                     auto bit = rv.map_val.find("Base");
                     if (bit != rv.map_val.end()) {
-                        double total = (bit->second.kind == ooovio::EReflectedValueKind::Int)
+                        double total = (bit->second.kind == ooo::EReflectedValueKind::Int)
                             ? static_cast<double>(bit->second.int_val) : bit->second.double_val;
                         auto mit = rv.map_val.find("Modifier");
                         if (mit != rv.map_val.end()) {
-                            total += (mit->second.kind == ooovio::EReflectedValueKind::Int)
+                            total += (mit->second.kind == ooo::EReflectedValueKind::Int)
                                 ? static_cast<double>(mit->second.int_val) : mit->second.double_val;
                         }
                         out_val = static_cast<float>(total);
@@ -1709,8 +1709,8 @@ bool TryQueryGameplayAttribute(APlayerController* pc, const std::string& attr_ke
             // Also check reflected AttributeSet subobject if present on an ActionComponent
             if (const FProperty* aset_p = comp->GetClass()->FindPropertyByName(FName("AttributeSet"));
                 aset_p && aset_p->Getter) {
-                ooovio::FReflectedPropValue rv;
-                if (aset_p->Getter(comp, rv) && rv.kind == ooovio::EReflectedValueKind::ObjectPtr && rv.obj_val) {
+                ooo::FReflectedPropValue rv;
+                if (aset_p->Getter(comp, rv) && rv.kind == ooo::EReflectedValueKind::ObjectPtr && rv.obj_val) {
                     if (TryReadNumericProp(rv.obj_val, attr_key.c_str(), out_val)) return true;
                 }
             }
@@ -1760,13 +1760,13 @@ AActor* ResolveCropoutGameModeActor(UWorld* world) {
 
 bool TryReadGameModeResourceInt(AActor* gm, const std::string& key, int64_t& out_val) {
     if (!::IsValid(gm) || key.empty()) return false;
-    auto& vm = ooovio::VioScriptVM::Get();
-    ooovio::FVioScriptValue sv;
+    auto& vm = ooo::VioScriptVM::Get();
+    ooo::FVioScriptValue sv;
     if (vm.GetDynamicProperty(gm->ObjectId, key, sv)) {
         out_val = sv.AsInt();
         return true;
     }
-    if (auto* rt = gm->FindComponentByClass<ooovio::UVioBlueprintRuntimeComponent>()) {
+    if (auto* rt = gm->FindComponentByClass<ooo::UVioBlueprintRuntimeComponent>()) {
         auto vit = rt->ScriptVariables.find(key);
         if (vit != rt->ScriptVariables.end()) {
             out_val = vit->second.AsInt();
@@ -1774,7 +1774,7 @@ bool TryReadGameModeResourceInt(AActor* gm, const std::string& key, int64_t& out
         }
     }
     if (vm.GetDynamicProperty(gm->ObjectId, "Resources", sv) && (sv.IsMap() || sv.IsStruct())) {
-        ooovio::FVioScriptValue entry;
+        ooo::FVioScriptValue entry;
         if (sv.MapGet(key, entry)) {
             out_val = entry.AsInt();
             return true;
@@ -1793,8 +1793,8 @@ bool TryQueryCropoutResource(const UUserWidget* widget, const std::string& resou
     AActor* gm = ResolveCropoutGameModeActor(world);
     if (!gm && widget) {
         // Also check if widget itself has a GameModeRef dynamic property (UUIDv7-keyed lookup)
-        ooovio::FVioScriptValue gm_prop;
-        if (ooovio::VioScriptVM::Get().GetDynamicProperty(widget->ObjectId, "GameMode", gm_prop) && gm_prop.IsObject()) {
+        ooo::FVioScriptValue gm_prop;
+        if (ooo::VioScriptVM::Get().GetDynamicProperty(widget->ObjectId, "GameMode", gm_prop) && gm_prop.IsObject()) {
             gm = Cast<AActor>(gm_prop.AsObject());
         }
     }
@@ -1822,15 +1822,15 @@ bool TryQueryCropoutResource(const UUserWidget* widget, const std::string& resou
     return false;
 }
 
-std::string InferCropoutResourceKeyForWidget(const std::string& lower_widget_name, const ooovio::Uuid7& owner_widget_id) {
+std::string InferCropoutResourceKeyForWidget(const std::string& lower_widget_name, const ooo::Uuid7& owner_widget_id) {
     if (lower_widget_name.find("food") != std::string::npos) return "Food";
     if (lower_widget_name.find("wood") != std::string::npos) return "Wood";
     if (lower_widget_name.find("stone") != std::string::npos) return "Stone";
     if (lower_widget_name.find("villager") != std::string::npos) return "Villagers";
     if (lower_widget_name.find("resourcevalue") != std::string::npos ||
         lower_widget_name.find("txt_resource") != std::string::npos) {
-        ooovio::FVioScriptValue rtype;
-        if (ooovio::VioScriptVM::Get().GetDynamicProperty(owner_widget_id, "ResourceType", rtype)) {
+        ooo::FVioScriptValue rtype;
+        if (ooo::VioScriptVM::Get().GetDynamicProperty(owner_widget_id, "ResourceType", rtype)) {
             if (rtype.IsInt()) {
                 switch (rtype.AsInt()) {
                     case 0: return "Food";
@@ -1852,7 +1852,7 @@ std::string InferCropoutResourceKeyForWidget(const std::string& lower_widget_nam
 
 struct AutoBindCacheState {
     std::mutex mutex;
-    std::unordered_map<ooovio::Uuid7, size_t> last_named_count;
+    std::unordered_map<ooo::Uuid7, size_t> last_named_count;
 };
 
 AutoBindCacheState& GetAutoBindCache() {
@@ -1883,7 +1883,7 @@ void UUserWidget::AutoBindGameplayAttributes() {
     };
 
     TWeakObjectPtr<APlayerController> weak_pc(OwningPlayer);
-    const ooovio::Uuid7 self_id = ObjectId;
+    const ooo::Uuid7 self_id = ObjectId;
     for (const auto& [wname, wid] : WidgetNameToId) {
         auto w = FindWidgetById(wid);
         if (!w) continue;
@@ -1944,7 +1944,7 @@ void UUserWidget::AutoBindGameplayAttributes() {
                         }
                     }
                     BindTextBlock(wname, [self_id, res_key, prefix]() -> FString {
-                        auto* uw = Cast<UUserWidget>(ooovio::ObjectRegistry::Get().FindObjectById(self_id));
+                        auto* uw = Cast<UUserWidget>(ooo::ObjectRegistry::Get().FindObjectById(self_id));
                         int64_t val = 0;
                         TryQueryCropoutResource(uw, res_key, val);
                         return FString(prefix + std::to_string(val));
@@ -1969,13 +1969,13 @@ void UUserWidget::AddToViewport(int32 InZOrder) {
             return;
         }
     }
-    ViewportEntryId = ooovio::Uuid7::New();
+    ViewportEntryId = ooo::Uuid7::New();
     reg.entries.emplace(ViewportEntryId, VioUiViewportEntry{ViewportEntryId, this, InZOrder, reg.next_seq++});
     bIsInViewport = true;
 }
 
 void UUserWidget::RemoveFromParent() {
-    ::ooovio::UnregisterChildUserWidget(this);
+    ::ooo::UnregisterChildUserWidget(this);
     if (Slot && Slot->Parent) {
         Slot->Parent->RemoveChildObject(this);
     }
@@ -1987,12 +1987,12 @@ void UUserWidget::RemoveFromParent() {
             reg.entries.erase(ViewportEntryId);
         }
     }
-    ViewportEntryId = ooovio::Uuid7::Nil();
+    ViewportEntryId = ooo::Uuid7::Nil();
     bIsInViewport = false;
     NativeDestruct();
 }
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 struct ChildWidgetRegistry {
@@ -2392,4 +2392,4 @@ bool ClickUIViewportWidget(const std::string& widget_name,
     return false;
 }
 
-} // namespace ooovio
+} // namespace ooo

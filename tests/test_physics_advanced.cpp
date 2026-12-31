@@ -1,8 +1,8 @@
 #include "test_framework.h"
-#include "ooovio/vio_physics_advanced.h"
-#include "ooovio/vio_joints.h"
-#include "ooovio/vio_cloth_fracture.h"
-#include "ooovio/bvh.h"
+#include "ooo/vio_physics_advanced.h"
+#include "ooo/vio_joints.h"
+#include "ooo/vio_cloth_fracture.h"
+#include "ooo/bvh.h"
 #include "ue/Engine/World.h"
 #include "ue/Engine/SkeletalMesh.h"
 #include "ue/ProceduralMeshComponent.h"
@@ -11,7 +11,7 @@
 #include <memory>
 #include <vector>
 
-using namespace ooovio;
+using namespace ooo;
 
 static std::shared_ptr<BVHMesh> MakeFlatFloorBvh(float half_size, float z) {
     auto mesh = std::make_shared<BVHMesh>();
@@ -22,7 +22,7 @@ static std::shared_ptr<BVHMesh> MakeFlatFloorBvh(float half_size, float z) {
     return mesh;
 }
 
-OOOVIO_TEST(viophysics_gjk_epa_and_swept_ccd) {
+OOO_TEST(viophysics_gjk_epa_and_swept_ccd) {
     // 1. Convex Hull factories & Quickhull filtering interior points
     FVioConvexHull box_hull = MakeBoxHull(FVector(10.0, 20.0, 30.0));
     CHECK(box_hull.hull_id.IsValid());
@@ -125,7 +125,7 @@ OOOVIO_TEST(viophysics_gjk_epa_and_swept_ccd) {
     CHECK_NEAR(toi, 0.0, 1e-6);
 }
 
-OOOVIO_TEST(viophysics_joints_and_ragdoll_articulation) {
+OOO_TEST(viophysics_joints_and_ragdoll_articulation) {
     // 1. BallSocket pendulum under gravity
     {
         VioArticulatedWorld world;
@@ -330,7 +330,7 @@ OOOVIO_TEST(viophysics_joints_and_ragdoll_articulation) {
     }
 }
 
-OOOVIO_TEST(viophysics_xpbd_cloth_voronoi_fracture_and_vehicle) {
+OOO_TEST(viophysics_xpbd_cloth_voronoi_fracture_and_vehicle) {
     // 1. XPBD Cloth Simulation with gravity, wind, pinned top row, and sphere collider
     {
         FVioClothSim cloth;

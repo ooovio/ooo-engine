@@ -1,23 +1,23 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/audio.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/mcp_server.h"
-#include "ooovio/builder.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/umap_loader.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/vio_ui.h"
+#include "ooo/audio.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/engine_host.h"
+#include "ooo/material_compiler.h"
+#include "ooo/mcp_server.h"
+#include "ooo/builder.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/telemetry.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/umap_loader.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/vio_ui.h"
 
 #include "ue/Animation/AnimInstance.h"
 #include "ue/Animation/AnimSequence.h"
@@ -74,25 +74,25 @@ struct MockVkState {
 
 static MockVkState g_mvk;
 
-static ooovio::VioVkResult mvkCreateInstance(const ooovio::VioVkInstanceCreateInfo*, const void*, ooovio::VioVkInstance* out) {
-    *out = reinterpret_cast<ooovio::VioVkInstance>(static_cast<uintptr_t>(++g_mvk.next_handle));
+static ooo::VioVkResult mvkCreateInstance(const ooo::VioVkInstanceCreateInfo*, const void*, ooo::VioVkInstance* out) {
+    *out = reinterpret_cast<ooo::VioVkInstance>(static_cast<uintptr_t>(++g_mvk.next_handle));
     g_mvk.live_instances++;
-    return ooovio::VIO_VK_SUCCESS;
+    return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyInstance(ooovio::VioVkInstance h, const void*) { if (h) g_mvk.live_instances--; }
-static ooovio::VioVkResult mvkEnumPhys(ooovio::VioVkInstance, uint32_t* cnt, ooovio::VioVkPhysicalDevice* devs) {
-    if (!devs) { *cnt = 1; return ooovio::VIO_VK_SUCCESS; }
+static void mvkDestroyInstance(ooo::VioVkInstance h, const void*) { if (h) g_mvk.live_instances--; }
+static ooo::VioVkResult mvkEnumPhys(ooo::VioVkInstance, uint32_t* cnt, ooo::VioVkPhysicalDevice* devs) {
+    if (!devs) { *cnt = 1; return ooo::VIO_VK_SUCCESS; }
     *cnt = 1;
-    devs[0] = reinterpret_cast<ooovio::VioVkPhysicalDevice>(static_cast<uintptr_t>(0x1001));
-    return ooovio::VIO_VK_SUCCESS;
+    devs[0] = reinterpret_cast<ooo::VioVkPhysicalDevice>(static_cast<uintptr_t>(0x1001));
+    return ooo::VIO_VK_SUCCESS;
 }
-static void mvkGetPhysProps(ooovio::VioVkPhysicalDevice, ooovio::VioVkPhysicalDeviceProperties* p) {
+static void mvkGetPhysProps(ooo::VioVkPhysicalDevice, ooo::VioVkPhysicalDeviceProperties* p) {
     p->apiVersion = (1u << 22) | (3u << 12);
     p->vendorID = 0x10DEu;
     p->deviceID = 0x2684u;
     std::strncpy(p->deviceName, "Mock Vulkan 1.3 RTX Device", sizeof(p->deviceName) - 1);
 }
-static void mvkGetPhysMemProps(ooovio::VioVkPhysicalDevice, ooovio::VioVkPhysicalDeviceMemoryProperties* m) {
+static void mvkGetPhysMemProps(ooo::VioVkPhysicalDevice, ooo::VioVkPhysicalDeviceMemoryProperties* m) {
     m->memoryTypeCount = 2;
     m->memoryTypes[0] = {0x01u, 0}; // DEVICE_LOCAL
     m->memoryTypes[1] = {0x06u, 1}; // HOST_VISIBLE | HOST_COHERENT
@@ -100,115 +100,115 @@ static void mvkGetPhysMemProps(ooovio::VioVkPhysicalDevice, ooovio::VioVkPhysica
     m->memoryHeaps[0] = {8ULL * 1024ULL * 1024ULL * 1024ULL, 0x01u};
     m->memoryHeaps[1] = {4ULL * 1024ULL * 1024ULL * 1024ULL, 0x00u};
 }
-static void mvkGetQueueProps(ooovio::VioVkPhysicalDevice, uint32_t* cnt, ooovio::VioVkQueueFamilyProperties* q) {
+static void mvkGetQueueProps(ooo::VioVkPhysicalDevice, uint32_t* cnt, ooo::VioVkQueueFamilyProperties* q) {
     if (!q) { *cnt = 1; return; }
     *cnt = 1;
     q[0].queueFlags = 0x07u; // Graphics + Compute + Transfer
     q[0].queueCount = 1;
 }
-static ooovio::VioVkResult mvkCreateDevice(ooovio::VioVkPhysicalDevice, const ooovio::VioVkDeviceCreateInfo*, const void*, ooovio::VioVkDevice* out) {
-    *out = reinterpret_cast<ooovio::VioVkDevice>(static_cast<uintptr_t>(++g_mvk.next_handle));
+static ooo::VioVkResult mvkCreateDevice(ooo::VioVkPhysicalDevice, const ooo::VioVkDeviceCreateInfo*, const void*, ooo::VioVkDevice* out) {
+    *out = reinterpret_cast<ooo::VioVkDevice>(static_cast<uintptr_t>(++g_mvk.next_handle));
     g_mvk.live_devices++;
-    return ooovio::VIO_VK_SUCCESS;
+    return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyDevice(ooovio::VioVkDevice h, const void*) { if (h) g_mvk.live_devices--; }
-static void mvkGetDeviceQueue(ooovio::VioVkDevice, uint32_t, uint32_t, ooovio::VioVkQueue* out) {
-    *out = reinterpret_cast<ooovio::VioVkQueue>(static_cast<uintptr_t>(0x2002));
+static void mvkDestroyDevice(ooo::VioVkDevice h, const void*) { if (h) g_mvk.live_devices--; }
+static void mvkGetDeviceQueue(ooo::VioVkDevice, uint32_t, uint32_t, ooo::VioVkQueue* out) {
+    *out = reinterpret_cast<ooo::VioVkQueue>(static_cast<uintptr_t>(0x2002));
 }
-static ooovio::VioVkResult mvkCreateCmdPool(ooovio::VioVkDevice, const ooovio::VioVkCommandPoolCreateInfo*, const void*, ooovio::VioVkCommandPool* out) {
-    *out = ++g_mvk.next_handle; g_mvk.live_cmd_pools++; return ooovio::VIO_VK_SUCCESS;
+static ooo::VioVkResult mvkCreateCmdPool(ooo::VioVkDevice, const ooo::VioVkCommandPoolCreateInfo*, const void*, ooo::VioVkCommandPool* out) {
+    *out = ++g_mvk.next_handle; g_mvk.live_cmd_pools++; return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyCmdPool(ooovio::VioVkDevice, ooovio::VioVkCommandPool h, const void*) { if (h) g_mvk.live_cmd_pools--; }
-static ooovio::VioVkResult mvkAllocCmdBufs(ooovio::VioVkDevice, const ooovio::VioVkCommandBufferAllocateInfo*, ooovio::VioVkCommandBuffer* out) {
-    *out = reinterpret_cast<ooovio::VioVkCommandBuffer>(static_cast<uintptr_t>(0x3003));
-    return ooovio::VIO_VK_SUCCESS;
+static void mvkDestroyCmdPool(ooo::VioVkDevice, ooo::VioVkCommandPool h, const void*) { if (h) g_mvk.live_cmd_pools--; }
+static ooo::VioVkResult mvkAllocCmdBufs(ooo::VioVkDevice, const ooo::VioVkCommandBufferAllocateInfo*, ooo::VioVkCommandBuffer* out) {
+    *out = reinterpret_cast<ooo::VioVkCommandBuffer>(static_cast<uintptr_t>(0x3003));
+    return ooo::VIO_VK_SUCCESS;
 }
-static ooovio::VioVkResult mvkBeginCmd(ooovio::VioVkCommandBuffer, const ooovio::VioVkCommandBufferBeginInfo*) { return ooovio::VIO_VK_SUCCESS; }
-static ooovio::VioVkResult mvkEndCmd(ooovio::VioVkCommandBuffer) { return ooovio::VIO_VK_SUCCESS; }
-static ooovio::VioVkResult mvkResetCmd(ooovio::VioVkCommandBuffer, ooovio::VioVkFlags) { return ooovio::VIO_VK_SUCCESS; }
-static ooovio::VioVkResult mvkQueueSubmit(ooovio::VioVkQueue, uint32_t, const ooovio::VioVkSubmitInfo*, ooovio::VioVkFence) {
-    g_mvk.queue_submit_calls++; return ooovio::VIO_VK_SUCCESS;
+static ooo::VioVkResult mvkBeginCmd(ooo::VioVkCommandBuffer, const ooo::VioVkCommandBufferBeginInfo*) { return ooo::VIO_VK_SUCCESS; }
+static ooo::VioVkResult mvkEndCmd(ooo::VioVkCommandBuffer) { return ooo::VIO_VK_SUCCESS; }
+static ooo::VioVkResult mvkResetCmd(ooo::VioVkCommandBuffer, ooo::VioVkFlags) { return ooo::VIO_VK_SUCCESS; }
+static ooo::VioVkResult mvkQueueSubmit(ooo::VioVkQueue, uint32_t, const ooo::VioVkSubmitInfo*, ooo::VioVkFence) {
+    g_mvk.queue_submit_calls++; return ooo::VIO_VK_SUCCESS;
 }
-static ooovio::VioVkResult mvkQueueWaitIdle(ooovio::VioVkQueue) { return ooovio::VIO_VK_SUCCESS; }
-static ooovio::VioVkResult mvkCreateFence(ooovio::VioVkDevice, const ooovio::VioVkFenceCreateInfo*, const void*, ooovio::VioVkFence* out) {
-    *out = ++g_mvk.next_handle; g_mvk.live_fences++; return ooovio::VIO_VK_SUCCESS;
+static ooo::VioVkResult mvkQueueWaitIdle(ooo::VioVkQueue) { return ooo::VIO_VK_SUCCESS; }
+static ooo::VioVkResult mvkCreateFence(ooo::VioVkDevice, const ooo::VioVkFenceCreateInfo*, const void*, ooo::VioVkFence* out) {
+    *out = ++g_mvk.next_handle; g_mvk.live_fences++; return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyFence(ooovio::VioVkDevice, ooovio::VioVkFence h, const void*) { if (h) g_mvk.live_fences--; }
-static ooovio::VioVkResult mvkWaitFences(ooovio::VioVkDevice, uint32_t, const ooovio::VioVkFence*, ooovio::VioVkBool32, uint64_t) { return ooovio::VIO_VK_SUCCESS; }
-static ooovio::VioVkResult mvkResetFences(ooovio::VioVkDevice, uint32_t, const ooovio::VioVkFence*) { return ooovio::VIO_VK_SUCCESS; }
-static ooovio::VioVkResult mvkCreateBuffer(ooovio::VioVkDevice, const ooovio::VioVkBufferCreateInfo*, const void*, ooovio::VioVkBuffer* out) {
-    *out = ++g_mvk.next_handle; g_mvk.live_buffers++; return ooovio::VIO_VK_SUCCESS;
+static void mvkDestroyFence(ooo::VioVkDevice, ooo::VioVkFence h, const void*) { if (h) g_mvk.live_fences--; }
+static ooo::VioVkResult mvkWaitFences(ooo::VioVkDevice, uint32_t, const ooo::VioVkFence*, ooo::VioVkBool32, uint64_t) { return ooo::VIO_VK_SUCCESS; }
+static ooo::VioVkResult mvkResetFences(ooo::VioVkDevice, uint32_t, const ooo::VioVkFence*) { return ooo::VIO_VK_SUCCESS; }
+static ooo::VioVkResult mvkCreateBuffer(ooo::VioVkDevice, const ooo::VioVkBufferCreateInfo*, const void*, ooo::VioVkBuffer* out) {
+    *out = ++g_mvk.next_handle; g_mvk.live_buffers++; return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyBuffer(ooovio::VioVkDevice, ooovio::VioVkBuffer h, const void*) { if (h) g_mvk.live_buffers--; }
-static void mvkGetBufReq(ooovio::VioVkDevice, ooovio::VioVkBuffer, ooovio::VioVkMemoryRequirements* r) { r->size = 4096; r->alignment = 16; r->memoryTypeBits = 0x3u; }
-static ooovio::VioVkResult mvkAllocMem(ooovio::VioVkDevice, const ooovio::VioVkMemoryAllocateInfo* info, const void*, ooovio::VioVkDeviceMemory* out) {
+static void mvkDestroyBuffer(ooo::VioVkDevice, ooo::VioVkBuffer h, const void*) { if (h) g_mvk.live_buffers--; }
+static void mvkGetBufReq(ooo::VioVkDevice, ooo::VioVkBuffer, ooo::VioVkMemoryRequirements* r) { r->size = 4096; r->alignment = 16; r->memoryTypeBits = 0x3u; }
+static ooo::VioVkResult mvkAllocMem(ooo::VioVkDevice, const ooo::VioVkMemoryAllocateInfo* info, const void*, ooo::VioVkDeviceMemory* out) {
     *out = ++g_mvk.next_handle; g_mvk.live_memories++;
     if (g_mvk.scratch_map.size() < static_cast<size_t>(info->allocationSize)) {
         g_mvk.scratch_map.resize(static_cast<size_t>(info->allocationSize), 0u);
     }
-    return ooovio::VIO_VK_SUCCESS;
+    return ooo::VIO_VK_SUCCESS;
 }
-static void mvkFreeMem(ooovio::VioVkDevice, ooovio::VioVkDeviceMemory h, const void*) { if (h) g_mvk.live_memories--; }
-static ooovio::VioVkResult mvkBindBufMem(ooovio::VioVkDevice, ooovio::VioVkBuffer, ooovio::VioVkDeviceMemory, ooovio::VioVkDeviceSize) { return ooovio::VIO_VK_SUCCESS; }
-static ooovio::VioVkResult mvkMapMem(ooovio::VioVkDevice, ooovio::VioVkDeviceMemory, ooovio::VioVkDeviceSize, ooovio::VioVkDeviceSize sz, ooovio::VioVkFlags, void** out) {
+static void mvkFreeMem(ooo::VioVkDevice, ooo::VioVkDeviceMemory h, const void*) { if (h) g_mvk.live_memories--; }
+static ooo::VioVkResult mvkBindBufMem(ooo::VioVkDevice, ooo::VioVkBuffer, ooo::VioVkDeviceMemory, ooo::VioVkDeviceSize) { return ooo::VIO_VK_SUCCESS; }
+static ooo::VioVkResult mvkMapMem(ooo::VioVkDevice, ooo::VioVkDeviceMemory, ooo::VioVkDeviceSize, ooo::VioVkDeviceSize sz, ooo::VioVkFlags, void** out) {
     if (g_mvk.scratch_map.size() < static_cast<size_t>(sz)) g_mvk.scratch_map.resize(static_cast<size_t>(sz), 0u);
     *out = g_mvk.scratch_map.data();
-    return ooovio::VIO_VK_SUCCESS;
+    return ooo::VIO_VK_SUCCESS;
 }
-static void mvkUnmapMem(ooovio::VioVkDevice, ooovio::VioVkDeviceMemory) {}
-static ooovio::VioVkResult mvkCreateImage(ooovio::VioVkDevice, const ooovio::VioVkImageCreateInfo*, const void*, ooovio::VioVkImage* out) {
-    *out = ++g_mvk.next_handle; g_mvk.live_images++; return ooovio::VIO_VK_SUCCESS;
+static void mvkUnmapMem(ooo::VioVkDevice, ooo::VioVkDeviceMemory) {}
+static ooo::VioVkResult mvkCreateImage(ooo::VioVkDevice, const ooo::VioVkImageCreateInfo*, const void*, ooo::VioVkImage* out) {
+    *out = ++g_mvk.next_handle; g_mvk.live_images++; return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyImage(ooovio::VioVkDevice, ooovio::VioVkImage h, const void*) { if (h) g_mvk.live_images--; }
-static void mvkGetImgReq(ooovio::VioVkDevice, ooovio::VioVkImage, ooovio::VioVkMemoryRequirements* r) { r->size = 65536; r->alignment = 64; r->memoryTypeBits = 0x3u; }
-static ooovio::VioVkResult mvkBindImgMem(ooovio::VioVkDevice, ooovio::VioVkImage, ooovio::VioVkDeviceMemory, ooovio::VioVkDeviceSize) { return ooovio::VIO_VK_SUCCESS; }
-static ooovio::VioVkResult mvkCreateImgView(ooovio::VioVkDevice, const ooovio::VioVkImageViewCreateInfo*, const void*, ooovio::VioVkImageView* out) {
-    *out = ++g_mvk.next_handle; g_mvk.live_image_views++; return ooovio::VIO_VK_SUCCESS;
+static void mvkDestroyImage(ooo::VioVkDevice, ooo::VioVkImage h, const void*) { if (h) g_mvk.live_images--; }
+static void mvkGetImgReq(ooo::VioVkDevice, ooo::VioVkImage, ooo::VioVkMemoryRequirements* r) { r->size = 65536; r->alignment = 64; r->memoryTypeBits = 0x3u; }
+static ooo::VioVkResult mvkBindImgMem(ooo::VioVkDevice, ooo::VioVkImage, ooo::VioVkDeviceMemory, ooo::VioVkDeviceSize) { return ooo::VIO_VK_SUCCESS; }
+static ooo::VioVkResult mvkCreateImgView(ooo::VioVkDevice, const ooo::VioVkImageViewCreateInfo*, const void*, ooo::VioVkImageView* out) {
+    *out = ++g_mvk.next_handle; g_mvk.live_image_views++; return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyImgView(ooovio::VioVkDevice, ooovio::VioVkImageView h, const void*) { if (h) g_mvk.live_image_views--; }
-static ooovio::VioVkResult mvkCreateShader(ooovio::VioVkDevice, const ooovio::VioVkShaderModuleCreateInfo* ci, const void*, ooovio::VioVkShaderModule* out) {
+static void mvkDestroyImgView(ooo::VioVkDevice, ooo::VioVkImageView h, const void*) { if (h) g_mvk.live_image_views--; }
+static ooo::VioVkResult mvkCreateShader(ooo::VioVkDevice, const ooo::VioVkShaderModuleCreateInfo* ci, const void*, ooo::VioVkShaderModule* out) {
     if (!ci || !ci->pCode || ci->codeSize < 20 || ci->pCode[0] != 0x07230203u) return -1;
-    *out = ++g_mvk.next_handle; g_mvk.live_shader_modules++; return ooovio::VIO_VK_SUCCESS;
+    *out = ++g_mvk.next_handle; g_mvk.live_shader_modules++; return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyShader(ooovio::VioVkDevice, ooovio::VioVkShaderModule h, const void*) { if (h) g_mvk.live_shader_modules--; }
-static ooovio::VioVkResult mvkCreatePLayout(ooovio::VioVkDevice, const ooovio::VioVkPipelineLayoutCreateInfo*, const void*, ooovio::VioVkPipelineLayout* out) {
-    *out = ++g_mvk.next_handle; g_mvk.live_pipeline_layouts++; return ooovio::VIO_VK_SUCCESS;
+static void mvkDestroyShader(ooo::VioVkDevice, ooo::VioVkShaderModule h, const void*) { if (h) g_mvk.live_shader_modules--; }
+static ooo::VioVkResult mvkCreatePLayout(ooo::VioVkDevice, const ooo::VioVkPipelineLayoutCreateInfo*, const void*, ooo::VioVkPipelineLayout* out) {
+    *out = ++g_mvk.next_handle; g_mvk.live_pipeline_layouts++; return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyPLayout(ooovio::VioVkDevice, ooovio::VioVkPipelineLayout h, const void*) { if (h) g_mvk.live_pipeline_layouts--; }
-static ooovio::VioVkResult mvkCreateComputePipes(ooovio::VioVkDevice, ooovio::VioVkPipelineCache, uint32_t cnt, const ooovio::VioVkComputePipelineCreateInfo*, const void*, ooovio::VioVkPipeline* out) {
+static void mvkDestroyPLayout(ooo::VioVkDevice, ooo::VioVkPipelineLayout h, const void*) { if (h) g_mvk.live_pipeline_layouts--; }
+static ooo::VioVkResult mvkCreateComputePipes(ooo::VioVkDevice, ooo::VioVkPipelineCache, uint32_t cnt, const ooo::VioVkComputePipelineCreateInfo*, const void*, ooo::VioVkPipeline* out) {
     for (uint32_t i = 0; i < cnt; ++i) { out[i] = ++g_mvk.next_handle; g_mvk.live_pipelines++; }
-    return ooovio::VIO_VK_SUCCESS;
+    return ooo::VIO_VK_SUCCESS;
 }
-static ooovio::VioVkResult mvkCreateGraphicsPipes(ooovio::VioVkDevice, ooovio::VioVkPipelineCache, uint32_t cnt, const ooovio::VioVkGraphicsPipelineCreateInfo*, const void*, ooovio::VioVkPipeline* out) {
+static ooo::VioVkResult mvkCreateGraphicsPipes(ooo::VioVkDevice, ooo::VioVkPipelineCache, uint32_t cnt, const ooo::VioVkGraphicsPipelineCreateInfo*, const void*, ooo::VioVkPipeline* out) {
     for (uint32_t i = 0; i < cnt; ++i) { out[i] = ++g_mvk.next_handle; g_mvk.live_pipelines++; }
-    return ooovio::VIO_VK_SUCCESS;
+    return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyPipeline(ooovio::VioVkDevice, ooovio::VioVkPipeline h, const void*) { if (h) g_mvk.live_pipelines--; }
-static void mvkCmdBarrier(ooovio::VioVkCommandBuffer, ooovio::VioVkFlags, ooovio::VioVkFlags, ooovio::VioVkFlags, uint32_t, const void*, uint32_t, const void*, uint32_t, const ooovio::VioVkImageMemoryBarrier*) {}
-static void mvkCmdCopyBuf(ooovio::VioVkCommandBuffer, ooovio::VioVkBuffer, ooovio::VioVkBuffer, uint32_t, const ooovio::VioVkBufferCopy*) {}
-static void mvkCmdCopyBufToImg(ooovio::VioVkCommandBuffer, ooovio::VioVkBuffer, ooovio::VioVkImage, uint32_t, uint32_t, const ooovio::VioVkBufferImageCopy*) {}
-static void mvkCmdCopyImgToBuf(ooovio::VioVkCommandBuffer, ooovio::VioVkImage, uint32_t, ooovio::VioVkBuffer, uint32_t, const ooovio::VioVkBufferImageCopy*) { g_mvk.copy_img_to_buf_calls++; }
-static void mvkCmdBindPipe(ooovio::VioVkCommandBuffer, uint32_t, ooovio::VioVkPipeline) {}
-static void mvkCmdBindVB(ooovio::VioVkCommandBuffer, uint32_t, uint32_t, const ooovio::VioVkBuffer*, const ooovio::VioVkDeviceSize*) {}
-static void mvkCmdBindIB(ooovio::VioVkCommandBuffer, ooovio::VioVkBuffer, ooovio::VioVkDeviceSize, uint32_t) {}
-static void mvkCmdDispatch(ooovio::VioVkCommandBuffer, uint32_t, uint32_t, uint32_t) { g_mvk.compute_dispatch_calls++; }
-static void mvkCmdBeginRendering(ooovio::VioVkCommandBuffer, const ooovio::VioVkRenderingInfo*) { g_mvk.begin_rendering_calls++; }
-static void mvkCmdEndRendering(ooovio::VioVkCommandBuffer) { g_mvk.end_rendering_calls++; }
-static void mvkCmdDrawIndexed(ooovio::VioVkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {}
-static void mvkCmdDrawIndexedIndirect(ooovio::VioVkCommandBuffer, ooovio::VioVkBuffer, ooovio::VioVkDeviceSize, uint32_t, uint32_t) { g_mvk.indirect_draw_calls++; }
-static ooovio::VioVkResult mvkCreateAS(ooovio::VioVkDevice, const ooovio::VioVkAccelerationStructureCreateInfoKHR*, const void*, ooovio::VioVkAccelerationStructureKHR* out) {
-    *out = ++g_mvk.next_handle; g_mvk.live_as++; return ooovio::VIO_VK_SUCCESS;
+static void mvkDestroyPipeline(ooo::VioVkDevice, ooo::VioVkPipeline h, const void*) { if (h) g_mvk.live_pipelines--; }
+static void mvkCmdBarrier(ooo::VioVkCommandBuffer, ooo::VioVkFlags, ooo::VioVkFlags, ooo::VioVkFlags, uint32_t, const void*, uint32_t, const void*, uint32_t, const ooo::VioVkImageMemoryBarrier*) {}
+static void mvkCmdCopyBuf(ooo::VioVkCommandBuffer, ooo::VioVkBuffer, ooo::VioVkBuffer, uint32_t, const ooo::VioVkBufferCopy*) {}
+static void mvkCmdCopyBufToImg(ooo::VioVkCommandBuffer, ooo::VioVkBuffer, ooo::VioVkImage, uint32_t, uint32_t, const ooo::VioVkBufferImageCopy*) {}
+static void mvkCmdCopyImgToBuf(ooo::VioVkCommandBuffer, ooo::VioVkImage, uint32_t, ooo::VioVkBuffer, uint32_t, const ooo::VioVkBufferImageCopy*) { g_mvk.copy_img_to_buf_calls++; }
+static void mvkCmdBindPipe(ooo::VioVkCommandBuffer, uint32_t, ooo::VioVkPipeline) {}
+static void mvkCmdBindVB(ooo::VioVkCommandBuffer, uint32_t, uint32_t, const ooo::VioVkBuffer*, const ooo::VioVkDeviceSize*) {}
+static void mvkCmdBindIB(ooo::VioVkCommandBuffer, ooo::VioVkBuffer, ooo::VioVkDeviceSize, uint32_t) {}
+static void mvkCmdDispatch(ooo::VioVkCommandBuffer, uint32_t, uint32_t, uint32_t) { g_mvk.compute_dispatch_calls++; }
+static void mvkCmdBeginRendering(ooo::VioVkCommandBuffer, const ooo::VioVkRenderingInfo*) { g_mvk.begin_rendering_calls++; }
+static void mvkCmdEndRendering(ooo::VioVkCommandBuffer) { g_mvk.end_rendering_calls++; }
+static void mvkCmdDrawIndexed(ooo::VioVkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {}
+static void mvkCmdDrawIndexedIndirect(ooo::VioVkCommandBuffer, ooo::VioVkBuffer, ooo::VioVkDeviceSize, uint32_t, uint32_t) { g_mvk.indirect_draw_calls++; }
+static ooo::VioVkResult mvkCreateAS(ooo::VioVkDevice, const ooo::VioVkAccelerationStructureCreateInfoKHR*, const void*, ooo::VioVkAccelerationStructureKHR* out) {
+    *out = ++g_mvk.next_handle; g_mvk.live_as++; return ooo::VIO_VK_SUCCESS;
 }
-static void mvkDestroyAS(ooovio::VioVkDevice, ooovio::VioVkAccelerationStructureKHR h, const void*) { if (h) g_mvk.live_as--; }
-static void mvkCmdBuildAS(ooovio::VioVkCommandBuffer, uint32_t, const ooovio::VioVkAccelerationStructureBuildGeometryInfoKHR*, const ooovio::VioVkAccelerationStructureBuildRangeInfoKHR* const*) {}
+static void mvkDestroyAS(ooo::VioVkDevice, ooo::VioVkAccelerationStructureKHR h, const void*) { if (h) g_mvk.live_as--; }
+static void mvkCmdBuildAS(ooo::VioVkCommandBuffer, uint32_t, const ooo::VioVkAccelerationStructureBuildGeometryInfoKHR*, const ooo::VioVkAccelerationStructureBuildRangeInfoKHR* const*) {}
 
 } // namespace
 
 // ============================================================================
 // Track 1: True Blueprint-Only Execution, 93/93 UE5.3 Kismet Decode & OpenLevel
 // ============================================================================
-OOOVIO_TEST(TracksAll5_Track1_TrueBlueprintOnlyKismetAndOpenLevel) {
-    using namespace ooovio;
+OOO_TEST(TracksAll5_Track1_TrueBlueprintOnlyKismetAndOpenLevel) {
+    using namespace ooo;
 
     // 1. Dynamic Blueprint properties & cross-entry recursion depth guard
     auto& vm = VioScriptVM::Get();
@@ -230,7 +230,7 @@ OOOVIO_TEST(TracksAll5_Track1_TrueBlueprintOnlyKismetAndOpenLevel) {
     SetOpenLevelHandler(nullptr);
 
     // 3. Real Cropout UE5.3 Blueprint decoding (93/93 functions) + MainMenu -> BTN_NewGame -> OpenLevel
-    const std::string root = ooovio_test::CropoutRoot();
+    const std::string root = ooo_test::CropoutRoot();
     std::error_code ec;
     if (fs::is_regular_file(root + "/CropoutSampleProject.uproject", ec)) {
         const std::vector<std::pair<std::string, size_t>> expected_bps = {
@@ -282,8 +282,8 @@ OOOVIO_TEST(TracksAll5_Track1_TrueBlueprintOnlyKismetAndOpenLevel) {
 // ============================================================================
 // Track 2: 6-Plane VSM Frustum Culling + Complex Material Compiler Nodes
 // ============================================================================
-OOOVIO_TEST(TracksAll5_Track2_VsmCullingAndComplexMaterialCompiler) {
-    using namespace ooovio;
+OOO_TEST(TracksAll5_Track2_VsmCullingAndComplexMaterialCompiler) {
+    using namespace ooo;
 
     // 1. 6-plane box frustum [-100, 100]^3
     const float planes[6][4] = {
@@ -337,7 +337,7 @@ OOOVIO_TEST(TracksAll5_Track2_VsmCullingAndComplexMaterialCompiler) {
     CHECK(!hlsl.source.empty());
 
     // 3. Live Metal 3 GPU-driven indirect draw & Hi-Z/frustum culling telemetry verification
-    if (auto mdev = ooovio_test::CreatePlatformTestRHIDevice(); mdev && mdev->Initialize(128, 72, true, nullptr)) {
+    if (auto mdev = ooo_test::CreatePlatformTestRHIDevice(); mdev && mdev->Initialize(128, 72, true, nullptr)) {
         IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.GpuDriven.IndirectDraw"), 1);
         std::vector<GpuVertex> verts(3);
         verts[0].pos[0] = -20.f; verts[0].pos[1] = -20.f; verts[0].pos[2] = 0.f;
@@ -377,8 +377,8 @@ OOOVIO_TEST(TracksAll5_Track2_VsmCullingAndComplexMaterialCompiler) {
 // ============================================================================
 // Track 3: Full Vulkan 1.3 Hardware Lifecycle via Mock Dispatch + Zero Leaks
 // ============================================================================
-OOOVIO_TEST(TracksAll5_Track3_Vulkan13HardwareLifecycleAndGlslParity) {
-    using namespace ooovio;
+OOO_TEST(TracksAll5_Track3_Vulkan13HardwareLifecycleAndGlslParity) {
+    using namespace ooo;
 
     g_mvk = {};
     FVulkanDispatchTable tbl{};
@@ -442,7 +442,7 @@ OOOVIO_TEST(TracksAll5_Track3_Vulkan13HardwareLifecycleAndGlslParity) {
 
     SetCustomVulkanDispatchForTest(&tbl);
 
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("TracksAll5_Track3_Vulkan13HardwareLifecycleAndGlslParity");
+    OOO_SKIP_IF_NO_VULKAN_GPU("TracksAll5_Track3_Vulkan13HardwareLifecycleAndGlslParity");
     VulkanDeviceInfo info = QueryVulkanDeviceInfo();
     CHECK(info.available);
     CHECK_EQ(info.api_version_major, 1u);
@@ -530,8 +530,8 @@ OOOVIO_TEST(TracksAll5_Track3_Vulkan13HardwareLifecycleAndGlslParity) {
 // ============================================================================
 // Track 4: Live AnimGraph + Upper-Body Montage + AimOffset + Foot-IK + Audio WAV
 // ============================================================================
-OOOVIO_TEST(TracksAll5_Track4_AnimGraphMontageAimOffsetFootIKAndAudioWav) {
-    using namespace ooovio;
+OOO_TEST(TracksAll5_Track4_AnimGraphMontageAimOffsetFootIKAndAudioWav) {
+    using namespace ooo;
 
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("Track4AnimWorld"));
 
@@ -643,7 +643,7 @@ OOOVIO_TEST(TracksAll5_Track4_AnimGraphMontageAimOffsetFootIKAndAudioWav) {
         sine440[static_cast<size_t>(i)] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / static_cast<float>(sr));
     }
     AudioEngine::Get().PlayPCM2D(sine440, sr, 1, 0.8f, 1.0f, false);
-    const std::string wav_path = ooovio_test::TempFilePath("ooovio_test_track4_" + Uuid7::New().ToString() + ".wav");
+    const std::string wav_path = ooo_test::TempFilePath("ooo_test_track4_" + Uuid7::New().ToString() + ".wav");
     AudioCaptureMetrics am{};
     CHECK(AudioEngine::Get().CaptureAndAnalyze(200, wav_path, am));
     CHECK(am.rms_l > 0.1f);
@@ -665,10 +665,10 @@ OOOVIO_TEST(TracksAll5_Track4_AnimGraphMontageAimOffsetFootIKAndAudioWav) {
 // ============================================================================
 // Track 5: Persistent MCP Asset Authoring, Debugger, Profiler, Trace & Packaging
 // ============================================================================
-OOOVIO_TEST(TracksAll5_Track5_McpAuthoringDebuggerProfilerTraceAndPackaging) {
-    using namespace ooovio;
+OOO_TEST(TracksAll5_Track5_McpAuthoringDebuggerProfilerTraceAndPackaging) {
+    using namespace ooo;
 
-    const fs::path tmp_proj = fs::temp_directory_path() / ("ooovio_t5_" + Uuid7::New().ToString());
+    const fs::path tmp_proj = fs::temp_directory_path() / ("ooo_t5_" + Uuid7::New().ToString());
     std::error_code ec;
     fs::create_directories(tmp_proj / "Content", ec);
     fs::create_directories(tmp_proj / "Config", ec);
@@ -775,8 +775,8 @@ OOOVIO_TEST(TracksAll5_Track5_McpAuthoringDebuggerProfilerTraceAndPackaging) {
     std::string r_pb = callTool(11, "profiler_pass_breakdown", "{\"render_fresh_frame\":true}");
     CHECK(r_pb.find("gpu_driven") != std::string::npos);
 
-    // 3. Standalone packaging hardening (Config/*.ini, ooovio_vulkan.glsl, run.sh env vars, Content.utoc mount)
-    const fs::path pkg_out = fs::temp_directory_path() / ("ooovio_t5_pkg_" + Uuid7::New().ToString());
+    // 3. Standalone packaging hardening (Config/*.ini, ooo_vulkan.glsl, run.sh env vars, Content.utoc mount)
+    const fs::path pkg_out = fs::temp_directory_path() / ("ooo_t5_pkg_" + Uuid7::New().ToString());
     FPackageOptions po{};
     po.uproject_path = (tmp_proj / "T5Demo.uproject").string();
     po.output_dir = pkg_out.string();
@@ -785,13 +785,13 @@ OOOVIO_TEST(TracksAll5_Track5_McpAuthoringDebuggerProfilerTraceAndPackaging) {
     FPackageResult pr = PackageProject(po);
     CHECK(pr.ok);
     CHECK(fs::is_regular_file(pkg_out / "Config/DefaultEngine.ini", ec));
-    CHECK(fs::is_regular_file(pkg_out / "Shaders/ooovio_vulkan.glsl", ec));
+    CHECK(fs::is_regular_file(pkg_out / "Shaders/ooo_vulkan.glsl", ec));
     CHECK(fs::is_regular_file(pkg_out / "Content/Content.utoc", ec));
     {
         std::ifstream rf(pkg_out / "run.sh");
         std::string rtxt((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
         CHECK(rtxt.find("DYLD_LIBRARY_PATH") != std::string::npos);
-        CHECK(rtxt.find("OOOVIO_SHADER_DIR") != std::string::npos);
+        CHECK(rtxt.find("OOO_SHADER_DIR") != std::string::npos);
     }
 
     fs::remove_all(tmp_proj, ec);

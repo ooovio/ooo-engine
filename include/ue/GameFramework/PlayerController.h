@@ -41,7 +41,7 @@ struct FInputModeGameAndUI : public FInputModeDataBase {
 };
 
 class ULocalPlayer : public UObject {
-    OOOVIO_DECLARE_CLASS(ULocalPlayer, UObject, Engine)
+    OOO_DECLARE_CLASS(ULocalPlayer, UObject, Engine)
 public:
     FSubsystemCollection SubsystemCollection;
 
@@ -57,7 +57,7 @@ public:
 };
 
 class APlayerCameraManager : public AActor {
-    OOOVIO_DECLARE_CLASS(APlayerCameraManager, AActor, Engine)
+    OOO_DECLARE_CLASS(APlayerCameraManager, AActor, Engine)
 public:
     FVector GetCameraLocation() const { return GetActorLocation(); }
     FRotator GetCameraRotation() const { return GetActorRotation(); }
@@ -65,7 +65,7 @@ public:
 };
 
 class APlayerController : public AController {
-    OOOVIO_DECLARE_CLASS(APlayerController, AController, Engine)
+    OOO_DECLARE_CLASS(APlayerController, AController, Engine)
 public:
     bool bAutoManageActiveCameraTarget = true;
     bool bShowMouseCursor = false;

@@ -5,21 +5,21 @@
 #include <string>
 #include <vector>
 
-namespace ooovio {
+namespace ooo {
 class IRHIDevice;
 enum class RHIBackendPreference : uint8_t;
-} // namespace ooovio
+} // namespace ooo
 
-namespace ooovio_test {
+namespace ooo_test {
 
 // Creates the host-native hardware RHI device for cross-platform parity tests:
 // Metal 3 on macOS, DirectX 12 SM 6.5 on Windows, nullptr elsewhere.
-std::unique_ptr<ooovio::IRHIDevice> CreatePlatformTestRHIDevice();
+std::unique_ptr<ooo::IRHIDevice> CreatePlatformTestRHIDevice();
 
 // Returns the platform-native backend preference (Metal3 on macOS, Auto elsewhere).
-ooovio::RHIBackendPreference PlatformTestBackendPref();
+ooo::RHIBackendPreference PlatformTestBackendPref();
 
-// Returns true when OOOVIO_REQUIRE_GPU=1 is set (GPU skips become hard failures).
+// Returns true when OOO_REQUIRE_GPU=1 is set (GPU skips become hard failures).
 bool RequireLiveGpu();
 
 // Probes once whether CreatePlatformTestRHIDevice() can initialize headless on this host.
@@ -44,26 +44,26 @@ bool RunMcpSubprocess(const std::vector<std::string>& requests,
                       int width = 960,
                       int height = 540);
 
-} // namespace ooovio_test
+} // namespace ooo_test
 
-#define OOOVIO_SKIP_IF_NO_PLATFORM_GPU(Tag)                                              \
+#define OOO_SKIP_IF_NO_PLATFORM_GPU(Tag)                                              \
     do {                                                                                 \
-        if (!::ooovio_test::HasLivePlatformGpu()) {                                      \
-            if (::ooovio_test::RequireLiveGpu()) {                                       \
+        if (!::ooo_test::HasLivePlatformGpu()) {                                      \
+            if (::ooo_test::RequireLiveGpu()) {                                       \
                 CHECK(false);                                                            \
                 return;                                                                  \
             }                                                                            \
-            OOOVIO_SKIP_TEST(std::string(Tag) + ": no live platform GPU on host");       \
+            OOO_SKIP_TEST(std::string(Tag) + ": no live platform GPU on host");       \
         }                                                                                \
     } while (0)
 
-#define OOOVIO_SKIP_IF_NO_VULKAN_GPU(Tag)                                                \
+#define OOO_SKIP_IF_NO_VULKAN_GPU(Tag)                                                \
     do {                                                                                 \
-        if (!::ooovio_test::HasLiveVulkanHardware()) {                                   \
-            if (::ooovio_test::RequireLiveGpu()) {                                       \
+        if (!::ooo_test::HasLiveVulkanHardware()) {                                   \
+            if (::ooo_test::RequireLiveGpu()) {                                       \
                 CHECK(false);                                                            \
                 return;                                                                  \
             }                                                                            \
-            OOOVIO_SKIP_TEST(std::string(Tag) + ": no live Vulkan GPU on host");         \
+            OOO_SKIP_TEST(std::string(Tag) + ": no live Vulkan GPU on host");         \
         }                                                                                \
     } while (0)

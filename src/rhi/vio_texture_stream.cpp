@@ -1,9 +1,9 @@
-#include "ooovio/vio_texture_stream.h"
+#include "ooo/vio_texture_stream.h"
 
 #include <algorithm>
 #include <cmath>
 
-namespace ooovio {
+namespace ooo {
 
 FVioTextureStreamingPool::FVioTextureStreamingPool(uint64_t budget_mb)
     : budget_bytes_(std::max<uint64_t>(budget_mb, 1u) * 1024ULL * 1024ULL) {}
@@ -182,4 +182,4 @@ double FVioTextureStreamingPool::GetP99StepMs() const {
     return sorted[idx];
 }
 
-} // namespace ooovio
+} // namespace ooo

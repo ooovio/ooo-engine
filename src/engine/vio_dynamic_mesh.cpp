@@ -1,4 +1,4 @@
-#include "ooovio/vio_dynamic_mesh.h"
+#include "ooo/vio_dynamic_mesh.h"
 #include "ue/Hash/Blake3.h"
 
 #include <algorithm>
@@ -1098,7 +1098,7 @@ std::vector<FVioScatterPlacement> UVioDynamicMeshComponent::GenerateElevationBan
             if (!hasClearance(cx, cy, pass.kind)) continue;
 
             FVioScatterPlacement p;
-            p.placement_id = ooovio::Uuid7::New();
+            p.placement_id = ooo::Uuid7::New();
             p.kind = pass.kind;
             p.band = band;
             p.local_position = FVector(cx, cy, cz);
@@ -1116,7 +1116,7 @@ std::vector<FVioScatterPlacement> UVioDynamicMeshComponent::GenerateElevationBan
 std::string UVioDynamicMeshComponent::ComputeScatterLayoutHashHex(
     const std::vector<FVioScatterPlacement>& Placements) {
     FBlake3 hasher;
-    static const char kDomain[] = "ooovio-island-scatter-v1";
+    static const char kDomain[] = "ooo-island-scatter-v1";
     hasher.Update(kDomain, sizeof(kDomain) - 1);
 
     auto writeLE32 = [&](uint32_t v) {

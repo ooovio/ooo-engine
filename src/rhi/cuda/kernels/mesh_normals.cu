@@ -1,4 +1,4 @@
-#include "ooovio/rhi.h"
+#include "ooo/rhi.h"
 #include <cuda_runtime.h>
 #include <math.h>
 
@@ -9,7 +9,7 @@ __device__ inline int16_t pack_snorm16_n(float v) {
     return static_cast<int16_t>(lrintf(c * 32767.f));
 }
 
-__global__ void accum_tri_normals_kernel(const ooovio::GpuVertex* __restrict__ verts,
+__global__ void accum_tri_normals_kernel(const ooo::GpuVertex* __restrict__ verts,
                                          const uint32_t* __restrict__ indices,
                                          uint32_t tri_count,
                                          float* __restrict__ accum_normals) {
@@ -35,13 +35,13 @@ __global__ void accum_tri_normals_kernel(const ooovio::GpuVertex* __restrict__ v
     }
 }
 
-__global__ void normalize_verts_kernel(const ooovio::GpuVertex* __restrict__ in_verts,
+__global__ void normalize_verts_kernel(const ooo::GpuVertex* __restrict__ in_verts,
                                        const float* __restrict__ accum_normals,
                                        uint32_t vertex_count,
-                                       ooovio::GpuVertex* __restrict__ out_verts) {
+                                       ooo::GpuVertex* __restrict__ out_verts) {
     uint32_t vid = blockIdx.x * blockDim.x + threadIdx.x;
     if (vid >= vertex_count) return;
-    ooovio::GpuVertex v = in_verts[vid];
+    ooo::GpuVertex v = in_verts[vid];
     float nx = accum_normals[vid * 3 + 0];
     float ny = accum_normals[vid * 3 + 1];
     float nz = accum_normals[vid * 3 + 2];
@@ -59,9 +59,9 @@ __global__ void normalize_verts_kernel(const ooovio::GpuVertex* __restrict__ in_
 
 } // namespace
 
-extern "C" int ooovio_cuda_compute_normals(const ooovio::GpuVertex* d_verts, uint32_t vertex_count,
+extern "C" int ooo_cuda_compute_normals(const ooo::GpuVertex* d_verts, uint32_t vertex_count,
                                            const uint32_t* d_indices, uint32_t index_count,
-                                           float* d_accum_normals, ooovio::GpuVertex* d_out_verts,
+                                           float* d_accum_normals, ooo::GpuVertex* d_out_verts,
                                            void* cuda_stream) {
     uint32_t tri_count = index_count / 3;
     if (vertex_count == 0 || tri_count == 0) return 0;

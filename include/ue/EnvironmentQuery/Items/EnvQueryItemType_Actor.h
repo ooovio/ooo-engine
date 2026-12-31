@@ -5,22 +5,22 @@
 #include "EnvironmentQuery/EnvQueryTypes.h"
 
 class UEnvQueryItemType : public UObject {
-    OOOVIO_DECLARE_CLASS(UEnvQueryItemType, UObject, AIModule)
+    OOO_DECLARE_CLASS(UEnvQueryItemType, UObject, AIModule)
 public:
 };
 
 class UEnvQueryItemType_VectorBase : public UEnvQueryItemType {
-    OOOVIO_DECLARE_CLASS(UEnvQueryItemType_VectorBase, UEnvQueryItemType, AIModule)
+    OOO_DECLARE_CLASS(UEnvQueryItemType_VectorBase, UEnvQueryItemType, AIModule)
 public:
 };
 
 class UEnvQueryItemType_ActorBase : public UEnvQueryItemType_VectorBase {
-    OOOVIO_DECLARE_CLASS(UEnvQueryItemType_ActorBase, UEnvQueryItemType_VectorBase, AIModule)
+    OOO_DECLARE_CLASS(UEnvQueryItemType_ActorBase, UEnvQueryItemType_VectorBase, AIModule)
 public:
 };
 
 class UEnvQueryItemType_Actor : public UEnvQueryItemType_ActorBase {
-    OOOVIO_DECLARE_CLASS(UEnvQueryItemType_Actor, UEnvQueryItemType_ActorBase, AIModule)
+    OOO_DECLARE_CLASS(UEnvQueryItemType_Actor, UEnvQueryItemType_ActorBase, AIModule)
 public:
     static void SetContextHelper(FEnvQueryContextData& ContextData, const AActor* SingleActor) {
         ContextData.ValueType = StaticClass();

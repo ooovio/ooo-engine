@@ -8,31 +8,31 @@
 extern "C" {
 #endif
 
-#define OOOVIO_BLAKE3_OUT_LEN 32
-#define OOOVIO_BLAKE3_BLOCK_LEN 64
-#define OOOVIO_BLAKE3_CHUNK_LEN 1024
-#define OOOVIO_BLAKE3_MAX_DEPTH 54
+#define OOO_BLAKE3_OUT_LEN 32
+#define OOO_BLAKE3_BLOCK_LEN 64
+#define OOO_BLAKE3_CHUNK_LEN 1024
+#define OOO_BLAKE3_MAX_DEPTH 54
 
-typedef struct OoovioBlake3ChunkState {
+typedef struct OooBlake3ChunkState {
     uint32_t cv[8];
     uint64_t chunk_counter;
-    uint8_t buf[OOOVIO_BLAKE3_BLOCK_LEN];
+    uint8_t buf[OOO_BLAKE3_BLOCK_LEN];
     uint8_t buf_len;
     uint8_t blocks_compressed;
     uint32_t flags;
-} OoovioBlake3ChunkState;
+} OooBlake3ChunkState;
 
-typedef struct OoovioBlake3Hasher {
+typedef struct OooBlake3Hasher {
     uint32_t key[8];
-    OoovioBlake3ChunkState chunk;
+    OooBlake3ChunkState chunk;
     uint8_t cv_stack_len;
-    uint8_t cv_stack[(OOOVIO_BLAKE3_MAX_DEPTH + 1) * 32];
-} OoovioBlake3Hasher;
+    uint8_t cv_stack[(OOO_BLAKE3_MAX_DEPTH + 1) * 32];
+} OooBlake3Hasher;
 
-void ooovio_blake3_init(OoovioBlake3Hasher* self);
-void ooovio_blake3_update(OoovioBlake3Hasher* self, const void* input, size_t input_len);
-void ooovio_blake3_finalize(const OoovioBlake3Hasher* self, uint8_t* out, size_t out_len);
-void ooovio_blake3_hash(const void* input, size_t input_len, uint8_t out[32]);
+void ooo_blake3_init(OooBlake3Hasher* self);
+void ooo_blake3_update(OooBlake3Hasher* self, const void* input, size_t input_len);
+void ooo_blake3_finalize(const OooBlake3Hasher* self, uint8_t* out, size_t out_len);
+void ooo_blake3_hash(const void* input, size_t input_len, uint8_t out[32]);
 
 #ifdef __cplusplus
 }
@@ -76,25 +76,25 @@ class FBlake3 {
 public:
     FBlake3() { Reset(); }
 
-    void Reset() { ooovio_blake3_init(&Hasher); }
+    void Reset() { ooo_blake3_init(&Hasher); }
 
     void Update(const void* Data, uint64_t Size) {
-        if (Data && Size > 0) ooovio_blake3_update(&Hasher, Data, static_cast<size_t>(Size));
+        if (Data && Size > 0) ooo_blake3_update(&Hasher, Data, static_cast<size_t>(Size));
     }
 
     FBlake3Hash Finalize() const {
         FBlake3Hash Out;
-        ooovio_blake3_finalize(&Hasher, Out.Bytes, 32);
+        ooo_blake3_finalize(&Hasher, Out.Bytes, 32);
         return Out;
     }
 
     static FBlake3Hash HashBuffer(const void* Data, uint64_t Size) {
         FBlake3Hash Out;
-        ooovio_blake3_hash(Data, static_cast<size_t>(Size), Out.Bytes);
+        ooo_blake3_hash(Data, static_cast<size_t>(Size), Out.Bytes);
         return Out;
     }
 
 private:
-    OoovioBlake3Hasher Hasher{};
+    OooBlake3Hasher Hasher{};
 };
 #endif

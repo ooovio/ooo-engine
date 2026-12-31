@@ -1,18 +1,18 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/engine_host.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/mcp_server.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/umap_loader.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_net.h"
-#include "ooovio/vio_net_advanced.h"
+#include "ooo/engine_host.h"
+#include "ooo/material_compiler.h"
+#include "ooo/mcp_server.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/umap_loader.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_net.h"
+#include "ooo/vio_net_advanced.h"
 
 #include "ue/AI/BehaviorTree.h"
 #include "ue/Camera/CameraActor.h"
@@ -53,9 +53,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave3ArtifactDir = ooovio_test::ArtifactDir();
+static const std::string kWave3ArtifactDir = ooo_test::ArtifactDir();
 
 GpuMat4 MulMat4W3(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -320,18 +320,18 @@ struct ChildMcpProc {
 
 // ============================================================================
 // Wave 3 Track 1: Real-Project Map Capture (ActionRoguelike TestLevel +
-// Cropout Village Clean Shadows) & ooovio bench Golden SSIM Regression Gating
+// Cropout Village Clean Shadows) & ooo bench Golden SSIM Regression Gating
 // ============================================================================
-OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
+OOO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
     const FString saved_proj = FPaths::ProjectDir();
     const fs::path art_dir(kWave3ArtifactDir);
     std::error_code ec;
     fs::create_directories(art_dir, ec);
 
 #ifndef _WIN32
-    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
-    const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
-    const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
+    const std::string bin_path = ooo_test::EngineCliBinaryPath();
+    const std::string ar_uproj = ooo_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
+    const std::string crop_uproj = ooo_test::CropoutRoot() + "/CropoutSampleProject.uproject";
     if (fs::is_regular_file(bin_path, ec)) {
         // 1. Run real-project CLI benchmark with :map override in isolated child process
         std::string proj_list;
@@ -343,7 +343,7 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
             proj_list += crop_uproj + ":/Game/Village";
         }
         if (!proj_list.empty()) {
-            const fs::path real_tmp = fs::temp_directory_path() / ("ooovio_w3_real_" + Uuid7::New().ToString().substr(0, 8));
+            const fs::path real_tmp = fs::temp_directory_path() / ("ooo_w3_real_" + Uuid7::New().ToString().substr(0, 8));
             const fs::path real_frames = real_tmp / "frames";
             const fs::path real_json = real_tmp / "bench.json";
             fs::create_directories(real_frames, ec);
@@ -380,8 +380,8 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
             fs::remove_all(real_tmp, ec);
         }
 
-        // 2. Verify ooovio bench :map syntax & --min-ssim golden regression pass/fail gate on a tiny temp project
-        const fs::path tmp_root = fs::temp_directory_path() / ("ooovio_w3_bench_" + Uuid7::New().ToString().substr(0, 8));
+        // 2. Verify ooo bench :map syntax & --min-ssim golden regression pass/fail gate on a tiny temp project
+        const fs::path tmp_root = fs::temp_directory_path() / ("ooo_w3_bench_" + Uuid7::New().ToString().substr(0, 8));
         const fs::path maps_dir = tmp_root / "Content" / "Maps";
         const fs::path golden_dir = tmp_root / "golden";
         const fs::path out_dir = tmp_root / "frames";
@@ -408,7 +408,7 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
         std::string cmd1 = "\"" + bin_path + "\" bench --projects \"" + proj_arg +
             "\" --frames 3 --width 320 --height 180 --save-frames \"" + golden_dir.string() + "\" >/dev/null 2>&1";
         CHECK_EQ(::system(cmd1.c_str()), 0);
-        if (ooovio_test::HasLivePlatformGpu()) {
+        if (ooo_test::HasLivePlatformGpu()) {
             CHECK(fs::is_regular_file(golden_dir / "BenchMini.png", ec));
 
             // 2. Run bench against matching golden -> must PASS (exit 0)
@@ -421,7 +421,7 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
             std::vector<uint8_t> black(320u * 180u * 4u, 0u);
             for (size_t i = 0; i < 320u * 180u; ++i) black[i * 4u + 3u] = 255u;
             // Create a solid black PNG via a headless renderer with zero actors/black sky
-            auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+            auto dev = ooo_test::CreatePlatformTestRHIDevice();
             if (dev && dev->Initialize(320, 180, true, nullptr)) {
                 GpuFrameConstants bf{};
                 bf.view_proj = MakePerspectiveMatrixZUp(60.f, 16.f / 9.f, 10.f, 10000.f);
@@ -437,7 +437,7 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
                 "\" --frames 3 --width 320 --height 180 --golden-dir \"" + golden_dir.string() +
                 "\" --min-ssim 0.90 >/dev/null 2>&1";
             CHECK(::system(cmd3.c_str()) != 0);
-        } else if (ooovio_test::RequireLiveGpu()) {
+        } else if (ooo_test::RequireLiveGpu()) {
             CHECK(false);
         }
         fs::remove_all(tmp_root, ec);
@@ -451,7 +451,7 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
 // Wave 3 Track 2: True Hierarchical Cluster-Group Meshlet DAG + MLT3 DDC
 // + Live Metal 3 GPU-Driven drawMeshThreadgroupsWithIndirectBuffer Dispatch
 // ============================================================================
-OOOVIO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
+OOO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
     std::vector<FVector3f> pos, nrm;
     std::vector<FVector2f> uvs;
     std::vector<uint32_t> idx;
@@ -501,9 +501,9 @@ OOOVIO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
     CHECK_EQ(mm2.groups[0].meshlet_count, mm.groups[0].meshlet_count);
 
     // Live Metal 3 execution verifying meshlet_cull_compact_kernel + drawMeshThreadgroupsWithIndirectBuffer
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track2_ClusterGroupMeshletDag");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track2_ClusterGroupMeshletDag");
     Renderer renderer;
-    CHECK(renderer.Initialize(640, 360, true, nullptr, ooovio_test::PlatformTestBackendPref()));
+    CHECK(renderer.Initialize(640, 360, true, nullptr, ooo_test::PlatformTestBackendPref()));
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("W3MeshletWorld"));
     auto* cam = world->SpawnActor<ACameraActor>();
     cam->SetActorLocationAndRotation(FVector(-380.0, 0.0, 120.0), FRotator(-14.0, 0.0, 0.0));
@@ -545,11 +545,11 @@ OOOVIO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
 // (Textured PBR, Metallic Gold, CSM Shadows, Translucent Glass, Custom Material
 //  SPIR-V, Deferred Decal, GTAO+VioGI, RVT Upload -> SSIM >= 0.94!)
 // ============================================================================
-OOOVIO_TEST(Wave3_Track3_Vulkan13FullAAAParity) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave3_Track3_Vulkan13FullAAAParity");
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track3_Vulkan13FullAAAParity");
+OOO_TEST(Wave3_Track3_Vulkan13FullAAAParity) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave3_Track3_Vulkan13FullAAAParity");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track3_Vulkan13FullAAAParity");
     const int W = 640, H = 360;
-    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
+    auto metal = ooo_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     CHECK(metal && metal->Initialize(W, H, true, nullptr));
     CHECK(vk && vk->Initialize(W, H, true, nullptr));
@@ -801,10 +801,10 @@ OOOVIO_TEST(Wave3_Track3_Vulkan13FullAAAParity) {
 // Wave 3 Track 4: Streaming Proximity-Prioritized, Time-Sliced Hardware RT
 // (Stays ACTIVE even when prev_frame_tris > 2,000,000 within BLAS/TLAS budgets!)
 // ============================================================================
-OOOVIO_TEST(Wave3_Track4_StreamingHardwareRTBudgeting) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track4_StreamingHardwareRTBudgeting");
+OOO_TEST(Wave3_Track4_StreamingHardwareRTBudgeting) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track4_StreamingHardwareRTBudgeting");
     Renderer renderer;
-    CHECK(renderer.Initialize(480, 270, true, nullptr, ooovio_test::PlatformTestBackendPref()));
+    CHECK(renderer.Initialize(480, 270, true, nullptr, ooo_test::PlatformTestBackendPref()));
 
     auto* cv_rt = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing"));
     auto* cv_ms = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.MaxBlasBuildMs"));
@@ -889,9 +889,9 @@ OOOVIO_TEST(Wave3_Track4_StreamingHardwareRTBudgeting) {
 // ============================================================================
 // Wave 3 Track 5: Pure-MCP Autonomous Game Build E2E (98 Tools, Save & Reload)
 // ============================================================================
-OOOVIO_TEST(Wave3_Track5_AutonomousAgentGameBuildE2E) {
+OOO_TEST(Wave3_Track5_AutonomousAgentGameBuildE2E) {
     const FString saved_proj = FPaths::ProjectDir();
-    const fs::path tmp_proj = fs::temp_directory_path() / ("ooovio_w3_game_" + Uuid7::New().ToString().substr(0, 8));
+    const fs::path tmp_proj = fs::temp_directory_path() / ("ooo_w3_game_" + Uuid7::New().ToString().substr(0, 8));
     std::error_code ec;
     fs::create_directories(tmp_proj / "Content", ec);
     FPaths::SetProjectDir(FString(tmp_proj.string()));
@@ -1014,14 +1014,14 @@ OOOVIO_TEST(Wave3_Track5_AutonomousAgentGameBuildE2E) {
             "{\"asset_path\":\"/Game/Wave3Game/MS_Chime\",\"duration_s\":0.25,\"osc_freq_hz\":523.25,\"osc_amp\":0.6,\"gain\":0.8,\"play_at_location\":[120,0,60]}");
         CHECK(play_ms.IsValid() && play_ms->GetBoolField(TEXT("ok")));
 
-        if (ooovio_test::HasLivePlatformGpu()) {
+        if (ooo_test::HasLivePlatformGpu()) {
             const std::string cap_png = (tmp_proj / "reloaded_av.png").string();
             auto av = CallMcpW3(srv2, 11, "playtest_assert_av",
                 "{\"capture_path\":\"" + Telemetry::EscapeJson(cap_png) + "\",\"require_non_blank\":true,\"min_luma_stddev\":5.0,"
                 "\"audio_duration_ms\":120,\"min_audio_rms\":0.005,\"require_audio_event\":true}");
             CHECK(av.IsValid());
             CHECK(av.IsValid() && av->GetBoolField(TEXT("passed")));
-        } else if (ooovio_test::RequireLiveGpu()) {
+        } else if (ooo_test::RequireLiveGpu()) {
             CHECK(false);
         }
         srv2.Shutdown();
@@ -1035,11 +1035,11 @@ OOOVIO_TEST(Wave3_Track5_AutonomousAgentGameBuildE2E) {
 // Wave 3 Track 6: Live 3-Process Dedicated Server + 2 Co-Op Clients Over
 // Real Encrypted Localhost UDP Sockets (Authoritative Move + GAS Combat + PNGs)
 // ============================================================================
-OOOVIO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
+OOO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
 #ifdef _WIN32
     CHECK(true);
 #else
-    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
+    const std::string bin_path = ooo_test::EngineCliBinaryPath();
     std::error_code ec;
     CHECK(fs::is_regular_file(bin_path, ec));
 
@@ -1156,7 +1156,7 @@ OOOVIO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
     CHECK(std::fabs(q2_h2->GetNumberField(TEXT("auth_health")) - 75.0) < 0.01);
 
     // 7. Capture live Metal 3 screenshots from BOTH co-op clients showing synced arena from opposite angles!
-    if (ooovio_test::HasLivePlatformGpu()) {
+    if (ooo_test::HasLivePlatformGpu()) {
         const fs::path art_dir(kWave3ArtifactDir);
         fs::create_directories(art_dir, ec);
         const std::string c1_png = (art_dir / "wave3_track6_coop_client1.png").string();
@@ -1167,7 +1167,7 @@ OOOVIO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
         CHECK(cap2.IsValid() && cap2->GetBoolField(TEXT("ok")));
         CHECK(fs::is_regular_file(c1_png, ec) && fs::file_size(c1_png) > 5000u);
         CHECK(fs::is_regular_file(c2_png, ec) && fs::file_size(c2_png) > 5000u);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 

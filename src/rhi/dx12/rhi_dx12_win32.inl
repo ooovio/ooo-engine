@@ -14,12 +14,12 @@
 #undef PlaySound
 #include "ue/Engine/Engine.h"
 #include "ue/Hash/Blake3.h"
-#include "ooovio/vio_gpu_scene.h"
-#include "ooovio/vio_virtual_texture.h"
-#include "ooovio/vio_volumetrics_fluid.h"
-#include "ooovio/vio_vsm.h"
+#include "ooo/vio_gpu_scene.h"
+#include "ooo/vio_virtual_texture.h"
+#include "ooo/vio_volumetrics_fluid.h"
+#include "ooo/vio_vsm.h"
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -31,10 +31,10 @@ static std::atomic<bool> g_dx12_gbv_active{false};
 static std::atomic<bool> g_dx12_agility_factory_active{false};
 
 // Local GUID definitions so Agility SDK / Debug activation links cleanly on any Windows SDK.
-static const GUID kOoovioClsidD3D12Debug = {
+static const GUID kOooClsidD3D12Debug = {
     0xf2352aeb, 0xdd84, 0x49fe, {0xb9, 0x7b, 0xa9, 0xdc, 0xfd, 0xcc, 0x1b, 0x4f}
 };
-static const GUID kOoovioClsidD3D12SDKConfiguration = {
+static const GUID kOooClsidD3D12SDKConfiguration = {
     0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}
 };
 
@@ -295,15 +295,15 @@ static DXGI_FORMAT MapCompressedFormatToDXGI(ECompressedTexFormat fmt) {
 }
 
 static std::string ComputeDxilCacheKey(const std::string& src, const char* entry, const char* target) {
-    OoovioBlake3Hasher h;
-    ooovio_blake3_init(&h);
-    ooovio_blake3_update(&h, src.data(), src.size());
-    ooovio_blake3_update(&h, "|", 1);
-    ooovio_blake3_update(&h, entry, std::strlen(entry));
-    ooovio_blake3_update(&h, "|", 1);
-    ooovio_blake3_update(&h, target, std::strlen(target));
+    OooBlake3Hasher h;
+    ooo_blake3_init(&h);
+    ooo_blake3_update(&h, src.data(), src.size());
+    ooo_blake3_update(&h, "|", 1);
+    ooo_blake3_update(&h, entry, std::strlen(entry));
+    ooo_blake3_update(&h, "|", 1);
+    ooo_blake3_update(&h, target, std::strlen(target));
     uint8_t digest[32];
-    ooovio_blake3_finalize(&h, digest, 32);
+    ooo_blake3_finalize(&h, digest, 32);
     static const char kHex[] = "0123456789abcdef";
     std::string hex(32, '0');
     for (int i = 0; i < 16; ++i) {
@@ -456,12 +456,12 @@ struct PrevOccluderBounds {
 };
 
 static std::string ComputeContentHashHex(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
-    OoovioBlake3Hasher h;
-    ooovio_blake3_init(&h);
-    if (a && a_bytes > 0) ooovio_blake3_update(&h, a, a_bytes);
-    if (b && b_bytes > 0) ooovio_blake3_update(&h, b, b_bytes);
+    OooBlake3Hasher h;
+    ooo_blake3_init(&h);
+    if (a && a_bytes > 0) ooo_blake3_update(&h, a, a_bytes);
+    if (b && b_bytes > 0) ooo_blake3_update(&h, b, b_bytes);
     uint8_t digest[32];
-    ooovio_blake3_finalize(&h, digest, 32);
+    ooo_blake3_finalize(&h, digest, 32);
     static const char kHex[] = "0123456789abcdef";
     std::string hex(64, '0');
     for (int i = 0; i < 32; ++i) {
@@ -515,7 +515,7 @@ DX12ValidationDiagnostics GetLastDX12ValidationDiagnostics() {
 
 DX12DeviceInfo QueryDX12DeviceInfo() {
     DX12DeviceInfo info;
-    if (const char* fw = std::getenv("OOOVIO_DX12_FORCE_WARP"); fw && fw[0] == '1') {
+    if (const char* fw = std::getenv("OOO_DX12_FORCE_WARP"); fw && fw[0] == '1') {
         return info;
     }
     ComPtr<IDXGIFactory6> factory;
@@ -543,7 +543,7 @@ DX12DeviceInfo QueryDX12DeviceInfo() {
                 if (SUCCEEDED(test_dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opt5, sizeof(opt5)))) {
                     info.raytracing_supported = (opt5.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED);
                 }
-#ifdef OOOVIO_ENABLE_CUDA
+#ifdef OOO_ENABLE_CUDA
                 info.cuda_interop_supported = (desc.VendorId == 0x10DEu) && QueryCudaDeviceInfo().available;
 #endif
             }
@@ -577,15 +577,15 @@ public:
         agility_sdk_factory_active_ = false;
 
         const bool want_debug = []() {
-            const char* dbg = std::getenv("OOOVIO_DX12_DEBUG");
+            const char* dbg = std::getenv("OOO_DX12_DEBUG");
             return dbg && dbg[0] == '1';
         }();
         const bool want_gbv = []() {
-            const char* gbv = std::getenv("OOOVIO_DX12_GBV");
+            const char* gbv = std::getenv("OOO_DX12_GBV");
             return gbv && gbv[0] == '1';
         }();
         const bool require_debug = []() {
-            const char* req = std::getenv("OOOVIO_DX12_REQUIRE_DEBUG");
+            const char* req = std::getenv("OOO_DX12_REQUIRE_DEBUG");
             return req && req[0] == '1';
         }();
 
@@ -598,7 +598,7 @@ public:
             // Try Agility SDK isolated device factory first so bundled D3D12\d3d12SDKLayers.dll can load
             // even without system-wide Windows Graphics Tools installed.
             ComPtr<ID3D12SDKConfiguration1> sdk_cfg1;
-            HRESULT shr = D3D12GetInterface(kOoovioClsidD3D12SDKConfiguration, IID_PPV_ARGS(&sdk_cfg1));
+            HRESULT shr = D3D12GetInterface(kOooClsidD3D12SDKConfiguration, IID_PPV_ARGS(&sdk_cfg1));
             if (SUCCEEDED(shr) && sdk_cfg1) {
                 std::string sdk_path = ".\\D3D12\\";
                 std::error_code ec;
@@ -614,7 +614,7 @@ public:
                 if (SUCCEEDED(fhr) && device_factory_) {
                     agility_sdk_factory_active_ = true;
                     g_dx12_agility_factory_active.store(true, std::memory_order_release);
-                    dhr = device_factory_->GetConfigurationInterface(kOoovioClsidD3D12Debug, IID_PPV_ARGS(&debug_ctrl));
+                    dhr = device_factory_->GetConfigurationInterface(kOooClsidD3D12Debug, IID_PPV_ARGS(&debug_ctrl));
                     if (FAILED(dhr)) {
                         std::fprintf(stderr, "[DX12Debug] ID3D12DeviceFactory::GetConfigurationInterface(CLSID_D3D12Debug) failed (hr=0x%08lX)\n",
                                      static_cast<unsigned long>(dhr));
@@ -667,7 +667,7 @@ public:
         if (FAILED(CreateDXGIFactory2(factory_flags, IID_PPV_ARGS(&factory)))) return false;
 
         const bool force_warp = []() {
-            const char* fw = std::getenv("OOOVIO_DX12_FORCE_WARP");
+            const char* fw = std::getenv("OOO_DX12_FORCE_WARP");
             return fw && fw[0] == '1';
         }();
         ComPtr<IDXGIAdapter1> adapter;
@@ -776,7 +776,7 @@ public:
         // Default disk DXIL cache path under temp dir unless overridden
         if (shader_cache_path_.empty()) {
             std::error_code ec;
-            shader_cache_path_ = (std::filesystem::temp_directory_path(ec) / "ooovio_dxil_cache").string();
+            shader_cache_path_ = (std::filesystem::temp_directory_path(ec) / "ooo_dxil_cache").string();
         }
 
         if (!CreatePipelines()) return false;
@@ -941,7 +941,7 @@ public:
         }
 
         initialized_ = true;
-        Telemetry::Get().EmitLog("LogOoovioDX12", LogSeverity::Display,
+        Telemetry::Get().EmitLog("LogOooDX12", LogSeverity::Display,
             "DirectX 12 SM 6.5 RHI initialized on " + device_name_ + " (" +
             std::to_string(width_) + "x" + std::to_string(height_) +
             ", dxc=" + std::string(dxc_.IsReady() ? "YES" : "FALLBACK") +
@@ -5797,7 +5797,7 @@ private:
                     if (debug_layer_enabled_) {
                         std::fprintf(stderr, "[DX12Debug] %s\n", desc);
                     }
-                    Telemetry::Get().EmitLog("LogOoovioDX12Debug", LogSeverity::Error, desc);
+                    Telemetry::Get().EmitLog("LogOooDX12Debug", LogSeverity::Error, desc);
                 } else if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING) {
                     warns++;
                     if (debug_layer_enabled_) {
@@ -5860,7 +5860,7 @@ private:
             return true;
         }
         if (!err.empty()) {
-            Telemetry::Get().EmitLog("LogOoovioDX12", LogSeverity::Warning,
+            Telemetry::Get().EmitLog("LogOooDX12", LogSeverity::Warning,
                 std::string("DXC compile warning (") + entry + "): " + err);
         }
         if (!allow_fxc_fallback) return false;
@@ -5869,7 +5869,7 @@ private:
             fxc_target.replace(fxc_target.size() - 3, 3, "5_1");
         }
         ComPtr<ID3DBlob> blob, err_blob;
-        if (FAILED(D3DCompile(source.c_str(), source.size(), "ooovio_dx12.hlsl", nullptr,
+        if (FAILED(D3DCompile(source.c_str(), source.size(), "ooo_dx12.hlsl", nullptr,
                               D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, fxc_target.c_str(),
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err_blob)) || !blob) {
             return false;
@@ -8058,7 +8058,7 @@ std::unique_ptr<IRHIDevice> CreateDX12RHIDevice() {
 
 bool VerifyDX12CudaExternalInterop(uint32_t vertex_count, float* out_max_err) {
     if (out_max_err) *out_max_err = 999.0f;
-#if !defined(OOOVIO_ENABLE_CUDA)
+#if !defined(OOO_ENABLE_CUDA)
     (void)vertex_count;
     return false;
 #else
@@ -8207,4 +8207,4 @@ bool VerifyDX12CudaExternalInterop(uint32_t vertex_count, float* out_max_err) {
 #endif
 }
 
-} // namespace ooovio
+} // namespace ooo

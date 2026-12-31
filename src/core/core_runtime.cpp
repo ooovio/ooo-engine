@@ -6,8 +6,8 @@
 #include "SQLiteDatabase.h"
 #include "SQLitePreparedStatement.h"
 #include "InputCoreTypes.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/window.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/window.h"
 
 #include <algorithm>
 #include <sqlite3.h>
@@ -41,7 +41,7 @@ namespace fs = std::filesystem;
 namespace {
 
 struct FNameEntry {
-    ooovio::Uuid7 Id;
+    ooo::Uuid7 Id;
     std::string Display;
     std::string Lower;
 };
@@ -50,10 +50,10 @@ struct FNameTable {
     std::mutex Mutex;
     std::vector<FNameEntry> Entries;
     std::unordered_map<std::string, int32> LowerToIndex;
-    std::unordered_map<ooovio::Uuid7, int32> IdToIndex;
+    std::unordered_map<ooo::Uuid7, int32> IdToIndex;
 
     FNameTable() {
-        Entries.push_back({ooovio::Uuid7::Nil(), "None", "none"});
+        Entries.push_back({ooo::Uuid7::Nil(), "None", "none"});
         LowerToIndex["none"] = 0;
     }
 
@@ -72,7 +72,7 @@ struct FNameTable {
         auto it = LowerToIndex.find(low);
         if (it != LowerToIndex.end()) return it->second;
         int32 idx = static_cast<int32>(Entries.size());
-        ooovio::Uuid7 id = ooovio::Uuid7::New();
+        ooo::Uuid7 id = ooo::Uuid7::New();
         Entries.push_back({id, std::move(disp), low});
         LowerToIndex[std::move(low)] = idx;
         IdToIndex[id] = idx;
@@ -85,9 +85,9 @@ struct FNameTable {
         return FString(Entries[static_cast<size_t>(Idx)].Display);
     }
 
-    ooovio::Uuid7 GetId(int32 Idx) {
+    ooo::Uuid7 GetId(int32 Idx) {
         std::lock_guard<std::mutex> lk(Mutex);
-        if (Idx <= 0 || Idx >= static_cast<int32>(Entries.size())) return ooovio::Uuid7::Nil();
+        if (Idx <= 0 || Idx >= static_cast<int32>(Entries.size())) return ooo::Uuid7::Nil();
         return Entries[static_cast<size_t>(Idx)].Id;
     }
 };
@@ -97,7 +97,7 @@ struct FNameTable {
 FName::FName(const TCHAR* Str) : Index(FNameTable::Get().FindOrAdd(Str)) {}
 FName::FName(const FString& Str) : Index(FNameTable::Get().FindOrAdd(*Str)) {}
 FString FName::ToString() const { return FNameTable::Get().GetString(Index); }
-ooovio::Uuid7 FName::GetEntryId() const { return FNameTable::Get().GetId(Index); }
+ooo::Uuid7 FName::GetEntryId() const { return FNameTable::Get().GetId(Index); }
 
 // ============================================================================
 // PlatformMisc & PlatformTime
@@ -133,7 +133,7 @@ double FPlatformTime::Seconds() {
 // ============================================================================
 // UObject / UClass Registries (UUIDv7-indexed!)
 // ============================================================================
-namespace ooovio {
+namespace ooo {
 
 struct ClassRegistryState {
     std::mutex Mutex;
@@ -330,18 +330,18 @@ void ObjectRegistry::DestroyAll() {
     for (UObject* o : to_delete) delete o;
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 UObject::UObject() {
-    ObjectId = ooovio::ObjectRegistry::Get().RegisterObject(this);
+    ObjectId = ooo::ObjectRegistry::Get().RegisterObject(this);
 }
 
 UObject::~UObject() {
-    ooovio::ObjectRegistry::Get().UnregisterObject(ObjectId);
+    ooo::ObjectRegistry::Get().UnregisterObject(ObjectId);
 }
 
 UClass* UObject::StaticClass() {
-    static UClass* Cls = ooovio::ClassRegistry::Get().RegisterClass(
+    static UClass* Cls = ooo::ClassRegistry::Get().RegisterClass(
         "/Script/CoreUObject.Object", "UObject", nullptr, []() -> UObject* { return new UObject(); });
     return Cls;
 }
@@ -526,7 +526,7 @@ bool FFileHelper::LoadFileToArray(TArray<uint8>& Result, const TCHAR* Filename) 
     std::ifstream f(Filename, std::ios::binary | std::ios::ate);
     if (!f) {
         std::vector<uint8_t> pak_bytes;
-        if (ooovio::PakVFS::Get().ReadFile(Filename, pak_bytes)) {
+        if (ooo::PakVFS::Get().ReadFile(Filename, pak_bytes)) {
             Result.SetNumUninitialized(static_cast<int32>(pak_bytes.size()));
             if (!pak_bytes.empty()) std::memcpy(Result.GetData(), pak_bytes.data(), pak_bytes.size());
             return true;
@@ -546,7 +546,7 @@ bool FFileHelper::LoadFileToString(FString& Result, const TCHAR* Filename) {
     std::ifstream f(Filename, std::ios::binary);
     if (!f) {
         std::vector<uint8_t> pak_bytes;
-        if (ooovio::PakVFS::Get().ReadFile(Filename, pak_bytes)) {
+        if (ooo::PakVFS::Get().ReadFile(Filename, pak_bytes)) {
             Result = FString(static_cast<int32>(pak_bytes.size()), reinterpret_cast<const char*>(pak_bytes.data()));
             return true;
         }
@@ -1023,7 +1023,7 @@ void FSQLitePreparedStatement::ClearBindings() { if (Stmt) sqlite3_clear_binding
 // ============================================================================
 // Reflected UPROPERTY Asset Resolvers & Bulk Property Apply / Read
 // ============================================================================
-namespace ooovio {
+namespace ooo {
 namespace {
 std::mutex& ResolverMutex() {
     static std::mutex M;
@@ -1136,4 +1136,4 @@ void ApplyGamepadStateToPlayerController(APlayerController* pc,
     syncKey(state.left_trigger > 0.35f, prev.left_trigger, EKeys::Gamepad_LeftTrigger, EKeys::RightMouseButton);
 }
 
-} // namespace ooovio
+} // namespace ooo

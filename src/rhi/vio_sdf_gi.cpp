@@ -1,11 +1,11 @@
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/job_system.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/job_system.h"
 
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 static const std::unordered_set<const void*> kNoIgnore;
@@ -1105,4 +1105,4 @@ uint32_t FVioRadianceCache::TraceAndPopulateProbes(const FVioSparseSdfBrickGrid&
     return static_cast<uint32_t>(surface_samples.size());
 }
 
-} // namespace ooovio
+} // namespace ooo

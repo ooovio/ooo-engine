@@ -1,4 +1,4 @@
-#include "ooovio/window.h"
+#include "ooo/window.h"
 
 #define FVector Carbon_FVector
 #import <Cocoa/Cocoa.h>
@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -329,4 +329,4 @@ void DestroyOffscreenMetalLayer(void* layer) {
     }
 }
 
-} // namespace ooovio
+} // namespace ooo

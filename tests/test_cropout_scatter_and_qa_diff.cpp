@@ -1,15 +1,15 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/mcp_server.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/vio_dynamic_mesh.h"
-#include "ooovio/vio_qa_parity.h"
-#include "ooovio/vio_script_vm.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/mcp_server.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/vio_dynamic_mesh.h"
+#include "ooo/vio_qa_parity.h"
+#include "ooo/vio_script_vm.h"
 #include "ue/Dom/JsonObject.h"
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/Actor.h"
@@ -25,7 +25,7 @@
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
 std::string CallMcpRawTextI19(McpServer& srv, int id, const std::string& tool, const std::string& args_json = "{}") {
     std::ostringstream req;
@@ -70,7 +70,7 @@ UVioDynamicMeshComponent* BuildTestCropoutIsland(UWorld* world) {
 // ============================================================================
 // Issue #19: Cropout Procedural Elevation-Band Scatter & Blueprint Seating
 // ============================================================================
-OOOVIO_TEST(Issue19_CropoutElevationBandScatterDeterminismAndSeating) {
+OOO_TEST(Issue19_CropoutElevationBandScatterDeterminismAndSeating) {
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("Issue19_IslandScatterWorld"));
     UVioDynamicMeshComponent* dm = BuildTestCropoutIsland(world);
     CHECK(dm != nullptr && dm->bIslandWelded && dm->GetTriangleCount() > 100);
@@ -228,8 +228,8 @@ OOOVIO_TEST(Issue19_CropoutElevationBandScatterDeterminismAndSeating) {
 // ============================================================================
 // Issue #19: Cross-Backend MCP QA Swarm & Composition/Lighting Diff Engine
 // ============================================================================
-OOOVIO_TEST(Issue19_CrossBackendMcpQaSwarmAndCompositionDiff) {
-    const bool has_gpu = ooovio_test::HasLivePlatformGpu();
+OOO_TEST(Issue19_CrossBackendMcpQaSwarmAndCompositionDiff) {
+    const bool has_gpu = ooo_test::HasLivePlatformGpu();
 
     auto runFreshCapture = [&](FVioQaSwarmMetrics& out_swarm,
                                FVioCompositionLightingMetrics& out_comp,
@@ -338,7 +338,7 @@ OOOVIO_TEST(Issue19_CrossBackendMcpQaSwarmAndCompositionDiff) {
 // ============================================================================
 // Issue #19: Live Cross-Backend DX12 vs Vulkan 1.3 vs CUDA Direct Scatter & QA
 // ============================================================================
-OOOVIO_TEST(Issue19_LiveCrossBackendDx12VulkanCudaScatterAndQaDiff) {
+OOO_TEST(Issue19_LiveCrossBackendDx12VulkanCudaScatterAndQaDiff) {
     // 1. Verify deterministic elevation-band scatter 64-hex BLAKE3 hash
     UWorld* scatter_world = NewObject<UWorld>(nullptr, TEXT("Issue19_LiveScatterWorld"));
     UVioDynamicMeshComponent* dm = BuildTestCropoutIsland(scatter_world);
@@ -378,7 +378,7 @@ OOOVIO_TEST(Issue19_LiveCrossBackendDx12VulkanCudaScatterAndQaDiff) {
     if (has_cuda) targets.push_back({"cuda", RHIBackendPreference::CUDA});
 
     if (targets.size() < 2u) {
-        OOOVIO_SKIP_TEST("Fewer than 2 live GPU backends (DX12/Vulkan/CUDA) available for cross-backend visual diff");
+        OOO_SKIP_TEST("Fewer than 2 live GPU backends (DX12/Vulkan/CUDA) available for cross-backend visual diff");
     }
 
     for (auto& t : targets) {

@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/vio_net.h"
-#include "ooovio/vio_sequencer.h"
+#include "ooo/vio_net.h"
+#include "ooo/vio_sequencer.h"
 
 #include <cmath>
 #include <cstddef>
@@ -11,7 +11,7 @@
 namespace {
 
 class AReplicatedTestActor : public AActor {
-    OOOVIO_DECLARE_CLASS(AReplicatedTestActor, AActor, VioNetTest)
+    OOO_DECLARE_CLASS(AReplicatedTestActor, AActor, VioNetTest)
 public:
     float Health = 100.0f;
     int32 Ammo = 30;
@@ -45,13 +45,13 @@ public:
 
 } // namespace
 
-OOOVIO_TEST(vionet_bitstream_delta_replication_and_rpc) {
+OOO_TEST(vionet_bitstream_delta_replication_and_rpc) {
     // 1. Bit-level packing round-trip across all supported primitives
     FNetBitWriter writer;
-    const ooovio::Uuid7 sample_uuid = ooovio::Uuid7::New();
+    const ooo::Uuid7 sample_uuid = ooo::Uuid7::New();
     const FVector sample_vec(123.45, -678.90, 42.12);
     const FRotator sample_rot(15.25, -110.5, 45.75);
-    const std::string sample_str = "ooovio-vionet-payload";
+    const std::string sample_str = "ooo-vionet-payload";
 
     writer.WriteBool(true);
     writer.WriteBool(false);
@@ -169,13 +169,13 @@ OOOVIO_TEST(vionet_bitstream_delta_replication_and_rpc) {
     server_driver->ConnectLoopback(client_driver);
 
     const std::vector<uint8_t> fire_payload = {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
-    const ooovio::Uuid7 rpc1_id = server_driver->SendRpc(client_actor->ObjectId, "ServerFireWeapon", fire_payload, true);
+    const ooo::Uuid7 rpc1_id = server_driver->SendRpc(client_actor->ObjectId, "ServerFireWeapon", fire_payload, true);
     CHECK(rpc1_id.IsValid());
     CHECK_EQ((rpc1_id.raw.bytes[6] >> 4), 7); // RFC 9562 UUIDv7 version nibble
     CHECK_EQ(server_driver->GetPendingReliableCount(), 1u);
 
     const std::vector<uint8_t> ping_payload = {0x01, 0x02};
-    const ooovio::Uuid7 rpc2_id = server_driver->SendRpc(client_actor->ObjectId, "HeartbeatPing", ping_payload, false);
+    const ooo::Uuid7 rpc2_id = server_driver->SendRpc(client_actor->ObjectId, "HeartbeatPing", ping_payload, false);
     CHECK(rpc2_id.IsValid());
 
     std::vector<FVioRpcMessage> received;
@@ -209,7 +209,7 @@ OOOVIO_TEST(vionet_bitstream_delta_replication_and_rpc) {
     delete world;
 }
 
-OOOVIO_TEST(viosequencer_cubic_hermite_camera_and_events) {
+OOO_TEST(viosequencer_cubic_hermite_camera_and_events) {
     UWorld* world = NewObject<UWorld>();
 
     // Spawn an actor with a root scene component and a camera actor

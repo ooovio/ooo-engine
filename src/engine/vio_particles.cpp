@@ -1,5 +1,5 @@
-#include "ooovio/vio_particles.h"
-#include "ooovio/rhi.h"
+#include "ooo/vio_particles.h"
+#include "ooo/rhi.h"
 #include "ue/Engine/StaticMesh.h"
 
 #include <algorithm>
@@ -326,7 +326,7 @@ void UVioParticleComponent::TickParticles(float dt) {
     MarkRenderStateDirty();
 }
 
-bool UVioParticleComponent::TickParticlesGPU(ooovio::IRHIDevice* device, float dt) {
+bool UVioParticleComponent::TickParticlesGPU(ooo::IRHIDevice* device, float dt) {
     if (!device || dt <= 0.0f || Instances_.empty()) return false;
     const FVector world_origin = GetComponentLocation();
     uint64 total_gpu = 0;
@@ -373,7 +373,7 @@ bool UVioParticleComponent::TickParticlesGPU(ooovio::IRHIDevice* device, float d
 
         if (pool.ActiveCount <= 0) continue;
         const uint32_t n = static_cast<uint32_t>(pool.ActiveCount);
-        std::vector<ooovio::GpuParticleState> states(n);
+        std::vector<ooo::GpuParticleState> states(n);
         for (uint32_t i = 0; i < n; ++i) {
             auto& gp = states[i];
             gp.pos_age[0] = pool.PosX[i]; gp.pos_age[1] = pool.PosY[i]; gp.pos_age[2] = pool.PosZ[i]; gp.pos_age[3] = pool.Age[i];
@@ -381,7 +381,7 @@ bool UVioParticleComponent::TickParticlesGPU(ooovio::IRHIDevice* device, float d
             gp.color[0] = pool.ColorR[i]; gp.color[1] = pool.ColorG[i]; gp.color[2] = pool.ColorB[i]; gp.color[3] = pool.ColorA[i];
             gp.size_flags[0] = pool.Size[i]; gp.size_flags[1] = em.StartSize; gp.size_flags[2] = em.EndSize; gp.size_flags[3] = 0.0f;
         }
-        ooovio::GpuParticleSimParams sp{};
+        ooo::GpuParticleSimParams sp{};
         sp.gravity_dt[0] = static_cast<float>(em.Gravity.X);
         sp.gravity_dt[1] = static_cast<float>(em.Gravity.Y);
         sp.gravity_dt[2] = static_cast<float>(em.Gravity.Z);

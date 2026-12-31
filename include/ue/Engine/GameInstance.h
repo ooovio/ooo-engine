@@ -4,7 +4,7 @@
 #include "Subsystems/Subsystem.h"
 
 class UGameInstance : public UObject {
-    OOOVIO_DECLARE_CLASS(UGameInstance, UObject, Engine)
+    OOO_DECLARE_CLASS(UGameInstance, UObject, Engine)
 public:
     FSubsystemCollection SubsystemCollection;
 

@@ -7,19 +7,19 @@
 #include "Components/StaticMeshComponent.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "ooovio/vio_particles.h"
-#include "ooovio/vio_joints.h"
-#include "ooovio/vio_cloth_fracture.h"
-#include "ooovio/vio_sim_ext.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_ai_ext.h"
-#include "ooovio/vio_framework_ext.h"
-#include "ooovio/vio_net_replay.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/vio_sequencer.h"
-#include "ooovio/vio_streaming.h"
-#include "ooovio/audio.h"
+#include "ooo/vio_particles.h"
+#include "ooo/vio_joints.h"
+#include "ooo/vio_cloth_fracture.h"
+#include "ooo/vio_sim_ext.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_ai_ext.h"
+#include "ooo/vio_framework_ext.h"
+#include "ooo/vio_net_replay.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/vio_sequencer.h"
+#include "ooo/vio_streaming.h"
+#include "ooo/audio.h"
 #include "GameFramework/GameplayFrameworkExt.h"
 #include "UI/UserWidget.h"
 #include "Components/DirectionalLightComponent.h"
@@ -37,7 +37,7 @@
 #include "EnhancedInput.h"
 #include "ProceduralMeshComponent.h"
 #include "UnrealClient.h"
-#include "ooovio/telemetry.h"
+#include "ooo/telemetry.h"
 
 #include <algorithm>
 #include <mutex>
@@ -135,7 +135,7 @@ IConsoleVariable* IConsoleManager::RegisterConsoleVariable(const TCHAR* Name, fl
     return raw;
 }
 
-#if defined(_WIN32) && defined(ooovio_EXPORTS)
+#if defined(_WIN32) && defined(ooo_EXPORTS)
 __declspec(dllexport) UEngine* GEngine = nullptr;
 #else
 UEngine* GEngine = nullptr;
@@ -337,7 +337,7 @@ void USceneComponent::SetVisibility(bool bNewVisibility, bool bPropagateToChildr
 UPrimitiveComponent::~UPrimitiveComponent() {
     if (CollisionBodyId.IsValid()) {
         std::vector<UObject*> all_objs;
-        ooovio::ObjectRegistry::Get().GetAllObjects(all_objs);
+        ooo::ObjectRegistry::Get().GetAllObjects(all_objs);
         for (UObject* obj : all_objs) {
             if (!obj || obj == this || obj->IsGarbage()) continue;
             if (auto* W = Cast<UWorld>(obj)) {
@@ -347,7 +347,7 @@ UPrimitiveComponent::~UPrimitiveComponent() {
                 }
             }
         }
-        CollisionBodyId = ooovio::Uuid7::Nil();
+        CollisionBodyId = ooo::Uuid7::Nil();
     }
 }
 
@@ -375,7 +375,7 @@ void UPrimitiveComponent::SetCollisionResponseToChannel(ECollisionChannel Channe
 void UPrimitiveComponent::AddImpulse(FVector Impulse, FName BoneName, bool bVelChange) {
     (void)BoneName;
     if (UWorld* W = GetWorld(); W && CollisionBodyId.IsValid()) {
-        if (auto* body = W->PhysicsSim.FindBody(CollisionBodyId); body && body->type == ooovio::VioBodyType::Dynamic) {
+        if (auto* body = W->PhysicsSim.FindBody(CollisionBodyId); body && body->type == ooo::VioBodyType::Dynamic) {
             FVector eff = bVelChange ? (Impulse * body->mass) : Impulse;
             W->PhysicsSim.AddImpulse(CollisionBodyId, eff);
         }
@@ -385,7 +385,7 @@ void UPrimitiveComponent::AddImpulse(FVector Impulse, FName BoneName, bool bVelC
 void UPrimitiveComponent::AddForce(FVector Force, FName BoneName, bool bAccelChange) {
     (void)BoneName;
     if (UWorld* W = GetWorld(); W && CollisionBodyId.IsValid()) {
-        if (auto* body = W->PhysicsSim.FindBody(CollisionBodyId); body && body->type == ooovio::VioBodyType::Dynamic) {
+        if (auto* body = W->PhysicsSim.FindBody(CollisionBodyId); body && body->type == ooo::VioBodyType::Dynamic) {
             FVector eff = bAccelChange ? (Force * body->mass) : Force;
             W->PhysicsSim.AddForce(CollisionBodyId, eff);
         }
@@ -449,7 +449,7 @@ bool UPrimitiveComponent::LineTraceComponent(FHitResult& OutHit, const FVector& 
     OutHit.TraceEnd = End;
     UWorld* W = GetWorld();
     if (!W || !CollisionBodyId.IsValid()) return false;
-    ooovio::BVHRayHit h;
+    ooo::BVHRayHit h;
     if (!W->Collision.LineTraceBody(CollisionBodyId, Start, End, h)) return false;
     OutHit.bBlockingHit = true;
     OutHit.Distance = static_cast<float>(h.distance);
@@ -476,7 +476,7 @@ void UStaticMesh::RebuildCollisionBVH() {
     if (!RenderData || RenderData->LODResources.IsEmpty()) return;
     const auto& lod = RenderData->LODResources[0];
     if (lod.Positions.IsEmpty() || lod.Indices.Num() < 3) return;
-    std::vector<ooovio::BVHTriangle> tris;
+    std::vector<ooo::BVHTriangle> tris;
     tris.reserve(static_cast<size_t>(lod.Indices.Num() / 3));
     for (int32 i = 0; i + 2 < lod.Indices.Num(); i += 3) {
         uint32 i0 = lod.Indices[i], i1 = lod.Indices[i + 1], i2 = lod.Indices[i + 2];
@@ -486,14 +486,14 @@ void UStaticMesh::RebuildCollisionBVH() {
         const auto& p0 = lod.Positions[static_cast<int32>(i0)];
         const auto& p1 = lod.Positions[static_cast<int32>(i1)];
         const auto& p2 = lod.Positions[static_cast<int32>(i2)];
-        ooovio::BVHTriangle t{};
+        ooo::BVHTriangle t{};
         t.v0[0] = p0.X; t.v0[1] = p0.Y; t.v0[2] = p0.Z;
         t.v1[0] = p1.X; t.v1[1] = p1.Y; t.v1[2] = p1.Z;
         t.v2[0] = p2.X; t.v2[1] = p2.Y; t.v2[2] = p2.Z;
         t.section_index = 0;
         tris.push_back(t);
     }
-    CollisionBVH = std::make_shared<ooovio::BVHMesh>();
+    CollisionBVH = std::make_shared<ooo::BVHMesh>();
     CollisionBVH->Build(std::move(tris));
 }
 
@@ -552,7 +552,7 @@ void UStaticMeshComponent::SyncCollisionBody() {
     if (!local_box.IsValid) return;
     CollisionBodyId = W->Collision.AddOrUpdateLazyBody(
         CollisionBodyId, local_box,
-        [mesh_ptr]() -> std::shared_ptr<ooovio::BVHMesh> {
+        [mesh_ptr]() -> std::shared_ptr<ooo::BVHMesh> {
             if (!mesh_ptr->CollisionBVH) mesh_ptr->RebuildCollisionBVH();
             return mesh_ptr->CollisionBVH;
         },
@@ -769,7 +769,7 @@ void UProceduralMeshComponent::SyncCollisionBody() {
 
     if (!has_collidable_section) {
         if (CollisionBodyId.IsValid()) W->Collision.RemoveBody(CollisionBodyId);
-        CollisionBodyId = ooovio::Uuid7::Nil();
+        CollisionBodyId = ooo::Uuid7::Nil();
         return;
     }
     if (!local.IsValid) {
@@ -779,8 +779,8 @@ void UProceduralMeshComponent::SyncCollisionBody() {
     UProceduralMeshComponent* pmc = this;
     CollisionBodyId = W->Collision.AddOrUpdateLazyBody(
         CollisionBodyId, local,
-        [pmc]() -> std::shared_ptr<ooovio::BVHMesh> {
-            std::vector<ooovio::BVHTriangle> tris;
+        [pmc]() -> std::shared_ptr<ooo::BVHMesh> {
+            std::vector<ooo::BVHTriangle> tris;
             for (int32 s = 0; s < pmc->ProcMeshSections.Num(); ++s) {
                 const auto& sec = pmc->ProcMeshSections[s];
                 const bool use_compact = !sec.CollisionPositions.IsEmpty();
@@ -790,7 +790,7 @@ void UProceduralMeshComponent::SyncCollisionBody() {
                     uint32 i0 = sec.ProcIndexBuffer[i];
                     uint32 i1 = sec.ProcIndexBuffer[i + 1];
                     uint32 i2 = sec.ProcIndexBuffer[i + 2];
-                    ooovio::BVHTriangle t{};
+                    ooo::BVHTriangle t{};
                     if (use_compact) {
                         if (!sec.CollisionPositions.IsValidIndex(static_cast<int32>(i0)) ||
                             !sec.CollisionPositions.IsValidIndex(static_cast<int32>(i1)) ||
@@ -817,7 +817,7 @@ void UProceduralMeshComponent::SyncCollisionBody() {
                 }
             }
             if (tris.empty()) return nullptr;
-            auto bvh = std::make_shared<ooovio::BVHMesh>();
+            auto bvh = std::make_shared<ooo::BVHMesh>();
             bvh->Build(std::move(tris));
             // Once BVH is built, release compact collision positions & indices for GPU-uploaded sections
             for (int32 s = 0; s < pmc->ProcMeshSections.Num(); ++s) {
@@ -846,13 +846,13 @@ void UProceduralMeshComponent::SyncCollisionBody() {
 UWorld::UWorld() = default;
 UWorld::~UWorld() {
     std::vector<UObject*> all_objs;
-    ooovio::ObjectRegistry::Get().GetAllObjects(all_objs);
+    ooo::ObjectRegistry::Get().GetAllObjects(all_objs);
     for (UObject* obj : all_objs) {
         if (!obj || obj == this) continue;
         if (obj->OuterPrivate == this) obj->OuterPrivate = nullptr;
         if (auto* p = Cast<UPrimitiveComponent>(obj)) {
             if (p->CollisionBodyId.IsValid() && Collision.FindBody(p->CollisionBodyId) != nullptr) {
-                p->CollisionBodyId = ooovio::Uuid7::Nil();
+                p->CollisionBodyId = ooo::Uuid7::Nil();
             }
         }
         if (auto* a = Cast<AActor>(obj)) {
@@ -861,9 +861,9 @@ UWorld::~UWorld() {
     }
 }
 
-ooovio::VioArticulatedWorld& UWorld::GetArticulatedPhysics() {
+ooo::VioArticulatedWorld& UWorld::GetArticulatedPhysics() {
     if (!ArticulatedPhysics) {
-        ArticulatedPhysics = std::make_unique<ooovio::VioArticulatedWorld>();
+        ArticulatedPhysics = std::make_unique<ooo::VioArticulatedWorld>();
     }
     return *ArticulatedPhysics;
 }
@@ -889,16 +889,16 @@ FVioDataLayerManager& UWorld::GetDataLayerManager() {
     return *DataLayerManager;
 }
 
-ooovio::FVioIrradianceProbeGrid& UWorld::GetIrradianceGrid() {
+ooo::FVioIrradianceProbeGrid& UWorld::GetIrradianceGrid() {
     if (!IrradianceGrid) {
-        IrradianceGrid = std::make_unique<ooovio::FVioIrradianceProbeGrid>();
+        IrradianceGrid = std::make_unique<ooo::FVioIrradianceProbeGrid>();
     }
     return *IrradianceGrid;
 }
 
-ooovio::FVioGlobalSDF& UWorld::GetGlobalSDF() {
+ooo::FVioGlobalSDF& UWorld::GetGlobalSDF() {
     if (!GlobalSDF) {
-        GlobalSDF = std::make_unique<ooovio::FVioGlobalSDF>();
+        GlobalSDF = std::make_unique<ooo::FVioGlobalSDF>();
     }
     return *GlobalSDF;
 }
@@ -975,7 +975,7 @@ void UWorld::UnregisterPrimitive(UPrimitiveComponent* Prim) {
     if (!Prim) return;
     if (Prim->CollisionBodyId.IsValid()) {
         Collision.RemoveBody(Prim->CollisionBodyId);
-        Prim->CollisionBodyId = ooovio::Uuid7::Nil();
+        Prim->CollisionBodyId = ooo::Uuid7::Nil();
     }
     int32 idx = PrimitiveComponents.Find(Prim);
     if (idx != INDEX_NONE) PrimitiveComponents.RemoveAt(idx);
@@ -991,7 +991,7 @@ bool UWorld::LineTraceSingleByChannel(FHitResult& OutHit, const FVector& Start, 
     OutHit = FHitResult{};
     OutHit.TraceStart = Start;
     OutHit.TraceEnd = End;
-    ooovio::BVHRayHit h;
+    ooo::BVHRayHit h;
     uint32 bit = (1u << static_cast<uint32>(TraceChannel));
     if (!Collision.LineTraceSingle(Start, End, bit, Params.IgnoredComponents, Params.IgnoredActors, h)) {
         return false;
@@ -1031,7 +1031,7 @@ bool UWorld::OverlapMultiByChannel(TArray<FOverlapResult>& OutOverlaps, const FV
     const_cast<UWorld*>(this)->OverlapCountThisFrame++;
     OutOverlaps.Empty();
     uint32 bit = (1u << static_cast<uint32>(TraceChannel));
-    std::vector<ooovio::BVHOverlap> hits;
+    std::vector<ooo::BVHOverlap> hits;
     if (!Collision.OverlapMulti(Pos, Rot, Shape.Desc, bit, Params.IgnoredComponents, Params.IgnoredActors, hits)) {
         return false;
     }
@@ -1057,7 +1057,7 @@ bool UWorld::SweepSingleByChannel(FHitResult& OutHit, const FVector& Start, cons
     double totalLen = delta.Size();
 
     // Check initial penetration at t=0
-    std::vector<ooovio::BVHOverlap> hits;
+    std::vector<ooo::BVHOverlap> hits;
     if (Collision.OverlapMulti(Start, Rot, CollisionShape.Desc, bit, Params.IgnoredComponents, Params.IgnoredActors, hits) && !hits.empty()) {
         OutHit.bBlockingHit = true;
         OutHit.bStartPenetrating = true;
@@ -1080,7 +1080,7 @@ bool UWorld::SweepSingleByChannel(FHitResult& OutHit, const FVector& Start, cons
     double prevT = 0.0;
     bool found = false;
     double hitT = 1.0;
-    ooovio::BVHOverlap hitInfo{};
+    ooo::BVHOverlap hitInfo{};
     for (int s = 1; s <= steps; ++s) {
         double t = static_cast<double>(s) / static_cast<double>(steps);
         FVector p = Start + delta * t;
@@ -1112,7 +1112,7 @@ bool UWorld::SweepSingleByChannel(FHitResult& OutHit, const FVector& Start, cons
     OutHit.Location = Start + delta * hitT;
     OutHit.ImpactPoint = OutHit.Location;
     // Estimate surface normal via fine raycast along sweep direction
-    ooovio::BVHRayHit rh;
+    ooo::BVHRayHit rh;
     if (Collision.LineTraceSingle(Start, End + (delta / totalLen) * (CollisionShape.Desc.extent.X + 2.0), bit,
                                   Params.IgnoredComponents, Params.IgnoredActors, rh) && rh.hit) {
         OutHit.ImpactNormal = rh.impact_normal;
@@ -1140,7 +1140,7 @@ bool UWorld::SweepMultiByChannel(TArray<FHitResult>& OutHits, const FVector& Sta
 }
 
 void UWorld::Tick(float DeltaSeconds) {
-    OOOVIO_TRACE_SCOPE("UWorld::Tick", "sim");
+    OOO_TRACE_SCOPE("UWorld::Tick", "sim");
     const double t_tick_start = FPlatformTime::Seconds();
     TimeSeconds += static_cast<double>(DeltaSeconds);
     RaycastCountThisFrame = 0;
@@ -1155,7 +1155,7 @@ void UWorld::Tick(float DeltaSeconds) {
         }
     });
     const double t_phys0 = FPlatformTime::Seconds();
-    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "TimersAndSubsystems", (t_phys0 - t_timers0) * 1000.0);
+    ooo::RecordCpuHotspot("Subsystem", ObjectId, "TimersAndSubsystems", (t_phys0 - t_timers0) * 1000.0);
     if (FixedPhysicsStepHz > 1.0f) {
         const double fixed_dt = 1.0 / static_cast<double>(FixedPhysicsStepHz);
         PhysicsAccumulatorSeconds = std::min(PhysicsAccumulatorSeconds + static_cast<double>(DeltaSeconds), fixed_dt * 8.0);
@@ -1204,11 +1204,11 @@ void UWorld::Tick(float DeltaSeconds) {
             const FRotator lrot = listener_actor->GetActorRotation();
             const double yr = lrot.Yaw * (PI / 180.0);
             const FVector lright(-std::sin(yr), std::cos(yr), 0.0);
-            ooovio::AudioEngine::Get().SetListenerTransform(lpos, lright);
+            ooo::AudioEngine::Get().SetListenerTransform(lpos, lright);
         }
     }
     const double t_anim0 = FPlatformTime::Seconds();
-    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "PhysicsAndWorldSystems", (t_anim0 - t_phys0) * 1000.0);
+    ooo::RecordCpuHotspot("Subsystem", ObjectId, "PhysicsAndWorldSystems", (t_anim0 - t_phys0) * 1000.0);
     UVioWaterBodyComponent* primary_water = nullptr;
     for (UPrimitiveComponent* pc : PrimitiveComponents) {
         if (!pc) continue;
@@ -1221,7 +1221,7 @@ void UWorld::Tick(float DeltaSeconds) {
                     skc->TickAnimation(DeltaSeconds);
                 } else {
                     float eff_dt = DeltaSeconds;
-                    if (ooovio::ShouldTickSkinnedAnimThisFrame(skc->ObjectId, DeltaSeconds, eff_dt)) {
+                    if (ooo::ShouldTickSkinnedAnimThisFrame(skc->ObjectId, DeltaSeconds, eff_dt)) {
                         skc->TickAnimation(eff_dt);
                     }
                 }
@@ -1258,13 +1258,13 @@ void UWorld::Tick(float DeltaSeconds) {
         }
     }
     const double t_ui0 = FPlatformTime::Seconds();
-    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "AnimationAndPrimitives", (t_ui0 - t_anim0) * 1000.0);
-    ooovio::TickUIWidgets(DeltaSeconds);
+    ooo::RecordCpuHotspot("Subsystem", ObjectId, "AnimationAndPrimitives", (t_ui0 - t_anim0) * 1000.0);
+    ooo::TickUIWidgets(DeltaSeconds);
     const double t_bp0 = FPlatformTime::Seconds();
-    ooovio::TickWorldBlueprintRuntimes(this, DeltaSeconds);
+    ooo::TickWorldBlueprintRuntimes(this, DeltaSeconds);
     const double t_bp1 = FPlatformTime::Seconds();
-    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "UI", (t_bp0 - t_ui0) * 1000.0);
-    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "BlueprintRuntimes", (t_bp1 - t_bp0) * 1000.0);
+    ooo::RecordCpuHotspot("Subsystem", ObjectId, "UI", (t_bp0 - t_ui0) * 1000.0);
+    ooo::RecordCpuHotspot("Subsystem", ObjectId, "BlueprintRuntimes", (t_bp1 - t_bp0) * 1000.0);
 
     // Pump possessed-pawn player input (Enhanced Input first, then standard WASD/Jump/Mouse fallback)
     bool pawn_input_active = false;
@@ -1364,11 +1364,11 @@ void UWorld::Tick(float DeltaSeconds) {
         }
         const double a_ms = (FPlatformTime::Seconds() - t_a0) * 1000.0;
         if (record_idle_actors || actor_ticks || a_ms >= 0.01) {
-            ooovio::RecordCpuHotspot("Actor", Actor->ObjectId, Actor->GetName().Std(), a_ms);
+            ooo::RecordCpuHotspot("Actor", Actor->ObjectId, Actor->GetName().Std(), a_ms);
         }
     }
-    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "ActorTicksTotal", (FPlatformTime::Seconds() - t_actors0) * 1000.0);
-    ooovio::RecordCpuHotspot("Subsystem", ObjectId, "UWorld::Tick", (FPlatformTime::Seconds() - t_tick_start) * 1000.0);
+    ooo::RecordCpuHotspot("Subsystem", ObjectId, "ActorTicksTotal", (FPlatformTime::Seconds() - t_actors0) * 1000.0);
+    ooo::RecordCpuHotspot("Subsystem", ObjectId, "UWorld::Tick", (FPlatformTime::Seconds() - t_tick_start) * 1000.0);
 
     // Disable collision bodies on newly destroyed actors so spent projectiles/props cannot block subsequent traces
     for (AActor* Actor : Actors) {
@@ -1422,7 +1422,7 @@ std::string UWorld::DumpSceneJson() const {
         FVector loc = a->GetActorLocation();
         FRotator rot = a->GetActorRotation();
         oss << "{\"id\":\"" << a->ObjectId.ToString() << "\""
-            << ",\"class\":\"" << ooovio::Telemetry::EscapeJson(a->GetClass()->ClassName.Std()) << "\""
+            << ",\"class\":\"" << ooo::Telemetry::EscapeJson(a->GetClass()->ClassName.Std()) << "\""
             << ",\"location\":[" << loc.X << "," << loc.Y << "," << loc.Z << "]"
             << ",\"rotation\":[" << rot.Pitch << "," << rot.Yaw << "," << rot.Roll << "]"
             << ",\"components\":" << a->OwnedComponents.Num() << "}";

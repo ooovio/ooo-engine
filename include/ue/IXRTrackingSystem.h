@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "ooovio/vio_xr.h"
+#include "ooo/vio_xr.h"
 
 enum class EXRTrackedDeviceType : uint8 {
     HeadMountedDisplay = 0,
@@ -21,19 +21,19 @@ enum Type : uint8 {
 } // namespace EHMDTrackingOrigin
 
 struct FXRDeviceId {
-    ooovio::Uuid7 DeviceId = ooovio::Uuid7::Nil();
+    ooo::Uuid7 DeviceId = ooo::Uuid7::Nil();
     int32 DeviceIndex = 0;
 };
 
 class IXRTrackingSystem {
 public:
-    explicit IXRTrackingSystem(ooovio::FVioXRSystem* InBackend = &ooovio::FVioXRSystem::Get())
+    explicit IXRTrackingSystem(ooo::FVioXRSystem* InBackend = &ooo::FVioXRSystem::Get())
         : Backend_(InBackend) {}
 
     virtual ~IXRTrackingSystem() = default;
 
     static IXRTrackingSystem* GetDefault() {
-        static IXRTrackingSystem DefaultSystem(&ooovio::FVioXRSystem::Get());
+        static IXRTrackingSystem DefaultSystem(&ooo::FVioXRSystem::Get());
         return &DefaultSystem;
     }
 
@@ -51,7 +51,7 @@ public:
             CurrentPosition = pose.position;
             return pose.valid;
         }
-        auto hand = (DeviceId == 1) ? ooovio::EVioXRHand::Left : ooovio::EVioXRHand::Right;
+        auto hand = (DeviceId == 1) ? ooo::EVioXRHand::Left : ooo::EVioXRHand::Right;
         auto ctrl = Backend_->GetControllerState(hand);
         CurrentOrientation = ctrl.pose.orientation;
         CurrentPosition = ctrl.pose.position;
@@ -66,8 +66,8 @@ public:
         return Backend_ ? Backend_->GetWorldToMetersScale() : 100.0f;
     }
 
-    virtual ooovio::FVioXRSystem* GetBackend() const { return Backend_; }
+    virtual ooo::FVioXRSystem* GetBackend() const { return Backend_; }
 
 private:
-    ooovio::FVioXRSystem* Backend_ = nullptr;
+    ooo::FVioXRSystem* Backend_ = nullptr;
 };

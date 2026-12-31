@@ -298,7 +298,7 @@ OOOVIO_TEST(Wave4_Track1_CropoutPopulatedVillageAndArCombatLoop) {
     fs::create_directories(art_dir, ec);
 
 #ifndef _WIN32
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
     const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
 

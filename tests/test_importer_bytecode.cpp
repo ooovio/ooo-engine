@@ -5,6 +5,7 @@
 #include "ooovio/vio_script_vm.h"
 #include "ue/Engine/World.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>

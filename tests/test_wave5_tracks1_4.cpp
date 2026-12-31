@@ -341,7 +341,7 @@ OOOVIO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
 
 #ifndef _WIN32
     // 2. Live Cropout /Game/Village probe verifying BP_Spawner decoded SpawnTypes & SpawnInstances
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
     std::error_code ec;
     if (fs::is_regular_file(bin_path, ec) && fs::is_regular_file(crop_uproj, ec)) {
@@ -399,7 +399,7 @@ OOOVIO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
 // ============================================================================
 OOOVIO_TEST(Wave5_Track1b_ActionRoguelikeLiveAiCombatAndRagdollLoop) {
 #ifndef _WIN32
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
     std::error_code ec;
     if (fs::is_regular_file(bin_path, ec) && fs::is_regular_file(ar_uproj, ec)) {

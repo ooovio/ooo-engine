@@ -12,7 +12,7 @@ jobs:
   macos-apple-silicon:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure & Build (CMake + Metal 3)
         run: |
           cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
@@ -67,7 +67,7 @@ jobs:
           '
           rm -rf /tmp/pkg-smoke-macos
       - name: Upload macOS ARM64 Release Package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ooo-engine-macos-arm64
           path: dist/ooo-engine-macos-arm64.tar.gz
@@ -76,7 +76,7 @@ jobs:
   linux-x64:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Dependencies
         run: |
           sudo apt-get update
@@ -145,7 +145,7 @@ jobs:
           '
           rm -rf /tmp/pkg-smoke-linux
       - name: Upload Linux x64 Release Package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ooo-engine-linux-x64
           path: dist/ooo-engine-linux-x64.tar.gz
@@ -154,7 +154,7 @@ jobs:
   windows-dx12:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install sqlite3 and zlib via vcpkg
         shell: pwsh
         run: |
@@ -224,7 +224,7 @@ jobs:
           if ($count -ne 120) { throw "Expected 120 packaged MCP tools, got $count" }
           Remove-Item $smoke -Recurse -Force
       - name: Upload Windows x64 Release Package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ooo-engine-windows-x64
           path: dist/ooo-engine-windows-x64.zip
@@ -238,7 +238,7 @@ jobs:
       contents: write
     steps:
       - name: Download Release Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true

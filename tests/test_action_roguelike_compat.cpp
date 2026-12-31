@@ -19,6 +19,7 @@
 #include "ue/Materials/MaterialInterface.h"
 #include "ue/Misc/Paths.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>

@@ -39,6 +39,7 @@
 #include "ue/Serialization/JsonSerializer.h"
 #include "ooovio/vio_ui.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -838,7 +839,7 @@ UObject* MaterializeParsedAsset(const ParsedUAsset& parsed, UClass* expected_cla
                     if (DerivedDataCache::Get().Put(ddc_key, blob.data(), blob.size())) {
                         tex->DdcTexKey = std::move(ddc_key);
                         tex->DdcTexFormat = static_cast<uint32_t>(fmt);
-                        // Do NOT retain raw RGBA8 pixels in CPU RAM — uploadTexIfNeeded streams directly from DDC!
+                        // Do NOT retain raw RGBA8 pixels in CPU RAM â€” uploadTexIfNeeded streams directly from DDC!
                         return tex;
                     }
                 }

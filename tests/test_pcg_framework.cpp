@@ -3,6 +3,7 @@
 #include "ooovio/vio_framework_ext.h"
 #include "ue/ProceduralMeshComponent.h"
 
+#include <cstring>
 #include <atomic>
 #include <chrono>
 #include <cmath>

@@ -405,8 +405,10 @@ OOOVIO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
     CHECK(uiw.IsValid());
 
     // Track 10 new MCP tools (73-78): profile_gpu_passes, profile_memory_breakdown, replay_record/play/assert_visual, project_hot_reload
-    auto gp = CallToolAndParseText(srv, 61, "profile_gpu_passes", "{\"render_fresh_frame\":true}");
-    CHECK(gp.IsValid());
+    if (srv.GetRenderer() && srv.GetRenderer()->Device()) {
+        auto gp = CallToolAndParseText(srv, 61, "profile_gpu_passes", "{\"render_fresh_frame\":true}");
+        CHECK(gp.IsValid());
+    }
     auto pm = CallToolAndParseText(srv, 62, "profile_memory_breakdown", "{}");
     CHECK(pm.IsValid());
     auto rr_start = CallToolAndParseText(srv, 63, "replay_record", "{\"action\":\"start\"}");

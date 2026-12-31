@@ -311,7 +311,7 @@ OOOVIO_TEST(Wave3_Track1_RealProjectsShadowBiasAndBenchGolden) {
     fs::create_directories(art_dir, ec);
 
 #ifndef _WIN32
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
     const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
     if (fs::is_regular_file(bin_path, ec)) {
@@ -1019,7 +1019,7 @@ OOOVIO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
 #ifdef _WIN32
     CHECK(true);
 #else
-    const std::string bin_path = std::string(OOOVIO_SOURCE_DIR) + "/build/ooovio";
+    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
     std::error_code ec;
     CHECK(fs::is_regular_file(bin_path, ec));
 
@@ -1036,6 +1036,12 @@ OOOVIO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
     auto srv_net = srv_proc.CallTool("net_start_listen_server",
         "{\"port\":0,\"encryption_key_hex\":\"" + net_key + "\"}");
     CHECK(srv_net.IsValid() && srv_net->GetBoolField(TEXT("ok")));
+    if (!srv_net.IsValid()) {
+        srv_proc.Stop();
+        cli1_proc.Stop();
+        cli2_proc.Stop();
+        return;
+    }
     const int srv_port = static_cast<int>(srv_net->GetNumberField(TEXT("bound_port")));
     CHECK(srv_port > 0);
 

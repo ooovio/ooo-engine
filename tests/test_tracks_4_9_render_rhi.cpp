@@ -7,6 +7,7 @@
 #include "ooovio/rhi_cuda.h"
 #include "ooovio/bvh.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>

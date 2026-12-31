@@ -1,25 +1,3 @@
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-using test_socket_t = SOCKET;
-using test_socklen_t = int;
-static constexpr test_socket_t kInvalidTestSock = INVALID_SOCKET;
-static inline void TestCloseSock(test_socket_t fd) { ::closesocket(fd); }
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-using test_socket_t = int;
-using test_socklen_t = socklen_t;
-static constexpr test_socket_t kInvalidTestSock = -1;
-static inline void TestCloseSock(test_socket_t fd) { ::close(fd); }
-#endif
-
 #include "test_framework.h"
 
 #include "ooo/vio_net.h"
@@ -37,6 +15,33 @@ static inline void TestCloseSock(test_socket_t fd) { ::close(fd); }
 #include <thread>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifdef RegisterClass
+#undef RegisterClass
+#endif
+using test_socket_t = SOCKET;
+using test_socklen_t = int;
+static constexpr test_socket_t kInvalidTestSock = INVALID_SOCKET;
+static inline void TestCloseSock(test_socket_t fd) { ::closesocket(fd); }
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using test_socket_t = int;
+using test_socklen_t = socklen_t;
+static constexpr test_socket_t kInvalidTestSock = -1;
+static inline void TestCloseSock(test_socket_t fd) { ::close(fd); }
+#endif
 
 namespace {
 

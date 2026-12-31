@@ -3980,9 +3980,10 @@ void sparse_gi_atrous_cs(uint3 gid : SV_DispatchThreadID) {
 struct VisBufDrawDescHlsl {
     float4x4 model;
     float4   base_color;
-    float4   mat_params;   // x=metallic, y=roughness, z=wet, w=flags
-    uint4    mesh_offsets; // x=vert_off, y=meshlet_off, z=mvert_off, w=mtri_off
-    uint4    tex_indices;  // x=albedo_slot, y=normal_slot, z=mra_slot, w=material_class_id
+    float4   mat_params;    // x=metallic, y=roughness, z=wet, w=flags
+    uint4    mesh_offsets;  // x=vert_off, y=meshlet_off, z=mvert_off, w=mtri_off
+    uint4    tex_indices;   // x=albedo_slot, y=normal_slot, z=mra_slot, w=material_class_id
+    uint4    meshlet_range; // x=local_meshlet_count, y=prefix_meshlet_start, z=draw_idx, w=pad
 };
 
 struct VisBufSwTaskHlsl {
@@ -3999,13 +4000,16 @@ struct VisBufVertexHlsl {
 };
 
 cbuffer VisBufCB : register(b23) {
-    uint4    g_vb_dims_counts; // x=w, y=h, z=sw_task_count, w=draw_count
-    uint4    g_vb_tile_flags;  // x=tiles_x, y=tiles_y, z=cluster_light_cnt, w=flags
-    float4   g_vb_cam_pos;     // xyz=cam_pos, w=sun_intensity
-    float4   g_vb_sun_dir;     // xyz=sun_dir, w=sky_intensity
+    uint4    g_vb_dims_counts;     // x=w, y=h, z=sw_task_count, w=draw_count
+    uint4    g_vb_tile_flags;      // x=tiles_x, y=tiles_y, z=cluster_light_cnt, w=flags
+    float4   g_vb_cam_pos;         // xyz=cam_pos, w=sun_intensity
+    float4   g_vb_sun_dir;         // xyz=sun_dir, w=sky_intensity
     float4   g_vb_sun_col;
     float4   g_vb_sky_col;
     float4x4 g_vb_view_proj;
+    float4   g_vb_frustum_planes[6]; // inward-pointing normalized world-space frustum planes
+    uint4    g_vb_bindless_indices;  // x=draws_srv, y=tasks_srv, z=meshlets_srv, w=mverts_srv
+    uint4    g_vb_bindless_indices2; // x=mtris_srv, y=verts_srv, z=max_tasks, w=total_candidate_meshlets
 };
 
 StructuredBuffer<VisBufDrawDescHlsl> g_vb_draws    : register(t51);
@@ -4019,9 +4023,62 @@ RWStructuredBuffer<uint>             g_vb_sw_vis   : register(u28);
 RWStructuredBuffer<uint>             g_vb_tiles    : register(u29);
 RWStructuredBuffer<uint>             g_vb_stats    : register(u30); // [0]=sw_tris, [1]=shaded_px, [2]=tiles, [3]=mat_mask
 RWTexture2D<float4>                  g_vb_hdr_out  : register(u31);
+RWStructuredBuffer<VisBufSwTaskHlsl> g_vb_tasks_out     : register(u39);
+RWStructuredBuffer<uint>             g_vb_indirect_args : register(u40); // [0]=groups_x, [1]=1, [2]=1, [3]=culled_count
 
 static float VisEdgeFn(float2 a, float2 b, float2 c) {
     return (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
+}
+
+[numthreads(64, 1, 1)]
+void visbuf_build_tasks_cs(uint3 gid : SV_DispatchThreadID) {
+    uint cand = gid.x;
+    uint total_cands = g_vb_bindless_indices2.w;
+    uint draw_count = g_vb_dims_counts.w;
+    if (cand >= total_cands || draw_count == 0u) return;
+
+    // Binary search g_vb_draws by prefix_meshlet_start (meshlet_range.y)
+    uint lo = 0u;
+    uint hi = draw_count;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (g_vb_draws[mid].meshlet_range.y <= cand) lo = mid;
+        else hi = mid;
+    }
+    uint draw_idx = lo;
+    VisBufDrawDescHlsl d = g_vb_draws[draw_idx];
+    uint local_mid = cand - d.meshlet_range.y;
+    if (local_mid >= d.meshlet_range.x) return;
+
+    uint global_mid = d.mesh_offsets.y + local_mid;
+    GpuMeshlet m = g_vb_meshlets[global_mid];
+
+    // Transform bounding sphere into world space and test 6 frustum planes
+    float3 wc = mul(d.model, float4(m.bound_center, 1.0)).xyz;
+    float sx = length(float3(d.model[0][0], d.model[1][0], d.model[2][0]));
+    float sy = length(float3(d.model[0][1], d.model[1][1], d.model[2][1]));
+    float sz = length(float3(d.model[0][2], d.model[1][2], d.model[2][2]));
+    float wr = m.bound_radius * max(sx, max(sy, sz));
+
+    [unroll]
+    for (int pi = 0; pi < 6; ++pi) {
+        float4 pl = g_vb_frustum_planes[pi];
+        if (dot(pl.xyz, wc) + pl.w < -wr) {
+            InterlockedAdd(g_vb_indirect_args[3], 1u);
+            return;
+        }
+    }
+
+    uint slot = 0u;
+    InterlockedAdd(g_vb_indirect_args[0], 1u, slot);
+    if (slot < g_vb_bindless_indices2.z) {
+        VisBufSwTaskHlsl t;
+        t.draw_idx = draw_idx;
+        t.local_meshlet_idx = local_mid;
+        t.global_meshlet_idx = global_mid;
+        t.pad = 0u;
+        g_vb_tasks_out[slot] = t;
+    }
 }
 
 [numthreads(16, 16, 1)]
@@ -4032,26 +4089,38 @@ void visbuf_clear_cs(uint3 gid : SV_DispatchThreadID) {
     g_vb_sw_vis[pix] = 0u;
 }
 
-[numthreads(64, 1, 1)]
-void visbuf_sw_raster_cs(uint3 wg : SV_GroupID, uint tid : SV_GroupIndex) {
-    uint tg_id = wg.x;
-    if (tg_id >= g_vb_dims_counts.z) return;
-    VisBufSwTaskHlsl task = g_vb_tasks[tg_id];
-    VisBufDrawDescHlsl d = g_vb_draws[task.draw_idx];
-    GpuMeshlet m = g_vb_meshlets[task.global_meshlet_idx];
+groupshared uint s_vb_big_count;
+groupshared uint s_vb_big_wrote;
+groupshared uint s_vb_big_tris[128];
+
+static void VisBufSwRasterImpl(uint tg_id, uint tid,
+                               StructuredBuffer<VisBufDrawDescHlsl> draws_buf,
+                               StructuredBuffer<VisBufSwTaskHlsl>   tasks_buf,
+                               StructuredBuffer<GpuMeshlet>         meshlets_buf,
+                               StructuredBuffer<uint>               mverts_buf,
+                               StructuredBuffer<uint>               mtris_buf,
+                               StructuredBuffer<VisBufVertexHlsl>   verts_buf) {
+    uint max_tasks = g_vb_bindless_indices2.z;
+    if (tg_id >= max_tasks) return;
+    if (tid == 0u) s_vb_big_count = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    VisBufSwTaskHlsl task = tasks_buf[tg_id];
+    VisBufDrawDescHlsl d = draws_buf[task.draw_idx];
+    GpuMeshlet m = meshlets_buf[task.global_meshlet_idx];
     float2 dim = float2(g_vb_dims_counts.x, g_vb_dims_counts.y);
 
     for (uint tri = tid; tri < m.triangle_count; tri += 64u) {
         uint tb = d.mesh_offsets.w + m.triangle_offset + tri * 3u;
-        uint i0 = g_vb_mtris[tb + 0u];
-        uint i1 = g_vb_mtris[tb + 1u];
-        uint i2 = g_vb_mtris[tb + 2u];
-        uint v0 = d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + i0];
-        uint v1 = d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + i1];
-        uint v2 = d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + i2];
-        float3 wp0 = mul(d.model, float4(g_vb_verts[v0].pos_u.xyz, 1.0)).xyz;
-        float3 wp1 = mul(d.model, float4(g_vb_verts[v1].pos_u.xyz, 1.0)).xyz;
-        float3 wp2 = mul(d.model, float4(g_vb_verts[v2].pos_u.xyz, 1.0)).xyz;
+        uint i0 = mtris_buf[tb + 0u];
+        uint i1 = mtris_buf[tb + 1u];
+        uint i2 = mtris_buf[tb + 2u];
+        uint v0 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i0];
+        uint v1 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i1];
+        uint v2 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i2];
+        float3 wp0 = mul(d.model, float4(verts_buf[v0].pos_u.xyz, 1.0)).xyz;
+        float3 wp1 = mul(d.model, float4(verts_buf[v1].pos_u.xyz, 1.0)).xyz;
+        float3 wp2 = mul(d.model, float4(verts_buf[v2].pos_u.xyz, 1.0)).xyz;
         float3 fn = cross(wp1 - wp0, wp2 - wp0);
         if (dot(fn, g_vb_cam_pos.xyz - wp0) <= 0.0) continue;
 
@@ -4077,19 +4146,38 @@ void visbuf_sw_raster_cs(uint3 wg : SV_GroupID, uint tid : SV_GroupIndex) {
         max_x = min(max_x, min_x + 127);
         max_y = min(max_y, min_y + 127);
 
+        uint bw = uint(max_x - min_x + 1);
+        uint bh = uint(max_y - min_y + 1);
+        if (bw * bh > 128u) {
+            uint slot = 0u;
+            InterlockedAdd(s_vb_big_count, 1u, slot);
+            if (slot < 128u) s_vb_big_tris[slot] = tri;
+            continue;
+        }
+
         uint vis_id = ((task.draw_idx + 1u) << 18u) | ((task.local_meshlet_idx & 0x7FFu) << 7u) | (tri & 0x7Fu);
         bool wrote = false;
+        float2 p0 = float2(float(min_x) + 0.5, float(min_y) + 0.5);
+        float w0_row = VisEdgeFn(s1, s2, p0) * inv_a;
+        float w1_row = VisEdgeFn(s2, s0, p0) * inv_a;
+        float w2_row = VisEdgeFn(s0, s1, p0) * inv_a;
+        float dw0_dx = (s2.y - s1.y) * inv_a, dw0_dy = -(s2.x - s1.x) * inv_a;
+        float dw1_dx = (s0.y - s2.y) * inv_a, dw1_dy = -(s0.x - s2.x) * inv_a;
+        float dw2_dx = (s1.y - s0.y) * inv_a, dw2_dy = -(s1.x - s0.x) * inv_a;
+        float dz_dx = dw0_dx * ndc0.z + dw1_dx * ndc1.z + dw2_dx * ndc2.z;
+        float z_row = w0_row * ndc0.z + w1_row * ndc1.z + w2_row * ndc2.z;
+        float dz_dy = dw0_dy * ndc0.z + dw1_dy * ndc1.z + dw2_dy * ndc2.z;
         for (int py = min_y; py <= max_y; ++py) {
+            float w0 = w0_row;
+            float w1 = w1_row;
+            float w2 = w2_row;
+            float z = z_row;
+            uint row_base = uint(py) * g_vb_dims_counts.x;
             for (int px = min_x; px <= max_x; ++px) {
-                float2 p = float2(float(px) + 0.5, float(py) + 0.5);
-                float w0 = VisEdgeFn(s1, s2, p) * inv_a;
-                float w1 = VisEdgeFn(s2, s0, p) * inv_a;
-                float w2 = VisEdgeFn(s0, s1, p) * inv_a;
-                if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
-                    float z = w0 * ndc0.z + w1 * ndc1.z + w2 * ndc2.z;
-                    if (z >= 0.0 && z <= 1.0) {
-                        uint dz = uint(z * 16777215.0);
-                        uint pix = uint(py) * g_vb_dims_counts.x + uint(px);
+                if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z >= 0.0 && z <= 1.0) {
+                    uint dz = uint(z * 16777215.0);
+                    uint pix = row_base + uint(px);
+                    if (dz < g_vb_sw_depth[pix]) {
                         uint prev = 0xFFFFFFFFu;
                         InterlockedMin(g_vb_sw_depth[pix], dz, prev);
                         if (dz < prev) {
@@ -4098,10 +4186,90 @@ void visbuf_sw_raster_cs(uint3 wg : SV_GroupID, uint tid : SV_GroupIndex) {
                         }
                     }
                 }
+                w0 += dw0_dx;
+                w1 += dw1_dx;
+                w2 += dw2_dx;
+                z  += dz_dx;
             }
+            w0_row += dw0_dy;
+            w1_row += dw1_dy;
+            w2_row += dw2_dy;
+            z_row  += dz_dy;
         }
         if (wrote) InterlockedAdd(g_vb_stats[0], 1u);
     }
+
+    // Cooperative 64-thread workgroup rasterization for large triangles (bw * bh > 128)
+    GroupMemoryBarrierWithGroupSync();
+    uint big_n = min(s_vb_big_count, 128u);
+    for (uint bi = 0u; bi < big_n; ++bi) {
+        if (tid == 0u) s_vb_big_wrote = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        uint tri = s_vb_big_tris[bi];
+        uint tb = d.mesh_offsets.w + m.triangle_offset + tri * 3u;
+        uint i0 = mtris_buf[tb + 0u];
+        uint i1 = mtris_buf[tb + 1u];
+        uint i2 = mtris_buf[tb + 2u];
+        uint v0 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i0];
+        uint v1 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i1];
+        uint v2 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i2];
+        float3 wp0 = mul(d.model, float4(verts_buf[v0].pos_u.xyz, 1.0)).xyz;
+        float3 wp1 = mul(d.model, float4(verts_buf[v1].pos_u.xyz, 1.0)).xyz;
+        float3 wp2 = mul(d.model, float4(verts_buf[v2].pos_u.xyz, 1.0)).xyz;
+        float4 c0 = mul(g_vb_view_proj, float4(wp0, 1.0));
+        float4 c1 = mul(g_vb_view_proj, float4(wp1, 1.0));
+        float4 c2 = mul(g_vb_view_proj, float4(wp2, 1.0));
+        float3 ndc0 = c0.xyz / c0.w;
+        float3 ndc1 = c1.xyz / c1.w;
+        float3 ndc2 = c2.xyz / c2.w;
+        float2 s0 = float2((ndc0.x * 0.5 + 0.5) * dim.x, (0.5 - ndc0.y * 0.5) * dim.y);
+        float2 s1 = float2((ndc1.x * 0.5 + 0.5) * dim.x, (0.5 - ndc1.y * 0.5) * dim.y);
+        float2 s2 = float2((ndc2.x * 0.5 + 0.5) * dim.x, (0.5 - ndc2.y * 0.5) * dim.y);
+        float inv_a = 1.0 / VisEdgeFn(s0, s1, s2);
+        int min_x = max(0, int(floor(min(s0.x, min(s1.x, s2.x)))));
+        int max_x = min(int(g_vb_dims_counts.x) - 1, int(ceil(max(s0.x, max(s1.x, s2.x)))));
+        int min_y = max(0, int(floor(min(s0.y, min(s1.y, s2.y)))));
+        int max_y = min(int(g_vb_dims_counts.y) - 1, int(ceil(max(s0.y, max(s1.y, s2.y)))));
+        max_x = min(max_x, min_x + 127);
+        max_y = min(max_y, min_y + 127);
+        uint bw = uint(max_x - min_x + 1);
+        uint bh = uint(max_y - min_y + 1);
+        uint total_px = bw * bh;
+        uint vis_id = ((task.draw_idx + 1u) << 18u) | ((task.local_meshlet_idx & 0x7FFu) << 7u) | (tri & 0x7Fu);
+        bool lane_wrote = false;
+        for (uint pi = tid; pi < total_px; pi += 64u) {
+            int px = min_x + int(pi % bw);
+            int py = min_y + int(pi / bw);
+            float2 p = float2(float(px) + 0.5, float(py) + 0.5);
+            float w0 = VisEdgeFn(s1, s2, p) * inv_a;
+            float w1 = VisEdgeFn(s2, s0, p) * inv_a;
+            float w2 = VisEdgeFn(s0, s1, p) * inv_a;
+            if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
+                float z = w0 * ndc0.z + w1 * ndc1.z + w2 * ndc2.z;
+                if (z >= 0.0 && z <= 1.0) {
+                    uint dz = uint(z * 16777215.0);
+                    uint pix = uint(py) * g_vb_dims_counts.x + uint(px);
+                    if (dz < g_vb_sw_depth[pix]) {
+                        uint prev = 0xFFFFFFFFu;
+                        InterlockedMin(g_vb_sw_depth[pix], dz, prev);
+                        if (dz < prev) {
+                            g_vb_sw_vis[pix] = vis_id;
+                            lane_wrote = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (lane_wrote) InterlockedOr(s_vb_big_wrote, 1u);
+        GroupMemoryBarrierWithGroupSync();
+        if (tid == 0u && s_vb_big_wrote != 0u) InterlockedAdd(g_vb_stats[0], 1u);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void visbuf_sw_raster_cs(uint3 wg : SV_GroupID, uint tid : SV_GroupIndex) {
+    if (g_vb_dims_counts.z > 0u && wg.x >= g_vb_dims_counts.z) return;
+    VisBufSwRasterImpl(wg.x, tid, g_vb_draws, g_vb_tasks, g_vb_meshlets, g_vb_mverts, g_vb_mtris, g_vb_verts);
 }
 
 groupshared uint s_vb_tile_mask;
@@ -4130,8 +4298,13 @@ void visbuf_classify_cs(uint3 gid : SV_DispatchThreadID, uint3 wg : SV_GroupID, 
     }
 }
 
-[numthreads(16, 16, 1)]
-void visbuf_shade_cs(uint3 gid : SV_DispatchThreadID) {
+static void VisBufShadeImpl(uint3 gid,
+                            StructuredBuffer<VisBufDrawDescHlsl> draws_buf,
+                            StructuredBuffer<GpuMeshlet>         meshlets_buf,
+                            StructuredBuffer<uint>               mverts_buf,
+                            StructuredBuffer<uint>               mtris_buf,
+                            StructuredBuffer<VisBufVertexHlsl>   verts_buf,
+                            bool use_bindless_albedo) {
     if (gid.x >= g_vb_dims_counts.x || gid.y >= g_vb_dims_counts.y) return;
     uint pix = gid.y * g_vb_dims_counts.x + gid.x;
     uint vis_id = g_vb_sw_vis[pix];
@@ -4142,14 +4315,14 @@ void visbuf_shade_cs(uint3 gid : SV_DispatchThreadID) {
     uint tri_idx = vis_id & 0x7Fu;
     if (draw_idx >= g_vb_dims_counts.w) return;
 
-    VisBufDrawDescHlsl d = g_vb_draws[draw_idx];
-    GpuMeshlet m = g_vb_meshlets[d.mesh_offsets.y + local_mid];
+    VisBufDrawDescHlsl d = draws_buf[draw_idx];
+    GpuMeshlet m = meshlets_buf[d.mesh_offsets.y + local_mid];
     if (tri_idx >= m.triangle_count) return;
 
     uint tb = d.mesh_offsets.w + m.triangle_offset + tri_idx * 3u;
-    VisBufVertexHlsl gv0 = g_vb_verts[d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + g_vb_mtris[tb + 0u]]];
-    VisBufVertexHlsl gv1 = g_vb_verts[d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + g_vb_mtris[tb + 1u]]];
-    VisBufVertexHlsl gv2 = g_vb_verts[d.mesh_offsets.x + g_vb_mverts[d.mesh_offsets.z + m.vertex_offset + g_vb_mtris[tb + 2u]]];
+    VisBufVertexHlsl gv0 = verts_buf[d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + mtris_buf[tb + 0u]]];
+    VisBufVertexHlsl gv1 = verts_buf[d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + mtris_buf[tb + 1u]]];
+    VisBufVertexHlsl gv2 = verts_buf[d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + mtris_buf[tb + 2u]]];
 
     float3 wp0 = mul(d.model, float4(gv0.pos_u.xyz, 1.0)).xyz;
     float3 wp1 = mul(d.model, float4(gv1.pos_u.xyz, 1.0)).xyz;
@@ -4177,6 +4350,17 @@ void visbuf_shade_cs(uint3 gid : SV_DispatchThreadID) {
     float3 wn = normalize(mul((float3x3)d.model, ln) + float3(0, 0, 1e-5));
     float3 vc = pow(saturate(gv0.color.rgb * bary.x + gv1.color.rgb * bary.y + gv2.color.rgb * bary.z), 2.2);
     float3 albedo = d.base_color.rgb * vc;
+#if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 6))
+    if (use_bindless_albedo && d.tex_indices.x > 0u) {
+        float2 uv = float2(gv0.pos_u.w, gv0.norm_v.w) * bary.x +
+                    float2(gv1.pos_u.w, gv1.norm_v.w) * bary.y +
+                    float2(gv2.pos_u.w, gv2.norm_v.w) * bary.z;
+        Texture2D<float4> albedoTex = ResourceDescriptorHeap[NonUniformResourceIndex(d.tex_indices.x)];
+        albedo *= albedoTex.SampleLevel(g_linear_samp, uv, 0.0).rgb;
+    }
+#else
+    (void)use_bindless_albedo;
+#endif
     float metallic = saturate(d.mat_params.x);
     float rough = clamp(d.mat_params.y, 0.05, 1.0);
     float3 V = normalize(g_vb_cam_pos.xyz - wp);
@@ -4197,6 +4381,35 @@ void visbuf_shade_cs(uint3 gid : SV_DispatchThreadID) {
     g_vb_hdr_out[gid.xy] = float4(direct + ambient, 1.0);
     InterlockedAdd(g_vb_stats[1], 1u);
 }
+
+[numthreads(16, 16, 1)]
+void visbuf_shade_cs(uint3 gid : SV_DispatchThreadID) {
+    VisBufShadeImpl(gid, g_vb_draws, g_vb_meshlets, g_vb_mverts, g_vb_mtris, g_vb_verts, false);
+}
+
+#if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 6))
+[numthreads(64, 1, 1)]
+void visbuf_sw_raster_sm66_cs(uint3 wg : SV_GroupID, uint tid : SV_GroupIndex) {
+    if (g_vb_dims_counts.z > 0u && wg.x >= g_vb_dims_counts.z) return;
+    StructuredBuffer<VisBufDrawDescHlsl> b_draws    = ResourceDescriptorHeap[g_vb_bindless_indices.x];
+    StructuredBuffer<VisBufSwTaskHlsl>   b_tasks    = ResourceDescriptorHeap[g_vb_bindless_indices.y];
+    StructuredBuffer<GpuMeshlet>         b_meshlets = ResourceDescriptorHeap[g_vb_bindless_indices.z];
+    StructuredBuffer<uint>               b_mverts   = ResourceDescriptorHeap[g_vb_bindless_indices.w];
+    StructuredBuffer<uint>               b_mtris    = ResourceDescriptorHeap[g_vb_bindless_indices2.x];
+    StructuredBuffer<VisBufVertexHlsl>   b_verts    = ResourceDescriptorHeap[g_vb_bindless_indices2.y];
+    VisBufSwRasterImpl(wg.x, tid, b_draws, b_tasks, b_meshlets, b_mverts, b_mtris, b_verts);
+}
+
+[numthreads(16, 16, 1)]
+void visbuf_shade_sm66_cs(uint3 gid : SV_DispatchThreadID) {
+    StructuredBuffer<VisBufDrawDescHlsl> b_draws    = ResourceDescriptorHeap[g_vb_bindless_indices.x];
+    StructuredBuffer<GpuMeshlet>         b_meshlets = ResourceDescriptorHeap[g_vb_bindless_indices.z];
+    StructuredBuffer<uint>               b_mverts   = ResourceDescriptorHeap[g_vb_bindless_indices.w];
+    StructuredBuffer<uint>               b_mtris    = ResourceDescriptorHeap[g_vb_bindless_indices2.x];
+    StructuredBuffer<VisBufVertexHlsl>   b_verts    = ResourceDescriptorHeap[g_vb_bindless_indices2.y];
+    VisBufShadeImpl(gid, b_draws, b_meshlets, b_mverts, b_mtris, b_verts, true);
+}
+#endif
 
 // --- 8. Wave 7/8 Live GPU XPBD Cloth & Groom Hair Compute Solvers ---
 struct ClothParticleHlsl {

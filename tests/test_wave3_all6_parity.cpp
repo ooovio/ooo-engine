@@ -481,6 +481,7 @@ OOOVIO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
     CHECK_EQ(mm2.groups[0].meshlet_count, mm.groups[0].meshlet_count);
 
     // Live Metal 3 execution verifying meshlet_cull_compact_kernel + drawMeshThreadgroupsWithIndirectBuffer
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track2_ClusterGroupMeshletDag");
     Renderer renderer;
     CHECK(renderer.Initialize(640, 360, true, nullptr, ooovio_test::PlatformTestBackendPref()));
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("W3MeshletWorld"));
@@ -781,6 +782,7 @@ OOOVIO_TEST(Wave3_Track3_Vulkan13FullAAAParity) {
 // (Stays ACTIVE even when prev_frame_tris > 2,000,000 within BLAS/TLAS budgets!)
 // ============================================================================
 OOOVIO_TEST(Wave3_Track4_StreamingHardwareRTBudgeting) {
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave3_Track4_StreamingHardwareRTBudgeting");
     Renderer renderer;
     CHECK(renderer.Initialize(480, 270, true, nullptr, ooovio_test::PlatformTestBackendPref()));
 

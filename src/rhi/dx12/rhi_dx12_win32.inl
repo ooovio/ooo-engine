@@ -862,6 +862,7 @@ public:
         pending_rvt_feedback_.clear();
         texture_cache_.clear();
         custom_material_psos_.clear();
+        custom_material_mrt_psos_.clear();
         meshlet_cache_.clear();
         rt_blas_cache_.clear();
         rt_tlas_.Reset();
@@ -995,6 +996,7 @@ public:
         hlsl_source_ = ReadTextFile(GetDX12ShaderSourcePath());
         dxil_mem_cache_.clear();
         custom_material_psos_.clear();
+        custom_material_mrt_psos_.clear();
         return CreatePipelines();
     }
     double LastFrameGpuMs() const override { return last_frame_gpu_ms_; }
@@ -1416,6 +1418,33 @@ public:
         ComPtr<ID3D12PipelineState> pso;
         if (FAILED(device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return false;
         custom_material_psos_[material_id] = std::move(pso);
+
+        if (shader_source.find("custom_pbr_mrt_ps") != std::string::npos) {
+            std::vector<uint8_t> mrt_bytes;
+            if (!CompileShaderCached(shader_source, "custom_pbr_mrt_ps", "ps_6_5", mrt_bytes, false)) {
+                ComPtr<ID3DBlob> mrt_blob, mrt_err;
+                if (SUCCEEDED(D3DCompile(shader_source.c_str(), shader_source.size(), "custom_mat_mrt.hlsl",
+                                         nullptr, nullptr, "custom_pbr_mrt_ps", "ps_5_1",
+                                         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mrt_blob, &mrt_err)) && mrt_blob) {
+                    mrt_bytes.assign(static_cast<const uint8_t*>(mrt_blob->GetBufferPointer()),
+                                     static_cast<const uint8_t*>(mrt_blob->GetBufferPointer()) + mrt_blob->GetBufferSize());
+                }
+            }
+            if (!mrt_bytes.empty()) {
+                auto dm = d;
+                dm.PS = {mrt_bytes.data(), mrt_bytes.size()};
+                dm.NumRenderTargets = 3;
+                dm.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                dm.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                dm.RTVFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                dm.BlendState.RenderTarget[1].RenderTargetWriteMask = translucent ? 0 : D3D12_COLOR_WRITE_ENABLE_ALL;
+                dm.BlendState.RenderTarget[2].RenderTargetWriteMask = translucent ? 0 : D3D12_COLOR_WRITE_ENABLE_ALL;
+                ComPtr<ID3D12PipelineState> mrt_pso;
+                if (SUCCEEDED(device_->CreateGraphicsPipelineState(&dm, IID_PPV_ARGS(&mrt_pso)))) {
+                    custom_material_mrt_psos_[material_id] = std::move(mrt_pso);
+                }
+            }
+        }
         return true;
     }
 
@@ -2426,16 +2455,17 @@ public:
             }
         }
 
-        // Pass 2: Main Color (HDR MRT -> Post -> Tonemap, or fallback LDR for custom shaders) + Aux MRT
-        bool has_custom_shader = false;
+        // Pass 2: Main Color (HDR MRT -> Post -> Tonemap, or fallback LDR for LDR-only custom shaders) + Aux MRT
+        bool has_ldr_only_custom_shader = false;
         for (const auto& d : draws) {
             if (!d.shadow_only && d.custom_shader_id.IsValid() &&
-                custom_material_psos_.find(d.custom_shader_id) != custom_material_psos_.end()) {
-                has_custom_shader = true;
+                custom_material_psos_.find(d.custom_shader_id) != custom_material_psos_.end() &&
+                custom_material_mrt_psos_.find(d.custom_shader_id) == custom_material_mrt_psos_.end()) {
+                has_ldr_only_custom_shader = true;
                 break;
             }
         }
-        const bool use_hdr_post = !has_custom_shader && ((aaa_flags & 15u) != 0u) &&
+        const bool use_hdr_post = !has_ldr_only_custom_shader && ((aaa_flags & 15u) != 0u) &&
                                   hdr_color_ && hdr_post_ && albedo_metal_rt_ && gtao_raw_ && gtao_blur_ &&
                                   bloom_m0_ && bloom_m1_ && bloom_m2_ && taa_hist_[0] && taa_hist_[1] &&
                                   post_root_sig_ && sky_mrt_pso_ && pbr_mrt_opaque_pso_ &&
@@ -2700,6 +2730,9 @@ public:
                 if (!use_hdr_post && !use_inst && d.custom_shader_id.IsValid()) {
                     auto cit = custom_material_psos_.find(d.custom_shader_id);
                     if (cit != custom_material_psos_.end() && cit->second) draw_pso = cit->second.Get();
+                } else if (use_hdr_post && !use_inst && d.custom_shader_id.IsValid()) {
+                    auto cit = custom_material_mrt_psos_.find(d.custom_shader_id);
+                    if (cit != custom_material_mrt_psos_.end() && cit->second) draw_pso = cit->second.Get();
                 } else if (use_hdr_post && !translucent_pass && !use_inst && !d.custom_shader_id.IsValid()) {
                     if (std::fabs(d.uniforms.material_flags[2] - 3.0f) < 0.25f && pbr_wpo_mrt_pso_) {
                         draw_pso = pbr_wpo_mrt_pso_.Get();
@@ -7263,6 +7296,7 @@ PSOut aux_skin_ps(VSOut i) {
     std::vector<GpuVtFeedbackEntry> pending_rvt_feedback_;
     std::unordered_map<Uuid7, CachedDX12Texture> texture_cache_;
     std::unordered_map<Uuid7, ComPtr<ID3D12PipelineState>> custom_material_psos_;
+    std::unordered_map<Uuid7, ComPtr<ID3D12PipelineState>> custom_material_mrt_psos_;
     std::unordered_map<Uuid7, CachedDX12Meshlet> meshlet_cache_;
 
     FVioGlobalSDF cached_sdf_;

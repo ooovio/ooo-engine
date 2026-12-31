@@ -650,6 +650,7 @@ OOOVIO_TEST(Wave2_Track3_MeshletCustomAndTwoPhaseHiZ) {
 // ============================================================================
 OOOVIO_TEST(Wave2_Track4_GpuFeedbackRvtBaking) {
     using namespace ooovio;
+    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave2_Track4_GpuFeedbackRvtBaking");
 
     auto* cv_vt = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioVT"));
     int saved_vt = cv_vt ? cv_vt->GetInt() : 1;

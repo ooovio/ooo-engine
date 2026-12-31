@@ -159,7 +159,7 @@ jobs:
         shell: pwsh
         run: |
           vcpkg install sqlite3:x64-windows zlib:x64-windows
-      - name: Configure, Build & Validate DX12 HLSL SM 6.5 (74 Entry Points)
+      - name: Configure, Build & Validate DX12 HLSL SM 6.5 (75 Entry Points)
         shell: pwsh
         run: |
           ./scripts/build_dx12_win64.ps1 -BuildDir build_cmake -Config Release -SkipTests

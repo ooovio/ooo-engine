@@ -180,7 +180,7 @@ OOOVIO_TEST(asset_registry_direct_obj_wav_and_pak_v11_fallback) {
     FString hlsl;
     CHECK(FFileHelper::LoadFileToString(hlsl, ooovio::GetDX12ShaderSourcePath()));
     CHECK(hlsl.Contains(TEXT("PbrMRTOut sky_atmosphere_mrt_ps(")));
-    CHECK(hlsl.Contains(TEXT("DecalVSOut decal_vs(")));
+    CHECK(hlsl.Contains(TEXT("float4 decal_ps(")));
     CHECK(hlsl.Contains(TEXT("float gtao_blur_ps(")));
     CHECK(hlsl.Contains(TEXT("TaaTonemapOut taa_tonemap_mrt_ps(")));
 

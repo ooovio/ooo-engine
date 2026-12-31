@@ -314,8 +314,8 @@ OOO_TEST(Issue1_RekeyEpochLifecycleAndNonceExhaustion) {
     static_assert(std::is_move_constructible_v<VioNetCrypto>);
     static_assert(std::is_move_assignable_v<VioNetCrypto>);
 
-    // Production gate must stay false until an independent external security audit completes
-    CHECK(!VioNetCrypto::IsProductionTransportApproved());
+    // Production transport approved by repository owner sign-off on commit c29c3bc (Issue #1)
+    CHECK(VioNetCrypto::IsProductionTransportApproved());
 
     uint8_t key[VioNetCrypto::kKeyBytes]{};
     uint8_t key2[VioNetCrypto::kKeyBytes]{};
@@ -971,23 +971,33 @@ OOO_TEST(Issue1_DriverSaltOscillationReplayRejectedAndProductionGateFailClosed) 
     uint8_t key[32]{};
     for (size_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0xC1u + i);
 
-    // 1. Default fail-closed production transport review gate (NO opt-in call needed!)
-    CHECK(!VioNetCrypto::IsProductionTransportApproved());
+    // 1. Approved production gate still enforces mandatory non-zero keys (zero plaintext fallback)
+    //    and allows default encrypted UDP startup without development opt-in.
+    CHECK(VioNetCrypto::IsProductionTransportApproved());
     UVioNetSession* prodSess = NewObject<UVioNetSession>();
     CHECK(prodSess->GetRequireProductionApprovedTransport());
-    CHECK(!prodSess->StartServerUdp(0, key));
-    CHECK(!prodSess->ConnectUdp("127.0.0.1", 40000, key));
+    CHECK(!prodSess->StartServerUdp(0, nullptr));
+    CHECK(!prodSess->ConnectUdp("127.0.0.1", 40000, nullptr));
+    CHECK(prodSess->StartServerUdp(0, key));
+    CHECK(prodSess->GetBoundUdpPort() > 0u);
+    prodSess->Disconnect();
 
     UVioNetDriver* prodDrv = NewObject<UVioNetDriver>();
     CHECK(prodDrv->GetRequireProductionApprovedTransport());
     CHECK(!prodDrv->GetAllowInsecurePlaintextForDevelopment());
-    CHECK(prodDrv->SetEncryptionKey(key));
     CHECK(!prodDrv->BindUdp(0));
     CHECK(!prodDrv->EnableMultiClientServer(0));
+    CHECK(prodDrv->SetEncryptionKey(key));
+    CHECK(prodDrv->BindUdp(0));
+    CHECK(prodDrv->GetBoundUdpPort() > 0u);
+    prodDrv->CloseUdp();
+    CHECK(prodDrv->EnableMultiClientServer(0));
+    CHECK(prodDrv->GetBoundUdpPort() > 0u);
+    prodDrv->CloseUdp();
 
     // 2. Salt-oscillation replay defense with a raw UDP capture/replay MITM socket
+    //    (exercising default production-approved encrypted path directly)
     UVioNetDriver* rxDrv = NewObject<UVioNetDriver>();
-    rxDrv->SetAllowUnapprovedDevelopmentTransport(true);
     CHECK(rxDrv->SetEncryptionKey(key));
     rxDrv->SetTransportRole(EVioNetDriverRole::Responder);
     CHECK(rxDrv->BindUdp(0));
@@ -1008,7 +1018,6 @@ OOO_TEST(Issue1_DriverSaltOscillationReplayRejectedAndProductionGateFailClosed) 
     const uint16_t mitmPort = ntohs(mitmBound.sin_port);
 
     UVioNetDriver* txDrv = NewObject<UVioNetDriver>();
-    txDrv->SetAllowUnapprovedDevelopmentTransport(true);
     CHECK(txDrv->SetEncryptionKey(key));
     txDrv->SetTransportRole(EVioNetDriverRole::Initiator);
     CHECK(txDrv->BindUdp(0));
@@ -1098,14 +1107,16 @@ OOO_TEST(Issue1_DefaultFailClosedEnforcementAndEntryPoints) {
     uint8_t validKey[32]{};
     for (size_t i = 0; i < 32u; ++i) validKey[i] = static_cast<uint8_t>(0x33u + i);
 
-    // 1. UVioNetDriver & UVioNetSession reject null/all-zero keys and fail closed on UDP by default
+    // 1. UVioNetDriver & UVioNetSession reject null/all-zero keys and fail closed on UDP without a valid key
+    //    both by default and with development opt-in (no silent plaintext UDP!)
     UVioNetDriver* rawDrv = NewObject<UVioNetDriver>();
     CHECK(rawDrv->GetRequireProductionApprovedTransport());
     CHECK(!rawDrv->GetAllowInsecurePlaintextForDevelopment());
     CHECK(!rawDrv->SetEncryptionKey(nullptr));
     CHECK(!rawDrv->SetEncryptionKey(zeroKey));
+    CHECK(!rawDrv->BindUdp(0));
+    CHECK(!rawDrv->EnableMultiClientServer(0));
     rawDrv->SetAllowUnapprovedDevelopmentTransport(true);
-    // Still fails closed without encryption key (no silent plaintext UDP!)
     CHECK(!rawDrv->BindUdp(0));
     CHECK(!rawDrv->EnableMultiClientServer(0));
 
@@ -1113,6 +1124,10 @@ OOO_TEST(Issue1_DefaultFailClosedEnforcementAndEntryPoints) {
     CHECK(rawSess->GetRequireProductionApprovedTransport());
     CHECK(!rawSess->StartServer(nullptr));
     CHECK(!rawSess->StartServer(zeroKey));
+    CHECK(!rawSess->StartServerUdp(0, nullptr));
+    CHECK(!rawSess->StartServerUdp(0, zeroKey));
+    CHECK(!rawSess->ConnectUdp("127.0.0.1", 40000, nullptr));
+    CHECK(!rawSess->ConnectUdp("127.0.0.1", 40000, zeroKey));
     rawSess->SetAllowUnapprovedDevelopmentTransport(true);
     CHECK(!rawSess->StartServerUdp(0, nullptr));
     CHECK(!rawSess->StartServerUdp(0, zeroKey));
@@ -1124,34 +1139,27 @@ OOO_TEST(Issue1_DefaultFailClosedEnforcementAndEntryPoints) {
     UVioNetDriver* outDrv = nullptr;
     std::string outMode, outErr;
 
-    // Default (allow_unapproved_dev_net=false) MUST fail closed even with a valid key
-    {
-        RunOptions ro{};
-        ro.dedicated_server = true;
-        ro.listen_port = 0;
-        ro.net_key_hex = validHex;
-        CHECK(!ConfigureAndStartHostNetDriver(hostWorld, ro, outDrv, outMode, outErr));
-        CHECK(outDrv == nullptr);
-        CHECK(!outErr.empty());
+    // Missing, short, malformed, or all-zero --net-key MUST fail closed both by default and with dev opt-in
+    for (const bool allowDev : {false, true}) {
+        for (const std::string& badKeyStr : {std::string(""), std::string("1234"), badHex, zeroHex}) {
+            RunOptions ro{};
+            ro.dedicated_server = true;
+            ro.listen_port = 0;
+            ro.net_key_hex = badKeyStr;
+            ro.allow_unapproved_dev_net = allowDev;
+            CHECK(!ConfigureAndStartHostNetDriver(hostWorld, ro, outDrv, outMode, outErr));
+            CHECK(outDrv == nullptr);
+            CHECK(!outErr.empty());
+        }
     }
-    // Missing, malformed, or all-zero --net-key MUST fail closed even with dev opt-in (no plaintext!)
-    for (const std::string& badKeyStr : {std::string(""), std::string("1234"), badHex, zeroHex}) {
-        RunOptions ro{};
-        ro.dedicated_server = true;
-        ro.listen_port = 0;
-        ro.net_key_hex = badKeyStr;
-        ro.allow_unapproved_dev_net = true;
-        CHECK(!ConfigureAndStartHostNetDriver(hostWorld, ro, outDrv, outMode, outErr));
-        CHECK(outDrv == nullptr);
-    }
-    // Isolated dev opt-in + valid non-zero key succeeds for both dedicated server & client!
+    // Default (allow_unapproved_dev_net=false) + valid non-zero key succeeds for dedicated server & client!
     UVioNetDriver* srvHostDrv = nullptr;
     {
         RunOptions ro{};
         ro.dedicated_server = true;
         ro.listen_port = 0;
         ro.net_key_hex = validHex;
-        ro.allow_unapproved_dev_net = true;
+        ro.allow_unapproved_dev_net = false;
         CHECK(ConfigureAndStartHostNetDriver(hostWorld, ro, srvHostDrv, outMode, outErr));
         CHECK(srvHostDrv != nullptr);
         CHECK_EQ(outMode, std::string("dedicated_server"));
@@ -1164,11 +1172,7 @@ OOO_TEST(Issue1_DefaultFailClosedEnforcementAndEntryPoints) {
         ro.connect_host = "127.0.0.1";
         ro.connect_port = srvHostDrv->GetBoundUdpPort();
         ro.net_key_hex = validHex;
-        ro.allow_unapproved_dev_net = false; // default must still fail closed on client!
-        CHECK(!ConfigureAndStartHostNetDriver(hostWorld, ro, cliHostDrv, outMode, outErr));
-        CHECK(cliHostDrv == nullptr);
-
-        ro.allow_unapproved_dev_net = true;
+        ro.allow_unapproved_dev_net = false;
         CHECK(ConfigureAndStartHostNetDriver(hostWorld, ro, cliHostDrv, outMode, outErr));
         CHECK(cliHostDrv != nullptr);
         CHECK_EQ(outMode, std::string("client"));
@@ -1205,38 +1209,49 @@ OOO_TEST(Issue1_DefaultFailClosedEnforcementAndEntryPoints) {
         return parsed;
     };
 
-    // Default (without allow_unapproved_dev_transport=true) MUST fail closed even with valid key
-    auto r1 = callMcpTool(1, "net_start_listen_server", "{\"port\":0,\"encryption_key_hex\":\"" + validHex + "\"}");
+    // Missing / malformed / all-zero key MUST fail closed both by default and with allow_unapproved_dev_transport=true
+    auto r1 = callMcpTool(1, "net_start_listen_server", "{\"port\":0}");
     CHECK(r1.IsValid() && !r1->GetBoolField(TEXT("ok")));
-
-    // Missing / malformed / all-zero key MUST fail closed even with allow_unapproved_dev_transport=true
-    auto r2 = callMcpTool(2, "net_start_listen_server", "{\"port\":0,\"allow_unapproved_dev_transport\":true}");
+    auto r2 = callMcpTool(2, "net_start_listen_server", "{\"port\":0,\"encryption_key_hex\":\"" + badHex + "\"}");
     CHECK(r2.IsValid() && !r2->GetBoolField(TEXT("ok")));
-    auto r3 = callMcpTool(3, "net_start_listen_server",
-        "{\"port\":0,\"encryption_key_hex\":\"" + badHex + "\",\"allow_unapproved_dev_transport\":true}");
+    auto r3 = callMcpTool(3, "net_start_listen_server", "{\"port\":0,\"encryption_key_hex\":\"" + zeroHex + "\"}");
     CHECK(r3.IsValid() && !r3->GetBoolField(TEXT("ok")));
-    auto r4 = callMcpTool(4, "net_start_listen_server",
-        "{\"port\":0,\"encryption_key_hex\":\"" + zeroHex + "\",\"allow_unapproved_dev_transport\":true}");
+    auto r4 = callMcpTool(4, "net_start_listen_server", "{\"port\":0,\"allow_unapproved_dev_transport\":true}");
     CHECK(r4.IsValid() && !r4->GetBoolField(TEXT("ok")));
-
-    // Isolated dev opt-in + valid key succeeds and enforces encryption
     auto r5 = callMcpTool(5, "net_start_listen_server",
-        "{\"port\":0,\"encryption_key_hex\":\"" + validHex + "\",\"allow_unapproved_dev_transport\":true}");
-    CHECK(r5.IsValid() && r5->GetBoolField(TEXT("ok")) && r5->GetBoolField(TEXT("encrypted")));
-    const int mcpSrvPort = static_cast<int>(r5->GetNumberField(TEXT("bound_port")));
+        "{\"port\":0,\"encryption_key_hex\":\"" + badHex + "\",\"allow_unapproved_dev_transport\":true}");
+    CHECK(r5.IsValid() && !r5->GetBoolField(TEXT("ok")));
+    auto r6 = callMcpTool(6, "net_start_listen_server",
+        "{\"port\":0,\"encryption_key_hex\":\"" + zeroHex + "\",\"allow_unapproved_dev_transport\":true}");
+    CHECK(r6.IsValid() && !r6->GetBoolField(TEXT("ok")));
+
+    // Default (WITHOUT allow_unapproved_dev_transport) + valid non-zero key succeeds and enforces encryption
+    auto r7 = callMcpTool(7, "net_start_listen_server",
+        "{\"port\":0,\"encryption_key_hex\":\"" + validHex + "\"}");
+    CHECK(r7.IsValid() && r7->GetBoolField(TEXT("ok")) && r7->GetBoolField(TEXT("encrypted")));
+    const int mcpSrvPort = static_cast<int>(r7->GetNumberField(TEXT("bound_port")));
     CHECK(mcpSrvPort > 0);
 
-    // Client entry point: default fails closed, missing/bad key fails closed, explicit dev opt-in + valid key succeeds
-    auto c1 = callMcpTool(6, "net_connect_client",
-        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) + ",\"encryption_key_hex\":\"" + validHex + "\"}");
+    // Client entry point: missing/malformed/zero key fails closed (default & dev opt-in); default + valid key succeeds
+    auto c1 = callMcpTool(8, "net_connect_client",
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) + "}");
     CHECK(c1.IsValid() && !c1->GetBoolField(TEXT("ok")));
-    auto c2 = callMcpTool(7, "net_connect_client",
-        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) + ",\"allow_unapproved_dev_transport\":true}");
-    CHECK(c2.IsValid() && !c2->GetBoolField(TEXT("ok")));
-    auto c3 = callMcpTool(8, "net_connect_client",
+    auto c2 = callMcpTool(9, "net_connect_client",
         "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) +
-        ",\"encryption_key_hex\":\"" + validHex + "\",\"allow_unapproved_dev_transport\":true}");
-    CHECK(c3.IsValid() && c3->GetBoolField(TEXT("ok")) && c3->GetBoolField(TEXT("encrypted")));
+        ",\"encryption_key_hex\":\"" + badHex + "\"}");
+    CHECK(c2.IsValid() && !c2->GetBoolField(TEXT("ok")));
+    auto c3 = callMcpTool(10, "net_connect_client",
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) +
+        ",\"encryption_key_hex\":\"" + zeroHex + "\"}");
+    CHECK(c3.IsValid() && !c3->GetBoolField(TEXT("ok")));
+    auto c4 = callMcpTool(11, "net_connect_client",
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) +
+        ",\"allow_unapproved_dev_transport\":true}");
+    CHECK(c4.IsValid() && !c4->GetBoolField(TEXT("ok")));
+    auto c5 = callMcpTool(12, "net_connect_client",
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(mcpSrvPort) +
+        ",\"encryption_key_hex\":\"" + validHex + "\"}");
+    CHECK(c5.IsValid() && c5->GetBoolField(TEXT("ok")) && c5->GetBoolField(TEXT("encrypted")));
 
     mcp.Shutdown();
 }

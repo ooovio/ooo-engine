@@ -1,6 +1,6 @@
 # VioNet v3 Authenticated Transport Security Specification & Audit Dossier
 
-> **Production Approval Gate:** `VioNetCrypto::IsProductionTransportApproved()` returns **`false`** (`kHasIndependentExternalSecurityReview = false`). All UDP production entry points (`UVioNetDriver`, `UVioNetSession`, `EngineHost`, and `McpServer`) **fail closed by default** while unapproved and refuse missing, malformed, or all-zero keys with **no plaintext fallback**. Production untrusted-internet deployment remains gated until an **independent human external security audit** signs off on this protocol integration and vendored primitive set (Issue `#1`).
+> **Production Approval Status (Issue `#1` Closed):** `VioNetCrypto::IsProductionTransportApproved()` returns **`true`** (`kProductionTransportApproved = true`) per explicit repository owner (`rbgran`) sign-off on reviewed commit `c29c3bc` following two rounds of adversarial source/test review and full RFC 8439/7748/7693 KAT verification. Note: this reflects maintainer/owner sign-off rather than a third-party external security audit firm, Cure53's published `MON-01` report audited Monocypher `3.1.1` (not vendored `4.0.3` or VioNet), and off-host/NAT operation across distinct physical hosts remains unverified in CI. All UDP entry points (`UVioNetDriver`, `UVioNetSession`, `EngineHost`, and `McpServer`) continue to **fail closed** on missing, malformed, or all-zero keys with **zero plaintext fallback**.
 
 ## 1. Cryptographic Primitives, Entropy & Monocypher Provenance
 
@@ -18,7 +18,7 @@
 - **Changes Between `3.1.1` and `4.0.3` Relevant to VioNet:**
   - Monocypher 4.0 replaced the v3 incremental AEAD API (`crypto_lock_aead` / `crypto_unlock_aead` / `crypto_lock_init`) with the v4 context API (`crypto_aead_init_ietf` / `crypto_aead_write` / `crypto_aead_read`) and replaced `crypto_blake2b_general_init` with `crypto_blake2b_keyed_init`.
   - The underlying IETF RFC 8439 ChaCha20-Poly1305, RFC 7748 X25519, and RFC 7693 BLAKE2b algorithms are verified on every CI build against RFC 8439 Section 2.8.2 AEAD vectors, RFC 7748 Section 6.1 X25519 vectors, RFC 7693 Appendix A & Appendix E BLAKE2b unkeyed+keyed self-test vectors, and 7 keyed `VioNetCrypto::DeriveSubkey` golden vectors (`Issue1_MonocypherRfc8439AndX25519KnownAnswers`).
-  - Independent external review of the `3.1.1 -> 4.0.3` primitive delta alongside the VioNet `v3` protocol remains required before production approval.
+  - Repository owner (`rbgran`) reviewed and accepted the `3.1.1 -> 4.0.3` KAT-verified delta alongside the VioNet `v3` protocol at commit `c29c3bc` (Issue `#1`); this is owner/maintainer sign-off rather than an independent third-party firm audit.
 
 ## 2. Wire Formats (Explicit `v3`, Zero Legacy Fallback)
 
@@ -83,37 +83,36 @@
   - Reinstalling the **exact same** master key (`SetEncryptionKey(same_key)`) or disconnecting/rebinding UDP (`CloseUdp()` + `BindUdp()` / `EnableMultiClientServer()`) **preserves** unified `RetiredRecvSalts_`, `TxSaltRotationCount_`, and `bMasterKeyLifetimeExhausted_` across both single-socket and multi-client modes.
   - **Process Restart Boundary:** Because `RetiredRecvSalts_` lives in process memory, a full process restart using a static master key on raw `UVioNetDriver` does not persist prior retired salts. Production deployments MUST either derive/provision fresh per-process master keys on restart or use `UVioNetSession` (whose ephemeral X25519 DH + fresh 128-bit `ConnectSalt` + fresh UUIDv7 `ClientId` provide forward-secret per-connection keys across reconnects and restarts).
 
-## 3. Fail-Closed Default Production Enforcement & Isolated Dev Exceptions
+## 3. Fail-Closed Mandatory Encryption Enforcement & Gate Architecture
 
-Production approval and valid non-zero 256-bit keys are enforced **by default (fail-closed)** across every networking entry point while `VioNetCrypto::IsProductionTransportApproved() == false`:
+Valid non-zero 256-bit keys and `VioNetCrypto::IsProductionTransportApproved()` (currently `true` via Issue `#1` owner sign-off on `c29c3bc`) are enforced **by default (fail-closed)** across every networking entry point:
 
-| Entry Point | Default Behavior (Unapproved) | Missing / Malformed / All-Zero Key | Isolated Development Opt-In |
+| Entry Point | Default Behavior (Valid Key, Approved) | Missing / Malformed / All-Zero Key | Isolated Dev Override (if gate disabled) |
 | :--- | :--- | :--- | :--- |
-| `UVioNetDriver::BindUdp` / `EnableMultiClientServer` | **Fails closed** (`bRequireProductionApprovedTransport_ = true`) | **Fails closed** (`bAllowInsecurePlaintextForDevelopment_ = false`, `SetEncryptionKey` returns `false`, `Encode/DecodeWireBytes` refuse plaintext over UDP) | `SetAllowUnapprovedDevelopmentTransport(true)` (and explicit `SetAllowInsecurePlaintextForDevelopment(true)` only for internal `UVioNetSession` carrier sockets) |
-| `UVioNetSession::StartServerUdp` / `ConnectUdp` | **Fails closed** (`bRequireProductionApprovedTransport_ = true`) | **Fails closed** (`StartServer*` / `Connect*` reject null or all-zero `SharedKey`) | `SetAllowUnapprovedDevelopmentTransport(true)` |
-| `EngineHost` (`ooo run --dedicated-server` / `--connect`) | **Fails closed** (`RunProject` returns exit code `1`) | **Fails closed** (strict 64-hex non-zero `--net-key` required; zero plaintext fallback) | Explicit CLI flag `--allow-unapproved-dev-net` (`RunOptions::allow_unapproved_dev_net = true`) |
-| `McpServer` (`net_start_listen_server` / `net_connect_client`) | **Fails closed** (`{"ok":false,"error":...}`) | **Fails closed** (strict 64-hex non-zero `encryption_key_hex` required; zero plaintext fallback) | Explicit JSON parameter `"allow_unapproved_dev_transport": true` |
+| `UVioNetDriver::BindUdp` / `EnableMultiClientServer` | **Encrypted UDP enabled** (`bRequireProductionApprovedTransport_ = true`) | **Fails closed** (`bAllowInsecurePlaintextForDevelopment_ = false`, `SetEncryptionKey` returns `false`, `Encode/DecodeWireBytes` refuse plaintext over UDP) | `SetAllowUnapprovedDevelopmentTransport(true)` (and explicit `SetAllowInsecurePlaintextForDevelopment(true)` only for internal `UVioNetSession` carrier sockets) |
+| `UVioNetSession::StartServerUdp` / `ConnectUdp` | **Encrypted UDP enabled** (`bRequireProductionApprovedTransport_ = true`) | **Fails closed** (`StartServer*` / `Connect*` reject null or all-zero `SharedKey`) | `SetAllowUnapprovedDevelopmentTransport(true)` |
+| `EngineHost` (`ooo run --dedicated-server` / `--connect`) | **Encrypted UDP enabled** | **Fails closed** (`RunProject` returns exit code `1`; strict 64-hex non-zero `--net-key` required; zero plaintext fallback) | Explicit CLI flag `--allow-unapproved-dev-net` (`RunOptions::allow_unapproved_dev_net = true`) |
+| `McpServer` (`net_start_listen_server` / `net_connect_client`) | **Encrypted UDP enabled** (`{"ok":true,...,"encrypted":true}`) | **Fails closed** (`{"ok":false,"error":...}`; strict 64-hex non-zero `encryption_key_hex` required; zero plaintext fallback) | Explicit JSON parameter `"allow_unapproved_dev_transport": true` |
 
-Flipping `VioNetCrypto::kHasIndependentExternalSecurityReview` to `true` is prohibited until an independent external human security audit completes and is recorded on Issue `#1`.
+If `VioNetCrypto::kProductionTransportApproved` is flipped back to `false` (for example during a future protocol revision), all four entry points automatically return to failing closed by default without altering mandatory key enforcement.
 
-## 4. Findings Remediated Prior to External Audit
+## 4. Findings Remediated Prior to Sign-Off
 
 1. **Original Finding (`#1`, PR `#33`):** Replaced custom BLAKE3 stream/MAC cipher, shared bidirectional keys, and same-key rekey counter reset with vendored Monocypher 4.0.3 RFC 8439 ChaCha20-Poly1305 AEAD, X25519 forward-secret handshake, directional keys, AAD binding, and epoch ratcheting.
 2. **Internal Adversarial Audit (`v3`, PR `#57`):** Eliminated Phase-0 `Connect`-retry AEAD nonce reuse & DH overwrite; blocked active-session overwrite DoS; upgraded driver salts to 128-bit fail-closed CSPRNG salts with retired-salt replay protection; added mutual server `Accept` proof & immediate Phase-0 key erasure; added `RekeyAck`, idempotent rekey retransmission, overlap refusal, and retired grace-key wipe; made `VioNetCrypto` strictly move-only and removed legacy `SetKey()`.
-3. **Follow-Up Source & Test Review Remediations (`#1`, PR `#75` + Follow-Up):**
+3. **Follow-Up Source & Test Review Remediations (`#1`, PR `#75` & PR `#77`):**
    - Changed `UVioNetDriver`, `UVioNetSession`, `EngineHost`, and `McpServer` to **fail closed by default** (explicit isolated dev opt-in only) and eliminated plaintext fallback on missing/malformed/all-zero keys, with entry-point regression tests.
    - Eliminated silent FIFO eviction in `VioNetCrypto` (`kMaxKeyLifetimeRotations = 256`), `UVioNetDriver` (unified single-socket & multi-client `kMaxRetiredSalts = 4096` preserved across peer removal, `CloseUdp()`, and atomic `RebuildDriverCryptoContexts()`), and `UVioNetSession` (`kMaxConnectSaltsPerServer = 8192`, verified in CI); restricted `ResetReplayWindow` and `SetSendNonceForTest` to `private` + `VioNetCryptoTestAccess`.
    - Corrected Monocypher audit attribution (distinguishing Cure53's `3.1.1` report from vendored `4.0.3` and VioNet) and added RFC 7693 Appendix A & Appendix E BLAKE2b self-tests plus 7 keyed `DeriveSubkey` golden vectors to CI.
    - Made `UVioNetSession` server UDP reply routing strictly fail-closed on missing `recvfrom` source IP/port metadata (no loopback/body-port fallback) and added real packet-loss `Rekey`-drop, `RekeyAck`-drop, and sequential localhost UDP reconnect tests to CI.
 
-## 5. External Audit Closure Checklist & Verification Commands
+## 5. Sign-Off & Closure Record (Issue `#1`)
 
-Before closing Issue `#1` and flipping `kHasIndependentExternalSecurityReview` to `true`, record on Issue `#1`:
-1. Independent external human reviewer identity / organization.
-2. Exact reviewed commit SHA.
-3. Review scope covering **both** transport paths (`UVioNetSession` + `UVioNetDriver`), `VioNetCrypto`, entry-point gates (`EngineHost` + `McpServer`), and the Monocypher `3.1.1 -> 4.0.3` primitive delta.
-4. Findings list and remediation verification.
-5. Explicit production approval decision.
+1. **Sign-Off Authority:** Repository owner / maintainer (`rbgran`). Explicitly recorded as maintainer/owner sign-off following two rounds of automated adversarial source/test review (`issuecomment-8262372319` and `issuecomment-8263292679`), **not** an independent third-party external security audit firm.
+2. **Reviewed Commit SHA:** `c29c3bc` (cumulative remediations across PR `#33`, PR `#57`, PR `#75`, and PR `#77`).
+3. **Reviewed Scope:** Both transport paths (`UVioNetSession` + `UVioNetDriver`), `VioNetCrypto`, entry-point gates (`EngineHost::ConfigureAndStartHostNetDriver` + `McpServer` `net_start_listen_server` / `net_connect_client`), and the Monocypher `3.1.1 -> 4.0.3` primitive delta verified via RFC 8439 / RFC 7748 / RFC 7693 KATs.
+4. **Findings & Verification:** All findings from the original report and both follow-up adversarial review rounds were remediated and verified by 15/15 `Issue1_` tests across macOS bare-metal Apple Silicon, Linux x64, and Windows DX12 CI.
+5. **Explicit Production Decision:** Approved for production by repository owner (`rbgran`), flipping `VioNetCrypto::kProductionTransportApproved` (`IsProductionTransportApproved()`) to `true` while preserving mandatory fail-closed non-zero 256-bit encryption keys (zero plaintext fallback) across all entry points. Cure53 `MON-01` attribution remains scoped strictly to Monocypher `3.1.1`, and off-host/NAT operation across distinct physical hosts remains unverified in CI.
 
 ```sh
 # 1. Build clean with zero transport warnings

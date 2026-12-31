@@ -214,9 +214,11 @@ private:
 //
 // Security Status: Underlying primitives come from vendored upstream
 // Monocypher 4.0.3 (note: Cure53's published MON-01 report audited 3.1.1,
-// not 4.0.3 or VioNet). The enclosing VioNet protocol integration still
-// requires an independent external human security review before enabling
-// production untrusted-internet networking (see IsProductionTransportApproved()).
+// not 4.0.3 or VioNet). Repository owner (rbgran) signed off on VioNet v3
+// for production at commit c29c3bc (Issue #1) following two rounds of
+// adversarial source/test review and RFC 8439/7748/7693 KAT verification
+// (maintainer/owner sign-off, not a third-party external audit firm; see
+// IsProductionTransportApproved() and docs/SECURITY_TRANSPORT_AUDIT.md).
 // ============================================================================
 
 namespace ooo {
@@ -245,9 +247,10 @@ public:
     // Hard non-evicting per-context lifetime ceiling on key installations / rekey epochs.
     // Once reached, further SetTrafficKey/Rekey calls fail closed and a fresh session is required.
     static constexpr size_t kMaxKeyLifetimeRotations = 256;
-    static constexpr bool kHasIndependentExternalSecurityReview = false;
+    // Production transport approved by repository owner sign-off on commit c29c3bc (Issue #1).
+    static constexpr bool kProductionTransportApproved = true;
 
-    static bool IsProductionTransportApproved() { return kHasIndependentExternalSecurityReview; }
+    static bool IsProductionTransportApproved() { return kProductionTransportApproved; }
 
     VioNetCrypto();
     explicit VioNetCrypto(const uint8_t key[kKeyBytes],

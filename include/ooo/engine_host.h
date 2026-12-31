@@ -42,8 +42,10 @@ struct RunOptions {
     std::string connect_host;
     uint16_t connect_port = 0;
     std::string net_key_hex;
-    // Explicit isolated development opt-in for unapproved transport (Issue #1).
-    // Production entry points fail closed while VioNetCrypto::IsProductionTransportApproved() is false.
+    // Explicit isolated development opt-in for unapproved transport builds (Issue #1).
+    // Production entry points enforce VioNetCrypto::IsProductionTransportApproved()
+    // (currently true via owner sign-off on c29c3bc) and always require a valid
+    // non-zero 64-hex-char encryption key with zero plaintext fallback.
     bool allow_unapproved_dev_net = false;
     std::vector<std::string> project_args;
 };
@@ -75,8 +77,9 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
 int RunProject(const RunOptions& opts);
 
 // Fail-closed networking entry point used by RunProject (dedicated server or client).
-// Enforces VioNetCrypto::IsProductionTransportApproved() unless opts.allow_unapproved_dev_net
-// is explicitly set, and requires a valid non-zero 64-hex-char encryption key (no plaintext fallback).
+// Enforces VioNetCrypto::IsProductionTransportApproved() (currently true via Issue #1
+// owner sign-off) unless opts.allow_unapproved_dev_net is explicitly set, and always
+// requires a valid non-zero 64-hex-char encryption key (no plaintext fallback).
 bool ConfigureAndStartHostNetDriver(UWorld* world,
                                     const RunOptions& opts,
                                     UVioNetDriver*& out_driver,

@@ -415,9 +415,88 @@ FVioVisualDiffMetrics ComputeImageVisualDiff(const uint8_t* rgba_a,
                                              int width,
                                              int height);
 
+// ============================================================================
+// Issue #24: Standalone CUDA Direct Visibility-Buffer + PBR Rendering Backend
+// ============================================================================
+static constexpr uint32_t kCudaDrawFlagMasked      = 1u << 0;
+static constexpr uint32_t kCudaDrawFlagTranslucent = 1u << 1;
+static constexpr uint32_t kCudaDrawFlagCastShadow  = 1u << 2;
+
+struct alignas(16) CudaDirectDrawDesc {
+    const GpuVertex* d_verts = nullptr;
+    const uint32_t*  d_indices = nullptr;
+    uint32_t         vertex_count = 0;
+    uint32_t         first_index = 0;
+    uint32_t         index_count = 0;
+    uint32_t         draw_index = 0;
+    GpuDrawUniforms  uniforms{};
+    const uint8_t*   d_albedo_rgba8 = nullptr;
+    int              albedo_w = 0;
+    int              albedo_h = 0;
+    const uint8_t*   d_normal_rgba8 = nullptr;
+    int              normal_w = 0;
+    int              normal_h = 0;
+    const uint8_t*   d_rough_rgba8 = nullptr;
+    int              rough_w = 0;
+    int              rough_h = 0;
+    uint32_t         actor_pick_id = 0;
+    uint32_t         flags = 0;
+    float            opacity_mask_clip = 0.3333f;
+    uint32_t         pad = 0;
+};
+
+struct alignas(16) CudaHudQuadGpu {
+    float          x = 0.f, y = 0.f, w = 0.f, h = 0.f;
+    float          r = 1.f, g = 1.f, b = 1.f, a = 1.f;
+    float          u0 = 0.f, v0 = 0.f, u1 = 1.f, v1 = 1.f;
+    uint32_t       is_text = 0;
+    int            tex_w = 0;
+    int            tex_h = 0;
+    uint32_t       pad = 0;
+    const uint8_t* d_tex_rgba8 = nullptr;
+};
+
+struct CudaDirectRenderStats {
+    uint32_t draws_submitted = 0;
+    uint32_t tris_processed = 0;
+    uint32_t large_tris = 0;
+    uint32_t pixels_shaded = 0;
+    uint32_t shadow_tris = 0;
+    uint32_t rt_shadow_rays = 0;
+    float    gpu_ms = 0.0f;
+};
+
 // Direct CUDA compute dispatch entrypoints (implemented in kernels/*.cu when OOOVIO_ENABLE_CUDA=1)
 #ifdef OOOVIO_ENABLE_CUDA
 extern "C" {
+int ooovio_cuda_direct_render_frame(const GpuFrameConstants* d_frame,
+                                    const CudaDirectDrawDesc* d_draws,
+                                    uint32_t draw_count,
+                                    uint32_t total_tris,
+                                    uint32_t total_shadow_tris,
+                                    int width,
+                                    int height,
+                                    int shadow_res,
+                                    uint64_t* d_visbuf,
+                                    uint32_t* d_shadow_depth,
+                                    uint32_t* d_large_tris,
+                                    uint32_t* d_large_count,
+                                    uint32_t max_large_tris,
+                                    uint8_t* d_color_rgba8,
+                                    uint32_t* d_pick_id,
+                                    const BVHNode* d_bvh_nodes,
+                                    uint32_t bvh_node_count,
+                                    const BVHTriangle* d_bvh_tris,
+                                    const uint32_t* d_bvh_tri_indices,
+                                    CudaDirectRenderStats* d_stats,
+                                    void* cuda_stream);
+
+int ooovio_cuda_hud_overlay(const CudaHudQuadGpu* d_quads,
+                            uint32_t quad_count,
+                            uint8_t* d_color_rgba8,
+                            int width,
+                            int height,
+                            void* cuda_stream);
 int ooovio_cuda_vsm_mark_pages(const float* d_depth_buffer, int width, int height,
                                const GpuMat4* d_inv_view_proj,
                                const float camera_pos[3],

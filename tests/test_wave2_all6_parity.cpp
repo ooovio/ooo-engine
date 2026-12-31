@@ -715,6 +715,17 @@ OOO_TEST(Wave2_Track5_DedicatedServerImpairedMultiplayer) {
     auto* srv_net = NewObject<UVioNetDriver>(nullptr, TEXT("Wave2_DedicatedSrvNet"));
     auto* c1_net  = NewObject<UVioNetDriver>(nullptr, TEXT("Wave2_Client1Net"));
     auto* c2_net  = NewObject<UVioNetDriver>(nullptr, TEXT("Wave2_Client2Net"));
+
+    // 32-byte authenticated encryption key shared across server & clients
+    std::vector<uint8_t> key(32);
+    for (size_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0x31u + i * 3u);
+    srv_net->SetAllowUnapprovedDevelopmentTransport(true);
+    c1_net->SetAllowUnapprovedDevelopmentTransport(true);
+    c2_net->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(srv_net->SetEncryptionKey(key.data()));
+    CHECK(c1_net->SetEncryptionKey(key.data()));
+    CHECK(c2_net->SetEncryptionKey(key.data()));
+
     CHECK(srv_net->EnableMultiClientServer(0));
     const uint16_t srv_port = srv_net->GetBoundUdpPort();
     CHECK(srv_port > 0u);
@@ -722,13 +733,6 @@ OOO_TEST(Wave2_Track5_DedicatedServerImpairedMultiplayer) {
     CHECK(c2_net->BindUdp(0));
     CHECK(c1_net->SetRemoteUdp("127.0.0.1", srv_port));
     CHECK(c2_net->SetRemoteUdp("127.0.0.1", srv_port));
-
-    // 32-byte authenticated encryption key shared across server & clients
-    std::vector<uint8_t> key(32);
-    for (size_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0x31u + i * 3u);
-    srv_net->SetEncryptionKey(key.data());
-    c1_net->SetEncryptionKey(key.data());
-    c2_net->SetEncryptionKey(key.data());
 
     // 100ms RTT (50ms one-way), 10ms jitter, 5% packet loss, 2% reorder
     FVioNetImpairmentConfig imp_srv{0.05f, 0.02f, 50.0f, 10.0f, 0x11112222ULL};

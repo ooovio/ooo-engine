@@ -74,13 +74,15 @@ OOO_TEST(MultiProc_UPropertyReplicatedEncryptedUdpSync) {
     for (uint8_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0xA0u + i);
 
     auto* server_drv = NewObject<UVioNetDriver>(server_world, TEXT("ListenServer"));
-    server_drv->SetEncryptionKey(key);
+    server_drv->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(server_drv->SetEncryptionKey(key));
     CHECK(server_drv->EnableMultiClientServer(0));
     const uint16_t srv_port = server_drv->GetBoundUdpPort();
     CHECK(srv_port > 0);
 
     auto* client_drv = NewObject<UVioNetDriver>(client_world, TEXT("UdpClient"));
-    client_drv->SetEncryptionKey(key);
+    client_drv->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(client_drv->SetEncryptionKey(key));
     CHECK(client_drv->BindUdp(0));
     CHECK(client_drv->SetRemoteUdp("127.0.0.1", srv_port));
 
@@ -139,9 +141,15 @@ OOO_TEST(MultiProc_AutoProxySpawnAndPredictionConvergence) {
     root_sc->RegisterComponent();
     srv_actor->SetActorLocation(FVector(300.0, -150.0, 25.0));
 
+    uint8_t key2[32];
+    for (uint8_t i = 0; i < 32; ++i) key2[i] = static_cast<uint8_t>(0xB0u + i);
     auto* server_drv = NewObject<UVioNetDriver>(server_world, TEXT("SrvDrv"));
+    server_drv->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(server_drv->SetEncryptionKey(key2));
     CHECK(server_drv->EnableMultiClientServer(0));
     auto* client_drv = NewObject<UVioNetDriver>(client_world, TEXT("CliDrv"));
+    client_drv->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(client_drv->SetEncryptionKey(key2));
     CHECK(client_drv->BindUdp(0));
     CHECK(client_drv->SetRemoteUdp("127.0.0.1", server_drv->GetBoundUdpPort()));
 

@@ -718,6 +718,92 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
     return true;
 }
 
+bool ConfigureAndStartHostNetDriver(UWorld* world,
+                                    const RunOptions& opts,
+                                    UVioNetDriver*& out_driver,
+                                    std::string& out_mode,
+                                    std::string& out_error) {
+    out_driver = nullptr;
+    out_mode = "standalone";
+    out_error.clear();
+
+    if (!opts.dedicated_server && opts.connect_host.empty()) {
+        return true;
+    }
+
+    if (!opts.allow_unapproved_dev_net && !VioNetCrypto::IsProductionTransportApproved()) {
+        out_error = "Production transport is not externally approved (Issue #1). "
+                    "Pass --allow-unapproved-dev-net only for isolated local development/testing.";
+        return false;
+    }
+
+    if (opts.net_key_hex.size() != 64u) {
+        out_error = "Valid non-zero 64-hex-char --net-key is required; plaintext UDP fallback is disabled.";
+        return false;
+    }
+    uint8_t net_key[32]{};
+    uint8_t non_zero = 0;
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < 32u; ++i) {
+        const int hi = hexVal(opts.net_key_hex[i * 2]);
+        const int lo = hexVal(opts.net_key_hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            VioNetCrypto::WipeMemory(net_key, sizeof(net_key));
+            out_error = "Malformed --net-key hex string; plaintext UDP fallback is disabled.";
+            return false;
+        }
+        net_key[i] = static_cast<uint8_t>((hi << 4) | lo);
+        non_zero |= net_key[i];
+    }
+    if (non_zero == 0) {
+        VioNetCrypto::WipeMemory(net_key, sizeof(net_key));
+        out_error = "All-zero --net-key is rejected; plaintext UDP fallback is disabled.";
+        return false;
+    }
+
+    UVioNetDriver* drv = NewObject<UVioNetDriver>(world, TEXT("RunNetDriver"));
+    drv->SetRequireProductionApprovedTransport(!opts.allow_unapproved_dev_net);
+    drv->SetAllowInsecurePlaintextForDevelopment(false);
+    const bool key_ok = drv->SetEncryptionKey(net_key);
+    VioNetCrypto::WipeMemory(net_key, sizeof(net_key));
+    if (!key_ok) {
+        out_error = "Failed to install authenticated encryption key on UVioNetDriver.";
+        return false;
+    }
+
+    if (opts.dedicated_server) {
+        if (!drv->EnableMultiClientServer(opts.listen_port)) {
+            drv->CloseUdp();
+            out_error = "Failed to bind encrypted dedicated server UDP socket.";
+            return false;
+        }
+        out_mode = "dedicated_server";
+        out_driver = drv;
+        return true;
+    }
+
+    if (opts.connect_port == 0u) {
+        out_error = "Non-zero connect_port is required for UDP client connection.";
+        return false;
+    }
+    if (!drv->BindUdp(0) || !drv->SetRemoteUdp(opts.connect_host, opts.connect_port)) {
+        drv->CloseUdp();
+        out_error = "Failed to bind/connect encrypted client UDP socket.";
+        return false;
+    }
+    const std::string hello = "hello";
+    drv->SendRpc(drv->DriverId, "__vio_hello",
+                 std::vector<uint8_t>(hello.begin(), hello.end()), true);
+    out_mode = "client";
+    out_driver = drv;
+    return true;
+}
+
 int RunProject(const RunOptions& opts) {
     FPlatformMisc::ResetExitRequest();
 
@@ -780,44 +866,19 @@ int RunProject(const RunOptions& opts) {
     APlayerController* pc = boot.player_controller;
     AHUD* hud = boot.hud;
 
-    auto parseHexKey32 = [](const std::string& hex, uint8_t out_key[32]) -> bool {
-        if (hex.size() != 64u) return false;
-        auto hexVal = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-            return -1;
-        };
-        for (size_t i = 0; i < 32u; ++i) {
-            int hi = hexVal(hex[i * 2]), lo = hexVal(hex[i * 2 + 1]);
-            if (hi < 0 || lo < 0) return false;
-            out_key[i] = static_cast<uint8_t>((hi << 4) | lo);
-        }
-        return true;
-    };
-
     UVioNetDriver* net_drv = nullptr;
     FVioAuthoritativeMovementSession auth_move;
     FVioAuthoritativeCombatSession auth_combat;
     std::string net_mode = "standalone";
-    if (opts.dedicated_server || !opts.connect_host.empty()) {
-        net_drv = NewObject<UVioNetDriver>(world, TEXT("RunNetDriver"));
-        uint8_t net_key[32]{};
-        if (parseHexKey32(opts.net_key_hex, net_key)) {
-            net_drv->SetEncryptionKey(net_key);
-        }
-        if (opts.dedicated_server) {
-            if (net_drv->EnableMultiClientServer(opts.listen_port)) {
-                net_mode = "dedicated_server";
-            }
-        } else if (!opts.connect_host.empty() && opts.connect_port > 0) {
-            if (net_drv->BindUdp(0) && net_drv->SetRemoteUdp(opts.connect_host, opts.connect_port)) {
-                net_mode = "client";
-                const std::string hello = "hello";
-                net_drv->SendRpc(net_drv->DriverId, "__vio_hello",
-                                 std::vector<uint8_t>(hello.begin(), hello.end()), true);
-            }
-        }
+    std::string net_err;
+    if (!ConfigureAndStartHostNetDriver(world, opts, net_drv, net_mode, net_err)) {
+        Telemetry::Get().EmitLog("LogOooNet", LogSeverity::Error,
+                                 "Refusing UDP networking startup: " + net_err);
+        renderer.Shutdown();
+        window.Destroy();
+        return 1;
+    }
+    if (net_drv) {
         if (auto* ch = Cast<ACharacter>(boot.player_pawn)) {
             auth_move.BindCharacter(ch->ObjectId, ch);
             auto* asc = ch->FindComponentByClass<UAbilitySystemComponent>();

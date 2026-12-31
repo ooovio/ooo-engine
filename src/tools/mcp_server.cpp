@@ -3183,25 +3183,44 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
     if (tool_name == "net_start_listen_server") {
         const uint16_t port = static_cast<uint16_t>(std::max(0, static_cast<int>(GetNum(args, "port", 0.0))));
         const std::string key_hex = GetStr(args, "encryption_key_hex", "");
+        const bool allow_dev = GetBool(args, "allow_unapproved_dev_transport", false);
+        if (!allow_dev && !VioNetCrypto::IsProductionTransportApproved()) {
+            return "{\"ok\":false,\"error\":\"Production transport is not externally approved (Issue #1). Pass allow_unapproved_dev_transport=true only for isolated local development/testing.\"}";
+        }
+        uint8_t key[32]{};
+        bool valid_key = (key_hex.size() == 64u);
+        uint8_t non_zero = 0;
+        if (valid_key) {
+            for (size_t i = 0; i < 32u; ++i) {
+                auto hexNib = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+                    return -1;
+                };
+                const int hi = hexNib(key_hex[i * 2]), lo = hexNib(key_hex[i * 2 + 1]);
+                if (hi < 0 || lo < 0) { valid_key = false; break; }
+                key[i] = static_cast<uint8_t>((hi << 4) | lo);
+                non_zero |= key[i];
+            }
+            if (non_zero == 0) valid_key = false;
+        }
+        if (!valid_key) {
+            VioNetCrypto::WipeMemory(key, sizeof(key));
+            return "{\"ok\":false,\"error\":\"Valid non-zero 64-hex-char encryption_key_hex is required; plaintext UDP fallback is disabled.\"}";
+        }
         if (net_driver_ && IsValid(net_driver_)) net_driver_->CloseUdp();
         net_driver_ = NewObject<UVioNetDriver>(world_, TEXT("McpListenServerDriver"));
-        bool encrypted = false;
-        if (key_hex.size() == 64u) {
-            uint8_t key[32]{};
-            bool valid_hex = true;
-            for (size_t i = 0; i < 32u; ++i) {
-                char buf[3] = {key_hex[i * 2], key_hex[i * 2 + 1], '\0'};
-                char* endp = nullptr;
-                long v = std::strtol(buf, &endp, 16);
-                if (endp != buf + 2 || v < 0 || v > 255) { valid_hex = false; break; }
-                key[i] = static_cast<uint8_t>(v);
-            }
-            if (valid_hex) {
-                net_driver_->SetEncryptionKey(key);
-                encrypted = true;
-            }
+        net_driver_->SetRequireProductionApprovedTransport(!allow_dev);
+        net_driver_->SetAllowInsecurePlaintextForDevelopment(false);
+        const bool encrypted = net_driver_->SetEncryptionKey(key);
+        VioNetCrypto::WipeMemory(key, sizeof(key));
+        const bool ok = encrypted && net_driver_->EnableMultiClientServer(port);
+        if (!ok) {
+            net_driver_->CloseUdp();
+            net_driver_ = nullptr;
+            return "{\"ok\":false,\"error\":\"Failed to start encrypted UDP listen server.\"}";
         }
-        bool ok = net_driver_->EnableMultiClientServer(port);
         {
             FVioNetImpairmentConfig imp{};
             imp.base_latency_ms = static_cast<float>(GetNum(args, "base_latency_ms", 0.0));
@@ -3213,10 +3232,10 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
             }
         }
         std::ostringstream ss;
-        ss << "{\"ok\":" << (ok ? "true" : "false")
+        ss << "{\"ok\":true"
            << ",\"driver_id\":\"" << net_driver_->DriverId.ToString()
            << "\",\"bound_port\":" << net_driver_->GetBoundUdpPort()
-           << ",\"encrypted\":" << (encrypted ? "true" : "false") << "}";
+           << ",\"encrypted\":true}";
         return ss.str();
     }
 
@@ -3226,25 +3245,47 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         const uint16_t port = static_cast<uint16_t>(std::max(0, static_cast<int>(GetNum(args, "port", 0.0))));
         const uint16_t local_port = static_cast<uint16_t>(std::max(0, static_cast<int>(GetNum(args, "local_port", 0.0))));
         const std::string key_hex = GetStr(args, "encryption_key_hex", "");
+        const bool allow_dev = GetBool(args, "allow_unapproved_dev_transport", false);
+        if (!allow_dev && !VioNetCrypto::IsProductionTransportApproved()) {
+            return "{\"ok\":false,\"error\":\"Production transport is not externally approved (Issue #1). Pass allow_unapproved_dev_transport=true only for isolated local development/testing.\"}";
+        }
+        if (host.empty() || port == 0u) {
+            return "{\"ok\":false,\"error\":\"Valid non-empty host and non-zero port are required.\"}";
+        }
+        uint8_t key[32]{};
+        bool valid_key = (key_hex.size() == 64u);
+        uint8_t non_zero = 0;
+        if (valid_key) {
+            for (size_t i = 0; i < 32u; ++i) {
+                auto hexNib = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+                    return -1;
+                };
+                const int hi = hexNib(key_hex[i * 2]), lo = hexNib(key_hex[i * 2 + 1]);
+                if (hi < 0 || lo < 0) { valid_key = false; break; }
+                key[i] = static_cast<uint8_t>((hi << 4) | lo);
+                non_zero |= key[i];
+            }
+            if (non_zero == 0) valid_key = false;
+        }
+        if (!valid_key) {
+            VioNetCrypto::WipeMemory(key, sizeof(key));
+            return "{\"ok\":false,\"error\":\"Valid non-zero 64-hex-char encryption_key_hex is required; plaintext UDP fallback is disabled.\"}";
+        }
         if (net_driver_ && IsValid(net_driver_)) net_driver_->CloseUdp();
         net_driver_ = NewObject<UVioNetDriver>(world_, TEXT("McpClientNetDriver"));
-        bool encrypted = false;
-        if (key_hex.size() == 64u) {
-            uint8_t key[32]{};
-            bool valid_hex = true;
-            for (size_t i = 0; i < 32u; ++i) {
-                char buf[3] = {key_hex[i * 2], key_hex[i * 2 + 1], '\0'};
-                char* endp = nullptr;
-                long v = std::strtol(buf, &endp, 16);
-                if (endp != buf + 2 || v < 0 || v > 255) { valid_hex = false; break; }
-                key[i] = static_cast<uint8_t>(v);
-            }
-            if (valid_hex) {
-                net_driver_->SetEncryptionKey(key);
-                encrypted = true;
-            }
+        net_driver_->SetRequireProductionApprovedTransport(!allow_dev);
+        net_driver_->SetAllowInsecurePlaintextForDevelopment(false);
+        const bool encrypted = net_driver_->SetEncryptionKey(key);
+        VioNetCrypto::WipeMemory(key, sizeof(key));
+        const bool ok = encrypted && net_driver_->BindUdp(local_port) && net_driver_->SetRemoteUdp(host, port);
+        if (!ok) {
+            net_driver_->CloseUdp();
+            net_driver_ = nullptr;
+            return "{\"ok\":false,\"error\":\"Failed to bind/connect encrypted UDP client.\"}";
         }
-        bool ok = net_driver_->BindUdp(local_port) && net_driver_->SetRemoteUdp(host, port);
         {
             FVioNetImpairmentConfig imp{};
             imp.base_latency_ms = static_cast<float>(GetNum(args, "base_latency_ms", 0.0));
@@ -3255,19 +3296,17 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
                 net_driver_->SetImpairmentConfig(imp);
             }
         }
-        if (ok) {
-            // Send lightweight hello RPC so listen server auto-registers this UDP client immediately
-            const std::string hello = "hello";
-            std::vector<uint8_t> payload(hello.begin(), hello.end());
-            net_driver_->SendRpc(net_driver_->DriverId, "__vio_hello", payload, true);
-        }
+        // Send lightweight hello RPC so listen server auto-registers this UDP client immediately
+        const std::string hello = "hello";
+        std::vector<uint8_t> payload(hello.begin(), hello.end());
+        net_driver_->SendRpc(net_driver_->DriverId, "__vio_hello", payload, true);
         std::ostringstream ss;
-        ss << "{\"ok\":" << (ok ? "true" : "false")
+        ss << "{\"ok\":true"
            << ",\"driver_id\":\"" << net_driver_->DriverId.ToString()
            << "\",\"bound_port\":" << net_driver_->GetBoundUdpPort()
            << ",\"remote_host\":\"" << EscapeJsonStr(host)
            << "\",\"remote_port\":" << port
-           << ",\"encrypted\":" << (encrypted ? "true" : "false") << "}";
+           << ",\"encrypted\":true}";
         return ss.str();
     }
 
@@ -7365,8 +7404,8 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"ui_create_widget","description":"Create and mount a live VioUI viewport widget (CanvasPanel, NineSliceBox, RichTextBlock, Slider, CheckBox, optional clickable Button) rendered with smooth SDF typography.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"rich_text":{"type":"string"},"slider_value":{"type":"number"},"checked":{"type":"boolean"},"button_name":{"type":"string"},"button_label":{"type":"string"}}}},
     {"name":"ui_click_widget","description":"Click a live viewport UMG/VioUI widget by registered widget_name or viewport screen coordinates (x, y), firing OnPressed/OnClicked and any bound Blueprint VM event.","inputSchema":{"type":"object","properties":{"widget_name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}}}},
     {"name":"ui_list_viewport_widgets","description":"List all active viewport UUserWidgets along with named progress bar percents and text block values.","inputSchema":{"type":"object","properties":{}}},
-    {"name":"net_start_listen_server","description":"Start an encrypted multi-client UDP Listen Server (UVioNetDriver) on the requested port (0 for ephemeral).","inputSchema":{"type":"object","properties":{"port":{"type":"integer"},"encryption_key_hex":{"type":"string"}}}},
-    {"name":"net_connect_client","description":"Bind a UDP client socket, connect to a remote listen server host:port with optional 32-byte VioNetCrypto hex key, and send initial handshake RPC.","inputSchema":{"type":"object","required":["host","port"],"properties":{"host":{"type":"string"},"port":{"type":"integer"},"local_port":{"type":"integer"},"encryption_key_hex":{"type":"string"}}}},
+    {"name":"net_start_listen_server","description":"Start an encrypted multi-client UDP Listen Server (UVioNetDriver) on the requested port (0 for ephemeral). Fails closed without external transport approval unless allow_unapproved_dev_transport=true, and always requires a valid non-zero 64-hex-char encryption_key_hex.","inputSchema":{"type":"object","required":["encryption_key_hex"],"properties":{"port":{"type":"integer"},"encryption_key_hex":{"type":"string"},"allow_unapproved_dev_transport":{"type":"boolean"}}}},
+    {"name":"net_connect_client","description":"Bind an encrypted UDP client socket, connect to a remote listen server host:port with a required non-zero 64-hex-char VioNetCrypto key, and send initial handshake RPC. Fails closed without external transport approval unless allow_unapproved_dev_transport=true.","inputSchema":{"type":"object","required":["host","port","encryption_key_hex"],"properties":{"host":{"type":"string"},"port":{"type":"integer"},"local_port":{"type":"integer"},"encryption_key_hex":{"type":"string"},"allow_unapproved_dev_transport":{"type":"boolean"}}}},
     {"name":"net_send_rpc","description":"Send a reliable or unreliable RPC over the active UDP net driver to the server or a specific/all connected clients.","inputSchema":{"type":"object","required":["function_name"],"properties":{"target_actor_id":{"type":"string"},"function_name":{"type":"string"},"payload":{"type":"string"},"reliable":{"type":"boolean"},"client_id":{"type":"string"}}}},
     {"name":"net_poll_sync","description":"Tick the active UDP net driver, optionally map remote-to-local actor UUIDv7 aliases, poll/apply incoming actor transform + UPROPERTY(Replicated) deltas and RPCs into the live world, and optionally broadcast actor deltas.","inputSchema":{"type":"object","properties":{"dt_seconds":{"type":"number"},"replicate_actor_id":{"type":"string"},"broadcast_all_actors":{"type":"boolean"},"map_remote_actor_id":{"type":"string"},"map_local_actor_id":{"type":"string"},"actor_mappings":{"type":"array"}}}},
     {"name":"profiler_memory_breakdown","description":"Return per-UUIDv7 GPU VRAM breakdown by category, FVioTextureStreamingPool stats, and process RSS MB.","inputSchema":{"type":"object","properties":{}}},

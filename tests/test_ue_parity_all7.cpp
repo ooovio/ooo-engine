@@ -398,8 +398,10 @@ OOO_TEST(Parity3_DynamicMultiplayerActorSpawnDestroyAndSubobjectNetGuid) {
     auto* cli_net = NewObject<UVioNetDriver>(cli_world.get(), TEXT("DynCliNet"));
     uint8_t key[32];
     for (int i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0x55 + i);
-    srv_net->SetEncryptionKey(key);
-    cli_net->SetEncryptionKey(key);
+    srv_net->SetAllowUnapprovedDevelopmentTransport(true);
+    cli_net->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(srv_net->SetEncryptionKey(key));
+    CHECK(cli_net->SetEncryptionKey(key));
     CHECK(srv_net->EnableMultiClientServer(0));
     const uint16_t port = srv_net->GetBoundUdpPort();
     CHECK(cli_net->BindUdp(0));

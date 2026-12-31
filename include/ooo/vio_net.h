@@ -113,6 +113,8 @@ struct FVioRpcMessage {
     uint32_t seq = 0;
     std::vector<uint8_t> payload;
     ooo::Uuid7 sender_client_id = ooo::Uuid7::Nil();
+    std::string source_host;
+    uint16_t source_port = 0;
 };
 
 struct FVioNetPacket {
@@ -121,6 +123,8 @@ struct FVioNetPacket {
     uint64_t ack_bits = 0;
     std::vector<uint8_t> data;
     ooo::Uuid7 source_client_id = ooo::Uuid7::Nil();
+    std::string source_host;
+    uint16_t source_port = 0;
 };
 
 // ============================================================================
@@ -153,18 +157,28 @@ public:
     void CloseUdp();
     bool IsUdpBound() const { return UdpFd_ >= 0; }
     uint16_t GetBoundUdpPort() const { return BoundUdpPort_; }
+    std::string GetRemoteUdpHost() const;
+    uint16_t GetRemoteUdpPort() const { return RemoteUdpPort_; }
 
-    // Authenticated datagram encryption (directional per-peer VioNetCrypto with 128-bit salts & anti-replay)
+    // Authenticated datagram encryption (directional per-peer VioNetCrypto with 128-bit salts & anti-replay).
+    // Hard non-evicting ceiling of kMaxRetiredSalts salt rotations per master key; once reached,
+    // a new distinct master key must be installed via SetEncryptionKey().
     static constexpr size_t kDriverSaltBytes = 16;
     static constexpr size_t kMaxRetiredSalts = 4096;
-    void SetEncryptionKey(const uint8_t key[32]);
+    bool SetEncryptionKey(const uint8_t key[32]);
     void ClearEncryptionKey();
     bool Rekey();
     bool IsEncryptionEnabled() const { return bEncryptionEnabled_; }
     void SetTransportRole(EVioNetDriverRole role);
     EVioNetDriverRole GetTransportRole() const { return TransportRole_; }
+    // Production approval is required by default (fail-closed); development callers must opt out explicitly.
     void SetRequireProductionApprovedTransport(bool bRequire) { bRequireProductionApprovedTransport_ = bRequire; }
     bool GetRequireProductionApprovedTransport() const { return bRequireProductionApprovedTransport_; }
+    void SetAllowUnapprovedDevelopmentTransport(bool bAllow) { bRequireProductionApprovedTransport_ = !bAllow; }
+    void SetAllowInsecurePlaintextForDevelopment(bool bAllow) { bAllowInsecurePlaintextForDevelopment_ = bAllow; }
+    bool GetAllowInsecurePlaintextForDevelopment() const { return bAllowInsecurePlaintextForDevelopment_; }
+    size_t GetRetiredRecvSaltCount() const { return RetiredRecvSalts_.size(); }
+    size_t GetTxSaltRotationCount() const { return TxSaltRotationCount_; }
 
     // Deterministic simulated packet loss / jitter / reordering
     void SetImpairmentConfig(const FVioNetImpairmentConfig& cfg);
@@ -287,7 +301,7 @@ private:
         std::array<uint8_t, kDriverSaltBytes> recv_salt{};
         bool has_recv_salt = false;
         std::unordered_set<std::string> retired_recv_salts;
-        std::deque<std::string> retired_recv_salt_order;
+        size_t tx_salt_rotation_count = 0;
     };
 
     struct FDelayedOutbound {
@@ -318,7 +332,6 @@ private:
                          std::array<uint8_t, kDriverSaltBytes>& io_recv_salt,
                          bool& io_has_recv_salt,
                          std::unordered_set<std::string>& io_retired_salts,
-                         std::deque<std::string>& io_retired_order,
                          FVioNetPacket& out_pkt);
 
     void EnqueueIncoming(FVioNetPacket&& packet);
@@ -340,15 +353,16 @@ private:
 
     bool bMultiClientServer_ = false;
     bool bEncryptionEnabled_ = false;
-    bool bRequireProductionApprovedTransport_ = false;
+    bool bRequireProductionApprovedTransport_ = true;
+    bool bAllowInsecurePlaintextForDevelopment_ = false;
     EVioNetDriverRole TransportRole_ = EVioNetDriverRole::Auto;
     uint8_t EncryptionKey_[32]{};
     std::array<uint8_t, kDriverSaltBytes> TxSalt_{};
     bool bHasTxSalt_ = false;
+    size_t TxSaltRotationCount_ = 0;
     std::array<uint8_t, kDriverSaltBytes> RecvSalt_{};
     bool bHasRecvSalt_ = false;
     std::unordered_set<std::string> RetiredRecvSalts_;
-    std::deque<std::string> RetiredRecvSaltOrder_;
     std::unique_ptr<VioNetCrypto> SendCrypto_;
     std::unique_ptr<VioNetCrypto> RecvCrypto_;
 

@@ -431,8 +431,10 @@ OOO_TEST(Front4_MultiProcessUdpReplicationAndDx12CudaParity) {
     auto* cli_net = NewObject<UVioNetDriver>(client_world.get(), TEXT("CliNet"));
     uint8_t key[32];
     for (int i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0x31 + i);
-    srv_net->SetEncryptionKey(key);
-    cli_net->SetEncryptionKey(key);
+    srv_net->SetAllowUnapprovedDevelopmentTransport(true);
+    cli_net->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(srv_net->SetEncryptionKey(key));
+    CHECK(cli_net->SetEncryptionKey(key));
     CHECK(srv_net->EnableMultiClientServer(0));
     const uint16_t srv_port = srv_net->GetBoundUdpPort();
     CHECK(srv_port > 0);

@@ -1054,7 +1054,7 @@ OOO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
 
     // 1. Start encrypted UDP multi-client dedicated server on ephemeral OS port
     auto srv_net = srv_proc.CallTool("net_start_listen_server",
-        "{\"port\":0,\"encryption_key_hex\":\"" + net_key + "\"}");
+        "{\"port\":0,\"encryption_key_hex\":\"" + net_key + "\",\"allow_unapproved_dev_transport\":true}");
     CHECK(srv_net.IsValid() && srv_net->GetBoolField(TEXT("ok")));
     if (!srv_net.IsValid()) {
         srv_proc.Stop();
@@ -1067,9 +1067,11 @@ OOO_TEST(Wave3_Track6_LiveThreeProcessDedicatedServerCoOp) {
 
     // 2. Connect Client 1 and Client 2 to Dedicated Server over real localhost UDP
     auto c1_net = cli1_proc.CallTool("net_connect_client",
-        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(srv_port) + ",\"encryption_key_hex\":\"" + net_key + "\"}");
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(srv_port) +
+        ",\"encryption_key_hex\":\"" + net_key + "\",\"allow_unapproved_dev_transport\":true}");
     auto c2_net = cli2_proc.CallTool("net_connect_client",
-        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(srv_port) + ",\"encryption_key_hex\":\"" + net_key + "\"}");
+        "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(srv_port) +
+        ",\"encryption_key_hex\":\"" + net_key + "\",\"allow_unapproved_dev_transport\":true}");
     CHECK(c1_net.IsValid() && c1_net->GetBoolField(TEXT("ok")));
     CHECK(c2_net.IsValid() && c2_net->GetBoolField(TEXT("ok")));
 

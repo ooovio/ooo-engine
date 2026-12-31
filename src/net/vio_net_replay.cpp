@@ -778,7 +778,6 @@ void UVioNetSession::Disconnect() {
     }
     Clients_.clear();
     TimedOutClientIds_.clear();
-    RecentConnectSalts_.clear();
     RecentConnectSaltSet_.clear();
 
     for (UVioNetDriver* d : ServerLoopbackDrivers_) {
@@ -812,6 +811,12 @@ void UVioNetSession::Disconnect() {
     ClientHandshakeRecvCrypto_.Clear();
     ClientSessionSendCrypto_.Clear();
     ClientSessionRecvCrypto_.Clear();
+    // Fresh session contexts for any future reconnect (which uses a fresh ClientId,
+    // fresh 128-bit ConnectSalt, and fresh X25519 ephemeral keypair).
+    ClientHandshakeSendCrypto_ = VioNetCrypto();
+    ClientHandshakeRecvCrypto_ = VioNetCrypto();
+    ClientSessionSendCrypto_ = VioNetCrypto();
+    ClientSessionRecvCrypto_ = VioNetCrypto();
 
     Role_ = EVioNetSessionRole::None;
     ClientHandshakeState_ = EVioHandshakeState::Disconnected;
@@ -827,7 +832,17 @@ void UVioNetSession::Disconnect() {
     LocalCongestion_.Reset();
 }
 
-void UVioNetSession::StartServer(const uint8_t SharedKey[VioNetCrypto::kKeyBytes], double CellSizeCm) {
+static bool IsAllZeroSessionKey32(const uint8_t* Key) {
+    if (!Key) return true;
+    uint8_t acc = 0;
+    for (size_t i = 0; i < VioNetCrypto::kKeyBytes; ++i) acc |= Key[i];
+    return acc == 0;
+}
+
+bool UVioNetSession::StartServer(const uint8_t SharedKey[VioNetCrypto::kKeyBytes], double CellSizeCm) {
+    if (!SharedKey || IsAllZeroSessionKey32(SharedKey)) {
+        return false;
+    }
     Disconnect();
     Role_ = EVioNetSessionRole::Server;
     std::memcpy(SharedKey_.data(), SharedKey, VioNetCrypto::kKeyBytes);
@@ -835,14 +850,20 @@ void UVioNetSession::StartServer(const uint8_t SharedKey[VioNetCrypto::kKeyBytes
     ReplicationGraph_ = FVioReplicationGraph(CellSizeCm);
     ServerFrame_ = 0;
     RejectedFrameCount_ = 0;
+    return true;
 }
 
 bool UVioNetSession::StartServerUdp(uint16_t Port, const uint8_t SharedKey[VioNetCrypto::kKeyBytes], double CellSizeCm) {
     if (bRequireProductionApprovedTransport_ && !VioNetCrypto::IsProductionTransportApproved()) {
         return false;
     }
-    StartServer(SharedKey, CellSizeCm);
+    if (!StartServer(SharedKey, CellSizeCm)) {
+        return false;
+    }
     ServerUdpDriver_ = NewObject<UVioNetDriver>(this);
+    // UVioNetSession performs its own end-to-end VioNetCrypto v3 AEAD framing inside VioNetFrame RPCs.
+    ServerUdpDriver_->SetRequireProductionApprovedTransport(bRequireProductionApprovedTransport_);
+    ServerUdpDriver_->SetAllowInsecurePlaintextForDevelopment(true);
     if (!ServerUdpDriver_->BindUdp(Port)) {
         delete ServerUdpDriver_;
         ServerUdpDriver_ = nullptr;
@@ -853,7 +874,10 @@ bool UVioNetSession::StartServerUdp(uint16_t Port, const uint8_t SharedKey[VioNe
 }
 
 bool UVioNetSession::ConnectLoopbackToServer(UVioNetSession* Server, const uint8_t SharedKey[VioNetCrypto::kKeyBytes]) {
-    if (!Server || Server->Role_ != EVioNetSessionRole::Server) return false;
+    if (!Server || Server->Role_ != EVioNetSessionRole::Server ||
+        !SharedKey || IsAllZeroSessionKey32(SharedKey)) {
+        return false;
+    }
     Disconnect();
 
     Role_ = EVioNetSessionRole::Client;
@@ -895,6 +919,9 @@ bool UVioNetSession::ConnectUdp(const std::string& Host, uint16_t ServerPort, co
     if (bRequireProductionApprovedTransport_ && !VioNetCrypto::IsProductionTransportApproved()) {
         return false;
     }
+    if (!SharedKey || IsAllZeroSessionKey32(SharedKey)) {
+        return false;
+    }
     Disconnect();
     Role_ = EVioNetSessionRole::Client;
     std::memcpy(SharedKey_.data(), SharedKey, VioNetCrypto::kKeyBytes);
@@ -919,6 +946,8 @@ bool UVioNetSession::ConnectUdp(const std::string& Host, uint16_t ServerPort, co
     VioNetCrypto::WipeMemory(hs_s2c, sizeof(hs_s2c));
 
     ClientDriver_ = NewObject<UVioNetDriver>(this);
+    ClientDriver_->SetRequireProductionApprovedTransport(bRequireProductionApprovedTransport_);
+    ClientDriver_->SetAllowInsecurePlaintextForDevelopment(true);
     if (!ClientDriver_->BindUdp(0) || !ClientDriver_->SetRemoteUdp(Host, ServerPort)) {
         Disconnect();
         return false;
@@ -996,6 +1025,32 @@ uint16_t UVioNetSession::GetBoundUdpPort() const {
         return ClientDriver_->GetBoundUdpPort();
     }
     return 0;
+}
+
+std::string UVioNetSession::GetServerClientReplyHost(const ooo::Uuid7& ClientId) const {
+    auto it = Clients_.find(ClientId);
+    if (it == Clients_.end() || !it->second.Driver) return {};
+    return it->second.Driver->GetRemoteUdpHost();
+}
+
+uint16_t UVioNetSession::GetServerClientReplyPort(const ooo::Uuid7& ClientId) const {
+    auto it = Clients_.find(ClientId);
+    if (it == Clients_.end() || !it->second.Driver) return 0;
+    return it->second.Driver->GetRemoteUdpPort();
+}
+
+bool UVioNetSession::SetClientImpairmentConfig(const FVioNetImpairmentConfig& Cfg) {
+    if (!ClientDriver_) return false;
+    ClientDriver_->SetImpairmentConfig(Cfg);
+    return true;
+}
+
+bool UVioNetSession::SetServerClientImpairmentConfig(const ooo::Uuid7& ClientId,
+                                                     const FVioNetImpairmentConfig& Cfg) {
+    auto it = Clients_.find(ClientId);
+    if (it == Clients_.end() || !it->second.Driver) return false;
+    it->second.Driver->SetImpairmentConfig(Cfg);
+    return true;
 }
 
 bool UVioNetSession::SetServerClientViewPosition(const ooo::Uuid7& ClientId, const FVector& Pos) {
@@ -1174,7 +1229,8 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
                                            const std::vector<FVioRpcMessage>& Msgs,
                                            double NowSeconds) {
     for (const FVioRpcMessage& rpc : Msgs) {
-        if (rpc.payload.size() < 18u + VioNetCrypto::kOverheadBytes) {
+        if (rpc.function_name != "VioNetFrame" ||
+            rpc.payload.size() < 18u + VioNetCrypto::kOverheadBytes) {
             ++RejectedFrameCount_;
             continue;
         }
@@ -1245,9 +1301,10 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
                 continue;
             }
 
-            // Brand-new ClientId: reject any previously seen ConnectSalt in O(1)
+            // Brand-new ClientId: enforce non-evicting per-server ConnectSalt history
             const std::string saltKey(reinterpret_cast<const char*>(connectSalt.data()), connectSalt.size());
-            if (RecentConnectSaltSet_.find(saltKey) != RecentConnectSaltSet_.end()) {
+            if (RecentConnectSaltSet_.size() >= kMaxConnectSaltsPerServer ||
+                RecentConnectSaltSet_.find(saltKey) != RecentConnectSaltSet_.end()) {
                 ++RejectedFrameCount_;
                 continue;
             }
@@ -1303,15 +1360,21 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
             VioNetCrypto::WipeMemory(srvEphSec, sizeof(srvEphSec));
             if (srvChallengeNonce == 0) srvChallengeNonce = 1;
 
-            // Record authenticated ConnectSalt into O(1) anti-replay table
-            RecentConnectSaltSet_.insert(saltKey);
-            RecentConnectSalts_.push_back(connectSalt);
-            if (RecentConnectSalts_.size() > 8192u) {
-                const auto& oldest = RecentConnectSalts_.front();
-                RecentConnectSaltSet_.erase(
-                    std::string(reinterpret_cast<const char*>(oldest.data()), oldest.size()));
-                RecentConnectSalts_.pop_front();
+            // Resolve UDP reply endpoint from the observed recvfrom peer address (supports off-host & NAT)
+            std::string replyHost;
+            uint16_t replyPort = 0;
+            if (SourceDriver == ServerUdpDriver_) {
+                replyHost = !rpc.source_host.empty() ? rpc.source_host : std::string("127.0.0.1");
+                replyPort = (rpc.source_port > 0u) ? rpc.source_port : clientUdpPort;
+                if (replyPort == 0u) {
+                    VioNetCrypto::WipeMemory(sharedDh, sizeof(sharedDh));
+                    ++RejectedFrameCount_;
+                    continue;
+                }
             }
+
+            // Record authenticated ConnectSalt into non-evicting O(1) anti-replay table
+            RecentConnectSaltSet_.insert(saltKey);
 
             ServerClientPeer& peer = Clients_[clientId];
             peer.ClientId = clientId;
@@ -1326,14 +1389,24 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
             peer.HandshakeRecvCrypto = std::move(hsRecv);
             peer.HandshakeSendCrypto = std::move(hsSend);
 
-            if (SourceDriver == ServerUdpDriver_ && clientUdpPort > 0) {
+            if (SourceDriver == ServerUdpDriver_) {
                 if (peer.bOwnsDriver && peer.Driver) {
                     peer.Driver->CloseUdp();
                     delete peer.Driver;
                 }
                 peer.Driver = NewObject<UVioNetDriver>(this);
-                peer.Driver->BindUdp(0);
-                peer.Driver->SetRemoteUdp("127.0.0.1", clientUdpPort);
+                peer.Driver->SetRequireProductionApprovedTransport(bRequireProductionApprovedTransport_);
+                peer.Driver->SetAllowInsecurePlaintextForDevelopment(true);
+                if (!peer.Driver->BindUdp(0) || !peer.Driver->SetRemoteUdp(replyHost, replyPort)) {
+                    peer.Driver->CloseUdp();
+                    delete peer.Driver;
+                    peer.Driver = nullptr;
+                    peer.bOwnsDriver = false;
+                    Clients_.erase(clientId);
+                    VioNetCrypto::WipeMemory(sharedDh, sizeof(sharedDh));
+                    ++RejectedFrameCount_;
+                    continue;
+                }
                 peer.bOwnsDriver = true;
             } else {
                 peer.Driver = SourceDriver;
@@ -1709,7 +1782,8 @@ void UVioNetSession::TickClient(UWorld* World, double NowSeconds) {
     ClientDriver_->PollIncoming(incoming, nullptr);
 
     for (const FVioRpcMessage& rpc : incoming) {
-        if (rpc.payload.size() < 18u + VioNetCrypto::kOverheadBytes) {
+        if (rpc.function_name != "VioNetFrame" ||
+            rpc.payload.size() < 18u + VioNetCrypto::kOverheadBytes) {
             ++RejectedFrameCount_;
             continue;
         }

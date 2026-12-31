@@ -1,4 +1,5 @@
 #include "ooovio/rhi_cuda.h"
+#include <zlib.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -218,23 +219,33 @@ public:
     std::string DeviceName() const override { return info_.device_name; }
 
     bool Initialize(int width, int height, bool headless, void*) override {
-        width_ = width;
-        height_ = height;
-        (void)headless;
+        width_ = std::max(1, width);
+        height_ = std::max(1, height);
+        headless_ = headless;
         info_ = QueryCudaDeviceInfo();
         if (!info_.available) return false;
         if (cudaSetDevice(0) != cudaSuccess) return false;
         if (cudaStreamCreate(&stream_) != cudaSuccess) return false;
+        cudaEventCreate(&ev_start_);
+        cudaEventCreate(&ev_end_);
+        if (!EnsureFrameTargets()) return false;
         initialized_ = true;
         return true;
     }
 
     void Resize(int width, int height) override {
-        width_ = width;
-        height_ = height;
+        int nw = std::max(1, width);
+        int nh = std::max(1, height);
+        if (nw == width_ && nh == height_) return;
+        width_ = nw;
+        height_ = nh;
+        if (initialized_) {
+            (void)EnsureFrameTargets();
+        }
     }
 
     void Shutdown() override {
+        ReleaseFrameTargets();
         for (auto& [id, m] : static_meshes_) {
             if (m.d_verts) cudaFree(m.d_verts);
             if (m.d_indices && m.owns_indices) cudaFree(m.d_indices);
@@ -249,8 +260,15 @@ public:
         static_meshes_.clear();
         skinned_assets_.clear();
         textures_.clear();
+        last_rgba8_.clear();
         last_pass_timings_.clear();
         allocated_gpu_bytes_ = 0;
+        if (d_bvh_nodes_) { cudaFree(d_bvh_nodes_); d_bvh_nodes_ = nullptr; }
+        if (d_bvh_tris_) { cudaFree(d_bvh_tris_); d_bvh_tris_ = nullptr; }
+        if (d_bvh_tri_indices_) { cudaFree(d_bvh_tri_indices_); d_bvh_tri_indices_ = nullptr; }
+        bvh_node_count_ = 0;
+        if (ev_start_) { cudaEventDestroy(ev_start_); ev_start_ = nullptr; }
+        if (ev_end_) { cudaEventDestroy(ev_end_); ev_end_ = nullptr; }
         if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
         initialized_ = false;
     }
@@ -413,15 +431,20 @@ public:
         return RenderFrameAAA(frame, kEmptySkin, draws, kEmptyDecals, hud_quads, drawable_layer);
     }
 
-    bool RenderFrameAAA(const GpuFrameConstants&,
+    bool RenderFrameAAA(const GpuFrameConstants& frame,
                         const std::vector<GpuSkinDispatchItem>& skin_dispatches,
-                        const std::vector<RenderDrawItem>&,
+                        const std::vector<RenderDrawItem>& draws,
                         const std::vector<GpuDecalItem>&,
-                        const std::vector<GpuHudQuad>&,
-                        void*) override {
+                        const std::vector<GpuHudQuad>& hud_quads,
+                        void* drawable_layer) override {
         if (!initialized_) return false;
-        double t0 = FPlatformTime::Seconds();
-        // Zero-copy GPU-resident batched compute skinning directly into device buffers
+        if (!EnsureFrameTargets()) return false;
+
+        double t_all = FPlatformTime::Seconds();
+        last_pass_timings_.clear();
+
+        // 1. Zero-copy GPU-resident batched compute skinning directly into device buffers
+        double t_skin = FPlatformTime::Seconds();
         for (const auto& sd : skin_dispatches) {
             auto sit = skinned_assets_.find(sd.asset_id);
             if (sit == skinned_assets_.end() || !sit->second.d_base_verts) continue;
@@ -452,15 +475,193 @@ public:
                 cudaFree(d_bones);
             }
         }
+        double skin_ms = (FPlatformTime::Seconds() - t_skin) * 1000.0;
+        if (!skin_dispatches.empty()) {
+            last_pass_timings_.push_back({"CudaSkinningCompute", skin_ms, skin_ms});
+        }
+
+        // 2. Build flat GPU draw descriptors referencing resident device mesh & texture pointers
+        host_draws_.clear();
+        uint32_t total_tris = 0;
+        uint32_t total_shadow_tris = 0;
+        for (const auto& dr : draws) {
+            auto mit = static_meshes_.find(dr.mesh_id);
+            if (mit == static_meshes_.end() || !mit->second.d_verts || !mit->second.d_indices) {
+                if (dr.vertices && dr.vertex_count > 0 && dr.indices && dr.index_count >= 3 && dr.mesh_id.IsValid()) {
+                    UploadStaticMesh(dr.mesh_id, dr.vertices, dr.vertex_count, dr.indices, dr.index_count, dr.geometry_revision);
+                    mit = static_meshes_.find(dr.mesh_id);
+                }
+            }
+            if (mit == static_meshes_.end() || !mit->second.d_verts || !mit->second.d_indices) continue;
+            const CudaMeshBuf& mb = mit->second;
+            uint32_t first_idx = dr.first_index;
+            uint32_t idx_cnt = (dr.index_count >= 3u) ? dr.index_count : mb.icount;
+            if (first_idx >= mb.icount) continue;
+            if (first_idx + idx_cnt > mb.icount) idx_cnt = mb.icount - first_idx;
+            uint32_t tri_cnt = idx_cnt / 3u;
+            if (tri_cnt == 0u) continue;
+
+            CudaDirectDrawDesc base_desc{};
+            base_desc.d_verts = mb.d_verts;
+            base_desc.d_indices = mb.d_indices;
+            base_desc.vertex_count = mb.vcount;
+            base_desc.first_index = first_idx;
+            base_desc.index_count = idx_cnt;
+            base_desc.uniforms = dr.uniforms;
+            base_desc.actor_pick_id = dr.actor_pick_id;
+            base_desc.opacity_mask_clip = dr.opacity_mask_clip;
+            if (dr.masked) base_desc.flags |= kCudaDrawFlagMasked;
+            if (dr.translucent) base_desc.flags |= kCudaDrawFlagTranslucent;
+            if (dr.cast_shadow && !dr.translucent) base_desc.flags |= kCudaDrawFlagCastShadow;
+
+            if (dr.texture_id.IsValid()) {
+                auto tit = textures_.find(dr.texture_id);
+                if (tit != textures_.end() && tit->second.d_rgba8) {
+                    base_desc.d_albedo_rgba8 = tit->second.d_rgba8;
+                    base_desc.albedo_w = tit->second.width;
+                    base_desc.albedo_h = tit->second.height;
+                }
+            }
+            if (dr.normal_texture_id.IsValid()) {
+                auto tit = textures_.find(dr.normal_texture_id);
+                if (tit != textures_.end() && tit->second.d_rgba8) {
+                    base_desc.d_normal_rgba8 = tit->second.d_rgba8;
+                    base_desc.normal_w = tit->second.width;
+                    base_desc.normal_h = tit->second.height;
+                }
+            }
+            if (dr.roughness_texture_id.IsValid()) {
+                auto tit = textures_.find(dr.roughness_texture_id);
+                if (tit != textures_.end() && tit->second.d_rgba8) {
+                    base_desc.d_rough_rgba8 = tit->second.d_rgba8;
+                    base_desc.rough_w = tit->second.width;
+                    base_desc.rough_h = tit->second.height;
+                }
+            }
+
+            if (dr.instance_models && dr.instance_count > 1u) {
+                uint32_t ic = std::min(dr.instance_count, 4096u);
+                for (uint32_t k = 0; k < ic; ++k) {
+                    CudaDirectDrawDesc inst_d = base_desc;
+                    inst_d.uniforms.model = dr.instance_models[k];
+                    inst_d.draw_index = static_cast<uint32_t>(host_draws_.size());
+                    host_draws_.push_back(inst_d);
+                    total_tris += tri_cnt;
+                    if (inst_d.flags & kCudaDrawFlagCastShadow) total_shadow_tris += tri_cnt;
+                }
+            } else {
+                base_desc.draw_index = static_cast<uint32_t>(host_draws_.size());
+                host_draws_.push_back(base_desc);
+                total_tris += tri_cnt;
+                if (base_desc.flags & kCudaDrawFlagCastShadow) total_shadow_tris += tri_cnt;
+            }
+        }
+
+        // Grow-only upload buffers (zero steady-state cudaMalloc/cudaFree)
+        if (!host_draws_.empty()) {
+            if (host_draws_.size() > draws_cap_) {
+                if (d_draws_) cudaFree(d_draws_);
+                draws_cap_ = std::max(host_draws_.size() * 2u, size_t(64));
+                if (cudaMalloc(&d_draws_, sizeof(CudaDirectDrawDesc) * draws_cap_) != cudaSuccess) {
+                    draws_cap_ = 0; d_draws_ = nullptr; return false;
+                }
+            }
+            cudaMemcpyAsync(d_draws_, host_draws_.data(), sizeof(CudaDirectDrawDesc) * host_draws_.size(),
+                            cudaMemcpyHostToDevice, stream_);
+        }
+        cudaMemcpyAsync(d_frame_, &frame, sizeof(GpuFrameConstants), cudaMemcpyHostToDevice, stream_);
+
+        // 3. Direct CUDA Visibility-Buffer + Shadow + GGX PBR shading pass
+        if (ev_start_) cudaEventRecord(ev_start_, stream_);
+        int rc = ooovio_cuda_direct_render_frame(
+            d_frame_,
+            host_draws_.empty() ? nullptr : d_draws_,
+            static_cast<uint32_t>(host_draws_.size()),
+            total_tris,
+            total_shadow_tris,
+            width_,
+            height_,
+            kShadowRes,
+            d_visbuf_,
+            d_shadow_depth_,
+            d_large_tris_,
+            d_large_count_,
+            kMaxLargeTris,
+            d_color_rgba8_,
+            d_pick_id_,
+            d_bvh_nodes_,
+            bvh_node_count_,
+            d_bvh_tris_,
+            d_bvh_tri_indices_,
+            d_stats_,
+            stream_);
+
+        // 4. Optional alpha-blended HUD overlay pass
+        if (rc == 0 && !hud_quads.empty()) {
+            host_hud_.clear();
+            host_hud_.reserve(hud_quads.size());
+            for (const auto& q : hud_quads) {
+                CudaHudQuadGpu gq{};
+                gq.x = q.x; gq.y = q.y; gq.w = q.w; gq.h = q.h;
+                gq.r = q.r; gq.g = q.g; gq.b = q.b; gq.a = q.a;
+                gq.u0 = q.u0; gq.v0 = q.v0; gq.u1 = q.u1; gq.v1 = q.v1;
+                gq.is_text = q.is_text;
+                if (q.texture_id.IsValid()) {
+                    auto tit = textures_.find(q.texture_id);
+                    if (tit != textures_.end() && tit->second.d_rgba8) {
+                        gq.d_tex_rgba8 = tit->second.d_rgba8;
+                        gq.tex_w = tit->second.width;
+                        gq.tex_h = tit->second.height;
+                    }
+                }
+                host_hud_.push_back(gq);
+            }
+            if (host_hud_.size() > hud_cap_) {
+                if (d_hud_) cudaFree(d_hud_);
+                hud_cap_ = std::max(host_hud_.size() * 2u, size_t(32));
+                if (cudaMalloc(&d_hud_, sizeof(CudaHudQuadGpu) * hud_cap_) != cudaSuccess) {
+                    hud_cap_ = 0; d_hud_ = nullptr; return false;
+                }
+            }
+            cudaMemcpyAsync(d_hud_, host_hud_.data(), sizeof(CudaHudQuadGpu) * host_hud_.size(),
+                            cudaMemcpyHostToDevice, stream_);
+            rc = ooovio_cuda_hud_overlay(d_hud_, static_cast<uint32_t>(host_hud_.size()),
+                                         d_color_rgba8_, width_, height_, stream_);
+        }
+        if (ev_end_) cudaEventRecord(ev_end_, stream_);
+
+        const size_t color_bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u;
+        last_rgba8_.resize(color_bytes);
+        if (rc == 0) {
+            cudaMemcpyAsync(last_rgba8_.data(), d_color_rgba8_, color_bytes, cudaMemcpyDeviceToHost, stream_);
+        }
         cudaStreamSynchronize(stream_);
-        last_pass_timings_.clear();
-        last_pass_timings_.push_back({"CudaSkinningCompute", (FPlatformTime::Seconds() - t0) * 1000.0});
-        return true;
+
+        float gpu_ms = 0.0f;
+        if (ev_start_ && ev_end_) cudaEventElapsedTime(&gpu_ms, ev_start_, ev_end_);
+        last_frame_gpu_ms_ = static_cast<double>(gpu_ms);
+        double cpu_ms = (FPlatformTime::Seconds() - t_all) * 1000.0;
+        last_pass_timings_.push_back({"CudaDirectVisBufPbr", cpu_ms, last_frame_gpu_ms_});
+        if (!hud_quads.empty()) {
+            last_pass_timings_.push_back({"CudaDirectHud", 0.0, 0.0});
+        }
+
+#ifdef _WIN32
+        if (!headless_ && drawable_layer && rc == 0) {
+            BlitToWin32Hwnd(static_cast<HWND>(drawable_layer));
+        }
+#else
+        (void)drawable_layer;
+#endif
+        return rc == 0;
     }
 
     std::vector<PassTimingEntry> LastPassTimings() const override {
         return last_pass_timings_;
     }
+
+    double LastFrameGpuMs() const override { return last_frame_gpu_ms_; }
+    bool SupportsVisibilityBuffer() const override { return true; }
 
     bool SimulateGpuParticles(const GpuParticleSimParams& params,
                               std::vector<GpuParticleState>& io_particles) override {
@@ -470,28 +671,189 @@ public:
         return true;
     }
 
-    bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
+    bool ReadbackActorPickIds(std::vector<uint32_t>& out_ids, int& out_w, int& out_h) override {
+        if (!initialized_ || !d_pick_id_ || width_ <= 0 || height_ <= 0) return false;
         out_w = width_;
         out_h = height_;
-        out_rgba8.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u, 0);
-        return initialized_;
+        size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+        out_ids.resize(n);
+        return cudaMemcpy(out_ids.data(), d_pick_id_, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
     }
 
-    bool SaveLastFramePNG(const std::string&) override { return false; }
+    bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
+        if (!initialized_) return false;
+        out_w = width_;
+        out_h = height_;
+        const size_t bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u;
+        if (last_rgba8_.size() == bytes) {
+            out_rgba8 = last_rgba8_;
+            return true;
+        }
+        if (d_color_rgba8_) {
+            out_rgba8.resize(bytes);
+            return cudaMemcpy(out_rgba8.data(), d_color_rgba8_, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
+        return false;
+    }
+
+    bool SaveLastFramePNG(const std::string& file_path) override {
+        if (!initialized_ || last_rgba8_.empty() || width_ <= 0 || height_ <= 0) return false;
+        std::vector<uint8_t> raw;
+        raw.reserve(static_cast<size_t>(height_) * (1u + static_cast<size_t>(width_) * 4u));
+        for (int y = 0; y < height_; ++y) {
+            raw.push_back(0u);
+            const uint8_t* row = last_rgba8_.data() + static_cast<size_t>(y) * static_cast<size_t>(width_) * 4u;
+            raw.insert(raw.end(), row, row + static_cast<size_t>(width_) * 4u);
+        }
+        uLongf zlen = compressBound(static_cast<uLong>(raw.size()));
+        std::vector<uint8_t> zbuf(static_cast<size_t>(zlen));
+        if (compress2(zbuf.data(), &zlen, raw.data(), static_cast<uLong>(raw.size()), Z_DEFAULT_COMPRESSION) != Z_OK) {
+            return false;
+        }
+        zbuf.resize(static_cast<size_t>(zlen));
+
+        std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        static const uint8_t kSig[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+        out.write(reinterpret_cast<const char*>(kSig), 8);
+        auto writeBE32 = [&](uint32_t v) {
+            uint8_t b[4] = {uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)};
+            out.write(reinterpret_cast<const char*>(b), 4);
+        };
+        auto writeChunk = [&](const char type[4], const uint8_t* data, uint32_t len) {
+            writeBE32(len);
+            out.write(type, 4);
+            if (len > 0 && data) out.write(reinterpret_cast<const char*>(data), len);
+            uLong c = crc32(0L, Z_NULL, 0);
+            c = crc32(c, reinterpret_cast<const Bytef*>(type), 4);
+            if (len > 0 && data) c = crc32(c, data, len);
+            writeBE32(static_cast<uint32_t>(c));
+        };
+        uint8_t ihdr[13]{};
+        ihdr[0] = uint8_t(width_ >> 24); ihdr[1] = uint8_t(width_ >> 16); ihdr[2] = uint8_t(width_ >> 8); ihdr[3] = uint8_t(width_);
+        ihdr[4] = uint8_t(height_ >> 24); ihdr[5] = uint8_t(height_ >> 16); ihdr[6] = uint8_t(height_ >> 8); ihdr[7] = uint8_t(height_);
+        ihdr[8] = 8u; ihdr[9] = 6u;
+        writeChunk("IHDR", ihdr, 13u);
+        writeChunk("IDAT", zbuf.data(), static_cast<uint32_t>(zbuf.size()));
+        writeChunk("IEND", nullptr, 0u);
+        return out.good();
+    }
 
 private:
+    static constexpr int kShadowRes = 1024;
+    static constexpr uint32_t kMaxLargeTris = 65536u;
+
+    bool EnsureFrameTargets() {
+        const size_t px = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+        if (px == frame_target_px_ && d_visbuf_ && d_color_rgba8_ && d_pick_id_ &&
+            d_shadow_depth_ && d_frame_ && d_large_tris_ && d_large_count_ && d_stats_) {
+            return true;
+        }
+        ReleaseFrameTargets();
+        bool ok = true;
+        ok = ok && (cudaMalloc(&d_visbuf_, px * sizeof(uint64_t)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_color_rgba8_, px * 4u) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_pick_id_, px * sizeof(uint32_t)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_shadow_depth_, size_t(kShadowRes) * size_t(kShadowRes) * sizeof(uint32_t)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_large_tris_, size_t(kMaxLargeTris) * 2u * sizeof(uint32_t)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_large_count_, sizeof(uint32_t)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_frame_, sizeof(GpuFrameConstants)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_stats_, sizeof(CudaDirectRenderStats)) == cudaSuccess);
+        if (!ok) {
+            ReleaseFrameTargets();
+            return false;
+        }
+        frame_target_px_ = px;
+        frame_target_bytes_ = px * (sizeof(uint64_t) + 4u + sizeof(uint32_t)) +
+                              size_t(kShadowRes) * size_t(kShadowRes) * sizeof(uint32_t) +
+                              size_t(kMaxLargeTris) * 2u * sizeof(uint32_t) +
+                              sizeof(GpuFrameConstants) + sizeof(CudaDirectRenderStats) + sizeof(uint32_t);
+        allocated_gpu_bytes_ += frame_target_bytes_;
+        return true;
+    }
+
+    void ReleaseFrameTargets() {
+        if (d_visbuf_) { cudaFree(d_visbuf_); d_visbuf_ = nullptr; }
+        if (d_color_rgba8_) { cudaFree(d_color_rgba8_); d_color_rgba8_ = nullptr; }
+        if (d_pick_id_) { cudaFree(d_pick_id_); d_pick_id_ = nullptr; }
+        if (d_shadow_depth_) { cudaFree(d_shadow_depth_); d_shadow_depth_ = nullptr; }
+        if (d_large_tris_) { cudaFree(d_large_tris_); d_large_tris_ = nullptr; }
+        if (d_large_count_) { cudaFree(d_large_count_); d_large_count_ = nullptr; }
+        if (d_frame_) { cudaFree(d_frame_); d_frame_ = nullptr; }
+        if (d_stats_) { cudaFree(d_stats_); d_stats_ = nullptr; }
+        if (d_draws_) { cudaFree(d_draws_); d_draws_ = nullptr; draws_cap_ = 0; }
+        if (d_hud_) { cudaFree(d_hud_); d_hud_ = nullptr; hud_cap_ = 0; }
+        if (allocated_gpu_bytes_ >= frame_target_bytes_) allocated_gpu_bytes_ -= frame_target_bytes_;
+        frame_target_bytes_ = 0;
+        frame_target_px_ = 0;
+    }
+
+#ifdef _WIN32
+    void BlitToWin32Hwnd(HWND hwnd) {
+        if (!hwnd || last_rgba8_.empty()) return;
+        const size_t px = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+        if (blit_bgra_.size() != px * 4u) blit_bgra_.resize(px * 4u);
+        for (size_t i = 0; i < px; ++i) {
+            blit_bgra_[i * 4u + 0u] = last_rgba8_[i * 4u + 2u];
+            blit_bgra_[i * 4u + 1u] = last_rgba8_[i * 4u + 1u];
+            blit_bgra_[i * 4u + 2u] = last_rgba8_[i * 4u + 0u];
+            blit_bgra_[i * 4u + 3u] = 255u;
+        }
+        HDC hdc = GetDC(hwnd);
+        if (!hdc) return;
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width_;
+        bmi.bmiHeader.biHeight = -height_; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        StretchDIBits(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                      0, 0, width_, height_, blit_bgra_.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        ReleaseDC(hwnd, hdc);
+    }
+#endif
+
     struct CudaMeshBuf { GpuVertex* d_verts = nullptr; uint32_t* d_indices = nullptr; uint32_t vcount = 0; uint32_t icount = 0; uint64_t revision = 0; uint64_t bytes = 0; bool owns_indices = true; };
     struct CudaSkinBuf { GpuSkinVertex* d_base_verts = nullptr; uint32_t* d_indices = nullptr; uint32_t vcount = 0; uint32_t icount = 0; uint64_t bytes = 0; };
     struct CudaTexBuf  { uint8_t* d_rgba8 = nullptr; int width = 0; int height = 0; uint64_t bytes = 0; };
     CudaDeviceInfo info_{};
     cudaStream_t stream_ = nullptr;
+    cudaEvent_t ev_start_ = nullptr;
+    cudaEvent_t ev_end_ = nullptr;
+    uint64_t* d_visbuf_ = nullptr;
+    uint32_t* d_shadow_depth_ = nullptr;
+    uint32_t* d_large_tris_ = nullptr;
+    uint32_t* d_large_count_ = nullptr;
+    uint8_t* d_color_rgba8_ = nullptr;
+    uint32_t* d_pick_id_ = nullptr;
+    GpuFrameConstants* d_frame_ = nullptr;
+    CudaDirectDrawDesc* d_draws_ = nullptr;
+    CudaHudQuadGpu* d_hud_ = nullptr;
+    CudaDirectRenderStats* d_stats_ = nullptr;
+    size_t draws_cap_ = 0;
+    size_t hud_cap_ = 0;
+    size_t frame_target_px_ = 0;
+    uint64_t frame_target_bytes_ = 0;
+    BVHNode* d_bvh_nodes_ = nullptr;
+    BVHTriangle* d_bvh_tris_ = nullptr;
+    uint32_t* d_bvh_tri_indices_ = nullptr;
+    uint32_t bvh_node_count_ = 0;
+    std::vector<CudaDirectDrawDesc> host_draws_;
+    std::vector<CudaHudQuadGpu> host_hud_;
+    std::vector<uint8_t> last_rgba8_;
+    std::vector<uint8_t> blit_bgra_;
     std::unordered_map<Uuid7, CudaMeshBuf> static_meshes_;
     std::unordered_map<Uuid7, CudaSkinBuf> skinned_assets_;
     std::unordered_map<Uuid7, CudaTexBuf> textures_;
     std::vector<PassTimingEntry> last_pass_timings_;
     uint64_t allocated_gpu_bytes_ = 0;
+    double last_frame_gpu_ms_ = 0.0;
     int width_ = 1280;
     int height_ = 720;
+    bool headless_ = true;
     bool initialized_ = false;
 };
 #endif

@@ -6036,7 +6036,7 @@ VulkanRuntimeStats GetVulkanRuntimeStats(const IRHIDevice* dev) {
 
 bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) {
     if (out_max_err) *out_max_err = 999.0f;
-#if !defined(_WIN32) || !defined(OOO_ENABLE_CUDA)
+#if (!defined(_WIN32) && !defined(__linux__)) || !defined(OOO_ENABLE_CUDA)
     (void)vertex_count;
     return false;
 #else
@@ -6060,25 +6060,31 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
     // Verified Vulkan 1.3 spec sTypes & external handle flags
     constexpr VioVkStructureType kSTypeExtMemBufCI       = 1000072000u;
     constexpr VioVkStructureType kSTypeExportMemAI       = 1000072002u;
-    constexpr VioVkStructureType kSTypeMemGetWin32Info   = 1000073003u;
     constexpr VioVkStructureType kSTypeExportSemCI       = 1000077000u;
-    constexpr VioVkStructureType kSTypeSemGetWin32Info   = 1000078003u;
     constexpr VioVkStructureType kSTypeMemDedicatedAI    = 1000127001u;
     constexpr VioVkStructureType kSTypeTimelineSemFeat   = 1000207000u;
     constexpr VioVkStructureType kSTypeSemTypeCI         = 1000207002u;
     constexpr VioVkStructureType kSTypeSemWaitInfo       = 1000207004u;
     constexpr VioVkStructureType kSTypeSemSignalInfo     = 1000207005u;
-    constexpr VioVkFlags kOpaqueWin32Bit                 = 0x00000002u;
+#ifdef _WIN32
+    constexpr VioVkStructureType kSTypeMemGetWin32Info   = 1000073003u;
+    constexpr VioVkStructureType kSTypeSemGetWin32Info   = 1000078003u;
+    constexpr VioVkFlags kExternalHandleBit              = 0x00000002u; // OPAQUE_WIN32
+#else
+    constexpr VioVkStructureType kSTypeMemGetFdInfo      = 1000074002u;
+    constexpr VioVkStructureType kSTypeSemGetFdInfo      = 1000079002u;
+    constexpr VioVkFlags kExternalHandleBit              = 0x00000001u; // OPAQUE_FD
+#endif
 
     struct ExtMemBufCI { VioVkStructureType sType; const void* pNext; VioVkFlags handleTypes; };
     struct ExportMemAI { VioVkStructureType sType; const void* pNext; VioVkFlags handleTypes; };
     struct MemDedicatedAI { VioVkStructureType sType; const void* pNext; VioVkImage image; VioVkBuffer buffer; };
-    struct MemGetWin32Info { VioVkStructureType sType; const void* pNext; VioVkDeviceMemory memory; VioVkFlags handleType; };
+    struct MemGetHandleInfo { VioVkStructureType sType; const void* pNext; VioVkDeviceMemory memory; VioVkFlags handleType; };
     struct TimelineSemFeat { VioVkStructureType sType; void* pNext; VioVkBool32 timelineSemaphore; };
     struct ExportSemCI { VioVkStructureType sType; const void* pNext; VioVkFlags handleTypes; };
     struct SemTypeCI { VioVkStructureType sType; const void* pNext; uint32_t semaphoreType; uint64_t initialValue; };
     struct SemCI { VioVkStructureType sType; const void* pNext; VioVkFlags flags; };
-    struct SemGetWin32Info { VioVkStructureType sType; const void* pNext; uint64_t semaphore; VioVkFlags handleType; };
+    struct SemGetHandleInfo { VioVkStructureType sType; const void* pNext; uint64_t semaphore; VioVkFlags handleType; };
     struct SemSignalInfo { VioVkStructureType sType; const void* pNext; uint64_t semaphore; uint64_t value; };
     struct SemWaitInfo { VioVkStructureType sType; const void* pNext; VioVkFlags flags; uint32_t semaphoreCount; const uint64_t* pSemaphores; const uint64_t* pValues; };
 
@@ -6131,9 +6137,17 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
 
     const char* dev_exts[] = {
         "VK_KHR_external_memory",
+#ifdef _WIN32
         "VK_KHR_external_memory_win32",
+#else
+        "VK_KHR_external_memory_fd",
+#endif
         "VK_KHR_external_semaphore",
+#ifdef _WIN32
         "VK_KHR_external_semaphore_win32"
+#else
+        "VK_KHR_external_semaphore_fd"
+#endif
     };
     float prio = 1.0f;
     VioVkDeviceQueueCreateInfo qci{};
@@ -6155,20 +6169,26 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
         return false;
     }
 
-    using GetMemWin32Fn = VioVkResult(*)(VioVkDevice, const MemGetWin32Info*, HANDLE*);
     using CreateSemFn   = VioVkResult(*)(VioVkDevice, const SemCI*, const void*, uint64_t*);
     using DestroySemFn  = void(*)(VioVkDevice, uint64_t, const void*);
-    using GetSemWin32Fn = VioVkResult(*)(VioVkDevice, const SemGetWin32Info*, HANDLE*);
     using SignalSemFn   = VioVkResult(*)(VioVkDevice, const SemSignalInfo*);
     using WaitSemsFn    = VioVkResult(*)(VioVkDevice, const SemWaitInfo*, uint64_t);
-
-    auto pGetMemWin32 = reinterpret_cast<GetMemWin32Fn>(fn.vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandleKHR"));
+#ifdef _WIN32
+    using GetMemHandleFn = VioVkResult(*)(VioVkDevice, const MemGetHandleInfo*, HANDLE*);
+    using GetSemHandleFn = VioVkResult(*)(VioVkDevice, const SemGetHandleInfo*, HANDLE*);
+    auto pGetMemHandle = reinterpret_cast<GetMemHandleFn>(fn.vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandleKHR"));
+    auto pGetSemHandle = reinterpret_cast<GetSemHandleFn>(fn.vkGetDeviceProcAddr(dev, "vkGetSemaphoreWin32HandleKHR"));
+#else
+    using GetMemHandleFn = VioVkResult(*)(VioVkDevice, const MemGetHandleInfo*, int*);
+    using GetSemHandleFn = VioVkResult(*)(VioVkDevice, const SemGetHandleInfo*, int*);
+    auto pGetMemHandle = reinterpret_cast<GetMemHandleFn>(fn.vkGetDeviceProcAddr(dev, "vkGetMemoryFdKHR"));
+    auto pGetSemHandle = reinterpret_cast<GetSemHandleFn>(fn.vkGetDeviceProcAddr(dev, "vkGetSemaphoreFdKHR"));
+#endif
     auto pCreateSem   = reinterpret_cast<CreateSemFn>(fn.vkGetDeviceProcAddr(dev, "vkCreateSemaphore"));
     auto pDestroySem  = reinterpret_cast<DestroySemFn>(fn.vkGetDeviceProcAddr(dev, "vkDestroySemaphore"));
-    auto pGetSemWin32 = reinterpret_cast<GetSemWin32Fn>(fn.vkGetDeviceProcAddr(dev, "vkGetSemaphoreWin32HandleKHR"));
     auto pSignalSem   = reinterpret_cast<SignalSemFn>(fn.vkGetDeviceProcAddr(dev, "vkSignalSemaphore"));
     auto pWaitSems    = reinterpret_cast<WaitSemsFn>(fn.vkGetDeviceProcAddr(dev, "vkWaitSemaphores"));
-    if (!pGetMemWin32 || !pCreateSem || !pDestroySem || !pGetSemWin32 || !pSignalSem || !pWaitSems) {
+    if (!pGetMemHandle || !pCreateSem || !pDestroySem || !pGetSemHandle || !pSignalSem || !pWaitSems) {
         fn.vkDestroyDevice(dev, nullptr);
         fn.vkDestroyInstance(inst, nullptr);
         lib.Close();
@@ -6185,10 +6205,14 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
     VioVkFence fence = VIO_VK_NULL_HANDLE;
     FVioCudaExternalMemory ext_mem{};
     FVioCudaExternalSemaphore ext_sem{};
+#ifdef _WIN32
     HANDLE mem_h = nullptr, sem_h = nullptr;
+#else
+    int mem_fd = -1, sem_fd = -1;
+#endif
 
     do {
-        ExtMemBufCI ext_buf_ci{kSTypeExtMemBufCI, nullptr, kOpaqueWin32Bit};
+        ExtMemBufCI ext_buf_ci{kSTypeExtMemBufCI, nullptr, kExternalHandleBit};
         VioVkBufferCreateInfo bci{};
         bci.pNext = &ext_buf_ci;
         bci.size = raw_bytes;
@@ -6198,7 +6222,7 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
         VioVkMemoryRequirements mreq{};
         fn.vkGetBufferMemoryRequirements(dev, shared_buf, &mreq);
         MemDedicatedAI ded_ai{kSTypeMemDedicatedAI, nullptr, VIO_VK_NULL_HANDLE, shared_buf};
-        ExportMemAI exp_mem_ai{kSTypeExportMemAI, &ded_ai, kOpaqueWin32Bit};
+        ExportMemAI exp_mem_ai{kSTypeExportMemAI, &ded_ai, kExternalHandleBit};
         VioVkMemoryAllocateInfo mai{};
         mai.pNext = &exp_mem_ai;
         mai.allocationSize = mreq.size;
@@ -6219,15 +6243,16 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
         if (fn.vkAllocateMemory(dev, &rmai, nullptr, &rb_mem) != VIO_VK_SUCCESS || !rb_mem) break;
         if (fn.vkBindBufferMemory(dev, rb_buf, rb_mem, 0u) != VIO_VK_SUCCESS) break;
 
-        ExportSemCI exp_sem_ci{kSTypeExportSemCI, nullptr, kOpaqueWin32Bit};
+        ExportSemCI exp_sem_ci{kSTypeExportSemCI, nullptr, kExternalHandleBit};
         SemTypeCI sem_type_ci{kSTypeSemTypeCI, &exp_sem_ci, 1u, 0u}; // VK_SEMAPHORE_TYPE_TIMELINE
         SemCI sci{9u, &sem_type_ci, 0u};
         if (pCreateSem(dev, &sci, nullptr, &tl_sem) != VIO_VK_SUCCESS || !tl_sem) break;
 
-        MemGetWin32Info mgi{kSTypeMemGetWin32Info, nullptr, shared_mem, kOpaqueWin32Bit};
-        SemGetWin32Info sgi{kSTypeSemGetWin32Info, nullptr, tl_sem, kOpaqueWin32Bit};
-        if (pGetMemWin32(dev, &mgi, &mem_h) != VIO_VK_SUCCESS || !mem_h) break;
-        if (pGetSemWin32(dev, &sgi, &sem_h) != VIO_VK_SUCCESS || !sem_h) break;
+#ifdef _WIN32
+        MemGetHandleInfo mgi{kSTypeMemGetWin32Info, nullptr, shared_mem, kExternalHandleBit};
+        SemGetHandleInfo sgi{kSTypeSemGetWin32Info, nullptr, tl_sem, kExternalHandleBit};
+        if (pGetMemHandle(dev, &mgi, &mem_h) != VIO_VK_SUCCESS || !mem_h) break;
+        if (pGetSemHandle(dev, &sgi, &sem_h) != VIO_VK_SUCCESS || !sem_h) break;
 
         const bool imp_ok =
             CudaImportExternalMemory(ECudaExternalHandleType::Win32NT,
@@ -6238,6 +6263,23 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
                                         ext_sem);
         CloseHandle(mem_h); mem_h = nullptr;
         CloseHandle(sem_h); sem_h = nullptr;
+#else
+        MemGetHandleInfo mgi{kSTypeMemGetFdInfo, nullptr, shared_mem, kExternalHandleBit};
+        SemGetHandleInfo sgi{kSTypeSemGetFdInfo, nullptr, tl_sem, kExternalHandleBit};
+        if (pGetMemHandle(dev, &mgi, &mem_fd) != VIO_VK_SUCCESS || mem_fd < 0) break;
+        if (pGetSemHandle(dev, &sgi, &sem_fd) != VIO_VK_SUCCESS || sem_fd < 0) break;
+
+        const bool mem_ok = CudaImportExternalMemory(ECudaExternalHandleType::OpaqueFd,
+                                                     static_cast<uint64_t>(mem_fd),
+                                                     static_cast<uint64_t>(mreq.size), ext_mem);
+        // Per CUDA spec, successful import takes ownership of POSIX fd.
+        if (mem_ok) mem_fd = -1;
+        const bool sem_ok = mem_ok && CudaImportExternalSemaphore(ECudaExternalHandleType::OpaqueFd,
+                                                                  static_cast<uint64_t>(sem_fd),
+                                                                  ext_sem);
+        if (sem_ok) sem_fd = -1;
+        const bool imp_ok = mem_ok && sem_ok;
+#endif
         if (!imp_ok) break;
 
         std::vector<GpuSkinVertex> in_verts(vertex_count);
@@ -6305,8 +6347,13 @@ bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) 
         ok = (max_err < 1e-4f);
     } while (false);
 
+#ifdef _WIN32
     if (mem_h) CloseHandle(mem_h);
     if (sem_h) CloseHandle(sem_h);
+#else
+    if (mem_fd >= 0) ::close(mem_fd);
+    if (sem_fd >= 0) ::close(sem_fd);
+#endif
     CudaReleaseExternalMemory(ext_mem);
     CudaReleaseExternalSemaphore(ext_sem);
     if (fence) fn.vkDestroyFence(dev, fence, nullptr);

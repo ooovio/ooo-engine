@@ -1094,7 +1094,7 @@ public:
         gtao_pso_.Reset(); gtao_blur_pso_.Reset(); viogi_pso_.Reset();
         bloom_thresh_pso_.Reset(); bloom_down_pso_.Reset(); bloom_up_pso_.Reset(); taa_tonemap_pso_.Reset();
         skin_pso_.Reset(); sky_pso_.Reset(); shadow_pso_.Reset(); decal_pso_.Reset();
-        shadow_masked_pso_.Reset(); point_shadow_pso_.Reset(); point_shadow_masked_pso_.Reset(); aux_mrt_skin_pso_.Reset();
+        shadow_masked_pso_.Reset(); point_shadow_pso_.Reset(); point_shadow_masked_pso_.Reset(); aux_mrt_pso_.Reset(); aux_mrt_skin_pso_.Reset();
         pbr_opaque_pso_.Reset(); pbr_instanced_pso_.Reset(); pbr_translucent_pso_.Reset();
         hud_pso_.Reset();
         indirect_cull_pso_.Reset();
@@ -2023,9 +2023,11 @@ public:
                 cmd_list_->ResourceBarrier(1, &srcToNpsr);
 
                 // Copy baked mip 0 into sky_ibl_cube_tex_ mip 0 (6 slices)
+                constexpr D3D12_RESOURCE_STATES kIblSrvState =
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 D3D12_RESOURCE_BARRIER m0ToCopy[6]{};
                 for (UINT f = 0; f < 6u; ++f) {
-                    m0ToCopy[f] = MakeSubresTransition(sky_ibl_cube_tex_.Get(), f * 5u, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    m0ToCopy[f] = MakeSubresTransition(sky_ibl_cube_tex_.Get(), f * 5u, kIblSrvState, D3D12_RESOURCE_STATE_COPY_DEST);
                 }
                 cmd_list_->ResourceBarrier(6, m0ToCopy);
                 for (UINT f = 0; f < 6u; ++f) {
@@ -2037,7 +2039,7 @@ public:
                 }
                 D3D12_RESOURCE_BARRIER m0ToPsr[6]{};
                 for (UINT f = 0; f < 6u; ++f) {
-                    m0ToPsr[f] = MakeSubresTransition(sky_ibl_cube_tex_.Get(), f * 5u, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    m0ToPsr[f] = MakeSubresTransition(sky_ibl_cube_tex_.Get(), f * 5u, D3D12_RESOURCE_STATE_COPY_DEST, kIblSrvState);
                 }
                 cmd_list_->ResourceBarrier(6, m0ToPsr);
 
@@ -2046,7 +2048,7 @@ public:
                 UINT nb = 0u;
                 for (UINT m = 1; m < 5u; ++m) {
                     for (UINT f = 0; f < 6u; ++f) {
-                        mipToUav[nb++] = MakeSubresTransition(sky_ibl_cube_tex_.Get(), m + f * 5u, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        mipToUav[nb++] = MakeSubresTransition(sky_ibl_cube_tex_.Get(), m + f * 5u, kIblSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     }
                 }
                 cmd_list_->ResourceBarrier(nb, mipToUav);
@@ -2063,7 +2065,7 @@ public:
                 nb = 0u;
                 for (UINT m = 1; m < 5u; ++m) {
                     for (UINT f = 0; f < 6u; ++f) {
-                        mipToPsr[nb++] = MakeSubresTransition(sky_ibl_cube_tex_.Get(), m + f * 5u, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        mipToPsr[nb++] = MakeSubresTransition(sky_ibl_cube_tex_.Get(), m + f * 5u, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kIblSrvState);
                     }
                 }
                 cmd_list_->ResourceBarrier(nb, mipToPsr);
@@ -3459,8 +3461,10 @@ public:
 
             // Pass 2e: Full-Res VioGI + Contact Micro-Shadows + 3D Froxel Composite
             {
+                constexpr D3D12_RESOURCE_STATES kHdrPostSrvState =
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 const int ts_gi = tsBegin("VioGI_SSR_Composite");
-                auto hpToRt = MakeTransition(hdr_post_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                auto hpToRt = MakeTransition(hdr_post_.Get(), kHdrPostSrvState, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 cmd_list_->ResourceBarrier(1, &hpToRt);
                 cmd_list_->OMSetRenderTargets(1, &hdr_post_rtv, FALSE, nullptr);
                 cmd_list_->SetPipelineState(viogi_pso_.Get());
@@ -3485,7 +3489,7 @@ public:
                     cmd_list_->DrawInstanced(3, 1, 0, 0);
                     tsEnd(ts_fl);
                 }
-                auto hpToSr = MakeTransition(hdr_post_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                auto hpToSr = MakeTransition(hdr_post_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kHdrPostSrvState);
                 cmd_list_->ResourceBarrier(1, &hpToSr);
                 tsEnd(ts_gi);
             }
@@ -4872,29 +4876,43 @@ public:
 
         ID3D12Resource* src = spec_a.Get();
         ID3D12Resource* dst = spec_b.Get();
+        D3D12_RESOURCE_STATES src_state = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES dst_state = D3D12_RESOURCE_STATE_COMMON;
         cmd_list_->SetPipelineState(ocean_fft_pass_pso_.Get());
         for (uint32_t dir = 0u; dir < 2u; ++dir) {
             for (uint32_t st = 0u; st < log2n; ++st) {
-                auto ub = MakeUavBarrier(src);
-                cmd_list_->ResourceBarrier(1, &ub);
+                D3D12_RESOURCE_BARRIER bars[2]{};
+                UINT nb = 0u;
+                if (src_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+                    bars[nb++] = MakeTransition(src, src_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    src_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                }
+                if (dst_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                    bars[nb++] = MakeTransition(dst, dst_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    dst_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                }
+                if (nb > 0u) cmd_list_->ResourceBarrier(nb, bars);
                 ComPtr<ID3D12Resource> pcb;
                 device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &cbrd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&pcb));
                 OceanFftPassCBData pd{N, st, dir, 0u};
                 void* pp = nullptr; pcb->Map(0, nullptr, &pp); std::memcpy(pp, &pd, sizeof(pd)); pcb->Unmap(0, nullptr);
                 cmd_list_->SetComputeRootConstantBufferView(1, pcb->GetGPUVirtualAddress());
-                cmd_list_->SetComputeRootUnorderedAccessView(2, src->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(2, src->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootUnorderedAccessView(3, dst->GetGPUVirtualAddress());
                 cmd_list_->Dispatch((N + 7u) / 8u, (N + 7u) / 8u, 1);
                 pass_cbs.push_back(std::move(pcb));
                 std::swap(src, dst);
+                std::swap(src_state, dst_state);
             }
         }
 
-        auto ub_final = MakeUavBarrier(src);
-        cmd_list_->ResourceBarrier(1, &ub_final);
+        if (src_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            auto toSrv = MakeTransition(src, src_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmd_list_->ResourceBarrier(1, &toSrv);
+        }
         cmd_list_->SetPipelineState(ocean_fft_final_pso_.Get());
         cmd_list_->SetComputeRootConstantBufferView(0, ocb_buf->GetGPUVirtualAddress());
-        cmd_list_->SetComputeRootUnorderedAccessView(2, src->GetGPUVirtualAddress());
+        cmd_list_->SetComputeRootShaderResourceView(2, src->GetGPUVirtualAddress());
         cmd_list_->SetComputeRootUnorderedAccessView(4, out_buf->GetGPUVirtualAddress());
         cmd_list_->SetComputeRootShaderResourceView(5, src->GetGPUVirtualAddress());
         cmd_list_->SetComputeRootShaderResourceView(6, src->GetGPUVirtualAddress());
@@ -7055,7 +7073,8 @@ PSOut aux_skin_ps(VSOut i) {
         }
 
         // Helper for HDR post-process render targets (initial state PSR, reusable SRV index)
-        auto makePostRt = [&](int rw, int rh, DXGI_FORMAT fmt, UINT rtv_slot, ComPtr<ID3D12Resource>& out_res, uint32_t& out_srv) {
+        auto makePostRt = [&](int rw, int rh, DXGI_FORMAT fmt, UINT rtv_slot, ComPtr<ID3D12Resource>& out_res, uint32_t& out_srv,
+                              D3D12_RESOURCE_STATES init_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
             D3D12_RESOURCE_DESC rd = cdesc;
             rd.Width = static_cast<UINT64>(std::max(1, rw));
             rd.Height = static_cast<UINT>(std::max(1, rh));
@@ -7063,7 +7082,7 @@ PSOut aux_skin_ps(VSOut i) {
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             D3D12_CLEAR_VALUE cv{}; cv.Format = fmt;
             if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, IID_PPV_ARGS(&out_res)))) {
+                                                        init_state, &cv, IID_PPV_ARGS(&out_res)))) {
                 return false;
             }
             auto rtv = rtv0; rtv.ptr += static_cast<SIZE_T>(rtv_slot) * rtv_step_;
@@ -7082,7 +7101,8 @@ PSOut aux_skin_ps(VSOut i) {
         const int qw = std::max(1, w / 4), qh = std::max(1, h / 4);
         const int ew = std::max(1, w / 8), eh = std::max(1, h / 8);
         const int sw = std::max(1, w / 16), sh = std::max(1, h / 16);
-        makePostRt(w,  h,  DXGI_FORMAT_R16G16B16A16_FLOAT, 5u,  hdr_post_,    hdr_post_srv_index_);
+        makePostRt(w,  h,  DXGI_FORMAT_R16G16B16A16_FLOAT, 5u,  hdr_post_,    hdr_post_srv_index_,
+                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         makePostRt(hw, hh, DXGI_FORMAT_R16_FLOAT,          6u,  gtao_raw_,    gtao_raw_srv_index_);
         makePostRt(hw, hh, DXGI_FORMAT_R16_FLOAT,          7u,  gtao_blur_,   gtao_blur_srv_index_);
         makePostRt(qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT, 8u,  bloom_m0_,    bloom_m0_srv_index_);
@@ -7372,7 +7392,8 @@ PSOut aux_skin_ps(VSOut i) {
             cube_d.SampleDesc.Count = 1;
             cube_d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &cube_d,
-                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&sky_ibl_cube_tex_)))) return false;
+                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                        nullptr, IID_PPV_ARGS(&sky_ibl_cube_tex_)))) return false;
             ibl_srv_index_ = next_srv_index_++;
             D3D12_SHADER_RESOURCE_VIEW_DESC csrv{};
             csrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;

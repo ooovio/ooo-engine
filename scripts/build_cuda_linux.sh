@@ -85,9 +85,11 @@ if [ "${AUDIT_PTXAS}" -eq 1 ]; then
     cmake --build "${BUILD_DIR}" --target ooo ooo-cli ooo-tests -j "${JOBS}" 2>&1 | tee "${PTXAS_LOG}"
     echo ""
     echo "[3b/5] Auditing PTXAS register usage and local-memory spills..."
+    REQUIRED_SM_ARCHS="$(echo "${CUDA_ARCHS}" | tr ';' ',' | sed 's/\([0-9][0-9]*\)/sm_\1/g')"
     python3 "${REPO_ROOT}/scripts/audit_cuda_ptxas.py" \
         --log "${PTXAS_LOG}" \
-        --require-zero-spills
+        --require-zero-spills \
+        --required-archs "${REQUIRED_SM_ARCHS}"
 else
     cmake --build "${BUILD_DIR}" --target ooo ooo-cli ooo-tests -j "${JOBS}"
 fi
@@ -96,8 +98,9 @@ echo ""
 echo "[4/5] Running CUDA parity and test suite..."
 if [ -x "${BUILD_DIR}/ooo-tests" ]; then
     "${BUILD_DIR}/ooo-tests" Issue20_
+    "${BUILD_DIR}/ooo-tests" Issue16_
     "${BUILD_DIR}/ooo-tests" P4_
-    "${BUILD_DIR}/ooo-tests"
+    "${BUILD_DIR}/ooo-tests" CudaDirectRender_
 fi
 
 if [ "${RUN_SANITIZER}" -eq 1 ]; then
@@ -107,10 +110,12 @@ if [ "${RUN_SANITIZER}" -eq 1 ]; then
         echo "ERROR: compute-sanitizer not found on PATH." >&2
         exit 1
     fi
-    compute-sanitizer --tool memcheck --error-exitcode 1 \
-        "${BUILD_DIR}/ooo-tests" P4_ 2>&1 | tee "${BUILD_DIR}/sanitizer_memcheck.log"
-    compute-sanitizer --tool racecheck --error-exitcode 1 \
-        "${BUILD_DIR}/ooo-tests" P4_ 2>&1 | tee "${BUILD_DIR}/sanitizer_racecheck.log"
+    for suite in Issue20_ Issue16_ P4_; do
+        compute-sanitizer --tool memcheck --error-exitcode 1 \
+            "${BUILD_DIR}/ooo-tests" "${suite}" 2>&1 | tee "${BUILD_DIR}/sanitizer_memcheck_${suite}.log"
+        compute-sanitizer --tool racecheck --error-exitcode 1 \
+            "${BUILD_DIR}/ooo-tests" "${suite}" 2>&1 | tee "${BUILD_DIR}/sanitizer_racecheck_${suite}.log"
+    done
 else
     echo ""
     echo "[5/5] Skipping compute-sanitizer (pass --run-sanitizer to enable memcheck/racecheck)."

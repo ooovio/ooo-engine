@@ -95,6 +95,7 @@ fi
 INNER_CMD=$(cat <<'EOF'
 set -euo pipefail
 cd /workspace
+export OOO_ENGINE_ROOT=/workspace
 BUILD_DIR="$1"
 SKIP_SHADERS="$2"
 SKIP_TESTS="$3"

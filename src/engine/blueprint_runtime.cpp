@@ -38,6 +38,7 @@
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <unordered_set>
 
 namespace ooovio {
 
@@ -380,6 +381,11 @@ static std::unordered_map<Uuid7, uint64_t>& LastSeatedIslandRevByWorldId() {
     return M;
 }
 
+static std::unordered_map<Uuid7, std::vector<FVioScatterPlacement>>& IslandScatterCacheByMeshId() {
+    static std::unordered_map<Uuid7, std::vector<FVioScatterPlacement>> M;
+    return M;
+}
+
 static inline double SmoothStepBp(double e0, double e1, double x) {
     const double span = e1 - e0;
     const double t = (std::fabs(span) > 1e-12) ? std::clamp((x - e0) / span, 0.0, 1.0) : (x >= e1 ? 1.0 : 0.0);
@@ -439,10 +445,15 @@ static void EnsureIslandMaterialBindings(UVioDynamicMeshComponent* dm) {
     mat->BlendMode = BLEND_Opaque;
 }
 
-static bool SampleWorldIslandSurfaceHeight(UWorld* world, double world_x, double world_y, double& out_world_z) {
+static bool SampleWorldIslandSurfaceAtXY(UWorld* world,
+                                         double world_x,
+                                         double world_y,
+                                         double& out_world_z,
+                                         FVector& out_world_normal) {
     if (!world) return false;
     bool found = false;
     double best_z = -1e30;
+    FVector best_n = FVector::UpVector;
     for (AActor* a : world->Actors) {
         if (!::IsValid(a) || a->bHidden) continue;
         auto* dm = a->FindComponentByClass<UVioDynamicMeshComponent>();
@@ -450,16 +461,105 @@ static bool SampleWorldIslandSurfaceHeight(UWorld* world, double world_x, double
         const FTransform xf = dm->GetComponentTransform();
         const FVector local_pt = xf.InverseTransformPosition(FVector(world_x, world_y, 0.0));
         double local_z = 0.0;
-        if (dm->SampleSurfaceHeightAtXY(local_pt.X, local_pt.Y, local_z)) {
+        FVector local_n = FVector::UpVector;
+        if (dm->SampleSurfaceAtXY(local_pt.X, local_pt.Y, local_z, local_n)) {
             const double wz = xf.TransformPosition(FVector(local_pt.X, local_pt.Y, local_z)).Z;
             if (!found || wz > best_z) {
                 best_z = wz;
+                FVector wn = xf.TransformVectorNoScale(local_n);
+                const double len2 = wn.SizeSquared();
+                if (len2 > 1e-12) {
+                    wn = wn / std::sqrt(len2);
+                    if (wn.Z < 0.0) wn = -wn;
+                } else {
+                    wn = FVector::UpVector;
+                }
+                best_n = wn;
                 found = true;
             }
         }
     }
-    if (found) out_world_z = best_z;
+    if (found) {
+        out_world_z = best_z;
+        out_world_normal = best_n;
+    }
     return found;
+}
+
+static bool SampleWorldIslandSurfaceHeight(UWorld* world, double world_x, double world_y, double& out_world_z) {
+    FVector unused_normal = FVector::UpVector;
+    return SampleWorldIslandSurfaceAtXY(world, world_x, world_y, out_world_z, unused_normal);
+}
+
+static UVioDynamicMeshComponent* FindPrimaryIslandDynamicMesh(UWorld* world) {
+    if (!world) return nullptr;
+    UVioDynamicMeshComponent* best = nullptr;
+    int32 best_tris = 0;
+    for (AActor* a : world->Actors) {
+        if (!::IsValid(a) || a->bHidden) continue;
+        auto* dm = a->FindComponentByClass<UVioDynamicMeshComponent>();
+        if (!dm || !IsIslandDynamicMesh(dm)) continue;
+        const int32 tc = dm->GetTriangleCount();
+        if (!best || tc > best_tris) {
+            best = dm;
+            best_tris = tc;
+        }
+    }
+    return best;
+}
+
+static bool InferCropoutScatterKind(AActor* actor, EVioCropoutScatterKind& out_kind) {
+    if (!::IsValid(actor)) return false;
+    const std::string aname = LowerCopy(actor->NamePrivate.ToString().Std());
+    const std::string cname = actor->GetClass() ? LowerCopy(actor->GetClass()->ClassName.Std()) : std::string();
+    auto hasAny = [&](const char* sub) {
+        return aname.find(sub) != std::string::npos || cname.find(sub) != std::string::npos;
+    };
+    if (hasAny("townhall") || hasAny("towncenter") || IsVillagerActor(actor)) {
+        return false;
+    }
+    if (IsBuildingActor(actor) || hasAny("house") || hasAny("monument")) {
+        out_kind = EVioCropoutScatterKind::BuildingPad;
+        return true;
+    }
+    if (hasAny("tree")) {
+        out_kind = EVioCropoutScatterKind::Tree;
+        return true;
+    }
+    if (hasAny("stone") || hasAny("rock") || hasAny("boulder")) {
+        out_kind = EVioCropoutScatterKind::Stone;
+        return true;
+    }
+    if (hasAny("shrub") || hasAny("bush") || hasAny("crop")) {
+        out_kind = EVioCropoutScatterKind::Bush;
+        return true;
+    }
+    return false;
+}
+
+static bool IsValidIslandSurfaceForKind(bool has_kind, EVioCropoutScatterKind kind, double z, double nz) {
+    if (z < 8.0) return false;
+    if (!has_kind) return nz >= 0.80;
+    const EVioIslandElevationBand band = UVioDynamicMeshComponent::ClassifyIslandElevationBand(z, nz);
+    switch (kind) {
+        case EVioCropoutScatterKind::BuildingPad:
+            return z >= 88.0 && nz >= 0.92 &&
+                   (band == EVioIslandElevationBand::MeadowPlateau || band == EVioIslandElevationBand::HighlandRidge);
+        case EVioCropoutScatterKind::Tree:
+            return z >= 86.0 && nz >= 0.86 &&
+                   (band == EVioIslandElevationBand::MeadowPlateau || band == EVioIslandElevationBand::HighlandRidge);
+        case EVioCropoutScatterKind::Stone:
+            return z >= 14.0 && nz >= 0.62 &&
+                   (band == EVioIslandElevationBand::CoastalSlope ||
+                    band == EVioIslandElevationBand::HighlandRidge ||
+                    band == EVioIslandElevationBand::Beach);
+        case EVioCropoutScatterKind::Bush:
+            return z >= 20.0 && nz >= 0.80 &&
+                   ((band == EVioIslandElevationBand::MeadowPlateau && z < 114.0) ||
+                    band == EVioIslandElevationBand::CoastalSlope ||
+                    band == EVioIslandElevationBand::Beach);
+    }
+    return false;
 }
 
 static bool IsCropoutGroundPropActor(AActor* a) {
@@ -520,9 +620,76 @@ static bool SeatActorOnIslandSurface(AActor* actor, UWorld* world) {
 
 static void SeatAllCropoutPropsOnIsland(UWorld* world) {
     if (!world) return;
+
+    UVioDynamicMeshComponent* island_dm = FindPrimaryIslandDynamicMesh(world);
+    std::vector<FVioScatterPlacement> scatter_slots;
+    FTransform island_xf = FTransform::Identity;
+    if (island_dm) {
+        island_xf = island_dm->GetComponentTransform();
+        std::lock_guard<std::mutex> lk(CropoutIslandMutex());
+        auto it = IslandScatterCacheByMeshId().find(island_dm->DynamicMeshId);
+        if (it != IslandScatterCacheByMeshId().end() && !it->second.empty()) {
+            scatter_slots = it->second;
+        } else {
+            FVioIslandScatterConfig scfg{};
+            scfg.seed = 1337ULL ^ island_dm->DynamicMeshId.Hash();
+            // Anchor town center clear zone to actual TownCenter actor if present
+            for (AActor* a : world->Actors) {
+                if (!::IsValid(a) || a->bHidden) continue;
+                const std::string aname = LowerCopy(a->NamePrivate.ToString().Std());
+                if (aname.find("towncenter") != std::string::npos || aname.find("townhall") != std::string::npos) {
+                    const FVector ltc = island_xf.InverseTransformPosition(a->GetActorLocation());
+                    scfg.town_center_local_xy = FVector2D(ltc.X, ltc.Y);
+                    break;
+                }
+            }
+            scatter_slots = island_dm->GenerateElevationBandScatter(scfg);
+            IslandScatterCacheByMeshId()[island_dm->DynamicMeshId] = scatter_slots;
+        }
+    }
+
+    std::unordered_set<Uuid7> used_slot_ids;
     for (AActor* a : world->Actors) {
-        if (IsCropoutGroundPropActor(a)) {
-            SeatActorOnIslandSurface(a, world);
+        if (!IsCropoutGroundPropActor(a)) continue;
+
+        EVioCropoutScatterKind skind = EVioCropoutScatterKind::Tree;
+        const bool has_kind = InferCropoutScatterKind(a, skind);
+        const FVector loc = a->GetActorLocation();
+        double z_surface = 0.0;
+        FVector n_surface = FVector::UpVector;
+        const bool sampled = SampleWorldIslandSurfaceAtXY(world, loc.X, loc.Y, z_surface, n_surface);
+        const double seat_offset_z = ComputeActorSeatingOffsetZ(a);
+
+        if (sampled && IsValidIslandSurfaceForKind(has_kind, skind, z_surface, n_surface.Z)) {
+            const double target_z = z_surface + seat_offset_z;
+            if (std::fabs(loc.Z - target_z) > 0.25) {
+                a->SetActorLocation(FVector(loc.X, loc.Y, target_z));
+            }
+            continue;
+        }
+
+        if (has_kind && !scatter_slots.empty()) {
+            const FVioScatterPlacement* chosen = nullptr;
+            for (const auto& slot : scatter_slots) {
+                if (slot.kind == skind && used_slot_ids.find(slot.placement_id) == used_slot_ids.end()) {
+                    chosen = &slot;
+                    break;
+                }
+            }
+            if (chosen) {
+                used_slot_ids.insert(chosen->placement_id);
+                const FVector wpos = island_xf.TransformPosition(chosen->local_position);
+                a->SetActorLocation(FVector(wpos.X, wpos.Y, wpos.Z + seat_offset_z));
+                continue;
+            }
+        }
+
+        // Preserve existing non-scatterable dry seating behavior (e.g., Villager / TownCenter)
+        if (sampled && z_surface > -10.0) {
+            const double target_z = z_surface + seat_offset_z;
+            if (std::fabs(loc.Z - target_z) > 0.25) {
+                a->SetActorLocation(FVector(loc.X, loc.Y, target_z));
+            }
         }
     }
 }
@@ -5232,6 +5399,27 @@ void RegisterStandardK2Natives(VioScriptVM& vm, UWorld* default_world) {
             }
         }
         return FVioScriptValue::MakeBool(true);
+    });
+    vm.RegisterNativeFunction("GenerateIslandElevationScatter", [resolveDynamicMesh](UObject* ctx, const std::vector<FVioScriptValue>& args) {
+        size_t off = 0u;
+        auto* dm = resolveDynamicMesh(ctx, args, off);
+        if (!dm) return FVioScriptValue::MakeInt(0);
+        if (IsIslandDynamicMesh(dm) && (!dm->bIslandWelded || dm->WeldedGridSize == 0)) {
+            dm->WeldAndRemeshIsland();
+        }
+        FVioIslandScatterConfig cfg{};
+        if (args.size() > off) cfg.seed = static_cast<uint64_t>(std::max<int64_t>(1, args[off].AsInt()));
+        if (args.size() > off + 1u) cfg.target_trees = static_cast<int32>(std::clamp<int64_t>(args[off + 1u].AsInt(), 0, 256));
+        if (args.size() > off + 2u) cfg.target_stones = static_cast<int32>(std::clamp<int64_t>(args[off + 2u].AsInt(), 0, 256));
+        if (args.size() > off + 3u) cfg.target_bushes = static_cast<int32>(std::clamp<int64_t>(args[off + 3u].AsInt(), 0, 256));
+        if (args.size() > off + 4u) cfg.target_building_pads = static_cast<int32>(std::clamp<int64_t>(args[off + 4u].AsInt(), 0, 64));
+        auto slots = dm->GenerateElevationBandScatter(cfg);
+        const int64_t count = static_cast<int64_t>(slots.size());
+        {
+            std::lock_guard<std::mutex> lk(CropoutIslandMutex());
+            IslandScatterCacheByMeshId()[dm->DynamicMeshId] = std::move(slots);
+        }
+        return FVioScriptValue::MakeInt(count);
     });
     vm.RegisterNativeFunction("CopyMeshFromStaticMesh", [resolveDynamicMesh](UObject* ctx, const std::vector<FVioScriptValue>& args) {
         size_t off = 0u;

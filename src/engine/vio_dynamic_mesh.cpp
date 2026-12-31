@@ -1,4 +1,5 @@
 #include "ooovio/vio_dynamic_mesh.h"
+#include "ue/Hash/Blake3.h"
 
 #include <algorithm>
 #include <cmath>
@@ -848,8 +849,20 @@ void UVioDynamicMeshComponent::WeldAndRemeshIsland() {
     CommitToRenderMesh(true);
 }
 
-bool UVioDynamicMeshComponent::SampleSurfaceHeightAtXY(double LocalX, double LocalY, double& OutLocalZ) const {
+bool UVioDynamicMeshComponent::SampleSurfaceAtXY(double LocalX,
+                                                 double LocalY,
+                                                 double& OutLocalZ,
+                                                 FVector& OutLocalNormal) const {
     if (Positions.Num() < 3 || Triangles.Num() < 3) return false;
+
+    auto computeUpwardNormal = [](const FVector& a, const FVector& b, const FVector& c) -> FVector {
+        FVector n = FVector::CrossProduct(b - a, c - a);
+        const double len2 = n.SizeSquared();
+        if (len2 <= 1e-12) return FVector::UpVector;
+        n = n / std::sqrt(len2);
+        if (n.Z < 0.0) n = -n;
+        return n;
+    };
 
     // Fast O(1) exact triangle interpolation on welded lattice island
     if (bIslandWelded && WeldedGridSize >= 2 &&
@@ -873,14 +886,22 @@ bool UVioDynamicMeshComponent::SampleSurfaceHeightAtXY(double LocalX, double Loc
             const double z11 = Positions[i11].Z;
             if (std::fabs(z00 - z11) <= std::fabs(z10 - z01)) {
                 // Split along i00-i11: (i00, i10, i11) for u >= v, (i00, i11, i01) for u < v
-                OutLocalZ = (u >= v)
-                    ? (z00 + u * (z10 - z00) + v * (z11 - z10))
-                    : (z00 + u * (z11 - z01) + v * (z01 - z00));
+                if (u >= v) {
+                    OutLocalZ = z00 + u * (z10 - z00) + v * (z11 - z10);
+                    OutLocalNormal = computeUpwardNormal(Positions[i00], Positions[i10], Positions[i11]);
+                } else {
+                    OutLocalZ = z00 + u * (z11 - z01) + v * (z01 - z00);
+                    OutLocalNormal = computeUpwardNormal(Positions[i00], Positions[i11], Positions[i01]);
+                }
             } else {
                 // Split along i10-i01: (i00, i10, i01) for u + v <= 1, (i10, i11, i01) for u + v > 1
-                OutLocalZ = (u + v <= 1.0)
-                    ? (z00 + u * (z10 - z00) + v * (z01 - z00))
-                    : (z11 + (1.0 - u) * (z01 - z11) + (1.0 - v) * (z10 - z11));
+                if (u + v <= 1.0) {
+                    OutLocalZ = z00 + u * (z10 - z00) + v * (z01 - z00);
+                    OutLocalNormal = computeUpwardNormal(Positions[i00], Positions[i10], Positions[i01]);
+                } else {
+                    OutLocalZ = z11 + (1.0 - u) * (z01 - z11) + (1.0 - v) * (z10 - z11);
+                    OutLocalNormal = computeUpwardNormal(Positions[i10], Positions[i11], Positions[i01]);
+                }
             }
             return true;
         }
@@ -890,6 +911,7 @@ bool UVioDynamicMeshComponent::SampleSurfaceHeightAtXY(double LocalX, double Loc
     // General triangle scan fallback for arbitrary dynamic meshes
     bool found = false;
     double best_z = -1e30;
+    FVector best_n = FVector::UpVector;
     for (int32 t = 0; t + 2 < Triangles.Num(); t += 3) {
         const int32 i0 = Triangles[t], i1 = Triangles[t + 1], i2 = Triangles[t + 2];
         if (!Positions.IsValidIndex(i0) || !Positions.IsValidIndex(i1) || !Positions.IsValidIndex(i2)) continue;
@@ -907,12 +929,222 @@ bool UVioDynamicMeshComponent::SampleSurfaceHeightAtXY(double LocalX, double Loc
             const double z = w0 * p0.Z + w1 * p1.Z + w2 * p2.Z;
             if (!found || z > best_z) {
                 best_z = z;
+                best_n = computeUpwardNormal(p0, p1, p2);
                 found = true;
             }
         }
     }
-    if (found) OutLocalZ = best_z;
+    if (found) {
+        OutLocalZ = best_z;
+        OutLocalNormal = best_n;
+    }
     return found;
+}
+
+bool UVioDynamicMeshComponent::SampleSurfaceHeightAtXY(double LocalX, double LocalY, double& OutLocalZ) const {
+    FVector unused_normal = FVector::UpVector;
+    return SampleSurfaceAtXY(LocalX, LocalY, OutLocalZ, unused_normal);
+}
+
+EVioIslandElevationBand UVioDynamicMeshComponent::ClassifyIslandElevationBand(double LocalZ, double NormalZ) {
+    if (LocalZ < 0.0) return EVioIslandElevationBand::Water;
+    if (LocalZ < 32.0) return EVioIslandElevationBand::Beach;
+    if (LocalZ < 88.0 || NormalZ < 0.88) return EVioIslandElevationBand::CoastalSlope;
+    if (LocalZ < 118.0) return EVioIslandElevationBand::MeadowPlateau;
+    return EVioIslandElevationBand::HighlandRidge;
+}
+
+std::vector<FVioScatterPlacement> UVioDynamicMeshComponent::GenerateElevationBandScatter(
+    const FVioIslandScatterConfig& Config) const {
+    std::vector<FVioScatterPlacement> out;
+    if (Positions.Num() < 3 || Triangles.Num() < 3) return out;
+
+    double min_x = 1e30, max_x = -1e30, min_y = 1e30, max_y = -1e30;
+    if (bIslandWelded && WeldedGridSize >= 2 && WeldedStepX > 1e-6 && WeldedStepY > 1e-6) {
+        min_x = WeldedMinX;
+        max_x = WeldedMinX + static_cast<double>(WeldedGridSize - 1) * WeldedStepX;
+        min_y = WeldedMinY;
+        max_y = WeldedMinY + static_cast<double>(WeldedGridSize - 1) * WeldedStepY;
+    } else {
+        for (int32 i = 0; i < Positions.Num(); ++i) {
+            min_x = std::min(min_x, Positions[i].X);
+            max_x = std::max(max_x, Positions[i].X);
+            min_y = std::min(min_y, Positions[i].Y);
+            max_y = std::max(max_y, Positions[i].Y);
+        }
+    }
+    const double span_x = max_x - min_x;
+    const double span_y = max_y - min_y;
+    if (span_x <= 1e-3 || span_y <= 1e-3) return out;
+
+    // Cross-platform deterministic SplitMix64 PRNG (identical across macOS/Linux/Windows)
+    uint64_t rng_state = (Config.seed != 0ULL) ? Config.seed : 0x9E3779B97F4A7C15ULL;
+    auto nextU64 = [&]() -> uint64_t {
+        rng_state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = rng_state;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31u);
+    };
+    auto nextUnit = [&]() -> double {
+        return static_cast<double>(nextU64() >> 11u) * (1.0 / 9007199254740992.0);
+    };
+
+    auto spacingForKind = [&](EVioCropoutScatterKind kind) -> double {
+        switch (kind) {
+            case EVioCropoutScatterKind::BuildingPad: return std::max(20.0, Config.min_spacing_building_cm);
+            case EVioCropoutScatterKind::Tree:        return std::max(20.0, Config.min_spacing_tree_cm);
+            case EVioCropoutScatterKind::Stone:       return std::max(20.0, Config.min_spacing_stone_cm);
+            case EVioCropoutScatterKind::Bush:        return std::max(20.0, Config.min_spacing_bush_cm);
+        }
+        return 140.0;
+    };
+
+    auto fitsBandAndSlope = [&](EVioCropoutScatterKind kind, double z, double nz, EVioIslandElevationBand band) -> bool {
+        if (z < Config.water_margin_z_cm) return false;
+        switch (kind) {
+            case EVioCropoutScatterKind::BuildingPad:
+                return z >= 88.0 && nz >= 0.94 &&
+                       (band == EVioIslandElevationBand::MeadowPlateau || band == EVioIslandElevationBand::HighlandRidge);
+            case EVioCropoutScatterKind::Tree:
+                return z >= 86.0 && nz >= 0.86 &&
+                       (band == EVioIslandElevationBand::MeadowPlateau || band == EVioIslandElevationBand::HighlandRidge);
+            case EVioCropoutScatterKind::Stone:
+                return z >= std::max(Config.water_margin_z_cm, 14.0) && nz >= 0.62 &&
+                       (band == EVioIslandElevationBand::CoastalSlope ||
+                        band == EVioIslandElevationBand::HighlandRidge ||
+                        (band == EVioIslandElevationBand::Beach && z >= 14.0));
+            case EVioCropoutScatterKind::Bush:
+                return z >= std::max(Config.water_margin_z_cm, 20.0) && nz >= 0.80 &&
+                       ((band == EVioIslandElevationBand::MeadowPlateau && z < 114.0) ||
+                        band == EVioIslandElevationBand::CoastalSlope ||
+                        band == EVioIslandElevationBand::Beach);
+        }
+        return false;
+    };
+
+    const double tc_clear_r2 = std::max(0.0, Config.town_center_clear_radius_cm) *
+                               std::max(0.0, Config.town_center_clear_radius_cm);
+
+    auto hasClearance = [&](double x, double y, EVioCropoutScatterKind kind) -> bool {
+        const double tdx = x - Config.town_center_local_xy.X;
+        const double tdy = y - Config.town_center_local_xy.Y;
+        if (tdx * tdx + tdy * tdy < tc_clear_r2) return false;
+
+        const double my_sp = spacingForKind(kind);
+        for (const auto& existing : out) {
+            const double ex_sp = spacingForKind(existing.kind);
+            double req_sp = 0.0;
+            if (existing.kind == EVioCropoutScatterKind::BuildingPad || kind == EVioCropoutScatterKind::BuildingPad) {
+                req_sp = std::max(my_sp, ex_sp);
+            } else if (existing.kind == kind) {
+                req_sp = my_sp;
+            } else {
+                req_sp = 0.5 * (my_sp + ex_sp);
+            }
+            const double dx = x - existing.local_position.X;
+            const double dy = y - existing.local_position.Y;
+            if (dx * dx + dy * dy < req_sp * req_sp) return false;
+        }
+        return true;
+    };
+
+    struct ScatterPass {
+        EVioCropoutScatterKind kind;
+        int32 target_count;
+        double scale_min;
+        double scale_max;
+    };
+    const ScatterPass passes[4] = {
+        {EVioCropoutScatterKind::BuildingPad, std::max(0, Config.target_building_pads), 1.00, 1.00},
+        {EVioCropoutScatterKind::Tree,        std::max(0, Config.target_trees),         0.85, 1.25},
+        {EVioCropoutScatterKind::Stone,       std::max(0, Config.target_stones),        0.75, 1.35},
+        {EVioCropoutScatterKind::Bush,        std::max(0, Config.target_bushes),        0.75, 1.20}
+    };
+
+    const size_t total_reserve = static_cast<size_t>(
+        std::max(0, Config.target_building_pads) +
+        std::max(0, Config.target_trees) +
+        std::max(0, Config.target_stones) +
+        std::max(0, Config.target_bushes));
+    out.reserve(total_reserve);
+
+    // Deterministic stratified grid + SplitMix64 dart throwing for uniform island coverage
+    constexpr int32 kStratGrid = 16;
+    for (const auto& pass : passes) {
+        if (pass.target_count <= 0) continue;
+        int32 placed = 0;
+        const int32 max_attempts = std::max(pass.target_count * 120, 640);
+        for (int32 attempt = 0; attempt < max_attempts && placed < pass.target_count; ++attempt) {
+            double cx = 0.0, cy = 0.0;
+            if (attempt < kStratGrid * kStratGrid) {
+                const int32 cell_idx = static_cast<int32>((static_cast<uint64_t>(attempt) * 73ULL +
+                                                           static_cast<uint64_t>(pass.kind) * 31ULL) %
+                                                          static_cast<uint64_t>(kStratGrid * kStratGrid));
+                const int32 gx = cell_idx % kStratGrid;
+                const int32 gy = cell_idx / kStratGrid;
+                cx = min_x + (static_cast<double>(gx) + nextUnit()) * (span_x / static_cast<double>(kStratGrid));
+                cy = min_y + (static_cast<double>(gy) + nextUnit()) * (span_y / static_cast<double>(kStratGrid));
+            } else {
+                cx = min_x + nextUnit() * span_x;
+                cy = min_y + nextUnit() * span_y;
+            }
+
+            double cz = 0.0;
+            FVector cn = FVector::UpVector;
+            if (!SampleSurfaceAtXY(cx, cy, cz, cn)) continue;
+            const EVioIslandElevationBand band = ClassifyIslandElevationBand(cz, cn.Z);
+            if (!fitsBandAndSlope(pass.kind, cz, cn.Z, band)) continue;
+            if (!hasClearance(cx, cy, pass.kind)) continue;
+
+            FVioScatterPlacement p;
+            p.placement_id = ooovio::Uuid7::New();
+            p.kind = pass.kind;
+            p.band = band;
+            p.local_position = FVector(cx, cy, cz);
+            p.local_normal = cn;
+            p.yaw_degrees = nextUnit() * 360.0;
+            p.uniform_scale = pass.scale_min + nextUnit() * (pass.scale_max - pass.scale_min);
+            out.push_back(p);
+            ++placed;
+        }
+    }
+
+    return out;
+}
+
+std::string UVioDynamicMeshComponent::ComputeScatterLayoutHashHex(
+    const std::vector<FVioScatterPlacement>& Placements) {
+    FBlake3 hasher;
+    static const char kDomain[] = "ooovio-island-scatter-v1";
+    hasher.Update(kDomain, sizeof(kDomain) - 1);
+
+    auto writeLE32 = [&](uint32_t v) {
+        uint8_t b[4] = {
+            static_cast<uint8_t>(v & 0xFFu),
+            static_cast<uint8_t>((v >> 8u) & 0xFFu),
+            static_cast<uint8_t>((v >> 16u) & 0xFFu),
+            static_cast<uint8_t>((v >> 24u) & 0xFFu)
+        };
+        hasher.Update(b, 4);
+    };
+    auto writeLE64 = [&](uint64_t v) {
+        uint8_t b[8]{};
+        for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        hasher.Update(b, 8);
+    };
+
+    writeLE32(static_cast<uint32_t>(Placements.size()));
+    for (const auto& p : Placements) {
+        const uint8_t kind_band[2] = {static_cast<uint8_t>(p.kind), static_cast<uint8_t>(p.band)};
+        hasher.Update(kind_band, 2);
+        writeLE64(static_cast<uint64_t>(static_cast<int64_t>(std::llround(p.local_position.X * 10.0))));
+        writeLE64(static_cast<uint64_t>(static_cast<int64_t>(std::llround(p.local_position.Y * 10.0))));
+        writeLE64(static_cast<uint64_t>(static_cast<int64_t>(std::llround(p.local_position.Z * 10.0))));
+        writeLE32(static_cast<uint32_t>(static_cast<int32_t>(std::llround(p.yaw_degrees * 10.0))));
+        writeLE32(static_cast<uint32_t>(static_cast<int32_t>(std::llround(p.uniform_scale * 1000.0))));
+    }
+    return hasher.Finalize().ToHexStd();
 }
 
 void UVioDynamicMeshComponent::ApplySolidifyAndElevationColor() {

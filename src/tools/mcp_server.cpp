@@ -6868,27 +6868,54 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         else if (over_pct > 25.0) rec = "reduce_exposure_to_prevent_highlight_clipping";
         else if (luma_std < 0.05) rec = "increase_directional_contrast_or_accent_lights";
 
+        auto rhiBackendStr = [](IRHIDevice* dev) -> std::string {
+            if (!dev) return "none";
+            switch (dev->BackendType()) {
+                case RHIBackendType::Metal3:    return "metal3";
+                case RHIBackendType::CUDA:      return "cuda";
+                case RHIBackendType::DirectX12: return "dx12";
+                case RHIBackendType::Vulkan:    return "vulkan";
+            }
+            return "unknown";
+        };
+        const std::string backend_name = rhiBackendStr(renderer_->Device());
+        const std::string device_name = renderer_->Device() ? renderer_->Device()->DeviceName() : std::string("none");
+        FBlake3 frame_hasher;
+        frame_hasher.Update(rgba.data(), static_cast<uint64_t>(rgba.size()));
+        const std::string frame_blake3 = frame_hasher.Finalize().ToHexStd();
+
+        std::vector<std::pair<std::string, uint64_t>> sorted_framing;
+        sorted_framing.reserve(actor_px.size());
+        for (const auto& [aid, cnt] : actor_px) {
+            sorted_framing.emplace_back(aid.ToString(), cnt);
+        }
+        std::sort(sorted_framing.begin(), sorted_framing.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
         std::ostringstream ss;
-        ss << "{\"ok\":true,\"width\":" << rw << ",\"height\":" << rh
+        ss << "{\"ok\":true,\"backend\":\"" << backend_name << "\""
+           << ",\"device_name\":\"" << Telemetry::EscapeJson(device_name) << "\""
+           << ",\"width\":" << rw << ",\"height\":" << rh
            << ",\"mean_luminance\":" << mean_luma
            << ",\"luma_stddev\":" << luma_std
            << ",\"michelson_contrast\":" << michelson
+           << ",\"frame_blake3\":\"" << frame_blake3 << "\""
            << ",\"exposure_histogram\":{\"underexposed_pct\":" << under_pct
            << ",\"midtone_pct\":" << mid_pct
            << ",\"highlight_clipped_pct\":" << over_pct << "}"
            << ",\"total_world_actors\":" << world_->Actors.Num()
-           << ",\"visible_actors_framed\":" << actor_px.size()
+           << ",\"visible_actors_framed\":" << sorted_framing.size()
            << ",\"recommendation\":\"" << rec << "\""
            << ",\"actor_framing\":[";
         bool first = true;
         int emitted = 0;
-        for (const auto& [aid, cnt] : actor_px) {
+        for (const auto& [aid_str, cnt] : sorted_framing) {
             if (emitted >= 32) break;
             if (!first) ss << ",";
             first = false;
             ++emitted;
             const double cov = 100.0 * static_cast<double>(cnt) / std::max(1.0, pick_denom);
-            ss << "{\"actor_id\":\"" << aid.ToString() << "\",\"pixels\":" << cnt << ",\"screen_coverage_pct\":" << cov << "}";
+            ss << "{\"actor_id\":\"" << aid_str << "\",\"pixels\":" << cnt << ",\"screen_coverage_pct\":" << cov << "}";
         }
         ss << "]}";
         return ss.str();
@@ -6964,19 +6991,67 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
             exported = rec.SaveToFile(replay_path);
         }
 
+        std::vector<std::string> world_hashes;
+        world_hashes.reserve(static_cast<size_t>(world_cnt));
+        FBlake3 swarm_hasher;
+        static const char kSwarmDomain[] = "ooovio-qa-swarm-v1";
+        swarm_hasher.Update(kSwarmDomain, sizeof(kSwarmDomain) - 1);
+        for (int i = 0; i < world_cnt; ++i) {
+            FBlake3 wh;
+            const int32_t widx = i;
+            const uint64_t wseed = (i < static_cast<int>(res.outcomes.size())) ? res.outcomes[static_cast<size_t>(i)].seed : (seed + static_cast<uint64_t>(i));
+            const int32_t acnt = (i < static_cast<int>(res.outcomes.size())) ? res.outcomes[static_cast<size_t>(i)].actor_count : 0;
+            const int64_t qdisp = (i < static_cast<int>(res.outcomes.size()))
+                ? static_cast<int64_t>(std::llround(res.outcomes[static_cast<size_t>(i)].total_displacement_cm * 100.0))
+                : 0;
+            const int64_t qavgz = (i < static_cast<int>(res.outcomes.size()))
+                ? static_cast<int64_t>(std::llround(res.outcomes[static_cast<size_t>(i)].avg_actor_z_cm * 100.0))
+                : 0;
+            const uint8_t failed_flag = world_failed[static_cast<size_t>(i)];
+            const std::string& freason = fail_reasons[static_cast<size_t>(i)];
+            wh.Update(&widx, sizeof(widx));
+            wh.Update(&wseed, sizeof(wseed));
+            wh.Update(&acnt, sizeof(acnt));
+            wh.Update(&qdisp, sizeof(qdisp));
+            wh.Update(&qavgz, sizeof(qavgz));
+            wh.Update(&failed_flag, sizeof(failed_flag));
+            if (!freason.empty()) wh.Update(freason.data(), static_cast<uint64_t>(freason.size()));
+            const std::string hex = wh.Finalize().ToHexStd();
+            swarm_hasher.Update(hex.data(), static_cast<uint64_t>(hex.size()));
+            world_hashes.push_back(hex);
+        }
+        const std::string swarm_hash = swarm_hasher.Finalize().ToHexStd();
+
+        std::string backend_name = "none";
+        if (renderer_ && renderer_->Device()) {
+            switch (renderer_->Device()->BackendType()) {
+                case RHIBackendType::Metal3:    backend_name = "metal3"; break;
+                case RHIBackendType::CUDA:      backend_name = "cuda"; break;
+                case RHIBackendType::DirectX12: backend_name = "dx12"; break;
+                case RHIBackendType::Vulkan:    backend_name = "vulkan"; break;
+            }
+        }
+
         std::ostringstream ss;
         ss << "{\"ok\":" << (res.ok ? "true" : "false")
+           << ",\"backend\":\"" << backend_name << "\""
            << ",\"batch_id\":\"" << res.batch_id.ToString() << "\""
            << ",\"worlds_run\":" << res.world_count
            << ",\"steps_per_world\":" << res.steps_per_world
            << ",\"total_world_steps\":" << res.total_world_steps
            << ",\"passed\":" << passed
            << ",\"failed\":" << failed
-           << ",\"wall_time_ms\":" << res.wall_time_ms
+           << ",\"swarm_hash\":\"" << swarm_hash << "\""
+           << ",\"world_hashes\":[";
+        for (size_t i = 0; i < world_hashes.size(); ++i) {
+            if (i > 0) ss << ",";
+            ss << "\"" << world_hashes[i] << "\"";
+        }
+        ss << "],\"wall_time_ms\":" << res.wall_time_ms
            << ",\"world_steps_per_sec\":" << res.world_steps_per_sec
            << ",\"replay_exported\":" << (exported ? "true" : "false")
-           << ",\"replay_path\":\"" << replay_path << "\""
-           << ",\"failure_reason\":\"" << first_reason << "\"}";
+           << ",\"replay_path\":\"" << Telemetry::EscapeJson(replay_path) << "\""
+           << ",\"failure_reason\":\"" << Telemetry::EscapeJson(first_reason) << "\"}";
         return ss.str();
     }
 

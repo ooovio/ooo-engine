@@ -8,6 +8,10 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   macos-apple-silicon:
     runs-on: macos-15
@@ -16,7 +20,7 @@ jobs:
       - name: Configure & Build (CMake + Metal 3)
         run: |
           cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
-          cmake --build build_cmake -j
+          cmake --build build_cmake --parallel "$(sysctl -n hw.ncpu)"
       - name: Validate Metal 3 Shaders (-Wall)
         run: |
           xcrun -sdk macosx metal -std=metal3.0 -Wall -c src/rhi/metal/shaders/ooovio_metal.metal -o build_cmake/ooovio_metal_ci.air
@@ -25,7 +29,7 @@ jobs:
         run: ./build_cmake/ooovio-tests
       - name: Build & Test (Makefile)
         run: |
-          make -j
+          make -j"$(sysctl -n hw.ncpu)"
           ./build/ooovio test
       - name: MCP Headless Smoke Test (120 Tools)
         run: |

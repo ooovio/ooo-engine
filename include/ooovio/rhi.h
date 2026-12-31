@@ -547,12 +547,44 @@ enum class RHIBackendPreference : uint8_t {
     Vulkan    = 4
 };
 
+struct GpuDeviceCapabilitySummary {
+    std::string device_name;
+    std::string backend_name;
+    bool        available                  = false;
+    bool        is_paravirtual             = false;
+    bool        supports_metal3            = false;
+    bool        supports_raytracing        = false;
+    bool        supports_indirect_draw     = false;
+    bool        supports_mesh_shaders      = false;
+    bool        supports_visibility_buffer = false;
+    bool        supports_temporal_upscaler = false;
+    bool        supports_binary_archive    = false;
+};
+
 class IRHIDevice {
 public:
     virtual ~IRHIDevice() = default;
 
     virtual RHIBackendType BackendType() const = 0;
     virtual std::string DeviceName() const = 0;
+
+    virtual GpuDeviceCapabilitySummary GetCapabilitySummary() const {
+        GpuDeviceCapabilitySummary cap{};
+        cap.device_name = DeviceName();
+        switch (BackendType()) {
+            case RHIBackendType::Metal3:    cap.backend_name = "Metal 3"; break;
+            case RHIBackendType::CUDA:      cap.backend_name = "CUDA"; break;
+            case RHIBackendType::DirectX12: cap.backend_name = "DirectX 12"; break;
+            case RHIBackendType::Vulkan:    cap.backend_name = "Vulkan 1.3"; break;
+        }
+        cap.available = !cap.device_name.empty() && cap.device_name != "Unavailable";
+        cap.supports_raytracing = SupportsHardwareRayTracing();
+        cap.supports_indirect_draw = SupportsIndirectDraw();
+        cap.supports_mesh_shaders = SupportsMeshShaders();
+        cap.supports_visibility_buffer = SupportsVisibilityBuffer();
+        cap.supports_temporal_upscaler = SupportsTemporalUpscaler();
+        return cap;
+    }
 
     virtual bool Initialize(int width, int height, bool headless, void* native_layer_or_window) = 0;
     virtual void Resize(int width, int height) = 0;
@@ -801,5 +833,18 @@ void CpuReferenceSkinAndMorph(const GpuSkinVertex* in_verts, uint32_t vertex_cou
                               const GpuMat4* bone_matrices, uint32_t bone_count,
                               const GpuMorphDelta* morph_deltas, uint32_t morph_delta_count,
                               GpuVertex* out_verts);
+
+// Lightweight Metal device capability probe (detects paravirtual VM GPUs and Metal 3 support
+// without allocating Metal 3-only resources). Returns available=false on non-Apple platforms.
+#if defined(__APPLE__)
+GpuDeviceCapabilitySummary ProbeMetalDeviceCapabilities();
+#else
+inline GpuDeviceCapabilitySummary ProbeMetalDeviceCapabilities() {
+    GpuDeviceCapabilitySummary cap{};
+    cap.device_name = "Unavailable";
+    cap.backend_name = "Unavailable";
+    return cap;
+}
+#endif
 
 } // namespace ooovio

@@ -376,11 +376,31 @@ public:
         return device_ ? std::string([[device_ name] UTF8String]) : "Unavailable";
     }
 
+    GpuDeviceCapabilitySummary GetCapabilitySummary() const override {
+        GpuDeviceCapabilitySummary cap{};
+        cap.device_name = DeviceName();
+        cap.backend_name = (initialized_ && supports_metal3_ && !is_paravirtual_)
+            ? "Metal 3"
+            : (initialized_ ? "Metal 2 (Feature-Gated)" : "Unavailable");
+        cap.available = initialized_ && (device_ != nil);
+        cap.is_paravirtual = is_paravirtual_;
+        cap.supports_metal3 = supports_metal3_;
+        cap.supports_raytracing = SupportsHardwareRayTracing();
+        cap.supports_indirect_draw = SupportsIndirectDraw();
+        cap.supports_mesh_shaders = SupportsMeshShaders();
+        cap.supports_visibility_buffer = SupportsVisibilityBuffer();
+        cap.supports_temporal_upscaler = SupportsTemporalUpscaler();
+        cap.supports_binary_archive = (binary_archive_ != nil);
+        return cap;
+    }
+
     bool Initialize(int width, int height, bool headless, void* native_layer) override {
         @autoreleasepool {
             width_ = std::max(1, width);
             height_ = std::max(1, height);
             headless_ = headless;
+            is_paravirtual_ = false;
+            supports_metal3_ = false;
 
             device_ = MTLCreateSystemDefaultDevice();
             if (!device_) {
@@ -393,6 +413,8 @@ public:
             if (@available(macOS 13.0, *)) {
                 supports_metal3 = [device_ supportsFamily:MTLGPUFamilyMetal3];
             }
+            is_paravirtual_ = is_paravirtual;
+            supports_metal3_ = supports_metal3;
             const char* allow_pv = std::getenv("OOOVIO_ALLOW_PARAVIRTUAL_METAL");
             if (is_paravirtual && !(allow_pv && allow_pv[0] == '1')) {
                 Telemetry::Get().EmitLog("LogOoovioMetal", LogSeverity::Warning,
@@ -991,6 +1013,8 @@ public:
             depth_always_write_ = nil;
             binary_archive_ = nil;
             binary_archive_dirty_ = false;
+            is_paravirtual_ = false;
+            supports_metal3_ = false;
             clustered_light_count_ = 0;
             has_global_sdf_ = false;
             hiz_valid_ = false;
@@ -1252,7 +1276,8 @@ public:
     }
 
     bool SupportsIndirectDraw() const override {
-        return initialized_ && indirect_cmd_buf_ != nil && indirect_cull_pso_ != nil;
+        return initialized_ && !is_paravirtual_ && supports_metal3_ &&
+               indirect_cmd_buf_ != nil && indirect_cull_pso_ != nil;
     }
 
     GpuIndirectStats LastGpuDrivenStats() const override {
@@ -1322,7 +1347,7 @@ public:
     }
 
     bool SupportsTemporalUpscaler() const override {
-        if (!initialized_ || !device_) return false;
+        if (!initialized_ || !device_ || is_paravirtual_ || !supports_metal3_) return false;
         if (@available(macOS 13.0, *)) {
             if ([MTLFXTemporalScalerDescriptor class] && [MTLFXTemporalScalerDescriptor supportsDevice:device_]) {
                 return true;
@@ -1349,7 +1374,7 @@ public:
     uint64_t AllocatedGpuBytes() const override { return allocated_gpu_bytes_; }
 
     bool SupportsHardwareRayTracing() const override {
-        if (!initialized_ || !device_) return false;
+        if (!initialized_ || !device_ || is_paravirtual_) return false;
         if (@available(macOS 12.0, *)) {
             return [device_ supportsRaytracing] ? true : false;
         }
@@ -1801,7 +1826,7 @@ public:
     }
 
     bool SupportsMeshShaders() const override {
-        return initialized_ && (meshlet_pbr_pso_ != nil);
+        return initialized_ && !is_paravirtual_ && supports_metal3_ && (meshlet_pbr_pso_ != nil);
     }
 
     bool HasMeshletMesh(const Uuid7& mesh_id) const override {
@@ -6461,9 +6486,50 @@ private:
     int height_ = 720;
     bool headless_ = true;
     bool initialized_ = false;
+    bool is_paravirtual_ = false;
+    bool supports_metal3_ = false;
 };
 
 } // namespace
+
+GpuDeviceCapabilitySummary ProbeMetalDeviceCapabilities() {
+    GpuDeviceCapabilitySummary cap{};
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            cap.device_name = "Unavailable";
+            cap.backend_name = "Unavailable";
+            cap.available = false;
+            return cap;
+        }
+        NSString* devName = [dev name];
+        cap.device_name = devName ? std::string([devName UTF8String]) : "Unknown Metal Device";
+        cap.is_paravirtual = (devName &&
+            [devName rangeOfString:@"Paravirtual" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        if (@available(macOS 13.0, *)) {
+            cap.supports_metal3 = [dev supportsFamily:MTLGPUFamilyMetal3] ? true : false;
+        }
+        if (@available(macOS 12.0, *)) {
+            cap.supports_raytracing = (!cap.is_paravirtual && [dev supportsRaytracing]) ? true : false;
+        }
+        if (@available(macOS 13.0, *)) {
+            if (!cap.is_paravirtual && cap.supports_metal3 &&
+                [MTLFXTemporalScalerDescriptor class] &&
+                [MTLFXTemporalScalerDescriptor supportsDevice:dev]) {
+                cap.supports_temporal_upscaler = true;
+            }
+        }
+        cap.supports_indirect_draw = !cap.is_paravirtual && cap.supports_metal3;
+        cap.supports_mesh_shaders = !cap.is_paravirtual && cap.supports_metal3;
+        cap.supports_visibility_buffer = !cap.is_paravirtual && cap.supports_metal3;
+        cap.supports_binary_archive = !cap.is_paravirtual && cap.supports_metal3;
+        cap.available = true;
+        cap.backend_name = (cap.supports_metal3 && !cap.is_paravirtual)
+            ? "Metal 3"
+            : "Metal 2 (Feature-Gated)";
+    }
+    return cap;
+}
 
 std::unique_ptr<IRHIDevice> CreateMetalRHIDevice() {
     return std::make_unique<MetalRHIDevice>();

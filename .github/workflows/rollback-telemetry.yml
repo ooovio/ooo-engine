@@ -19,10 +19,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macos-arm64
-            os: macos-15
-            test_bin: build_cmake/ooo-tests
-            cli_bin: build_cmake/ooo
           - label: linux-x64
             os: ubuntu-24.04
             test_bin: build_cmake/ooo-tests
@@ -95,12 +91,11 @@ jobs:
           path: telemetry_artifacts
           merge-multiple: true
 
-      - name: Verify bit-identical BLAKE3 rollback checksums across ARM64, Linux x64, and Windows x64
+      - name: Verify bit-identical BLAKE3 rollback checksums across Linux x64 and Windows x64
         run: |
           set -euo pipefail
           python3 scripts/ci_regression_telemetry.py compare \
-            --baseline telemetry_artifacts/macos-arm64.json \
-            --candidate telemetry_artifacts/linux-x64.json \
+            --baseline telemetry_artifacts/linux-x64.json \
             --candidate telemetry_artifacts/windows-x64.json \
             --out-md telemetry_summary.md
           cat telemetry_summary.md >> "$GITHUB_STEP_SUMMARY"

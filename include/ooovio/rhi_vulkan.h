@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ooovio/rhi.h"
+#include "ooovio/window.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -505,6 +506,22 @@ struct VioVkWin32SurfaceCreateInfoKHR {
     void* hwnd = nullptr;
 };
 
+struct VioVkWaylandSurfaceCreateInfoKHR {
+    VioVkStructureType sType = 1000006000u; // VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR
+    const void* pNext = nullptr;
+    VioVkFlags flags = 0;
+    void* display = nullptr;
+    void* surface = nullptr;
+};
+
+struct VioVkXlibSurfaceCreateInfoKHR {
+    VioVkStructureType sType = 1000004000u; // VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR
+    const void* pNext = nullptr;
+    VioVkFlags flags = 0;
+    void* dpy = nullptr;
+    unsigned long window = 0;
+};
+
 struct VioVkSurfaceCapabilitiesKHR {
     uint32_t minImageCount = 2;
     uint32_t maxImageCount = 0;
@@ -802,10 +819,12 @@ struct FVulkanDispatchTable {
     void        (*vkDestroyAccelerationStructureKHR)(VioVkDevice, VioVkAccelerationStructureKHR, const void*) = nullptr;
     void        (*vkCmdBuildAccelerationStructuresKHR)(VioVkCommandBuffer, uint32_t, const VioVkAccelerationStructureBuildGeometryInfoKHR*, const VioVkAccelerationStructureBuildRangeInfoKHR* const*) = nullptr;
 
-    // Optional VK_EXT_metal_surface / VK_KHR_win32_surface / VK_KHR_swapchain windowed presentation
+    // Optional VK_EXT_metal_surface / VK_KHR_win32_surface / VK_KHR_wayland_surface / VK_KHR_xlib_surface / VK_KHR_swapchain
     void*       (*vkGetInstanceProcAddr)(VioVkInstance, const char*) = nullptr;
     VioVkResult (*vkCreateMetalSurfaceEXT)(VioVkInstance, const VioVkMetalSurfaceCreateInfoEXT*, const void*, VioVkSurfaceKHR*) = nullptr;
     VioVkResult (*vkCreateWin32SurfaceKHR)(VioVkInstance, const VioVkWin32SurfaceCreateInfoKHR*, const void*, VioVkSurfaceKHR*) = nullptr;
+    VioVkResult (*vkCreateWaylandSurfaceKHR)(VioVkInstance, const VioVkWaylandSurfaceCreateInfoKHR*, const void*, VioVkSurfaceKHR*) = nullptr;
+    VioVkResult (*vkCreateXlibSurfaceKHR)(VioVkInstance, const VioVkXlibSurfaceCreateInfoKHR*, const void*, VioVkSurfaceKHR*) = nullptr;
     VioVkResult (*vkGetPhysicalDeviceSurfaceSupportKHR)(VioVkPhysicalDevice, uint32_t, VioVkSurfaceKHR, VioVkBool32*) = nullptr;
     VioVkResult (*vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(VioVkPhysicalDevice, VioVkSurfaceKHR, VioVkSurfaceCapabilitiesKHR*) = nullptr;
     void        (*vkDestroySurfaceKHR)(VioVkInstance, VioVkSurfaceKHR, const void*) = nullptr;
@@ -887,5 +906,11 @@ bool ValidateVulkanShaderParity(std::string* out_report = nullptr);
 
 // End-to-end zero-copy Vulkan 1.3 <-> CUDA external memory + timeline semaphore interop check
 bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count = 64u, float* out_max_err = nullptr);
+
+// Portable Linux Vulkan WSI surface dispatcher (VK_KHR_wayland_surface / VK_KHR_xlib_surface)
+VioVkResult CreateLinuxVulkanSurface(const FVulkanDispatchTable& fn,
+                                     VioVkInstance instance,
+                                     const LinuxNativeWindowHandle& handle,
+                                     VioVkSurfaceKHR* out_surface);
 
 } // namespace ooovio

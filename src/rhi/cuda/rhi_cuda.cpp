@@ -2128,6 +2128,16 @@ uint64_t ComputeSimChainTopologyHash(const FVioCudaSimChainDesc& d, uint32_t sta
     mix(d.vertex_count);
     mix(d.bone_count);
     mix(d.morph_delta_count);
+    uint32_t max_morph_id = 0u;
+    if (d.morph_deltas && d.morph_delta_count > 0u) {
+        for (uint32_t i = 0; i < d.morph_delta_count; ++i) {
+            if (d.morph_deltas[i].source_vertex_id > max_morph_id &&
+                d.morph_deltas[i].source_vertex_id < 4000000u) {
+                max_morph_id = d.morph_deltas[i].source_vertex_id;
+            }
+        }
+    }
+    mix(max_morph_id);
     mix(d.index_count);
     mix(d.bvh_nodes ? d.bvh_nodes->size() : 0u);
     mix(d.cloth_pos_inv_mass ? d.cloth_pos_inv_mass->size() : 0u);
@@ -2309,12 +2319,37 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
     bool executed_on_cuda_graph = false;
 #ifdef OOOVIO_ENABLE_CUDA
     if (QueryCudaDeviceInfo().available && has_skin) {
+        std::vector<GpuMorphDelta> dense_deltas;
+        if (desc.morph_deltas && desc.morph_delta_count > 0u) {
+            uint32_t max_id = 0u;
+            for (uint32_t i = 0; i < desc.morph_delta_count; ++i) {
+                if (desc.morph_deltas[i].source_vertex_id > max_id &&
+                    desc.morph_deltas[i].source_vertex_id < 4000000u) {
+                    max_id = desc.morph_deltas[i].source_vertex_id;
+                }
+            }
+            dense_deltas.resize(static_cast<size_t>(max_id) + 1u);
+            for (uint32_t i = 0; i < desc.morph_delta_count; ++i) {
+                const auto& s = desc.morph_deltas[i];
+                if (s.source_vertex_id >= dense_deltas.size()) continue;
+                auto& dst = dense_deltas[s.source_vertex_id];
+                dst.pos_delta[0] += s.pos_delta[0] * s.weight;
+                dst.pos_delta[1] += s.pos_delta[1] * s.weight;
+                dst.pos_delta[2] += s.pos_delta[2] * s.weight;
+                dst.norm_delta[0] += s.norm_delta[0] * s.weight;
+                dst.norm_delta[1] += s.norm_delta[1] * s.weight;
+                dst.norm_delta[2] += s.norm_delta[2] * s.weight;
+                dst.source_vertex_id = s.source_vertex_id;
+                dst.weight = 1.f;
+            }
+        }
+        const uint32_t dense_delta_count = static_cast<uint32_t>(dense_deltas.size());
         if (need_capture) {
             impl_->ReleaseCudaResources();
             if (cudaStreamCreateWithFlags(&impl_->stream, cudaStreamNonBlocking) == cudaSuccess) {
                 const size_t v_in_bytes = sizeof(GpuSkinVertex) * desc.vertex_count;
                 const size_t b_bytes = sizeof(GpuMat4) * desc.bone_count;
-                const size_t d_bytes = sizeof(GpuMorphDelta) * std::max<uint32_t>(1u, desc.morph_delta_count);
+                const size_t d_bytes = sizeof(GpuMorphDelta) * std::max<uint32_t>(1u, dense_delta_count);
                 const size_t v_out_bytes = sizeof(GpuVertex) * desc.vertex_count;
                 bool alloc_ok =
                     cudaMalloc(&impl_->d_in_verts, v_in_bytes) == cudaSuccess &&
@@ -2332,8 +2367,8 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
                 if (alloc_ok && cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
                     int rc = ooovio_cuda_skin_and_morph(impl_->d_in_verts, desc.vertex_count,
                                                         impl_->d_bones, desc.bone_count,
-                                                        desc.morph_delta_count > 0u ? impl_->d_deltas : nullptr,
-                                                        desc.morph_delta_count,
+                                                        dense_delta_count > 0u ? impl_->d_deltas : nullptr,
+                                                        dense_delta_count,
                                                         impl_->d_out_verts, impl_->stream);
                     if (rc == 0 && has_normals) {
                         rc = ooovio_cuda_compute_normals(impl_->d_out_verts, desc.vertex_count,
@@ -2363,8 +2398,8 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
                             cudaMemcpyHostToDevice, impl_->stream);
             cudaMemcpyAsync(impl_->d_bones, desc.bones, sizeof(GpuMat4) * desc.bone_count,
                             cudaMemcpyHostToDevice, impl_->stream);
-            if (desc.morph_deltas && desc.morph_delta_count > 0u) {
-                cudaMemcpyAsync(impl_->d_deltas, desc.morph_deltas, sizeof(GpuMorphDelta) * desc.morph_delta_count,
+            if (!dense_deltas.empty()) {
+                cudaMemcpyAsync(impl_->d_deltas, dense_deltas.data(), sizeof(GpuMorphDelta) * dense_deltas.size(),
                                 cudaMemcpyHostToDevice, impl_->stream);
             }
             if (has_normals) {

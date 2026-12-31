@@ -1014,4 +1014,97 @@ OOOVIO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
     }
 }
 
+// ============================================================================
+// Issue #13: DX12 Debug Layer, GPU-Based Validation (GBV) & Agility SDK Audit
+// ============================================================================
+OOOVIO_TEST(WindowsNative_Dx12DebugLayerAndGbvValidation) {
+    auto saveEnv = [](const char* name) -> std::string {
+        const char* v = std::getenv(name);
+        return v ? std::string(v) : std::string();
+    };
+    const bool had_dbg = (std::getenv("OOOVIO_DX12_DEBUG") != nullptr);
+    const bool had_gbv = (std::getenv("OOOVIO_DX12_GBV") != nullptr);
+    const bool had_req = (std::getenv("OOOVIO_DX12_REQUIRE_DEBUG") != nullptr);
+    const std::string prev_dbg = saveEnv("OOOVIO_DX12_DEBUG");
+    const std::string prev_gbv = saveEnv("OOOVIO_DX12_GBV");
+    const std::string prev_req = saveEnv("OOOVIO_DX12_REQUIRE_DEBUG");
+
+    struct EnvGuard {
+        bool hd, hg, hr;
+        std::string pd, pg, pr;
+        ~EnvGuard() {
+            _putenv_s("OOOVIO_DX12_DEBUG", hd ? pd.c_str() : "");
+            _putenv_s("OOOVIO_DX12_GBV", hg ? pg.c_str() : "");
+            _putenv_s("OOOVIO_DX12_REQUIRE_DEBUG", hr ? pr.c_str() : "");
+        }
+    } guard{had_dbg, had_gbv, had_req, prev_dbg, prev_gbv, prev_req};
+
+    _putenv_s("OOOVIO_DX12_DEBUG", "1");
+    _putenv_s("OOOVIO_DX12_GBV", "1");
+    _putenv_s("OOOVIO_DX12_REQUIRE_DEBUG", "");
+
+    auto dev = CreateDX12RHIDevice();
+    CHECK(dev != nullptr);
+    CHECK(dev->Initialize(320, 180, true, nullptr));
+
+    const DX12ValidationDiagnostics init_diag = GetLastDX12ValidationDiagnostics();
+    std::printf("  [DX12Debug] debug=%d gbv=%d agility_factory=%d errs=%u warns=%u last_hr=0x%08X\n",
+                init_diag.debug_layer_active ? 1 : 0,
+                init_diag.gbv_active ? 1 : 0,
+                init_diag.agility_sdk_factory_active ? 1 : 0,
+                init_diag.validation_errors,
+                init_diag.validation_warnings,
+                init_diag.last_debug_hresult);
+
+    if (init_diag.debug_layer_active) {
+        CHECK(init_diag.gbv_active);
+        CHECK_EQ(init_diag.validation_errors, 0u);
+
+        // Render a real frame with a cube + directional light under live Debug Layer + GBV
+        std::vector<GpuVertex> verts;
+        std::vector<uint32_t> idxs;
+        WinMakeCube(50.0f, 200, 140, 80, verts, idxs);
+        RenderDrawItem item{};
+        item.mesh_id = Uuid7::New();
+        item.uniforms.model = WinMakeTranslate(0.0f, 0.0f, 50.0f);
+        item.uniforms.base_color[0] = 0.8f; item.uniforms.base_color[1] = 0.55f;
+        item.uniforms.base_color[2] = 0.3f; item.uniforms.base_color[3] = 1.0f;
+        item.uniforms.material_params[0] = 0.5f; item.uniforms.material_params[1] = 0.0f;
+        item.uniforms.material_params[2] = 0.0f; item.uniforms.material_params[3] = 0.0f;
+        item.vertices = verts.data();
+        item.vertex_count = static_cast<uint32_t>(verts.size());
+        item.indices = idxs.data();
+        item.index_count = static_cast<uint32_t>(idxs.size());
+        item.cast_shadow = true;
+        item.in_shadow_range = true;
+
+        GpuFrameConstants fc{};
+        fc.view_proj = WinMakeIdentity();
+        fc.sun_dir[0] = 0.4f; fc.sun_dir[1] = 0.3f; fc.sun_dir[2] = 0.86f; fc.sun_dir[3] = 3.0f;
+        fc.sun_color[0] = 1.0f; fc.sun_color[1] = 0.96f; fc.sun_color[2] = 0.90f; fc.sun_color[3] = 1.0f;
+        fc.sky_color[0] = 0.4f; fc.sky_color[1] = 0.6f; fc.sky_color[2] = 0.9f; fc.sky_color[3] = 1.0f;
+        fc.scene_tint[0] = 1.0f; fc.scene_tint[1] = 1.0f; fc.scene_tint[2] = 1.0f; fc.scene_tint[3] = 1.0f;
+        CHECK(dev->RenderFrame(fc, {item}, {}, nullptr));
+
+        std::vector<uint8_t> rgba;
+        int rw = 0, rh = 0;
+        CHECK(dev->ReadbackColorRGBA8(rgba, rw, rh));
+        dev->Shutdown();
+
+        const DX12ValidationDiagnostics end_diag = GetLastDX12ValidationDiagnostics();
+        CHECK_EQ(end_diag.validation_errors, 0u);
+        CHECK_EQ(GetLastDX12ValidationErrorCount(), 0u);
+        std::printf("  [DX12Debug] Live Debug+GBV frame + Shutdown() audit complete: errs=%u warns=%u\n",
+                    end_diag.validation_errors, end_diag.validation_warnings);
+    } else {
+        dev->Shutdown();
+        CHECK(init_diag.last_debug_hresult != 0u);
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "DX12 Debug Layer unavailable (hr=0x%08X); install Windows Graphics Tools or Agility SDK debug layer",
+                      init_diag.last_debug_hresult);
+        OOOVIO_SKIP_TEST(msg);
+    }
+}
+
 #endif // _WIN32

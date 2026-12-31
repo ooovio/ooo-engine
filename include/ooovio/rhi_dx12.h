@@ -42,6 +42,17 @@ bool ValidateDX12ShaderParity(std::string* out_report = nullptr);
 // (0 when OOOVIO_DX12_DEBUG=1 reports no errors or when debug layer is unavailable).
 uint32_t GetLastDX12ValidationErrorCount();
 
+// Detailed diagnostics for the most recent DX12 initialization/validation session.
+struct DX12ValidationDiagnostics {
+    bool debug_layer_active = false;
+    bool gbv_active = false;
+    bool agility_sdk_factory_active = false;
+    uint32_t validation_errors = 0;
+    uint32_t validation_warnings = 0;
+    uint32_t last_debug_hresult = 0;
+};
+DX12ValidationDiagnostics GetLastDX12ValidationDiagnostics();
+
 // End-to-end zero-copy DX12 <-> CUDA External Memory (D3D12Resource) & Semaphore (D3D12Fence)
 // interop verification: exports shared NT handles from DX12, skins directly into the GPU buffer
 // via CUDA, waits on the shared D3D12 fence, and validates bit-accurate vertex output.

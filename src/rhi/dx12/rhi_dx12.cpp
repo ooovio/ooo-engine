@@ -429,6 +429,7 @@ namespace ooovio {
 DX12DeviceInfo QueryDX12DeviceInfo() { return DX12DeviceInfo{}; }
 std::unique_ptr<IRHIDevice> CreateDX12RHIDevice() { return nullptr; }
 uint32_t GetLastDX12ValidationErrorCount() { return 0u; }
+DX12ValidationDiagnostics GetLastDX12ValidationDiagnostics() { return DX12ValidationDiagnostics{}; }
 bool VerifyDX12CudaExternalInterop(uint32_t, float*) { return false; }
 } // namespace ooovio
 #endif

@@ -597,9 +597,6 @@ __global__ void sdf_gi_probe_trace_cuda_kernel_ex(
         if (!hit && dz >= 0.0f) sky_hits += 1.0f;
         float L[3];
         if (hit) {
-            L[0] = 0.32f * (sc_r * 0.45f + sky_r * 0.40f);
-            L[1] = 0.33f * (sc_g * 0.45f + sky_g * 0.40f);
-            L[2] = 0.35f * (sc_b * 0.45f + sky_b * 0.40f);
             const float eps = 12.0f;
             float d1 = sample_sdf_3d_dev(sdf_voxels, rx, ry, rz, bmin, bmax, hx + eps, hy - eps, hz - eps);
             float d2 = sample_sdf_3d_dev(sdf_voxels, rx, ry, rz, bmin, bmax, hx - eps, hy - eps, hz + eps);
@@ -610,6 +607,11 @@ __global__ void sdf_gi_probe_trace_cuda_kernel_ex(
             float nzv = -d1 + d2 - d3 + d4 + 1e-4f;
             float ninv = rsqrtf(fmaxf(nxv * nxv + nyv * nyv + nzv * nzv, 1e-8f));
             nxv *= ninv; nyv *= ninv; nzv *= ninv;
+            float ndl = fmaxf(nxv * sun_x + nyv * sun_y + nzv * sun_z, 0.0f);
+            float hemi = nzv * 0.5f + 0.5f;
+            L[0] = 0.32f * (sc_r * ndl + sky_r * (0.25f + 0.35f * hemi));
+            L[1] = 0.33f * (sc_g * ndl + sky_g * (0.25f + 0.35f * hemi));
+            L[2] = 0.35f * (sc_b * ndl + sky_b * (0.25f + 0.35f * hemi));
             for (uint32_t li = 0; li < pl_cnt; ++li) {
                 float lx = point_lights[li].pos_radius[0] - hx;
                 float ly = point_lights[li].pos_radius[1] - hy;
@@ -626,7 +628,8 @@ __global__ void sdf_gi_probe_trace_cuda_kernel_ex(
                 }
             }
         } else if (dz >= 0.0f) {
-            L[0] = sky_r; L[1] = sky_g; L[2] = sky_b;
+            float sky_boost = 0.85f + 0.30f * powf(fminf(fmaxf(dz, 0.0f), 1.0f), 0.55f);
+            L[0] = sky_r * sky_boost; L[1] = sky_g * sky_boost; L[2] = sky_b * sky_boost;
         } else {
             float gs = fmaxf(sun_z, 0.1f) * 0.55f;
             L[0] = 0.33f * (sc_r * gs + sky_r * 0.25f);

@@ -167,3 +167,32 @@ OOOVIO_TEST(Issue15_VulkanShaderParityAndDeviceInfoContract) {
         CHECK(info.api_version_major >= 1u);
     }
 }
+
+OOOVIO_TEST(Issue15_LinuxNativeWindowHeadlessFallbackAndDiagnostics) {
+    ooovio::PlatformWindow win;
+    CHECK(win.Create("ooo-engine Issue15 Test", 640, 360, true));
+    CHECK_EQ(win.Width(), 640);
+    CHECK_EQ(win.Height(), 360);
+    CHECK(!win.ShouldClose());
+    CHECK(win.GetNativeHandle() == nullptr);
+
+    APlayerController pc;
+    win.PumpEvents(&pc);
+    CHECK_EQ(pc.ViewportWidth, 640);
+    CHECK_EQ(pc.ViewportHeight, 360);
+
+    const ooovio::PlatformInputDiagnostics diag = win.GetInputDiagnostics();
+#if !defined(_WIN32) && !defined(__APPLE__)
+    CHECK(!diag.xinput_loaded);
+    CHECK(!diag.wgi_available);
+    CHECK(!diag.raw_mouse_registered);
+    CHECK(!diag.raw_keyboard_registered);
+#else
+    (void)diag;
+#endif
+    win.Destroy();
+    CHECK(win.GetNativeHandle() == nullptr);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    CHECK(win.ShouldClose());
+#endif
+}

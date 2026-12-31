@@ -1126,9 +1126,15 @@ bool CudaTraceSdfGIProbes(const FVioGlobalSDF& sdf,
         }
         float bmin[3] = {(float)bounds_min.X, (float)bounds_min.Y, (float)bounds_min.Z};
         float bmax[3] = {(float)bounds_max.X, (float)bounds_max.Y, (float)bounds_max.Z};
+        const FVector sdn = FVector(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]).GetSafeNormal();
+        const float sun_dir_n[3] = {static_cast<float>(sdn.X), static_cast<float>(sdn.Y), static_cast<float>(sdn.Z)};
+        const float sun_scale = std::clamp(frame.sun_dir[3] * 0.28f, 0.25f, 2.2f);
+        const float sky_scale = std::clamp(frame.sun_color[3] * 0.35f, 0.20f, 1.8f);
+        const float sun_rad[3] = {frame.sun_color[0] * sun_scale, frame.sun_color[1] * sun_scale, frame.sun_color[2] * sun_scale};
+        const float sky_rad[3] = {frame.sky_color[0] * sky_scale, frame.sky_color[1] * sky_scale, frame.sky_color[2] * sky_scale};
         int rc = ooovio_cuda_sdf_gi_probe_trace_ex(d_sdf, sdf.ResX(), sdf.ResY(), sdf.ResZ(),
                                                    bmin, bmax, nx, ny, nz,
-                                                   frame.sun_dir, frame.sun_color, frame.sky_color,
+                                                   sun_dir_n, sun_rad, sky_rad,
                                                    d_pl, pl_cnt, d_out, nullptr);
         if (rc == 0) {
             out_probes.resize(total);
@@ -2502,11 +2508,21 @@ uint64_t ComputeSimChainTopologyHash(const FVioCudaSimChainDesc& d, uint32_t sta
     mix(max_morph_id);
     mix(d.index_count);
     mix(d.bvh_nodes ? d.bvh_nodes->size() : 0u);
+    mix(d.bvh_tris ? d.bvh_tris->size() : 0u);
+    mix(d.bvh_tri_indices ? d.bvh_tri_indices->size() : 0u);
     mix(d.cloth_pos_inv_mass ? d.cloth_pos_inv_mass->size() : 0u);
     mix(d.cloth_constraints ? d.cloth_constraints->size() : 0u);
+    mix((d.gi_sdf && d.gi_sdf->IsBuilt()) ? d.gi_sdf->Voxels().size() : 0u);
+    mix(static_cast<uint64_t>(d.gi_sdf ? d.gi_sdf->ResX() : 0));
+    mix(static_cast<uint64_t>(d.gi_sdf ? d.gi_sdf->ResY() : 0));
+    mix(static_cast<uint64_t>(d.gi_sdf ? d.gi_sdf->ResZ() : 0));
     mix(static_cast<uint64_t>(std::max(0, d.gi_nx)));
     mix(static_cast<uint64_t>(std::max(0, d.gi_ny)));
     mix(static_cast<uint64_t>(std::max(0, d.gi_nz)));
+    const uint32_t pl_cnt = d.gi_frame
+        ? std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, d.gi_frame->post_params[3])), 16u)
+        : 0u;
+    mix(pl_cnt);
     return h;
 }
 
@@ -2598,10 +2614,22 @@ struct FVioCudaSimGraphChain::Impl {
     float* d_accum_normals = nullptr;
     float* d_cloth_pos = nullptr;
     float* d_cloth_vel = nullptr;
+    BVHNode* d_bvh_nodes = nullptr;
+    BVHTriangle* d_bvh_tris = nullptr;
+    uint32_t* d_bvh_tidx = nullptr;
+    float* d_gi_sdf = nullptr;
+    float* d_gi_pl = nullptr;
+    float* d_gi_out = nullptr;
 
     void ReleaseCudaResources() {
         if (graph_exec) { cudaGraphExecDestroy(graph_exec); graph_exec = nullptr; }
         if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
+        if (d_gi_out) { cudaFree(d_gi_out); d_gi_out = nullptr; }
+        if (d_gi_pl) { cudaFree(d_gi_pl); d_gi_pl = nullptr; }
+        if (d_gi_sdf) { cudaFree(d_gi_sdf); d_gi_sdf = nullptr; }
+        if (d_bvh_tidx) { cudaFree(d_bvh_tidx); d_bvh_tidx = nullptr; }
+        if (d_bvh_tris) { cudaFree(d_bvh_tris); d_bvh_tris = nullptr; }
+        if (d_bvh_nodes) { cudaFree(d_bvh_nodes); d_bvh_nodes = nullptr; }
         if (d_cloth_vel) { cudaFree(d_cloth_vel); d_cloth_vel = nullptr; }
         if (d_cloth_pos) { cudaFree(d_cloth_pos); d_cloth_pos = nullptr; }
         if (d_accum_normals) { cudaFree(d_accum_normals); d_accum_normals = nullptr; }
@@ -2665,7 +2693,7 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
     const bool has_cloth = (desc.cloth_pos_inv_mass && desc.cloth_vel &&
                             desc.cloth_pos_inv_mass->size() >= 4u &&
                             desc.cloth_vel->size() >= (desc.cloth_pos_inv_mass->size() / 4u) * 3u);
-    const bool has_gi = (desc.gi_sdf && desc.gi_frame && desc.out_gi_probes &&
+    const bool has_gi = (desc.gi_sdf && desc.gi_sdf->IsBuilt() && desc.gi_frame && desc.out_gi_probes &&
                          desc.gi_nx > 0 && desc.gi_ny > 0 && desc.gi_nz > 0);
 
     if (has_skin) mask |= VioCudaSimStage_Skinning;
@@ -2722,9 +2750,22 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
                     alloc_ok = cudaMalloc(&impl_->d_indices, sizeof(uint32_t) * desc.index_count) == cudaSuccess &&
                                cudaMalloc(&impl_->d_accum_normals, sizeof(float) * 3u * desc.vertex_count) == cudaSuccess;
                 }
+                if (alloc_ok && has_bvh) {
+                    alloc_ok = cudaMalloc(&impl_->d_bvh_nodes, sizeof(BVHNode) * desc.bvh_nodes->size()) == cudaSuccess &&
+                               cudaMalloc(&impl_->d_bvh_tris, sizeof(BVHTriangle) * desc.bvh_tris->size()) == cudaSuccess &&
+                               cudaMalloc(&impl_->d_bvh_tidx, sizeof(uint32_t) * desc.bvh_tri_indices->size()) == cudaSuccess;
+                }
                 if (alloc_ok && has_cloth) {
                     alloc_ok = cudaMalloc(&impl_->d_cloth_pos, sizeof(float) * desc.cloth_pos_inv_mass->size()) == cudaSuccess &&
                                cudaMalloc(&impl_->d_cloth_vel, sizeof(float) * desc.cloth_vel->size()) == cudaSuccess;
+                }
+                if (alloc_ok && has_gi) {
+                    const size_t gi_total = static_cast<size_t>(desc.gi_nx) *
+                                            static_cast<size_t>(desc.gi_ny) *
+                                            static_cast<size_t>(desc.gi_nz);
+                    alloc_ok = cudaMalloc(&impl_->d_gi_sdf, sizeof(float) * desc.gi_sdf->Voxels().size()) == cudaSuccess &&
+                               cudaMalloc(&impl_->d_gi_pl, sizeof(float) * 16u * 8u) == cudaSuccess &&
+                               cudaMalloc(&impl_->d_gi_out, sizeof(float) * gi_total * 16u) == cudaSuccess;
                 }
                 if (alloc_ok && cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
                     int rc = ooovio_cuda_skin_and_morph(impl_->d_in_verts, desc.vertex_count,
@@ -2737,11 +2778,55 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
                                                          impl_->d_indices, desc.index_count,
                                                          impl_->d_accum_normals, impl_->d_out_verts, impl_->stream);
                     }
+                    if (rc == 0 && has_bvh) {
+                        rc = ooovio_cuda_bvh_refit(impl_->d_bvh_nodes,
+                                                   static_cast<uint32_t>(desc.bvh_nodes->size()),
+                                                   impl_->d_bvh_tris, impl_->d_bvh_tidx, impl_->stream);
+                    }
                     if (rc == 0 && has_cloth) {
                         const uint32_t pcnt = static_cast<uint32_t>(desc.cloth_pos_inv_mass->size() / 4u);
                         rc = ooovio_cuda_xpbd_cloth_step(impl_->d_cloth_pos, impl_->d_cloth_vel, pcnt,
                                                          desc.cloth_gravity, desc.cloth_wind,
                                                          desc.cloth_dt, impl_->stream);
+                    }
+                    if (rc == 0 && has_gi) {
+                        const uint32_t pl_cnt = std::min<uint32_t>(
+                            static_cast<uint32_t>(std::max(0.0f, desc.gi_frame->post_params[3])), 16u);
+                        const float bmin[3] = {
+                            static_cast<float>(desc.gi_bounds_min.X),
+                            static_cast<float>(desc.gi_bounds_min.Y),
+                            static_cast<float>(desc.gi_bounds_min.Z)
+                        };
+                        const float bmax[3] = {
+                            static_cast<float>(desc.gi_bounds_max.X),
+                            static_cast<float>(desc.gi_bounds_max.Y),
+                            static_cast<float>(desc.gi_bounds_max.Z)
+                        };
+                        const FVector sdn = FVector(desc.gi_frame->sun_dir[0], desc.gi_frame->sun_dir[1],
+                                                    desc.gi_frame->sun_dir[2]).GetSafeNormal();
+                        const float sun_dir_n[3] = {
+                            static_cast<float>(sdn.X),
+                            static_cast<float>(sdn.Y),
+                            static_cast<float>(sdn.Z)
+                        };
+                        const float sun_scale = std::clamp(desc.gi_frame->sun_dir[3] * 0.28f, 0.25f, 2.2f);
+                        const float sky_scale = std::clamp(desc.gi_frame->sun_color[3] * 0.35f, 0.20f, 1.8f);
+                        const float sun_rad[3] = {
+                            desc.gi_frame->sun_color[0] * sun_scale,
+                            desc.gi_frame->sun_color[1] * sun_scale,
+                            desc.gi_frame->sun_color[2] * sun_scale
+                        };
+                        const float sky_rad[3] = {
+                            desc.gi_frame->sky_color[0] * sky_scale,
+                            desc.gi_frame->sky_color[1] * sky_scale,
+                            desc.gi_frame->sky_color[2] * sky_scale
+                        };
+                        rc = ooovio_cuda_sdf_gi_probe_trace_ex(
+                            impl_->d_gi_sdf, desc.gi_sdf->ResX(), desc.gi_sdf->ResY(), desc.gi_sdf->ResZ(),
+                            bmin, bmax, desc.gi_nx, desc.gi_ny, desc.gi_nz,
+                            sun_dir_n, sun_rad, sky_rad,
+                            pl_cnt > 0u ? impl_->d_gi_pl : nullptr, pl_cnt,
+                            impl_->d_gi_out, impl_->stream);
                     }
                     if (cudaStreamEndCapture(impl_->stream, &impl_->graph) == cudaSuccess && rc == 0 && impl_->graph) {
                         if (cudaGraphInstantiate(&impl_->graph_exec, impl_->graph, nullptr, nullptr, 0) != cudaSuccess) {
@@ -2756,6 +2841,16 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
             }
         }
         if (impl_->graph_exec && impl_->stream) {
+            std::vector<float> cloth_prev_pos;
+            if (has_cloth) {
+                const size_t pcnt = desc.cloth_pos_inv_mass->size() / 4u;
+                cloth_prev_pos.resize(pcnt * 3u, 0.0f);
+                for (size_t i = 0; i < pcnt; ++i) {
+                    cloth_prev_pos[i * 3u + 0u] = (*desc.cloth_pos_inv_mass)[i * 4u + 0u];
+                    cloth_prev_pos[i * 3u + 1u] = (*desc.cloth_pos_inv_mass)[i * 4u + 1u];
+                    cloth_prev_pos[i * 3u + 2u] = (*desc.cloth_pos_inv_mass)[i * 4u + 2u];
+                }
+            }
             cudaMemcpyAsync(impl_->d_in_verts, desc.in_verts, sizeof(GpuSkinVertex) * desc.vertex_count,
                             cudaMemcpyHostToDevice, impl_->stream);
             cudaMemcpyAsync(impl_->d_bones, desc.bones, sizeof(GpuMat4) * desc.bone_count,
@@ -2769,28 +2864,109 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
                                 cudaMemcpyHostToDevice, impl_->stream);
                 cudaMemsetAsync(impl_->d_accum_normals, 0, sizeof(float) * 3u * desc.vertex_count, impl_->stream);
             }
+            if (has_bvh) {
+                cudaMemcpyAsync(impl_->d_bvh_nodes, desc.bvh_nodes->data(),
+                                sizeof(BVHNode) * desc.bvh_nodes->size(), cudaMemcpyHostToDevice, impl_->stream);
+                cudaMemcpyAsync(impl_->d_bvh_tris, desc.bvh_tris->data(),
+                                sizeof(BVHTriangle) * desc.bvh_tris->size(), cudaMemcpyHostToDevice, impl_->stream);
+                cudaMemcpyAsync(impl_->d_bvh_tidx, desc.bvh_tri_indices->data(),
+                                sizeof(uint32_t) * desc.bvh_tri_indices->size(), cudaMemcpyHostToDevice, impl_->stream);
+            }
             if (has_cloth) {
                 cudaMemcpyAsync(impl_->d_cloth_pos, desc.cloth_pos_inv_mass->data(),
                                 sizeof(float) * desc.cloth_pos_inv_mass->size(), cudaMemcpyHostToDevice, impl_->stream);
                 cudaMemcpyAsync(impl_->d_cloth_vel, desc.cloth_vel->data(),
                                 sizeof(float) * desc.cloth_vel->size(), cudaMemcpyHostToDevice, impl_->stream);
             }
+            if (has_gi) {
+                cudaMemcpyAsync(impl_->d_gi_sdf, desc.gi_sdf->Voxels().data(),
+                                sizeof(float) * desc.gi_sdf->Voxels().size(), cudaMemcpyHostToDevice, impl_->stream);
+                const uint32_t pl_cnt = std::min<uint32_t>(
+                    static_cast<uint32_t>(std::max(0.0f, desc.gi_frame->post_params[3])), 16u);
+                if (pl_cnt > 0u) {
+                    float pl_pack[16 * 8]{};
+                    for (uint32_t i = 0; i < pl_cnt; ++i) {
+                        std::memcpy(pl_pack + i * 8, desc.gi_frame->point_lights[i].pos_radius, 16);
+                        std::memcpy(pl_pack + i * 8 + 4, desc.gi_frame->point_lights[i].color_inten, 16);
+                    }
+                    cudaMemcpyAsync(impl_->d_gi_pl, pl_pack, sizeof(float) * pl_cnt * 8u,
+                                    cudaMemcpyHostToDevice, impl_->stream);
+                }
+            }
             if (cudaGraphLaunch(impl_->graph_exec, impl_->stream) == cudaSuccess &&
                 cudaStreamSynchronize(impl_->stream) == cudaSuccess) {
                 cudaMemcpy(desc.out_verts, impl_->d_out_verts, sizeof(GpuVertex) * desc.vertex_count,
                            cudaMemcpyDeviceToHost);
-                if (has_cloth) {
-                    cudaMemcpy(desc.cloth_pos_inv_mass->data(), impl_->d_cloth_pos,
-                               sizeof(float) * desc.cloth_pos_inv_mass->size(), cudaMemcpyDeviceToHost);
-                    cudaMemcpy(desc.cloth_vel->data(), impl_->d_cloth_vel,
-                               sizeof(float) * desc.cloth_vel->size(), cudaMemcpyDeviceToHost);
-                }
                 if (has_bvh) {
-                    CudaRefitBvh(*desc.bvh_nodes, *desc.bvh_tris, *desc.bvh_tri_indices);
+                    auto& nodes = *desc.bvh_nodes;
+                    cudaMemcpy(nodes.data(), impl_->d_bvh_nodes,
+                               sizeof(BVHNode) * nodes.size(), cudaMemcpyDeviceToHost);
+                    for (int i = static_cast<int>(nodes.size()) - 1; i >= 0; --i) {
+                        BVHNode& n = nodes[static_cast<size_t>(i)];
+                        if (n.count > 0u) continue;
+                        const uint32_t l = n.left_or_first;
+                        const uint32_t r = l + 1u;
+                        if (l < nodes.size() && r < nodes.size()) {
+                            for (int a = 0; a < 3; ++a) {
+                                n.bmin[a] = std::min(nodes[l].bmin[a], nodes[r].bmin[a]);
+                                n.bmax[a] = std::max(nodes[l].bmax[a], nodes[r].bmax[a]);
+                            }
+                        }
+                    }
+                }
+                if (has_cloth) {
+                    auto& cpos = *desc.cloth_pos_inv_mass;
+                    auto& cvel = *desc.cloth_vel;
+                    cudaMemcpy(cpos.data(), impl_->d_cloth_pos,
+                               sizeof(float) * cpos.size(), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(cvel.data(), impl_->d_cloth_vel,
+                               sizeof(float) * cvel.size(), cudaMemcpyDeviceToHost);
+                    if (desc.cloth_constraints && !desc.cloth_constraints->empty() && desc.cloth_dt > 0.0f) {
+                        const size_t n = cpos.size() / 4u;
+                        const int iters = std::max(1, desc.cloth_solver_iterations);
+                        const float inv_dt2 = 1.0f / (desc.cloth_dt * desc.cloth_dt);
+                        for (int it = 0; it < iters; ++it) {
+                            for (const auto& c : *desc.cloth_constraints) {
+                                if (c.i0 >= n || c.i1 >= n) continue;
+                                const float w0 = cpos[c.i0 * 4u + 3u];
+                                const float w1 = cpos[c.i1 * 4u + 3u];
+                                const float wsum = w0 + w1;
+                                if (wsum <= 0.0f) continue;
+                                const float dx = cpos[c.i1 * 4u + 0u] - cpos[c.i0 * 4u + 0u];
+                                const float dy = cpos[c.i1 * 4u + 1u] - cpos[c.i0 * 4u + 1u];
+                                const float dz = cpos[c.i1 * 4u + 2u] - cpos[c.i0 * 4u + 2u];
+                                const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                                if (len < 1e-6f) continue;
+                                const float corr = (len - c.rest_len) / (wsum + c.compliance * inv_dt2);
+                                const float nx = dx / len, ny = dy / len, nz = dz / len;
+                                if (w0 > 0.0f) {
+                                    cpos[c.i0 * 4u + 0u] += nx * (corr * w0);
+                                    cpos[c.i0 * 4u + 1u] += ny * (corr * w0);
+                                    cpos[c.i0 * 4u + 2u] += nz * (corr * w0);
+                                }
+                                if (w1 > 0.0f) {
+                                    cpos[c.i1 * 4u + 0u] -= nx * (corr * w1);
+                                    cpos[c.i1 * 4u + 1u] -= ny * (corr * w1);
+                                    cpos[c.i1 * 4u + 2u] -= nz * (corr * w1);
+                                }
+                            }
+                        }
+                        const float inv_dt = 1.0f / desc.cloth_dt;
+                        for (size_t i = 0; i < n; ++i) {
+                            if (cpos[i * 4u + 3u] <= 0.0f) continue;
+                            cvel[i * 3u + 0u] = (cpos[i * 4u + 0u] - cloth_prev_pos[i * 3u + 0u]) * inv_dt;
+                            cvel[i * 3u + 1u] = (cpos[i * 4u + 1u] - cloth_prev_pos[i * 3u + 1u]) * inv_dt;
+                            cvel[i * 3u + 2u] = (cpos[i * 4u + 2u] - cloth_prev_pos[i * 3u + 2u]) * inv_dt;
+                        }
+                    }
                 }
                 if (has_gi) {
-                    CudaTraceSdfGIProbes(*desc.gi_sdf, *desc.gi_frame, desc.gi_bounds_min, desc.gi_bounds_max,
-                                         desc.gi_nx, desc.gi_ny, desc.gi_nz, *desc.out_gi_probes);
+                    const size_t gi_total = static_cast<size_t>(desc.gi_nx) *
+                                            static_cast<size_t>(desc.gi_ny) *
+                                            static_cast<size_t>(desc.gi_nz);
+                    desc.out_gi_probes->resize(gi_total);
+                    cudaMemcpy(desc.out_gi_probes->data(), impl_->d_gi_out,
+                               sizeof(float) * gi_total * 16u, cudaMemcpyDeviceToHost);
                 }
                 executed_on_cuda_graph = true;
             }

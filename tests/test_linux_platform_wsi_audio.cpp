@@ -262,6 +262,7 @@ OOO_TEST(Issue15_LinuxLiveX11WaylandAudioAndVulkanRender) {
         }
         if (audio_lib) {
             auto& audio = ooo::AudioEngine::Get();
+            const float prev_master_vol = audio.GetMasterVolume();
             audio.StopAll();
             audio.SetMasterVolume(0.25f);
             if (audio.SelectBackend(ooo::EVioAudioBackend::PipeWireALSA) && audio.StartOutputDevice()) {
@@ -277,6 +278,8 @@ OOO_TEST(Issue15_LinuxLiveX11WaylandAudioAndVulkanRender) {
                 tested_audio = true;
                 tested_any = true;
             }
+            audio.StopAll();
+            audio.SetMasterVolume(prev_master_vol);
             CHECK(audio.SelectBackend(ooo::EVioAudioBackend::Null));
         }
     }

@@ -4,6 +4,48 @@
 #include "ue/ProceduralMeshComponent.h"
 
 #include <cstdint>
+#include <string>
+#include <vector>
+
+enum class EVioIslandElevationBand : uint8_t {
+    Water = 0,
+    Beach = 1,
+    CoastalSlope = 2,
+    MeadowPlateau = 3,
+    HighlandRidge = 4
+};
+
+enum class EVioCropoutScatterKind : uint8_t {
+    Tree = 0,
+    Stone = 1,
+    Bush = 2,
+    BuildingPad = 3
+};
+
+struct FVioScatterPlacement {
+    ooovio::Uuid7 placement_id;
+    EVioCropoutScatterKind kind = EVioCropoutScatterKind::Tree;
+    EVioIslandElevationBand band = EVioIslandElevationBand::MeadowPlateau;
+    FVector local_position = FVector::ZeroVector;
+    FVector local_normal = FVector::UpVector;
+    double yaw_degrees = 0.0;
+    double uniform_scale = 1.0;
+};
+
+struct FVioIslandScatterConfig {
+    uint64_t seed = 1337ULL;
+    int32 target_trees = 24;
+    int32 target_stones = 16;
+    int32 target_bushes = 20;
+    int32 target_building_pads = 4;
+    double min_spacing_tree_cm = 220.0;
+    double min_spacing_stone_cm = 180.0;
+    double min_spacing_bush_cm = 140.0;
+    double min_spacing_building_cm = 380.0;
+    double water_margin_z_cm = 8.0;
+    double town_center_clear_radius_cm = 260.0;
+    FVector2D town_center_local_xy = FVector2D::ZeroVector;
+};
 
 class UVioDynamicMeshComponent : public UProceduralMeshComponent {
     OOOVIO_DECLARE_CLASS(UVioDynamicMeshComponent, UProceduralMeshComponent, Engine)
@@ -59,6 +101,10 @@ public:
     void ApplySolidifyAndElevationColor();
     void WeldAndRemeshIsland();
     bool SampleSurfaceHeightAtXY(double LocalX, double LocalY, double& OutLocalZ) const;
+    bool SampleSurfaceAtXY(double LocalX, double LocalY, double& OutLocalZ, FVector& OutLocalNormal) const;
+    static EVioIslandElevationBand ClassifyIslandElevationBand(double LocalZ, double NormalZ);
+    std::vector<FVioScatterPlacement> GenerateElevationBandScatter(const FVioIslandScatterConfig& Config = {}) const;
+    static std::string ComputeScatterLayoutHashHex(const std::vector<FVioScatterPlacement>& Placements);
     void ComputeSmoothNormals();
     void ComputeSplitNormals();
 

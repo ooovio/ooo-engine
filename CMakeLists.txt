@@ -105,9 +105,12 @@ if(MSVC)
     )
 else()
     target_compile_options(ooo PRIVATE
-        -O2 -Wall -Wextra -Wno-unused-parameter
-        "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
-        "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build_cmake"
+        $<$<COMPILE_LANGUAGE:C,CXX>:-O2>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-Wall>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-Wextra>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=build_cmake>
     )
 endif()
 
@@ -202,10 +205,10 @@ endif()
 
 if(OOO_ENABLE_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES "86;89;90")
+        set(CMAKE_CUDA_ARCHITECTURES "86;89;90;100")
     endif()
     enable_language(CUDA)
-    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     find_package(CUDAToolkit REQUIRED)
     file(GLOB OOO_CUDA_KERNELS CONFIGURE_DEPENDS "src/rhi/cuda/kernels/*.cu")

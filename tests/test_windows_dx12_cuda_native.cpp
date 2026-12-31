@@ -1085,6 +1085,14 @@ OOO_TEST(WindowsNative_Dx12DebugLayerAndGbvValidation) {
         fc.sky_color[0] = 0.4f; fc.sky_color[1] = 0.6f; fc.sky_color[2] = 0.9f; fc.sky_color[3] = 1.0f;
         fc.scene_tint[0] = 1.0f; fc.scene_tint[1] = 1.0f; fc.scene_tint[2] = 1.0f; fc.scene_tint[3] = 1.0f;
         CHECK(dev->RenderFrame(fc, {item}, {}, nullptr));
+        CHECK(dev->RenderFrameAAA(fc, {}, {item}, {}, {}, nullptr));
+        {
+            GpuOceanFftParams op{};
+            op.grid_size = 16u;
+            std::vector<float> fft_out;
+            CHECK(dev->StepOceanFftGpu(op, fft_out));
+            CHECK_EQ(fft_out.size(), 16u * 16u * 4u);
+        }
 
         std::vector<uint8_t> rgba;
         int rw = 0, rh = 0;

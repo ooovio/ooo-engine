@@ -75,6 +75,7 @@ try {
     $innerLines = @(
         'set -euo pipefail'
         'cd /workspace'
+        'export OOO_ENGINE_ROOT=/workspace'
         'BUILD_DIR="${1:-/tmp/build_linux}"'
         'SKIP_SHADERS="${2:-0}"'
         'SKIP_TESTS="${3:-0}"'

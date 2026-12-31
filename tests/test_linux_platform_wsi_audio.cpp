@@ -4,9 +4,13 @@
 #include "ooo/rhi_vulkan.h"
 #include "ooo/window.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -194,5 +198,145 @@ OOO_TEST(Issue15_LinuxNativeWindowHeadlessFallbackAndDiagnostics) {
     CHECK(win.GetNativeHandle() == nullptr);
 #if !defined(_WIN32) && !defined(__APPLE__)
     CHECK(win.ShouldClose());
+#endif
+}
+
+OOO_TEST(Issue15_LinuxLiveX11WaylandAudioAndVulkanRender) {
+#if defined(_WIN32) || defined(__APPLE__)
+    OOO_SKIP_TEST("Linux-only live X11/Wayland/PulseAudio/Vulkan 1.3 test");
+#else
+    const char* wl_env = std::getenv("WAYLAND_DISPLAY");
+    const char* x11_env = std::getenv("DISPLAY");
+    const bool has_wl = (wl_env && wl_env[0] != '\0');
+    const bool has_x11 = (x11_env && x11_env[0] != '\0');
+    const ooo::VulkanDeviceInfo vk_info = ooo::QueryVulkanDeviceInfo();
+    const bool has_vk = vk_info.available;
+
+    bool tested_any = false;
+    std::string tested_wsi = "none";
+    bool tested_audio = false;
+    std::string tested_vk = "none";
+
+    // 1. Live Wayland or X11 window creation, native handle check, diagnostics & event pump
+    if (has_wl || has_x11) {
+        ooo::PlatformWindow win;
+        CHECK(win.Create("ooo-engine Live Linux WSI", 640, 360, false));
+        void* raw = win.GetNativeHandle();
+        CHECK(raw != nullptr);
+        if (raw) {
+            const auto* h = static_cast<const ooo::LinuxNativeWindowHandle*>(raw);
+            CHECK_EQ(h->magic, ooo::LinuxNativeWindowHandle::kMagic);
+            CHECK(h->display != nullptr);
+            if (h->backend == ooo::ELinuxDisplayBackend::Wayland) {
+                CHECK(h->surface != nullptr);
+                tested_wsi = "wayland";
+            } else if (h->backend == ooo::ELinuxDisplayBackend::Xlib) {
+                CHECK(h->x11_window != 0u);
+                tested_wsi = "xlib";
+            } else {
+                CHECK(false);
+            }
+            const ooo::PlatformInputDiagnostics diag = win.GetInputDiagnostics();
+            CHECK(diag.raw_mouse_registered);
+            CHECK(diag.raw_keyboard_registered);
+            APlayerController pc;
+            win.PumpEvents(&pc);
+            CHECK_EQ(pc.ViewportWidth, 640);
+            CHECK_EQ(pc.ViewportHeight, 360);
+            tested_any = true;
+        }
+        win.Destroy();
+        CHECK(win.GetNativeHandle() == nullptr);
+        CHECK(win.ShouldClose());
+    }
+
+    // 2. Live PipeWire/PulseAudio/ALSA 48 kHz output streaming check
+    {
+        const auto backends = ooo::AudioEngine::QueryAvailableBackends();
+        bool audio_lib = false;
+        for (const auto& b : backends) {
+            if (b.backend == ooo::EVioAudioBackend::PipeWireALSA && b.available) {
+                audio_lib = true;
+                break;
+            }
+        }
+        if (audio_lib) {
+            auto& audio = ooo::AudioEngine::Get();
+            audio.StopAll();
+            audio.SetMasterVolume(0.25f);
+            if (audio.SelectBackend(ooo::EVioAudioBackend::PipeWireALSA) && audio.StartOutputDevice()) {
+                std::vector<float> tone(4800u, 0.0f);
+                for (size_t i = 0; i < tone.size(); ++i) {
+                    tone[i] = 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+                }
+                const ooo::Uuid7 vid = audio.PlayPCM2D(tone, 48000, 1, 0.5f, 1.0f, false);
+                CHECK(vid.IsValid());
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                audio.StopVoice(vid);
+                audio.StopOutputDevice();
+                tested_audio = true;
+                tested_any = true;
+            }
+            CHECK(audio.SelectBackend(ooo::EVioAudioBackend::Null));
+        }
+    }
+
+    // 3. Live Linux Vulkan 1.3 headless frame render & RGBA8 readback
+    if (has_vk) {
+        auto rhi = ooo::CreateVulkanRHIDevice();
+        CHECK(rhi != nullptr);
+        CHECK(rhi->Initialize(320, 180, true, nullptr));
+
+        std::vector<ooo::GpuVertex> qv(4);
+        const float qp[4][3] = {{-0.8f, -0.8f, 0.0f}, {0.8f, -0.8f, 0.0f}, {0.8f, 0.8f, 0.0f}, {-0.8f, 0.8f, 0.0f}};
+        for (int i = 0; i < 4; ++i) {
+            qv[i].pos[0] = qp[i][0]; qv[i].pos[1] = qp[i][1]; qv[i].pos[2] = qp[i][2];
+            qv[i].normal[2] = ooo::PackSNorm16(1.0f);
+            qv[i].color[0] = 220; qv[i].color[1] = 160; qv[i].color[2] = 90; qv[i].color[3] = 255;
+        }
+        const std::vector<uint32_t> qi = {0u, 1u, 2u, 0u, 2u, 3u};
+        ooo::RenderDrawItem item{};
+        item.mesh_id = ooo::Uuid7::New();
+        item.uniforms.model = ooo::MakeModelMatrix(FTransform::Identity);
+        item.uniforms.base_color[0] = 0.86f; item.uniforms.base_color[1] = 0.62f;
+        item.uniforms.base_color[2] = 0.35f; item.uniforms.base_color[3] = 1.0f;
+        item.uniforms.material_params[0] = 0.5f;
+        item.vertices = qv.data();
+        item.vertex_count = 4u;
+        item.indices = qi.data();
+        item.index_count = 6u;
+        item.cast_shadow = false;
+        item.in_shadow_range = false;
+
+        ooo::GpuFrameConstants fc{};
+        fc.view_proj = ooo::MakeModelMatrix(FTransform::Identity);
+        fc.camera_pos[2] = 300.0f;
+        fc.sun_dir[0] = 0.4f; fc.sun_dir[1] = 0.3f; fc.sun_dir[2] = 0.86f; fc.sun_dir[3] = 3.0f;
+        fc.sun_color[0] = 1.0f; fc.sun_color[1] = 0.96f; fc.sun_color[2] = 0.90f; fc.sun_color[3] = 1.0f;
+        fc.sky_color[0] = 0.4f; fc.sky_color[1] = 0.6f; fc.sky_color[2] = 0.9f; fc.sky_color[3] = 1.0f;
+        fc.scene_tint[0] = 1.0f; fc.scene_tint[1] = 1.0f; fc.scene_tint[2] = 1.0f; fc.scene_tint[3] = 1.0f;
+
+        CHECK(rhi->RenderFrame(fc, {item}, {}, nullptr));
+        std::vector<uint8_t> rgba;
+        int rw = 0, rh = 0;
+        CHECK(rhi->ReadbackColorRGBA8(rgba, rw, rh));
+        CHECK_EQ(rw, 320);
+        CHECK_EQ(rh, 180);
+        CHECK_EQ(rgba.size(), static_cast<size_t>(320u * 180u * 4u));
+        uint64_t luma_sum = 0;
+        for (size_t i = 0; i < rgba.size(); i += 4u) {
+            luma_sum += rgba[i] + rgba[i + 1] + rgba[i + 2];
+        }
+        CHECK(luma_sum > 0u);
+        rhi->Shutdown();
+        tested_vk = vk_info.device_name;
+        tested_any = true;
+    }
+
+    if (!tested_any) {
+        OOO_SKIP_TEST("No live Linux display server (DISPLAY/WAYLAND_DISPLAY) or Vulkan ICD available");
+    }
+    std::printf("  [Issue15 Live Linux] wsi=%s audio=%d vulkan=%s\n",
+                tested_wsi.c_str(), tested_audio ? 1 : 0, tested_vk.c_str());
 #endif
 }

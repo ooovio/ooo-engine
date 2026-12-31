@@ -1,4 +1,5 @@
 #include "test_platform_helpers.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/rhi.h"
 #include "ooovio/rhi_dx12.h"
 #include "ooovio/rhi_metal.h"
@@ -127,11 +128,12 @@ std::string EngineCliBinaryPath() {
     tryPath("./build_cmake/Release/ooo.exe");
     tryPath("./build_dx12/Release/ooo.exe");
     tryPath("./build_dx12_cuda/Release/ooo.exe");
-#ifdef OOOVIO_SOURCE_DIR
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "Release" / "ooo.exe");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_dx12" / "Release" / "ooo.exe");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_dx12_cuda" / "Release" / "ooo.exe");
-#endif
+    {
+        const fs::path engine_root = ooovio::ResolveEngineRootPath();
+        tryPath(engine_root / "build_cmake" / "Release" / "ooo.exe");
+        tryPath(engine_root / "build_dx12" / "Release" / "ooo.exe");
+        tryPath(engine_root / "build_dx12_cuda" / "Release" / "ooo.exe");
+    }
 #elif defined(__APPLE__)
     {
         uint32_t sz = 0;
@@ -146,10 +148,11 @@ std::string EngineCliBinaryPath() {
     }
     tryPath("./build_cmake/ooo");
     tryPath("./build/ooo");
-#ifdef OOOVIO_SOURCE_DIR
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooo");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooo");
-#endif
+    {
+        const fs::path engine_root = ooovio::ResolveEngineRootPath();
+        tryPath(engine_root / "build_cmake" / "ooo");
+        tryPath(engine_root / "build" / "ooo");
+    }
 #else
     {
         char buf[4096]{};
@@ -161,10 +164,11 @@ std::string EngineCliBinaryPath() {
     }
     tryPath("./build_cmake/ooo");
     tryPath("./build/ooo");
-#ifdef OOOVIO_SOURCE_DIR
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooo");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooo");
-#endif
+    {
+        const fs::path engine_root = ooovio::ResolveEngineRootPath();
+        tryPath(engine_root / "build_cmake" / "ooo");
+        tryPath(engine_root / "build" / "ooo");
+    }
 #endif
     return cli;
 }
@@ -290,10 +294,11 @@ bool RunMcpSubprocess(const std::vector<std::string>& requests,
 #endif
     tryPath("./build_cmake/ooo");
     tryPath("./build/ooo");
-#ifdef OOOVIO_SOURCE_DIR
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooo");
-    tryPath(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooo");
-#endif
+    {
+        const fs::path engine_root = ooovio::ResolveEngineRootPath();
+        tryPath(engine_root / "build_cmake" / "ooo");
+        tryPath(engine_root / "build" / "ooo");
+    }
     if (cli.empty()) return false;
 
     int in_pipe[2]{-1, -1};

@@ -110,7 +110,7 @@ def find_ue_root(explicit: str | None) -> Path:
                 for d in sorted(root.glob("UE_5*"), reverse=True):
                     candidates.append(d)
     elif sys.platform == "darwin":
-        for root in [Path("/Users/Shared/Epic Games"), home / "Epic Games"]:
+        for root in [home.parent / "Shared" / "Epic Games", home / "Epic Games"]:
             if root.is_dir():
                 for d in sorted(root.glob("UE_5*"), reverse=True):
                     candidates.append(d)

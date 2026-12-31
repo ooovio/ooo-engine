@@ -1,5 +1,6 @@
 #include "test_framework.h"
 
+#include "ooovio/engine_paths.h"
 #include "ooovio/mcp_server.h"
 
 #include <cerrno>
@@ -52,10 +53,11 @@ std::string ResolveCliBinaryPathForInteractiveTest() {
 #endif
     candidates.push_back(fs::current_path(ec) / "build" / "ooo");
     candidates.push_back(fs::current_path(ec) / "build_cmake" / "ooo");
-#ifdef OOOVIO_SOURCE_DIR
-    candidates.push_back(fs::path(OOOVIO_SOURCE_DIR) / "build" / "ooo");
-    candidates.push_back(fs::path(OOOVIO_SOURCE_DIR) / "build_cmake" / "ooo");
-#endif
+    {
+        const fs::path root = ooovio::ResolveEngineRootPath();
+        candidates.push_back(root / "build" / "ooo");
+        candidates.push_back(root / "build_cmake" / "ooo");
+    }
 
     for (const auto& c : candidates) {
         if (fs::is_regular_file(c, ec)) {

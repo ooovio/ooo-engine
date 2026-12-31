@@ -32,6 +32,9 @@ jobs:
         run: |
           make -j"$(sysctl -n hw.ncpu)"
           ./build/ooo test
+      - name: Public Hygiene Binary Scan (macOS ARM64)
+        run: |
+          python3 scripts/check_public_hygiene.py --scan-repo --scan-binary build_cmake/ooo --scan-binary build_cmake/libooo.dylib --scan-binary build_cmake/ooo-tests --scan-binary build/ooo --scan-binary build/libooo.dylib --scan-binary build/ooo-tests
       - name: MCP Headless Smoke Test (120 Tools)
         run: |
           python3 -c '
@@ -115,6 +118,9 @@ jobs:
         run: |
           cmake -B build_cmake -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
           cmake --build build_cmake
+      - name: Public Hygiene Binary Scan (Linux x64)
+        run: |
+          python3 scripts/check_public_hygiene.py --scan-binary build_cmake/ooo --scan-binary build_cmake/libooo.so --scan-binary build_cmake/ooo-tests
       - name: Run Unit Tests & MCP Smoke Test (120 Tools)
         run: |
           ./build_cmake/ooo-tests
@@ -177,6 +183,11 @@ jobs:
           if (Select-String -Path build_cmake\CMakeCache.txt -Pattern 'OOOVIO_DXC_EXECUTABLE:FILEPATH=.+' -Quiet) {
             cmake --build build_cmake --config Release --target validate_hlsl_shaders
           }
+      - name: Public Hygiene Repo & Binary Scan (Windows x64)
+        shell: pwsh
+        run: |
+          python scripts/check_public_hygiene.py --run-self-test
+          python scripts/check_public_hygiene.py --scan-repo --scan-binary build_cmake/Release/ooo.exe --scan-binary build_cmake/Release/ooo.dll --scan-binary build_cmake/Release/ooo-tests.exe
       - name: Run Unit Tests & MCP Smoke Test (120 Tools)
         shell: pwsh
         run: |

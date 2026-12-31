@@ -1,4 +1,5 @@
 #include "ooovio/rhi_vulkan.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/rhi_cuda.h"
 #include "ooovio/ddc.h"
 #include "ooovio/texture_decode.h"
@@ -162,13 +163,11 @@ bool LoadVulkanDispatch(LoadedVulkanLib& out) {
     }
 
 #ifdef _WIN32
-    static const char* kCandidates[] = {"vulkan-1.dll"};
+    std::vector<std::string> kCandidates = {"vulkan-1.dll"};
 #elif defined(__APPLE__)
-    static const char* kCandidates[] = {
-#ifdef OOOVIO_SOURCE_DIR
-        OOOVIO_SOURCE_DIR "/third_party/vulkan/lib/libMoltenVK.dylib",
-        OOOVIO_SOURCE_DIR "/third_party/vulkan/lib/libvulkan.1.dylib",
-#endif
+    std::vector<std::string> kCandidates = {
+        ResolveEngineFilePath("third_party/vulkan/lib/libMoltenVK.dylib"),
+        ResolveEngineFilePath("third_party/vulkan/lib/libvulkan.1.dylib"),
         "third_party/vulkan/lib/libMoltenVK.dylib",
         "third_party/vulkan/lib/libvulkan.1.dylib",
         "libvulkan.1.dylib",
@@ -179,15 +178,15 @@ bool LoadVulkanDispatch(LoadedVulkanLib& out) {
         "/usr/local/lib/libMoltenVK.dylib"
     };
 #else
-    static const char* kCandidates[] = {"libvulkan.so.1", "libvulkan.so"};
+    std::vector<std::string> kCandidates = {"libvulkan.so.1", "libvulkan.so"};
 #endif
 
     void* lib = nullptr;
-    for (const char* cand : kCandidates) {
+    for (const std::string& cand : kCandidates) {
 #ifdef _WIN32
-        lib = static_cast<void*>(LoadLibraryA(cand));
+        lib = static_cast<void*>(LoadLibraryA(cand.c_str()));
 #else
-        lib = dlopen(cand, RTLD_LAZY | RTLD_LOCAL);
+        lib = dlopen(cand.c_str(), RTLD_LAZY | RTLD_LOCAL);
 #endif
         if (lib) break;
     }
@@ -326,18 +325,16 @@ static void EnsureMacVulkanIcdEnv() {
 #ifdef __APPLE__
     if (std::getenv("VK_ICD_FILENAMES") == nullptr) {
         namespace fs = std::filesystem;
-        const char* icd_cands[] = {
-#ifdef OOOVIO_SOURCE_DIR
-            OOOVIO_SOURCE_DIR "/third_party/vulkan/share/vulkan/icd.d/MoltenVK_icd.json",
-#endif
+        const std::string icd_cands[] = {
+            ResolveEngineFilePath("third_party/vulkan/share/vulkan/icd.d/MoltenVK_icd.json"),
             "third_party/vulkan/share/vulkan/icd.d/MoltenVK_icd.json",
             "/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json",
             "/usr/local/share/vulkan/icd.d/MoltenVK_icd.json"
         };
         std::error_code ec;
-        for (const char* p : icd_cands) {
+        for (const std::string& p : icd_cands) {
             if (fs::is_regular_file(p, ec)) {
-                setenv("VK_ICD_FILENAMES", p, 0);
+                setenv("VK_ICD_FILENAMES", p.c_str(), 0);
                 break;
             }
         }
@@ -354,14 +351,12 @@ static std::string FindGlslangCompiler() {
         if (fs::is_regular_file(p, ec)) return p.string();
     }
 #endif
-    const char* comp_cands[] = {
-#ifdef OOOVIO_SOURCE_DIR
+    const std::string comp_cands[] = {
 #ifdef _WIN32
-        OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslangValidator.exe",
+        ResolveEngineFilePath("third_party/vulkan/bin/glslangValidator.exe"),
 #endif
-        OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslangValidator",
-        OOOVIO_SOURCE_DIR "/third_party/vulkan/bin/glslang",
-#endif
+        ResolveEngineFilePath("third_party/vulkan/bin/glslangValidator"),
+        ResolveEngineFilePath("third_party/vulkan/bin/glslang"),
 #ifdef _WIN32
         "third_party/vulkan/bin/glslangValidator.exe",
 #endif
@@ -369,8 +364,8 @@ static std::string FindGlslangCompiler() {
         "/opt/homebrew/bin/glslangValidator",
         "/usr/local/bin/glslangValidator"
     };
-    for (const char* c : comp_cands) {
-        if (fs::is_regular_file(c, ec)) return std::string(c);
+    for (const std::string& c : comp_cands) {
+        if (fs::is_regular_file(c, ec)) return c;
     }
 #ifdef _WIN32
     return "glslangValidator.exe";
@@ -575,12 +570,10 @@ const char* GetVulkanShaderSourcePath() {
         fs::path c2 = exe_dir / "Shaders" / "ooovio_vulkan.glsl";
         if (fs::is_regular_file(c2, ec)) { s_path = c2.string(); return s_path.c_str(); }
     }
-#ifdef OOOVIO_SOURCE_DIR
     {
-        fs::path c3 = fs::path(OOOVIO_SOURCE_DIR) / "src" / "rhi" / "vulkan" / "shaders" / "ooovio_vulkan.glsl";
+        fs::path c3(ResolveEngineFilePath("src/rhi/vulkan/shaders/ooovio_vulkan.glsl"));
         if (fs::is_regular_file(c3, ec)) { s_path = c3.string(); return s_path.c_str(); }
     }
-#endif
     s_path = "src/rhi/vulkan/shaders/ooovio_vulkan.glsl";
     return s_path.c_str();
 }

@@ -1,4 +1,5 @@
 #include "ooovio/builder.h"
+#include "ooovio/engine_paths.h"
 #include "ue/Hash/Blake3.h"
 #include "ooovio/pak_vfs.h"
 #include "ooovio/uht.h"
@@ -155,11 +156,7 @@ static std::string BytesToHex(const uint8_t* bytes, size_t len) {
 
 static fs::path ResolveEngineRootDir(const std::string& engine_root) {
     if (!engine_root.empty()) return fs::absolute(engine_root).lexically_normal();
-#ifdef OOOVIO_SOURCE_DIR
-    return fs::path(OOOVIO_SOURCE_DIR);
-#else
-    return fs::current_path();
-#endif
+    return ResolveEngineRootPath();
 }
 
 static fs::path GetCurrentExecutableDir() {
@@ -493,11 +490,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
     fs::path uproj = fs::absolute(opts.uproject_path).lexically_normal();
     fs::path proj_dir = uproj.parent_path();
     fs::path engine_dir = opts.engine_root.empty()
-#ifdef OOOVIO_SOURCE_DIR
-        ? fs::path(OOOVIO_SOURCE_DIR)
-#else
-        ? fs::current_path()
-#endif
+        ? ResolveEngineRootPath()
         : fs::absolute(opts.engine_root).lexically_normal();
 
     FString json_text;
@@ -888,11 +881,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
 
     fs::path proj_dir = uproj.parent_path();
     fs::path engine_dir = opts.engine_root.empty()
-#ifdef OOOVIO_SOURCE_DIR
-        ? fs::path(OOOVIO_SOURCE_DIR)
-#else
-        ? fs::current_path()
-#endif
+        ? ResolveEngineRootPath()
         : fs::path(opts.engine_root);
 
     fs::path out_root(opts.output_dir);

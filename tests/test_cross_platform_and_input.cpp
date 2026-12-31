@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "ooovio/engine_paths.h"
 #include "ooovio/builder.h"
 #include "ooovio/rhi.h"
 #include "ooovio/bvh.h"
@@ -201,7 +202,7 @@ OOOVIO_TEST(XPlat_HlslDx12CudaCbufferAndWinLinuxPortabilityAudit) {
     CHECK_EQ(sizeof(BVHNode), 32u);
 
     auto readAll = [](const std::string& rel) -> std::string {
-        std::string full = std::string(OOOVIO_SOURCE_DIR) + "/" + rel;
+        std::string full = ooovio::ResolveEngineFilePath(rel);
         std::ifstream ifs(full);
         if (!ifs.is_open()) return {};
         std::ostringstream oss;

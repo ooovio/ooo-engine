@@ -531,7 +531,7 @@ OOOVIO_TEST(vionet_prediction_reconciliation_repgraph_and_crypto) {
     CHECK(sender.EncryptPacket(pt1, pkt3));
     CHECK_EQ(pkt1.size(), pt1.size() + VioNetCrypto::kOverheadBytes);
     CHECK(pkt1 != pkt2);
-    CHECK(std::memcmp(pkt1.data() + VioNetCrypto::kNonceBytes, pt1.data(), pt1.size()) != 0);
+    CHECK(std::memcmp(pkt1.data() + VioNetCrypto::kHeaderBytes, pt1.data(), pt1.size()) != 0);
 
     // Out-of-order delivery (pkt3 then pkt1 then pkt2) must succeed within anti-replay window
     CHECK(receiver.DecryptAndVerifyPacket(pkt3, out_pt, &rx_nonce));
@@ -547,7 +547,7 @@ OOOVIO_TEST(vionet_prediction_reconciliation_repgraph_and_crypto) {
 
     // Tampered ciphertext byte on pkt2 must be REJECTED and must NOT poison pkt2's nonce in replay window
     std::vector<uint8_t> tampered = pkt2;
-    tampered[VioNetCrypto::kNonceBytes + 5] ^= 0x01u;
+    tampered[VioNetCrypto::kHeaderBytes + 5] ^= 0x01u;
     CHECK(!receiver.DecryptAndVerifyPacket(tampered, out_pt));
 
     // Authentic pkt2 still decrypts cleanly after forged attempt!

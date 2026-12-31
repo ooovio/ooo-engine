@@ -22,6 +22,7 @@ option(OOOVIO_BUILD_TESTS "Build ooovio-tests unit test suite" ON)
 set(OOOVIO_C_SRCS
     src/core/uuid7.c
     src/core/blake3.c
+    src/third_party/monocypher/monocypher.c
 )
 
 # Core C++ sources (matching Makefile)

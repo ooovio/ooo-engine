@@ -169,7 +169,7 @@ public:
     void ClearEncryptionKey();
     bool Rekey();
     bool IsEncryptionEnabled() const { return bEncryptionEnabled_; }
-    void SetTransportRole(EVioNetDriverRole role);
+    bool SetTransportRole(EVioNetDriverRole role);
     EVioNetDriverRole GetTransportRole() const { return TransportRole_; }
     // Production approval is required by default (fail-closed); development callers must opt out explicitly.
     void SetRequireProductionApprovedTransport(bool bRequire) { bRequireProductionApprovedTransport_ = bRequire; }
@@ -179,6 +179,7 @@ public:
     bool GetAllowInsecurePlaintextForDevelopment() const { return bAllowInsecurePlaintextForDevelopment_; }
     size_t GetRetiredRecvSaltCount() const { return RetiredRecvSalts_.size(); }
     size_t GetTxSaltRotationCount() const { return TxSaltRotationCount_; }
+    bool IsMasterKeyLifetimeExhausted() const { return bMasterKeyLifetimeExhausted_; }
 
     // Deterministic simulated packet loss / jitter / reordering
     void SetImpairmentConfig(const FVioNetImpairmentConfig& cfg);
@@ -300,8 +301,6 @@ private:
         bool has_tx_salt = false;
         std::array<uint8_t, kDriverSaltBytes> recv_salt{};
         bool has_recv_salt = false;
-        std::unordered_set<std::string> retired_recv_salts;
-        size_t tx_salt_rotation_count = 0;
     };
 
     struct FDelayedOutbound {
@@ -320,7 +319,10 @@ private:
     float NextRngUnitFloat();
     bool ShouldDropOrDelay(double& out_delay_seconds);
 
-    void RebuildDriverCryptoContexts();
+    bool RebuildDriverCryptoContexts();
+    bool IsSaltActiveOnOtherEndpoint(const std::array<uint8_t, kDriverSaltBytes>& salt,
+                                     const ooo::Uuid7* self_peer_id) const;
+    void RetireActiveSaltsForKeyLifetime(bool retire_single, bool retire_peers);
     bool EncodeWireBytes(const FVioNetPacket& packet,
                          VioNetCrypto* send_crypto,
                          const std::array<uint8_t, kDriverSaltBytes>& tx_salt,
@@ -331,8 +333,8 @@ private:
                          std::unique_ptr<VioNetCrypto>& io_recv_crypto,
                          std::array<uint8_t, kDriverSaltBytes>& io_recv_salt,
                          bool& io_has_recv_salt,
-                         std::unordered_set<std::string>& io_retired_salts,
-                         FVioNetPacket& out_pkt);
+                         FVioNetPacket& out_pkt,
+                         const ooo::Uuid7* self_peer_id = nullptr);
 
     void EnqueueIncoming(FVioNetPacket&& packet);
     void EnqueueIncomingWire(const uint8_t* wire, size_t len);
@@ -353,6 +355,7 @@ private:
 
     bool bMultiClientServer_ = false;
     bool bEncryptionEnabled_ = false;
+    bool bMasterKeyLifetimeExhausted_ = false;
     bool bRequireProductionApprovedTransport_ = true;
     bool bAllowInsecurePlaintextForDevelopment_ = false;
     EVioNetDriverRole TransportRole_ = EVioNetDriverRole::Auto;

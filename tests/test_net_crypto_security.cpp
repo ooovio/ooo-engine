@@ -50,6 +50,19 @@ namespace ooo {
 struct VioNetCryptoTestAccess {
     static void SetSendNonce(VioNetCrypto& c, uint64_t n) { c.SetSendNonceForTest(n); }
 };
+struct VioNetSessionTestAccess {
+    static void InjectServerUdpMessages(UVioNetSession& s,
+                                        const std::vector<FVioRpcMessage>& msgs,
+                                        double now_sec) {
+        s.ProcessServerIncoming(s.ServerUdpDriver_, msgs, now_sec);
+    }
+    static void InjectServerLoopbackMessages(UVioNetSession& s,
+                                             UVioNetDriver* drv,
+                                             const std::vector<FVioRpcMessage>& msgs,
+                                             double now_sec) {
+        s.ProcessServerIncoming(drv, msgs, now_sec);
+    }
+};
 } // namespace ooo
 
 // Compile-time enforcement (dependent concepts for SFINAE): counter and replay-window
@@ -150,6 +163,79 @@ OOO_TEST(Issue1_MonocypherRfc8439AndX25519KnownAnswers) {
     CHECK(FillCryptoRandomBytes(r1, sizeof(r1)));
     CHECK(FillCryptoRandomBytes(r2, sizeof(r2)));
     CHECK(std::memcmp(r1, r2, sizeof(r1)) != 0);
+
+    // RFC 7693 Section 4 / Appendix A: BLAKE2b-512("abc")
+    {
+        uint8_t digest[64]{};
+        crypto_blake2b(digest, sizeof(digest), reinterpret_cast<const uint8_t*>("abc"), 3u);
+        const auto exp_abc = HexToBytesI1(
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1"
+            "7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923");
+        CHECK(std::memcmp(digest, exp_abc.data(), 64u) == 0);
+    }
+
+    // RFC 7693 Appendix E: full BLAKE2b unkeyed + keyed self-test
+    {
+        auto selftest_seq = [](size_t len, uint32_t seed) {
+            uint32_t a = 0xDEAD4BADu * seed;
+            uint32_t b = 1u;
+            std::vector<uint8_t> out(len);
+            for (size_t i = 0; i < len; ++i) {
+                const uint32_t t = a + b;
+                a = b;
+                b = t;
+                out[i] = static_cast<uint8_t>((t >> 24u) & 0xFFu);
+            }
+            return out;
+        };
+        const size_t b2b_md_len[4] = {20u, 32u, 48u, 64u};
+        const size_t b2b_in_len[6] = {0u, 3u, 128u, 129u, 255u, 1024u};
+        crypto_blake2b_ctx grand;
+        crypto_blake2b_init(&grand, 32u);
+        for (size_t outlen : b2b_md_len) {
+            for (size_t inlen : b2b_in_len) {
+                const auto inp = selftest_seq(inlen, static_cast<uint32_t>(inlen));
+                uint8_t md[64]{};
+                crypto_blake2b(md, outlen, inp.empty() ? nullptr : inp.data(), inp.size());
+                crypto_blake2b_update(&grand, md, outlen);
+
+                const auto bkey = selftest_seq(outlen, static_cast<uint32_t>(outlen));
+                crypto_blake2b_keyed(md, outlen, bkey.data(), bkey.size(),
+                                     inp.empty() ? nullptr : inp.data(), inp.size());
+                crypto_blake2b_update(&grand, md, outlen);
+            }
+        }
+        uint8_t grand_digest[32]{};
+        crypto_blake2b_final(&grand, grand_digest);
+        const auto exp_app_e = HexToBytesI1(
+            "c23a7800d98123bd10f506c61e29da5603d763b8bbad2e737f5e765a7bccd475");
+        CHECK(std::memcmp(grand_digest, exp_app_e.data(), 32u) == 0);
+    }
+
+    // Keyed BLAKE2b VioNetCrypto::DeriveSubkey golden vectors (independently verified against Python hashlib.blake2b)
+    {
+        uint8_t mk[32]{};
+        for (size_t i = 0; i < 32u; ++i) mk[i] = static_cast<uint8_t>(0x10u + i);
+        uint8_t ctx[16]{};
+        for (size_t i = 0; i < 16u; ++i) ctx[i] = static_cast<uint8_t>(0x01u + i);
+
+        struct KdfVec { const char* domain; const char* expected_hex; };
+        const KdfVec kvecs[7] = {
+            {"ooo-vionet-hs-c2s-v3",      "24b8e0e9584d9b7ecbddc4e52bcbdad9a7e42afe041e8ffec80749619212d283"},
+            {"ooo-vionet-hs-s2c-v3",      "6af11f1271c23ca3861ab7d56b118fe90832fe70fdb1c451347b3ebb1605022c"},
+            {"ooo-vionet-session-root-v3","bf52887a8685ab2c755ce96ed97b87f0ad65ee540b8e45b29e774c7406aca7b6"},
+            {"ooo-vionet-traffic-c2s-v3", "b2c97bba103205219936ab482942b783186ad6f96a032361a3209f48733fdd2b"},
+            {"ooo-vionet-traffic-s2c-v3", "a1c44580a3f85dd02bbae4cafc7a909f4a327708a59c2ea6e3832984750eb3db"},
+            {"ooo-drv-c2s-v3",            "aecaab541a7fc8a2c3729c51168738c7af989a88a4972b8bdf48e4ce1930688f"},
+            {"ooo-drv-s2c-v3",            "f868924cf5cfeb72b4ca61256c553da852eef54da5358c4de9d98c57d5a9133e"},
+        };
+        for (const auto& kv : kvecs) {
+            uint8_t out_k[32]{};
+            CHECK(VioNetCrypto::DeriveSubkey(mk, kv.domain, ctx, sizeof(ctx), out_k));
+            const auto exp = HexToBytesI1(kv.expected_hex);
+            CHECK(std::memcmp(out_k, exp.data(), 32u) == 0);
+        }
+    }
 }
 
 // ============================================================================
@@ -1265,42 +1351,52 @@ OOO_TEST(Issue1_LifetimeCeilingsNonEvictingAndPrivateMutators) {
     CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 1u);
     CHECK_EQ(rx->GetRetiredRecvSaltCount(), 0u);
     TestCloseSock(initSfd);
+    // CloseUdp() retires active salt0 into RetiredRecvSalts_ (#1)
     rx->CloseUdp();
+    CHECK_EQ(rx->GetRetiredRecvSaltCount(), 1u);
 
-    // First loopback packet from tx retires salt0 (#1) and installs tx's initial salt
+    // First loopback packet from tx installs tx's initial salt (1 retired so far: salt0)
     CHECK(tx->SendRpc(tgt, "Salt1", {'1'}, false).IsValid());
     rpcs.clear();
     CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 1u);
     CHECK_EQ(rx->GetRetiredRecvSaltCount(), 1u);
 
-    // Perform remaining kMaxRetiredSalts - 1 (4095) receive rotations + 1 more tx Rekey to hit 4096
-    for (size_t i = 1; i < UVioNetDriver::kMaxRetiredSalts; ++i) {
+    // Perform remaining kMaxRetiredSalts - 2 (4094) loopback rotations -> 4095 retired + 1 active
+    for (size_t i = 1; i < UVioNetDriver::kMaxRetiredSalts - 1u; ++i) {
         CHECK(tx->Rekey());
         CHECK(tx->SendRpc(tgt, "SaltN", {'N'}, false).IsValid());
         rpcs.clear();
         CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 1u);
     }
-    CHECK(tx->Rekey()); // Hits exact kMaxRetiredSalts (4096) sender rotations
-    CHECK_EQ(tx->GetTxSaltRotationCount(), UVioNetDriver::kMaxRetiredSalts);
-    CHECK_EQ(rx->GetRetiredRecvSaltCount(), UVioNetDriver::kMaxRetiredSalts);
+    CHECK_EQ(rx->GetRetiredRecvSaltCount(), UVioNetDriver::kMaxRetiredSalts - 1u);
 
-    // 4097th sender Rekey() MUST fail closed!
-    CHECK(!tx->Rekey());
-    // Reinstalling the SAME master key MUST NOT reset the exhausted rotation budget!
-    CHECK(!tx->SetEncryptionKey(masterA));
-    CHECK(!rx->SetEncryptionKey(masterA));
-
-    // CloseUdp() + re-BindUdp() under the SAME master key MUST preserve retired salts!
-    CHECK(rx->BindUdp(0));
+    // CloseUdp() retires the active salt into slot #4096 (exact kMaxRetiredSalts); re-BindUdp()
+    // succeeds with all 4096 retired salts preserved!
     rx->CloseUdp();
     CHECK_EQ(rx->GetRetiredRecvSaltCount(), UVioNetDriver::kMaxRetiredSalts);
+    CHECK(!rx->IsMasterKeyLifetimeExhausted());
+    CHECK(rx->BindUdp(0));
 
-    // Replaying the OLDEST retired salt (salt0) AND sending a 4098th overflow salt MUST BOTH fail closed!
-    std::array<uint8_t, 16> overflowSalt{};
+    // Exhaust tx's remaining 2 Rekey() slots to hit exact kMaxRetiredSalts (4096) sender rotations
+    CHECK(tx->Rekey());
+    CHECK(tx->Rekey());
+    CHECK_EQ(tx->GetTxSaltRotationCount(), UVioNetDriver::kMaxRetiredSalts);
+    CHECK(!tx->Rekey());
+    // Reinstalling the SAME master key or role-rebuild at the limit MUST fail closed!
+    CHECK(!tx->SetEncryptionKey(masterA));
+    CHECK(!tx->SetTransportRole(EVioNetDriverRole::Responder));
+    CHECK(tx->GetTransportRole() == EVioNetDriverRole::Initiator);
+
+    // On rx (4096 retired salts, 0 active):
+    // 1. Replaying oldest retired salt #0 (wire0) MUST be rejected (never evicted!).
+    // 2. One final fresh salt (#4097) may become active (0 additional retirements).
+    // 3. A subsequent 4098th salt (overflowWire) MUST fail closed (would exceed 4096 retired!).
+    std::array<uint8_t, 16> finalSalt{}, overflowSalt{};
+    CHECK(FillCryptoRandomBytes(finalSalt.data(), finalSalt.size()));
     CHECK(FillCryptoRandomBytes(overflowSalt.data(), overflowSalt.size()));
+    const std::vector<uint8_t> finalWire = buildSignedDriverFrame(masterA, finalSalt);
     const std::vector<uint8_t> overflowWire = buildSignedDriverFrame(masterA, overflowSalt);
     const uint64_t failBeforeReplay = rx->GetDecryptionFailureCount();
-    CHECK(rx->BindUdp(0));
     const uint16_t rxPort = rx->GetBoundUdpPort();
     const test_socket_t sfd = ::socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(sfd != kInvalidTestSock);
@@ -1308,12 +1404,27 @@ OOO_TEST(Issue1_LifetimeCeilingsNonEvictingAndPrivateMutators) {
     dst.sin_family = AF_INET;
     dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     dst.sin_port = htons(rxPort);
-    // Replay oldest retired salt #0 (must NEVER have been evicted!)
+    // Replay oldest retired salt #0 -> REJECTED!
     CHECK(::sendto(sfd, reinterpret_cast<const char*>(wire0.data()),
                    static_cast<int>(wire0.size()), 0,
                    reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
           static_cast<int>(wire0.size()));
-    // Attempt 4098th distinct salt (must fail closed at kMaxRetiredSalts!)
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 0u);
+    CHECK(rx->GetDecryptionFailureCount() > failBeforeReplay);
+
+    // Accept final active salt #4097
+    CHECK(::sendto(sfd, reinterpret_cast<const char*>(finalWire.data()),
+                   static_cast<int>(finalWire.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+          static_cast<int>(finalWire.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 1u);
+
+    // Attempt 4098th distinct salt -> FAILS CLOSED (cannot retire #4097 past 4096)!
+    const uint64_t failBeforeOverflow = rx->GetDecryptionFailureCount();
     CHECK(::sendto(sfd, reinterpret_cast<const char*>(overflowWire.data()),
                    static_cast<int>(overflowWire.size()), 0,
                    reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
@@ -1321,11 +1432,23 @@ OOO_TEST(Issue1_LifetimeCeilingsNonEvictingAndPrivateMutators) {
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     rpcs.clear();
     CHECK_EQ(rx->PollIncoming(rpcs, nullptr), 0u);
-    CHECK(rx->GetDecryptionFailureCount() >= failBeforeReplay + 2u);
+    CHECK(rx->GetDecryptionFailureCount() > failBeforeOverflow);
+
+    // Context rebuild & same-key reinstall while #4097 is active at cap MUST fail closed atomically!
+    CHECK(!rx->SetEncryptionKey(masterA));
+    CHECK(!rx->SetTransportRole(EVioNetDriverRole::Initiator));
+    CHECK(rx->GetTransportRole() == EVioNetDriverRole::Responder);
+
+    // CloseUdp() while #4097 cannot fit into 4096 retired slots exhausts master key lifetime ->
+    // re-BindUdp() under masterA fails closed until a distinct new master key (masterB) is installed!
+    rx->CloseUdp();
+    CHECK(rx->IsMasterKeyLifetimeExhausted());
+    CHECK(!rx->BindUdp(0));
 
     // Installing a DISTINCT new master key (masterB) starts a clean budget!
     CHECK(rx->SetEncryptionKey(masterB));
     CHECK(tx->SetEncryptionKey(masterB));
+    CHECK(!rx->IsMasterKeyLifetimeExhausted());
     CHECK_EQ(rx->GetRetiredRecvSaltCount(), 0u);
     CHECK_EQ(tx->GetTxSaltRotationCount(), 0u);
     CHECK(tx->Rekey());
@@ -1537,6 +1660,436 @@ OOO_TEST(Issue1_SessionUdpReplyUsesObservedSourceEndpoint) {
     CHECK_EQ(chalRx[0].source_host, std::string("127.0.0.1"));
     CHECK(chalRx[0].source_port > 0u);
 
+    // Missing UDP endpoint metadata (empty source_host or source_port == 0) MUST fail closed
+    // with ZERO fallback to loopback or the client-advertised body port!
+    {
+        const Uuid7 cidNoHost = Uuid7::New();
+        std::array<uint8_t, 16> saltNoHost{};
+        CHECK(FillCryptoRandomBytes(saltNoHost.data(), saltNoHost.size()));
+        uint8_t ctx2[1u + 16u + 16u]{};
+        ctx2[0] = UVioNetSession::kSessionProtocolVersion;
+        std::memcpy(ctx2 + 1, cidNoHost.raw.bytes, 16);
+        std::memcpy(ctx2 + 17, saltNoHost.data(), 16);
+        uint8_t k2[32]{};
+        CHECK(VioNetCrypto::DeriveSubkey(sharedKey, "ooo-vionet-hs-c2s-v3", ctx2, sizeof(ctx2), k2));
+        VioNetCrypto tx2(k2, EVioNetCryptoDirection::ClientToServer, 1u);
+        VioNetCrypto::WipeMemory(k2, sizeof(k2));
+
+        std::vector<uint8_t> hdr2;
+        hdr2.push_back(UVioNetSession::kSessionProtocolVersion);
+        hdr2.push_back(0u);
+        hdr2.insert(hdr2.end(), cidNoHost.raw.bytes, cidNoHost.raw.bytes + 16);
+        hdr2.insert(hdr2.end(), saltNoHost.begin(), saltNoHost.end());
+        std::vector<uint8_t> enc2, wire2;
+        CHECK(tx2.EncryptPacket(pt.data(), pt.size(), enc2, hdr2.data(), hdr2.size()));
+        wire2.insert(wire2.end(), hdr2.begin(), hdr2.end());
+        wire2.insert(wire2.end(), enc2.begin(), enc2.end());
+
+        FVioRpcMessage missingHostRpc;
+        missingHostRpc.function_name = "VioNetFrame";
+        missingHostRpc.payload = wire2;
+        missingHostRpc.source_host = "";
+        missingHostRpc.source_port = actualCliPort;
+
+        const uint64_t rejBefore = server->GetRejectedFrameCount();
+        VioNetSessionTestAccess::InjectServerUdpMessages(*server, {missingHostRpc}, 0.2);
+        CHECK(server->GetRejectedFrameCount() > rejBefore);
+        CHECK(server->GetServerClientReplyHost(cidNoHost).empty());
+        CHECK_EQ(server->GetServerClientReplyPort(cidNoHost), 0u);
+
+        FVioRpcMessage missingPortRpc = missingHostRpc;
+        missingPortRpc.source_host = "127.0.0.1";
+        missingPortRpc.source_port = 0u;
+        const uint64_t rejBefore2 = server->GetRejectedFrameCount();
+        VioNetSessionTestAccess::InjectServerUdpMessages(*server, {missingPortRpc}, 0.3);
+        CHECK(server->GetRejectedFrameCount() > rejBefore2);
+        CHECK(server->GetServerClientReplyHost(cidNoHost).empty());
+        CHECK_EQ(server->GetServerClientReplyPort(cidNoHost), 0u);
+    }
+
     cliRaw->CloseUdp();
     server->Disconnect();
+}
+
+// ============================================================================
+// 14. Multi-Client UVioNetDriver Full Master-Key Lifetime & Rebuild Limits
+// ============================================================================
+OOO_TEST(Issue1_MultiClientDriverFullKeyLifetimeAndRebuildLimits) {
+    uint8_t masterA[32]{};
+    uint8_t masterB[32]{};
+    for (size_t i = 0; i < 32u; ++i) {
+        masterA[i] = static_cast<uint8_t>(0x51u + i);
+        masterB[i] = static_cast<uint8_t>(0xA5u + i);
+    }
+
+    const Uuid7 tgt = Uuid7::New();
+    auto buildClientFrame = [&](const uint8_t mkey[32], const std::array<uint8_t, 16>& salt, const std::string& fn) {
+        uint8_t subkey[32]{};
+        CHECK(VioNetCrypto::DeriveSubkey(mkey, "ooo-drv-c2s-v3", salt.data(), salt.size(), subkey));
+        VioNetCrypto c(subkey, EVioNetCryptoDirection::ClientToServer, 1u);
+        VioNetCrypto::WipeMemory(subkey, sizeof(subkey));
+
+        FNetBitWriter body;
+        body.WriteBits(1u, 8); // kPacketTypeRpc
+        body.WriteUuid(Uuid7::New());
+        body.WriteUuid(tgt);
+        body.WriteString(fn);
+        body.WriteBit(false);
+        body.WriteUInt32(1u);
+        body.WriteUInt32(1u);
+        const uint8_t b = 0x77u;
+        body.WriteBytes(&b, 1u);
+
+        FNetBitWriter plain;
+        plain.WriteBits(0x564Eu, 16); // kPacketMagic
+        plain.WriteUInt32(1u);
+        plain.WriteUInt32(0u);
+        plain.WriteUInt64(0u);
+        const auto& db = body.GetBuffer();
+        plain.WriteUInt32(static_cast<uint32_t>(db.size()));
+        plain.WriteBytes(db.data(), db.size());
+
+        uint8_t hdr[20]{};
+        hdr[0] = 0x03u;
+        hdr[1] = 0xEEu;
+        hdr[2] = 3u;
+        hdr[3] = static_cast<uint8_t>(EVioNetCryptoDirection::ClientToServer);
+        std::memcpy(hdr + 4, salt.data(), 16u);
+
+        std::vector<uint8_t> enc, wire;
+        CHECK(c.EncryptPacket(plain.GetBuffer().data(), plain.GetBuffer().size(), enc, hdr, sizeof(hdr)));
+        wire.insert(wire.end(), hdr, hdr + sizeof(hdr));
+        wire.insert(wire.end(), enc.begin(), enc.end());
+        return wire;
+    };
+
+    UVioNetDriver* srv = NewObject<UVioNetDriver>();
+    srv->SetAllowUnapprovedDevelopmentTransport(true);
+    CHECK(srv->SetTransportRole(EVioNetDriverRole::Responder));
+    CHECK(srv->SetEncryptionKey(masterA));
+    CHECK(srv->EnableMultiClientServer(0));
+    uint16_t srvPort = srv->GetBoundUdpPort();
+    CHECK(srvPort > 0u);
+
+    auto makeUdpSender = [&]() {
+        test_socket_t fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(fd != kInvalidTestSock);
+        sockaddr_in b{};
+        b.sin_family = AF_INET;
+        b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        b.sin_port = 0;
+        CHECK_EQ(::bind(fd, reinterpret_cast<sockaddr*>(&b), sizeof(b)), 0);
+        return fd;
+    };
+    auto sendToSrv = [&](test_socket_t fd, uint16_t port, const std::vector<uint8_t>& wire) {
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons(port);
+        CHECK(::sendto(fd, reinterpret_cast<const char*>(wire.data()),
+                       static_cast<int>(wire.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+              static_cast<int>(wire.size()));
+    };
+
+    std::array<uint8_t, 16> saltA{}, saltB{}, saltC{};
+    CHECK(FillCryptoRandomBytes(saltA.data(), saltA.size()));
+    CHECK(FillCryptoRandomBytes(saltB.data(), saltB.size()));
+    CHECK(FillCryptoRandomBytes(saltC.data(), saltC.size()));
+    const std::vector<uint8_t> wireA = buildClientFrame(masterA, saltA, "PeerSaltA");
+    const std::vector<uint8_t> wireB = buildClientFrame(masterA, saltB, "PeerSaltB");
+    const std::vector<uint8_t> wireC = buildClientFrame(masterA, saltC, "PeerSaltC");
+
+    // 1. Peer registers under saltA, rotates to saltB (retires saltA), then RemoveClientPeer retires saltB!
+    const test_socket_t fd1 = makeUdpSender();
+    sendToSrv(fd1, srvPort, wireA);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    std::vector<FVioRpcMessage> rpcs;
+    CHECK_EQ(srv->PollIncoming(rpcs, nullptr), 1u);
+    CHECK_EQ(srv->GetConnectedClientCount(), 1u);
+    const Uuid7 peer1Id = srv->GetConnectedClientIds()[0];
+    CHECK_EQ(srv->GetRetiredRecvSaltCount(), 0u);
+
+    sendToSrv(fd1, srvPort, wireB);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(srv->PollIncoming(rpcs, nullptr), 1u);
+    CHECK_EQ(srv->GetRetiredRecvSaltCount(), 1u); // saltA retired into unified driver history
+
+    CHECK(srv->RemoveClientPeer(peer1Id));
+    CHECK_EQ(srv->GetConnectedClientCount(), 0u);
+    CHECK_EQ(srv->GetRetiredRecvSaltCount(), 2u); // saltB ALSO retired on peer removal!
+
+    // Reconnecting peer from a NEW UDP socket replaying saltA or saltB MUST be rejected!
+    const test_socket_t fd2 = makeUdpSender();
+    const uint64_t failBeforeRemoveReplay = srv->GetDecryptionFailureCount();
+    sendToSrv(fd2, srvPort, wireA);
+    sendToSrv(fd2, srvPort, wireB);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(srv->PollIncoming(rpcs, nullptr), 0u);
+    CHECK_EQ(srv->GetConnectedClientCount(), 0u);
+    CHECK(srv->GetDecryptionFailureCount() >= failBeforeRemoveReplay + 2u);
+
+    // 2. New peer connects under saltC -> CloseUdp() + EnableMultiClientServer(0) rebind under
+    //    the SAME master key MUST retire saltC and reject replaying saltC!
+    sendToSrv(fd2, srvPort, wireC);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(srv->PollIncoming(rpcs, nullptr), 1u);
+    CHECK_EQ(srv->GetConnectedClientCount(), 1u);
+
+    srv->CloseUdp();
+    CHECK_EQ(srv->GetConnectedClientCount(), 0u);
+    CHECK_EQ(srv->GetRetiredRecvSaltCount(), 3u); // saltC retired on CloseUdp()!
+    CHECK(srv->EnableMultiClientServer(0));
+    srvPort = srv->GetBoundUdpPort();
+
+    const uint64_t failBeforeRebindReplay = srv->GetDecryptionFailureCount();
+    sendToSrv(fd2, srvPort, wireC);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(srv->PollIncoming(rpcs, nullptr), 0u);
+    CHECK_EQ(srv->GetConnectedClientCount(), 0u);
+    CHECK(srv->GetDecryptionFailureCount() > failBeforeRebindReplay);
+
+    // 3. Exhaust unified TxSaltRotationCount_ on multi-client server -> Rekey, SetTransportRole,
+    //    SetEncryptionKey(same_key), RegisterClientPeer, and new UDP auto-registration MUST ALL fail closed!
+    while (srv->GetTxSaltRotationCount() < UVioNetDriver::kMaxRetiredSalts) {
+        CHECK(srv->Rekey());
+    }
+    CHECK_EQ(srv->GetTxSaltRotationCount(), UVioNetDriver::kMaxRetiredSalts);
+    CHECK(!srv->Rekey());
+    CHECK(!srv->SetTransportRole(EVioNetDriverRole::Initiator));
+    CHECK(srv->GetTransportRole() == EVioNetDriverRole::Responder); // unchanged on atomic failure!
+    CHECK(!srv->SetEncryptionKey(masterA));
+    CHECK(!srv->RegisterClientPeer("127.0.0.1", 41234).IsValid());
+
+    // Brand-new peer packet with fresh saltD MUST also be rejected because server cannot mint peer tx_salt!
+    std::array<uint8_t, 16> saltD{};
+    CHECK(FillCryptoRandomBytes(saltD.data(), saltD.size()));
+    const std::vector<uint8_t> wireD = buildClientFrame(masterA, saltD, "PeerSaltD");
+    const uint64_t failBeforeTxExhaust = srv->GetDecryptionFailureCount();
+    sendToSrv(fd2, srvPort, wireD);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(srv->PollIncoming(rpcs, nullptr), 0u);
+    CHECK_EQ(srv->GetConnectedClientCount(), 0u);
+    CHECK(srv->GetDecryptionFailureCount() > failBeforeTxExhaust);
+
+    // Installing a DISTINCT new master key (masterB) resets lifetime budget cleanly and accepts saltD!
+    CHECK(srv->SetEncryptionKey(masterB));
+    CHECK_EQ(srv->GetRetiredRecvSaltCount(), 0u);
+    CHECK_EQ(srv->GetTxSaltRotationCount(), 0u);
+    CHECK(!srv->IsMasterKeyLifetimeExhausted());
+    const std::vector<uint8_t> wireD_B = buildClientFrame(masterB, saltD, "PeerSaltD_MasterB");
+    sendToSrv(fd2, srvPort, wireD_B);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    rpcs.clear();
+    CHECK_EQ(srv->PollIncoming(rpcs, nullptr), 1u);
+    CHECK_EQ(srv->GetConnectedClientCount(), 1u);
+
+    TestCloseSock(fd1);
+    TestCloseSock(fd2);
+    srv->CloseUdp();
+}
+
+// ============================================================================
+// 15. UVioNetSession 8,192 ConnectSalt Ceiling & Two Sequential UDP Reconnects
+// ============================================================================
+OOO_TEST(Issue1_SessionConnectSalt8192CeilingAndSequentialUdpReconnect) {
+    uint8_t sharedKey[VioNetCrypto::kKeyBytes]{};
+    for (size_t i = 0; i < sizeof(sharedKey); ++i) sharedKey[i] = static_cast<uint8_t>(0xE2u + i);
+
+    // Part A: 8,192 non-evicting ConnectSalt ceiling while retaining existing connected clients
+    {
+        UWorld* srvWorld = NewObject<UWorld>();
+        UWorld* cliWorld = NewObject<UWorld>();
+        UVioNetSession* server = NewObject<UVioNetSession>();
+        CHECK(server->StartServer(sharedKey, 2000.0));
+
+        // Establish 1 anchor connected client (consumes ConnectSalt #1)
+        UVioNetSession* anchor = NewObject<UVioNetSession>();
+        CHECK(anchor->ConnectLoopbackToServer(server, sharedKey));
+        double t = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            t += 0.05;
+            anchor->TickClient(cliWorld, t);
+            server->TickServer(srvWorld, t);
+        }
+        CHECK(anchor->IsClientConnected());
+        const Uuid7 anchorCid = anchor->GetLocalClientId();
+        CHECK_EQ(server->GetRecordedConnectSaltCount(), 1u);
+
+        // Build a reusable X25519 client public key and inject 8,191 additional distinct
+        // authenticated Connect frames directly to reach exact kMaxConnectSaltsPerServer (8,192).
+        uint8_t ephSec[32]{}, ephPub[32]{};
+        CHECK(VioNetCrypto::GenerateX25519Keypair(ephSec, ephPub));
+        VioNetCrypto::WipeMemory(ephSec, sizeof(ephSec));
+
+        std::vector<uint8_t> connectPt;
+        connectPt.push_back(1u); // Connect
+        connectPt.push_back(UVioNetSession::kSessionProtocolVersion);
+        for (int i = 0; i < 8; ++i) connectPt.push_back(static_cast<uint8_t>(0x20 + i));
+        connectPt.push_back(0u);
+        connectPt.push_back(0u);
+        connectPt.insert(connectPt.end(), ephPub, ephPub + 32);
+
+        UVioNetDriver* sinkDrv = NewObject<UVioNetDriver>();
+        std::vector<FVioRpcMessage> batch;
+        batch.reserve(256u);
+
+        auto makeConnectRpc = [&](uint64_t idx) {
+            const Uuid7 cid = Uuid7::New();
+            std::array<uint8_t, 16> salt{};
+            for (int b = 0; b < 8; ++b) salt[b] = static_cast<uint8_t>((idx >> (b * 8)) & 0xFFu);
+            salt[8] = 0x5Au;
+            salt[15] = 0xA5u;
+
+            uint8_t hsCtx[1u + 16u + 16u]{};
+            hsCtx[0] = UVioNetSession::kSessionProtocolVersion;
+            std::memcpy(hsCtx + 1, cid.raw.bytes, 16);
+            std::memcpy(hsCtx + 17, salt.data(), 16);
+            uint8_t hsC2s[32]{};
+            (void)VioNetCrypto::DeriveSubkey(sharedKey, "ooo-vionet-hs-c2s-v3", hsCtx, sizeof(hsCtx), hsC2s);
+            VioNetCrypto hsTx(hsC2s, EVioNetCryptoDirection::ClientToServer, 1u);
+            VioNetCrypto::WipeMemory(hsC2s, sizeof(hsC2s));
+
+            std::vector<uint8_t> hdr;
+            hdr.reserve(34u);
+            hdr.push_back(UVioNetSession::kSessionProtocolVersion);
+            hdr.push_back(0u);
+            hdr.insert(hdr.end(), cid.raw.bytes, cid.raw.bytes + 16);
+            hdr.insert(hdr.end(), salt.begin(), salt.end());
+
+            std::vector<uint8_t> enc, wire;
+            (void)hsTx.EncryptPacket(connectPt.data(), connectPt.size(), enc, hdr.data(), hdr.size());
+            wire.reserve(hdr.size() + enc.size());
+            wire.insert(wire.end(), hdr.begin(), hdr.end());
+            wire.insert(wire.end(), enc.begin(), enc.end());
+
+            FVioRpcMessage rpc;
+            rpc.function_name = "VioNetFrame";
+            rpc.payload = std::move(wire);
+            return rpc;
+        };
+
+        for (size_t i = 1; i < UVioNetSession::kMaxConnectSaltsPerServer; ++i) {
+            batch.push_back(makeConnectRpc(static_cast<uint64_t>(i)));
+            if (batch.size() == 256u) {
+                VioNetSessionTestAccess::InjectServerLoopbackMessages(*server, sinkDrv, batch, t);
+                batch.clear();
+            }
+        }
+        if (!batch.empty()) {
+            VioNetSessionTestAccess::InjectServerLoopbackMessages(*server, sinkDrv, batch, t);
+            batch.clear();
+        }
+        CHECK_EQ(server->GetRecordedConnectSaltCount(), UVioNetSession::kMaxConnectSaltsPerServer);
+
+        // 8,193rd handshake MUST be refused while anchor remains connected and exchanges encrypted data!
+        const uint64_t rejBefore8193 = server->GetRejectedFrameCount();
+        UVioNetSession* overflowClient = NewObject<UVioNetSession>();
+        CHECK(overflowClient->ConnectLoopbackToServer(server, sharedKey));
+        for (int i = 0; i < 4; ++i) {
+            t += 0.05;
+            overflowClient->TickClient(cliWorld, t);
+            server->TickServer(srvWorld, t);
+        }
+        CHECK(!overflowClient->IsClientConnected());
+        CHECK(server->GetRejectedFrameCount() > rejBefore8193);
+        CHECK_EQ(server->GetRecordedConnectSaltCount(), UVioNetSession::kMaxConnectSaltsPerServer);
+
+        // Existing anchor session continues exchanging bidirectional encrypted messages cleanly
+        const std::vector<uint8_t> ping = {'a', 'n', 'c', 'h', 'o', 'r', '-', 'o', 'k'};
+        CHECK(anchor->SendMessageToServer(ping).IsValid());
+        CHECK(server->SendMessageToClient(anchorCid, ping).IsValid());
+        t += 0.05;
+        server->TickServer(srvWorld, t);
+        anchor->TickClient(cliWorld, t);
+        std::vector<FVioNetCustomMessage> srvRx, cliRx;
+        server->DrainReceivedMessages(srvRx);
+        anchor->DrainReceivedMessages(cliRx);
+        CHECK_EQ(srvRx.size(), 1u);
+        if (!srvRx.empty()) CHECK(srvRx[0].Payload == ping);
+        CHECK_EQ(cliRx.size(), 1u);
+        if (!cliRx.empty()) CHECK(cliRx[0].Payload == ping);
+
+        overflowClient->Disconnect();
+        anchor->Disconnect();
+        server->Disconnect();
+    }
+
+    // Part B: Two complete sequential localhost UDP sessions on the SAME client object
+    //         (handshake -> rekey to epoch 2 -> bidirectional data -> disconnect -> reconnect)
+    {
+        UWorld* srvWorld = NewObject<UWorld>();
+        UWorld* cliWorld = NewObject<UWorld>();
+        UVioNetSession* server = NewObject<UVioNetSession>();
+        server->SetAllowUnapprovedDevelopmentTransport(true);
+        CHECK(server->StartServerUdp(0, sharedKey, 2000.0));
+        const uint16_t srvPort = server->GetBoundUdpPort();
+        CHECK(srvPort > 0u);
+
+        UVioNetSession* client = NewObject<UVioNetSession>();
+        client->SetAllowUnapprovedDevelopmentTransport(true);
+
+        Uuid7 prevCid = Uuid7::Nil();
+        double t = 0.0;
+        for (int run = 0; run < 2; ++run) {
+            CHECK(client->ConnectUdp("127.0.0.1", srvPort, sharedKey));
+            const Uuid7 cid = client->GetLocalClientId();
+            CHECK(cid.IsValid());
+            if (prevCid.IsValid()) CHECK(cid != prevCid);
+            prevCid = cid;
+
+            for (int step = 0; step < 10 && !client->IsClientConnected(); ++step) {
+                t += 0.05;
+                client->TickClient(cliWorld, t);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                server->TickServer(srvWorld, t);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(client->IsClientConnected());
+            CHECK_EQ(client->GetLocalKeyEpoch(), 1u);
+            CHECK_EQ(server->GetClientKeyEpoch(cid), 1u);
+
+            // Live UDP rekey 1 -> 2 + confirmation
+            CHECK(server->RekeyClientSession(cid));
+            for (int step = 0; step < 10 &&
+                 (client->GetLocalKeyEpoch() != 2u || server->HasPendingClientRekey(cid)); ++step) {
+                t += 0.05;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                client->TickClient(cliWorld, t);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                server->TickServer(srvWorld, t);
+            }
+            CHECK_EQ(client->GetLocalKeyEpoch(), 2u);
+            CHECK(!server->HasPendingClientRekey(cid));
+            CHECK(!server->HasClientPreviousEpochKey(cid));
+
+            // Bidirectional epoch-2 UDP messaging
+            const std::vector<uint8_t> c2s = {'u', 'd', 'p', '-', static_cast<uint8_t>('0' + run), '-', 'c'};
+            const std::vector<uint8_t> s2c = {'u', 'd', 'p', '-', static_cast<uint8_t>('0' + run), '-', 's'};
+            CHECK(client->SendMessageToServer(c2s).IsValid());
+            CHECK(server->SendMessageToClient(cid, s2c).IsValid());
+            std::vector<FVioNetCustomMessage> srvRx, cliRx;
+            for (int step = 0; step < 10 && (srvRx.empty() || cliRx.empty()); ++step) {
+                t += 0.05;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                server->TickServer(srvWorld, t);
+                client->TickClient(cliWorld, t);
+                server->DrainReceivedMessages(srvRx);
+                client->DrainReceivedMessages(cliRx);
+            }
+            CHECK_EQ(srvRx.size(), 1u);
+            if (!srvRx.empty()) CHECK(srvRx[0].Payload == c2s);
+            CHECK_EQ(cliRx.size(), 1u);
+            if (!cliRx.empty()) CHECK(cliRx[0].Payload == s2c);
+            CHECK(!client->HasLocalPreviousEpochKey());
+
+            client->Disconnect();
+        }
+        server->Disconnect();
+    }
 }

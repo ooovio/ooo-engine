@@ -138,6 +138,10 @@ struct FVioNetCustomMessage {
     std::vector<uint8_t> Payload;
 };
 
+namespace ooo {
+struct VioNetSessionTestAccess;
+} // namespace ooo
+
 class UVioNetSession : public UObject {
     OOO_DECLARE_CLASS(UVioNetSession, UObject, VioNet)
 public:
@@ -222,6 +226,7 @@ public:
     uint64_t GetServerReplicatedActorSendCount(const ooo::Uuid7& ActorId) const;
 
 private:
+    friend struct ooo::VioNetSessionTestAccess;
     enum class ControlMsgType : uint8_t {
         Connect = 1,
         Challenge = 2,

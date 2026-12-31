@@ -17,7 +17,7 @@
 - **Accurate Audit Scope:** Cure53's published report (`MON-01-report.pdf`, pp. 1–3) audited **Monocypher `3.1.1`**. It does **not** audit or substantiate Monocypher `4.0.3`, and it does **not** certify VioNet's protocol integration.
 - **Changes Between `3.1.1` and `4.0.3` Relevant to VioNet:**
   - Monocypher 4.0 replaced the v3 incremental AEAD API (`crypto_lock_aead` / `crypto_unlock_aead` / `crypto_lock_init`) with the v4 context API (`crypto_aead_init_ietf` / `crypto_aead_write` / `crypto_aead_read`) and replaced `crypto_blake2b_general_init` with `crypto_blake2b_keyed_init`.
-  - The underlying IETF RFC 8439 ChaCha20-Poly1305, RFC 7748 X25519, and RFC 7693 BLAKE2b algorithms are verified on every CI build against RFC 8439 Section 2.8.2 and RFC 7748 Section 6.1 known-answer test vectors (`Issue1_MonocypherRfc8439AndX25519KnownAnswers`).
+  - The underlying IETF RFC 8439 ChaCha20-Poly1305, RFC 7748 X25519, and RFC 7693 BLAKE2b algorithms are verified on every CI build against RFC 8439 Section 2.8.2 AEAD vectors, RFC 7748 Section 6.1 X25519 vectors, RFC 7693 Appendix A & Appendix E BLAKE2b unkeyed+keyed self-test vectors, and 7 keyed `VioNetCrypto::DeriveSubkey` golden vectors (`Issue1_MonocypherRfc8439AndX25519KnownAnswers`).
   - Independent external review of the `3.1.1 -> 4.0.3` primitive delta alongside the VioNet `v3` protocol remains required before production approval.
 
 ## 2. Wire Formats (Explicit `v3`, Zero Legacy Fallback)
@@ -56,8 +56,8 @@
   - Server sends `Accept` containing `ServerSessionId(16B) || DeriveSubkey(s2cKey, "ooo-vionet-accept-proof-v3", 0x03 || ServerNonce || ServerSessionId || ClientId || ConnectSalt || ClientEphPub || ServerEphPub)` (verified in constant time via `crypto_verify32`).
 - **Handshake State Machine, Observed UDP Reply Endpoint & Non-Evicting Salt Ceiling:**
   - Server persists `HandshakeRecvCrypto`, `HandshakeSendCrypto`, and `CachedChallengeBody` per pending `ChallengeSent` peer: duplicate counter `Connect` replays are rejected, legitimate counter-incremented retries resend `CachedChallengeBody` at a strictly incremented `HandshakeSendCrypto` counter (zero nonce reuse, zero DH regeneration), and Phase-0 `Connect` targeting an existing `Connected` or `TimedOut` `ClientId` is rejected.
-  - Server UDP replies target the **observed `recvfrom` source IP and port** (`FVioRpcMessage::source_host` / `source_port`) rather than a hardcoded loopback address or spoofed payload port, supporting off-host and NATed clients.
-  - Server `RecentConnectSaltSet_` enforces a hard, **non-evicting** ceiling of **`kMaxConnectSaltsPerServer = 8192`** distinct handshakes per server instance (fail-closed once reached; requires server rotation/restart).
+  - Server UDP replies strictly require observed `recvfrom` source IP and port metadata (`FVioRpcMessage::source_host` / `source_port`) and reject missing endpoint metadata fail-closed with zero fallback to loopback or the client-advertised body port. CI verifies localhost UDP observed-port routing (`Issue1_SessionUdpReplyUsesObservedSourceEndpoint`) and two sequential full UDP sessions on the same client object (`Issue1_SessionConnectSalt8192CeilingAndSequentialUdpReconnect`); off-host and NAT traversal across distinct physical hosts remain unverified until tested off-host.
+  - Server `RecentConnectSaltSet_` enforces a hard, **non-evicting** ceiling of **`kMaxConnectSaltsPerServer = 8192`** distinct handshakes per server instance (fail-closed once reached while preserving existing connected sessions; verified in CI by `Issue1_SessionConnectSalt8192CeilingAndSequentialUdpReconnect`).
   - Non-`VioNetFrame` RPCs arriving on session sockets are rejected.
   - Client only accepts `Challenge` in `ConnectSent` and only accepts `Accept` in `ChallengeSent`. Both sides immediately wipe Phase-0 handshake contexts, ephemeral X25519 private keys, and confirmation proofs upon completing the handshake.
 - **Confirmed Rekey Lifecycle (`Rekey` / `RekeyAck`):**
@@ -74,10 +74,13 @@
 ```
 - **Directional Subkeys:** `DeriveSubkey(MasterKey, "ooo-drv-c2s-v3" | "ooo-drv-s2c-v3", Salt(16B))`.
 - **Fail-Closed Salt Generation:** `GenerateDriverSalt` rejects CSPRNG errors and all-zero outputs (never falls back to a constant salt).
-- **Enforced Non-Evicting Salt Lifetime Across Rotation, Reconnect & Restart:**
-  - Each driver/peer enforces a hard, **non-evicting** ceiling of **`kMaxRetiredSalts = 4096`** salt rotations per master key (`RetiredRecvSalts_` on receive, `TxSaltRotationCount_` on send).
-  - No retired salt is ever evicted. Once 4,096 salts have been retired under a master key, further salt switches (`DecodeWireBytes`) and sender `Rekey()` calls **fail closed** until a **distinct** new 32-byte master key is installed via `SetEncryptionKey`.
-  - Reinstalling the **exact same** master key (`SetEncryptionKey(same_key)`) or disconnecting/rebinding UDP (`CloseUdp()` + `BindUdp()`) **preserves** `RetiredRecvSalts_` and `TxSaltRotationCount_` and cannot reset replay history.
+- **Enforced Non-Evicting Salt Lifetime Across Single-Socket, Multi-Client, Rebuilds, Reconnect & Restart:**
+  - Single-socket and multi-client modes share a single **driver-scoped, non-evicting** master-key lifetime state: `RetiredRecvSalts_` (`kMaxRetiredSalts = 4096`) and `TxSaltRotationCount_` (`kMaxRetiredSalts = 4096`), plus a latched `bMasterKeyLifetimeExhausted_` flag (`IsMasterKeyLifetimeExhausted()`).
+  - No retired salt is ever evicted. Active receive salts across all peers and single-socket endpoints are checked for cross-peer collision and retired into unified `RetiredRecvSalts_` on salt switch, `RemoveClientPeer()`, `CloseUdp()`, and `RebuildDriverCryptoContexts()`.
+  - `RebuildDriverCryptoContexts()` (invoked by `SetTransportRole()`, `SetRemoteUdp()` role transitions, `EnableMultiClientServer()`, and `SetEncryptionKey(same_key)`) atomically validates both retired-salt and tx-rotation budgets **before** mutating any live state, failing closed on limit exhaustion.
+  - `Rekey()`, `RegisterClientPeer()`, and multi-client UDP auto-registration also enforce `TxSaltRotationCount_ + needed <= kMaxRetiredSalts` and `bMasterKeyLifetimeExhausted_ == false`.
+  - If retiring active salts during `RemoveClientPeer()` or `CloseUdp()` would exceed `kMaxRetiredSalts`, `bMasterKeyLifetimeExhausted_` latches `true`, causing `BindUdp()`, `EnableMultiClientServer()`, `DecodeWireBytes()`, and `Rekey()` to fail closed until a **distinct** new 32-byte master key is installed via `SetEncryptionKey()`.
+  - Reinstalling the **exact same** master key (`SetEncryptionKey(same_key)`) or disconnecting/rebinding UDP (`CloseUdp()` + `BindUdp()` / `EnableMultiClientServer()`) **preserves** unified `RetiredRecvSalts_`, `TxSaltRotationCount_`, and `bMasterKeyLifetimeExhausted_` across both single-socket and multi-client modes.
   - **Process Restart Boundary:** Because `RetiredRecvSalts_` lives in process memory, a full process restart using a static master key on raw `UVioNetDriver` does not persist prior retired salts. Production deployments MUST either derive/provision fresh per-process master keys on restart or use `UVioNetSession` (whose ephemeral X25519 DH + fresh 128-bit `ConnectSalt` + fresh UUIDv7 `ClientId` provide forward-secret per-connection keys across reconnects and restarts).
 
 ## 3. Fail-Closed Default Production Enforcement & Isolated Dev Exceptions
@@ -97,12 +100,11 @@ Flipping `VioNetCrypto::kHasIndependentExternalSecurityReview` to `true` is proh
 
 1. **Original Finding (`#1`, PR `#33`):** Replaced custom BLAKE3 stream/MAC cipher, shared bidirectional keys, and same-key rekey counter reset with vendored Monocypher 4.0.3 RFC 8439 ChaCha20-Poly1305 AEAD, X25519 forward-secret handshake, directional keys, AAD binding, and epoch ratcheting.
 2. **Internal Adversarial Audit (`v3`, PR `#57`):** Eliminated Phase-0 `Connect`-retry AEAD nonce reuse & DH overwrite; blocked active-session overwrite DoS; upgraded driver salts to 128-bit fail-closed CSPRNG salts with retired-salt replay protection; added mutual server `Accept` proof & immediate Phase-0 key erasure; added `RekeyAck`, idempotent rekey retransmission, overlap refusal, and retired grace-key wipe; made `VioNetCrypto` strictly move-only and removed legacy `SetKey()`.
-3. **Follow-Up Source & Test Review Remediation (`#1`):**
+3. **Follow-Up Source & Test Review Remediations (`#1`, PR `#75` + Follow-Up):**
    - Changed `UVioNetDriver`, `UVioNetSession`, `EngineHost`, and `McpServer` to **fail closed by default** (explicit isolated dev opt-in only) and eliminated plaintext fallback on missing/malformed/all-zero keys, with entry-point regression tests.
-   - Eliminated silent FIFO eviction in `VioNetCrypto` (`kMaxKeyLifetimeRotations = 256`), `UVioNetDriver` (`kMaxRetiredSalts = 4096`, preserved across same-key reinstall and `CloseUdp()`), and `UVioNetSession` (`kMaxConnectSaltsPerServer = 8192`), with boundary tests; restricted `ResetReplayWindow` and `SetSendNonceForTest` to `private` + `VioNetCryptoTestAccess`.
-   - Corrected Monocypher audit attribution (distinguishing Cure53's `3.1.1` report from vendored `4.0.3` and VioNet).
-   - Fixed `UVioNetSession` server UDP reply path to route to observed `recvfrom` source IP/port (`FVioRpcMessage::source_host`/`source_port`) instead of hardcoded loopback.
-   - Added real packet-loss `Rekey`-drop and `RekeyAck`-drop + same-client reconnect tests to CI.
+   - Eliminated silent FIFO eviction in `VioNetCrypto` (`kMaxKeyLifetimeRotations = 256`), `UVioNetDriver` (unified single-socket & multi-client `kMaxRetiredSalts = 4096` preserved across peer removal, `CloseUdp()`, and atomic `RebuildDriverCryptoContexts()`), and `UVioNetSession` (`kMaxConnectSaltsPerServer = 8192`, verified in CI); restricted `ResetReplayWindow` and `SetSendNonceForTest` to `private` + `VioNetCryptoTestAccess`.
+   - Corrected Monocypher audit attribution (distinguishing Cure53's `3.1.1` report from vendored `4.0.3` and VioNet) and added RFC 7693 Appendix A & Appendix E BLAKE2b self-tests plus 7 keyed `DeriveSubkey` golden vectors to CI.
+   - Made `UVioNetSession` server UDP reply routing strictly fail-closed on missing `recvfrom` source IP/port metadata (no loopback/body-port fallback) and added real packet-loss `Rekey`-drop, `RekeyAck`-drop, and sequential localhost UDP reconnect tests to CI.
 
 ## 5. External Audit Closure Checklist & Verification Commands
 

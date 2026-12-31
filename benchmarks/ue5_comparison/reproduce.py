@@ -1104,14 +1104,14 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
     max_chroma_pct = round(float(max(s["chroma_outlier_pct"] for s in samples)), 3)
     max_purple_pct = round(float(max(s["purple_outlier_pct"] for s in samples)), 3)
     thresholds = {
-        "max_luma_delta": 8.0,
-        "max_rb_delta": 0.10,
-        "min_avg_ssim": 0.66,
-        "min_edge_corr": 0.70,
-        "max_tile_rgb_err": 98.0,
-        "max_p95_tile_rgb_err": 85.0,
-        "max_chroma_outlier_pct": 2.8,
-        "max_purple_outlier_pct": 0.05,
+        "max_luma_delta": 6.0,
+        "max_rb_delta": 0.055,
+        "min_avg_ssim": 0.69,
+        "min_edge_corr": 0.74,
+        "max_tile_rgb_err": 84.0,
+        "max_p95_tile_rgb_err": 73.0,
+        "max_chroma_outlier_pct": 1.5,
+        "max_purple_outlier_pct": 0.02,
     }
     failures: list[str] = []
     if avg_luma_delta > thresholds["max_luma_delta"]:
@@ -1200,6 +1200,8 @@ def main() -> None:
     ap.add_argument("--skip-cook", action="store_true")
     ap.add_argument("--skip-capture", action="store_true",
                     help="Reuse existing captures/ue_raw.mp4, ooo_raw.mp4, and telemetry_bundle.json")
+    ap.add_argument("--skip-ue", action="store_true",
+                    help="Reuse existing UE5 benchmark/capture from telemetry_bundle.json and ue_raw.mp4 while re-running ooo-engine fresh")
     ap.add_argument("--skip-render", action="store_true")
     ap.add_argument("--allow-visual-mismatch", action="store_true",
                     help="Continue even if visual parity gate thresholds are violated")
@@ -1264,6 +1266,18 @@ def main() -> None:
         ooo_stats = prev_ooo
         if args.skip_cook and prev.get("build"):
             build_info = prev["build"]
+    elif args.skip_ue and prior_bundle.is_file() and ue_mp4.is_file():
+        log(f"Skipping UE5 benchmark/capture (--skip-ue): reusing UE5 baseline from {prior_bundle} and {ue_mp4}")
+        prev = json.loads(prior_bundle.read_text(encoding="utf-8"))
+        prev_ue = dict(prev["ue5"])
+        ue_cap = prev_ue.pop("capture", {})
+        prev_ue.pop("features", None)
+        ue_stats = prev_ue
+        if args.skip_cook and prev.get("build"):
+            build_info = prev["build"]
+        ooo_stats = bench_ooo_uncapped(work_dir, ooovio, rhi, cap_dir / "ooo_frames.jsonl", args.width, args.height)
+        log_per_second_fps(ue_stats, ooo_stats, args.flythrough_seconds)
+        ooo_cap = capture_ooo_raw(work_dir, ooovio, rhi, ffmpeg, ffprobe, ooo_mp4, args.width, args.height, args.fps, n_frames)
     else:
         ue_stats = bench_ue_uncapped(work_dir, ue_exe, args.width, args.height, args.flythrough_seconds)
         ue_cap = capture_ue_mrq(work_dir, ue_exe, ffmpeg, ffprobe, ue_mp4, args.width, args.height, args.fps, n_frames)

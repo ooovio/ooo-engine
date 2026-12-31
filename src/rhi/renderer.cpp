@@ -1122,7 +1122,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             }
         } else if (auto* fog = Cast<UExponentialHeightFogComponent>(sc)) {
             if (fog->bEnabled) {
-                frame.fog_params[0] = fog->FogDensity * 0.005f;
+                frame.fog_params[0] = fog->FogDensity * 0.022f;
                 frame.fog_params[1] = fog->FogHeightFalloff * 0.001f;
                 frame.fog_params[2] = fog->FogMaxOpacity;
                 frame.fog_params[3] = fog->StartDistance;
@@ -1143,7 +1143,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         } else if (auto* pl = Cast<UPointLightComponent>(sc)) {
             FVector p = pl->GetComponentLocation();
             constexpr float kInvFourPi = 1.0f / (4.0f * 3.14159265f);
-            const float eff_cd = (pl->IntensityUnits == 1u) ? pl->Intensity : (pl->Intensity * kInvFourPi);
+            constexpr float kUnitlessToCd = 16.0f / (100.0f * 100.0f); // UE5 legacy Unitless = 16 / cm^2 -> 0.0016 cd
+            const float eff_cd = (pl->IntensityUnits == 1u) ? pl->Intensity
+                               : ((pl->IntensityUnits == 2u) ? (pl->Intensity * kInvFourPi)
+                                                             : (pl->Intensity * kUnitlessToCd));
             if (clustered_lights.size() < 1024u) {
                 GpuClusteredLight cl{};
                 cl.pos_radius[0] = static_cast<float>(p.X);
@@ -1270,7 +1273,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                (cluster_mode == 1 && clustered_lights.size() > 16u);
     if (use_clustered) {
         device_->UploadClusteredLights(clustered_lights);
-        pl_cnt = 0;
         uint32_t kept_spots = 0;
         for (uint32_t i = 0; i < sl_cnt; ++i) {
             if (frame.spot_lights[i].cos_inner_pad[1] >= 0.0f) {
@@ -1484,6 +1486,80 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         if (device_->UploadTextureCompressed(tex->GpuTextureId, fmt,
                                                              static_cast<int>(hdr[1]),
                                                              static_cast<int>(hdr[2]), mips)) {
+                            // Populate linear mean albedo from a compact compressed mip so DXR TLAS hits carry real surface color (not white!)
+                            if (fmt == ECompressedTexFormat::BC1_DXT1 || fmt == ECompressedTexFormat::BC3_DXT5) {
+                                const CompressedMipLevel* smip = &mips.back();
+                                for (const auto& ml : mips) {
+                                    if (ml.width <= 16 && ml.height <= 16) { smip = &ml; break; }
+                                }
+                                const int mw = smip->width, mh = smip->height;
+                                const int bcols = (mw + 3) / 4, brows = (mh + 3) / 4;
+                                const size_t blk_sz = (fmt == ECompressedTexFormat::BC3_DXT5) ? 16u : 8u;
+                                if (mw > 0 && mh > 0 && smip->data.size() >= static_cast<size_t>(bcols) * static_cast<size_t>(brows) * blk_sz) {
+                                    auto unpack565 = [](uint16_t c, int out[3]) {
+                                        const int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+                                        out[0] = (r5 << 3) | (r5 >> 2);
+                                        out[1] = (g6 << 2) | (g6 >> 4);
+                                        out[2] = (b5 << 3) | (b5 >> 2);
+                                    };
+                                    double sr = 0.0, sg = 0.0, sb = 0.0, sw = 0.0;
+                                    double ur = 0.0, ug = 0.0, ub = 0.0, uw = 0.0;
+                                    for (int by = 0; by < brows; ++by) {
+                                        for (int bx = 0; bx < bcols; ++bx) {
+                                            const uint8_t* blk = smip->data.data() + (static_cast<size_t>(by) * static_cast<size_t>(bcols) + static_cast<size_t>(bx)) * blk_sz;
+                                            int apal[8]; uint64_t abits = 0u;
+                                            if (fmt == ECompressedTexFormat::BC3_DXT5) {
+                                                const int a0 = blk[0], a1 = blk[1];
+                                                apal[0] = a0; apal[1] = a1;
+                                                if (a0 > a1) {
+                                                    for (int k = 1; k <= 6; ++k) apal[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
+                                                } else {
+                                                    for (int k = 1; k <= 4; ++k) apal[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
+                                                    apal[6] = 0; apal[7] = 255;
+                                                }
+                                                for (int bi = 0; bi < 6; ++bi) abits |= (static_cast<uint64_t>(blk[2 + bi]) << (bi * 8));
+                                            }
+                                            const uint8_t* cblk = blk + (fmt == ECompressedTexFormat::BC3_DXT5 ? 8u : 0u);
+                                            const uint16_t c0 = static_cast<uint16_t>(cblk[0] | (cblk[1] << 8));
+                                            const uint16_t c1 = static_cast<uint16_t>(cblk[2] | (cblk[3] << 8));
+                                            int cpal[4][3];
+                                            unpack565(c0, cpal[0]); unpack565(c1, cpal[1]);
+                                            if (c0 > c1 || fmt == ECompressedTexFormat::BC3_DXT5) {
+                                                for (int k = 0; k < 3; ++k) {
+                                                    cpal[2][k] = (2 * cpal[0][k] + cpal[1][k] + 1) / 3;
+                                                    cpal[3][k] = (cpal[0][k] + 2 * cpal[1][k] + 1) / 3;
+                                                }
+                                            } else {
+                                                for (int k = 0; k < 3; ++k) {
+                                                    cpal[2][k] = (cpal[0][k] + cpal[1][k]) / 2;
+                                                    cpal[3][k] = 0;
+                                                }
+                                            }
+                                            const uint32_t cidx = static_cast<uint32_t>(cblk[4]) | (static_cast<uint32_t>(cblk[5]) << 8) |
+                                                                  (static_cast<uint32_t>(cblk[6]) << 16) | (static_cast<uint32_t>(cblk[7]) << 24);
+                                            for (int py = 0; py < 4 && by * 4 + py < mh; ++py) {
+                                                for (int px = 0; px < 4 && bx * 4 + px < mw; ++px) {
+                                                    const int pi = py * 4 + px;
+                                                    const int ci = static_cast<int>((cidx >> (pi * 2)) & 3u);
+                                                    const float r = std::pow(cpal[ci][0] * (1.0f / 255.0f), 2.2f);
+                                                    const float g = std::pow(cpal[ci][1] * (1.0f / 255.0f), 2.2f);
+                                                    const float b = std::pow(cpal[ci][2] * (1.0f / 255.0f), 2.2f);
+                                                    const int a = (fmt == ECompressedTexFormat::BC3_DXT5) ? apal[(abits >> (pi * 3)) & 7u] : 255;
+                                                    ur += r; ug += g; ub += b; uw += 1.0;
+                                                    if (a >= 64) { sr += r; sg += g; sb += b; sw += 1.0; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (sw > 0.0) {
+                                        cs.tex_mean_albedo[tex->GpuTextureId] = {
+                                            static_cast<float>(sr / sw), static_cast<float>(sg / sw), static_cast<float>(sb / sw)};
+                                    } else if (uw > 0.0) {
+                                        cs.tex_mean_albedo[tex->GpuTextureId] = {
+                                            static_cast<float>(ur / uw), static_cast<float>(ug / uw), static_cast<float>(ub / uw)};
+                                    }
+                                }
+                            }
                             cs.streaming_pool.RegisterTexture(tex->GpuTextureId, gpu_bytes,
                                                               static_cast<int>(hdr[1]),
                                                               static_cast<int>(hdr[2]),
@@ -1719,28 +1795,21 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         if ((em.R + em.G + em.B) > 0.02f) {
             const float em_str = std::clamp(mat->GetEffectiveScalar(FName(TEXT("EmissiveStrength")), 1.0f), 0.25f, 12.0f);
             const float max_c = std::max({em.R, em.G, em.B, 1e-4f});
-            if (!has_bc_tex) {
-                item.uniforms.base_color[0] = std::clamp(em.R, 0.f, 3.5f);
-                item.uniforms.base_color[1] = std::clamp(em.G, 0.f, 3.5f);
-                item.uniforms.base_color[2] = std::clamp(em.B, 0.f, 3.5f);
-                const float core_boost = (max_c > 0.5f) ? 3.0f : 1.4f;
-                item.uniforms.extra_params[2] = std::max(core_boost, em_str * core_boost);
-            } else {
-                const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
-                std::memcpy(&item.uniforms.extra_params[3], &packed, 4);
-                item.uniforms.extra_params[2] = std::max(1.0f, max_c * em_str * 1.4f);
-            }
+            const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+            const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+            const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+            const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
+            std::memcpy(&item.uniforms.extra_params[3], &packed, 4);
+            const float em_scale = has_bc_tex ? 1.15f : ((max_c >= 0.85f) ? 1.55f : 0.55f);
+            item.uniforms.extra_params[2] = std::min(max_c * em_str * em_scale, 4.5f);
         } else if (is_emissive_name && !has_bc_tex) {
             if (item.uniforms.base_color[0] >= 0.95f &&
                 item.uniforms.base_color[1] >= 0.95f &&
                 item.uniforms.base_color[2] >= 0.95f) {
                 item.uniforms.base_color[0] = 1.0f;
-                item.uniforms.base_color[1] = 0.78f;
-                item.uniforms.base_color[2] = 0.42f;
-                item.uniforms.extra_params[2] = 1.6f;
+                item.uniforms.base_color[1] = 0.72f;
+                item.uniforms.base_color[2] = 0.34f;
+                item.uniforms.extra_params[2] = 1.45f;
             } else {
                 item.uniforms.extra_params[2] = 1.4f;
             }
@@ -2202,7 +2271,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     const bool cast_offscreen_shadow = (frame.shadow_params[0] > 0.5f) &&
                                                        pc->bCastShadow &&
                                                        pc->bBoundsValid &&
-                                                       ((pc->Bounds.SphereRadius >= 120.0 &&
+                                                       ((pc->Bounds.SphereRadius >= 40.0 &&
+                                                         (pc->Bounds.Origin - cam_pos).SizeSquared() <= 10000.0 * 10000.0) ||
+                                                        (pc->Bounds.SphereRadius >= 120.0 &&
                                                          ((pc->Bounds.Origin - far_shadow_center).SizeSquared() <= srad * srad)) ||
                                                         in_pt_shadow);
                     if (!cast_offscreen_shadow) {
@@ -2583,16 +2654,49 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     item.geometry_revision = rev;
                     item.shadow_only = true;
                     item.translucent = false;
+                    item.uniforms.base_color[0] = 1.f;
+                    item.uniforms.base_color[1] = 1.f;
+                    item.uniforms.base_color[2] = 1.f;
                     item.uniforms.base_color[3] = 1.f;
-                    if (m0 && m0->GetEffectiveBlendMode() == BLEND_Masked) {
-                        item.masked = true;
-                        item.opacity_mask_clip = m0->GetEffectiveOpacityMaskClipValue();
-                        item.uniforms.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
-                        item.uniforms.base_color[3] = std::clamp(m0->GetEffectiveBaseColorTint().A, 0.f, 1.f);
+                    item.uniforms.material_params[0] = 0.65f;
+                    if (m0) {
+                        FLinearColor tint = m0->GetEffectiveBaseColorTint();
+                        float warm_bal = std::clamp(m0->GetEffectiveScalar(kWarmBalance, 1.0f), 0.2f, 3.0f);
+                        item.uniforms.base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
+                        item.uniforms.base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
+                        item.uniforms.base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
+                        item.uniforms.material_params[0] = m0->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
                         Uuid7 albedo_id = uploadTexIfNeeded(m0->GetEffectiveBaseColorTexture());
                         if (albedo_id.IsValid()) {
                             item.texture_id = albedo_id;
                             item.uniforms.material_params[3] = 1.f;
+                        }
+                        static const FName kOffEmNames[3] = {
+                            FName(TEXT("EmissiveColor")),
+                            FName(TEXT("EmissiveFactor")),
+                            FName(TEXT("Emissive")),
+                        };
+                        FLinearColor em(0.f, 0.f, 0.f, 0.f);
+                        for (int ei = 0; ei < 3; ++ei) {
+                            FLinearColor cand = m0->GetEffectiveVector(kOffEmNames[ei], FLinearColor(0.f, 0.f, 0.f, 0.f));
+                            if ((cand.R + cand.G + cand.B) > 0.02f) { em = cand; break; }
+                        }
+                        if ((em.R + em.G + em.B) > 0.02f) {
+                            const float em_str = std::clamp(m0->GetEffectiveScalar(FName(TEXT("EmissiveStrength")), 1.0f), 0.25f, 12.0f);
+                            const float max_c = std::max({em.R, em.G, em.B, 1e-4f});
+                            const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                            const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                            const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                            const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
+                            std::memcpy(&item.uniforms.extra_params[3], &packed, 4);
+                            const float em_scale = (max_c >= 0.85f) ? 1.55f : 0.55f;
+                            item.uniforms.extra_params[2] = std::min(max_c * em_str * em_scale, 4.5f);
+                        }
+                        if (m0->GetEffectiveBlendMode() == BLEND_Masked) {
+                            item.masked = true;
+                            item.opacity_mask_clip = m0->GetEffectiveOpacityMaskClipValue();
+                            item.uniforms.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
+                            item.uniforms.base_color[3] = std::clamp(tint.A, 0.f, 1.f);
                         }
                     }
                     computeDistAndShadow(pc, item);
@@ -3580,6 +3684,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             rt_cands.reserve(draws.size());
             for (const auto& d : draws) {
                 if (d.translucent || !d.mesh_id.IsValid()) continue;
+                if (d.masked && d.uniforms.base_color[3] < d.uniforms.extra_params[0]) continue;
                 const float dx = d.bound_origin[0] - frame.camera_pos[0];
                 const float dy = d.bound_origin[1] - frame.camera_pos[1];
                 const float dz = d.bound_origin[2] - frame.camera_pos[2];
@@ -3645,7 +3750,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         RtInstanceDesc desc{};
                         desc.mesh_id = d.mesh_id;
                         desc.transform = d.instance_models[ii];
-                        desc.mask = 0xFFu;
+                        desc.mask = d.masked ? 0x02u : 0x01u;
                         desc.albedo[0] = ar; desc.albedo[1] = ag; desc.albedo[2] = ab;
                         desc.roughness = d.uniforms.material_params[0];
                         desc.emissive[0] = er; desc.emissive[1] = eg; desc.emissive[2] = eb;
@@ -3657,7 +3762,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     RtInstanceDesc desc{};
                     desc.mesh_id = d.mesh_id;
                     desc.transform = d.uniforms.model;
-                    desc.mask = 0xFFu;
+                    desc.mask = d.masked ? 0x02u : 0x01u;
                     desc.albedo[0] = ar; desc.albedo[1] = ag; desc.albedo[2] = ab;
                     desc.roughness = d.uniforms.material_params[0];
                     desc.emissive[0] = er; desc.emissive[1] = eg; desc.emissive[2] = eb;

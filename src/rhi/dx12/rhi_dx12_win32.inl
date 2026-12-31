@@ -1939,7 +1939,7 @@ public:
                     cmd_list_->SetGraphicsRoot32BitConstants(2, 4, ccb, 0);
 
                     ID3D12PipelineState* cur_shadow_pso = nullptr;
-                    const float max_dist_sq = (cidx == 0u) ? (4500.f * 4500.f) : ((cidx == 1u) ? (18000.f * 18000.f) : (60000.f * 60000.f));
+                    const float max_dist_sq = (cidx == 0u) ? (12000.f * 12000.f) : ((cidx == 1u) ? (24000.f * 24000.f) : (60000.f * 60000.f));
                     const float* cm = frame.cascade_view_proj[cidx].m;
                     const float inv_c_ext = 1.0f / std::max(frame.cascade_splits[cidx], 100.f);
                     for (size_t i = 0; i < draws.size(); ++i) {
@@ -2139,7 +2139,7 @@ public:
         const bool run_vsm = ((aaa_flags & 2048u) != 0u) && (frame.shadow_params[0] > 0.5f) &&
                              vsm_physical_atlas_ && vsm_page_table_tex_ && vsm_pt_staging_ && vsm_page_req_buf_ && vsm_page_req_rb_ &&
                              vsm_cb_ && vsm_page_vp_cb_ && vsm_mark_rs_ && vsm_mark_pso_ && point_shadow_pso_;
-        const bool vsm_mark_tick = run_vsm && ((cur_frame == 0u) || ((cur_frame & 7u) == 0u) || (frame.jitter_params[2] < 0.01f));
+        const bool vsm_mark_tick = run_vsm && ((cur_frame == 0u) || ((cur_frame & 3u) == 0u) || (frame.jitter_params[2] < 0.01f));
         const bool vsm_work_tick = vsm_mark_tick || (run_vsm && vsm_has_unrendered_);
         uint32_t vsm_sub_cnt = 0u, vsm_cul_cnt = 0u;
         if (vsm_work_tick && !draws.empty()) {
@@ -2188,8 +2188,8 @@ public:
                 for (uint32_t lv = 0u; lv < 4u; ++lv) {
                     vcb.vp[lv] = vsm_.GetClipmap(lv).view_proj;
                 }
-                vcb.dists[0] = 450.0f; vcb.dists[1] = 1800.0f; vcb.dists[2] = 6500.0f; vcb.dists[3] = 42000.0f;
-                vcb.atlas[0] = 128.0f; vcb.atlas[1] = 32.0f; vcb.atlas[2] = 1.0f / 4096.0f; vcb.atlas[3] = 0.00010f;
+                vcb.dists[0] = 600.0f; vcb.dists[1] = 1900.0f; vcb.dists[2] = 6600.0f; vcb.dists[3] = 42000.0f;
+                vcb.atlas[0] = 128.0f; vcb.atlas[1] = 32.0f; vcb.atlas[2] = 1.0f / 4096.0f; vcb.atlas[3] = 0.00008f;
                 void* vp_ptr = nullptr;
                 if (SUCCEEDED(vsm_cb_->Map(0, nullptr, &vp_ptr)) && vp_ptr) { std::memcpy(vp_ptr, &vcb, sizeof(vcb)); vsm_cb_->Unmap(0, nullptr); }
             }
@@ -2220,7 +2220,7 @@ public:
                 }
             }
             const uint32_t total_unrendered = static_cast<uint32_t>(req_unrendered.size() + other_unrendered.size());
-            const uint32_t max_pages = (cur_frame == 0u || frame.jitter_params[2] < 0.01f) ? 16u : 2u;
+            const uint32_t max_pages = (cur_frame == 0u || frame.jitter_params[2] < 0.01f) ? 16u : 5u;
             const uint32_t raster_cap = std::min<uint32_t>(total_unrendered, max_pages);
             std::vector<FVioVsmDirtyPage> batch_pages;
             batch_pages.reserve(raster_cap);
@@ -3217,6 +3217,9 @@ public:
             cmd_list_->SetGraphicsRootDescriptorTable(14, srvGpuHandle((has_fluid_ && fluid_dens_srv_[0]) ? fluid_dens_srv_[0] : default_3d_srv_index_));
             cmd_list_->SetGraphicsRootDescriptorTable(15, srvGpuHandle(active_rt_refl_ao_srv));
             cmd_list_->SetGraphicsRootDescriptorTable(16, srvGpuHandle(albedo_metal_srv_index_));
+            cmd_list_->SetGraphicsRootShaderResourceView(17, rt_tlas_ ? rt_tlas_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+            cmd_list_->SetGraphicsRootShaderResourceView(18, rt_inst_meta_buf_ ? rt_inst_meta_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+            cmd_list_->SetGraphicsRootDescriptorTable(19, srvGpuHandle(ibl_srv_index_));
 
             // Pass 2d: Half-Res GTAO + Bilateral Blur
             const bool run_gtao = ((aaa_flags & 1u) != 0u);
@@ -3322,6 +3325,9 @@ public:
             cmd_list_->SetGraphicsRootDescriptorTable(14, srvGpuHandle((has_fluid_ && fluid_dens_srv_[0]) ? fluid_dens_srv_[0] : default_3d_srv_index_));
             cmd_list_->SetGraphicsRootDescriptorTable(15, srvGpuHandle(active_rt_refl_ao_srv));
             cmd_list_->SetGraphicsRootDescriptorTable(16, srvGpuHandle(albedo_metal_srv_index_));
+            cmd_list_->SetGraphicsRootShaderResourceView(17, rt_tlas_ ? rt_tlas_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+            cmd_list_->SetGraphicsRootShaderResourceView(18, rt_inst_meta_buf_ ? rt_inst_meta_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+            cmd_list_->SetGraphicsRootDescriptorTable(19, srvGpuHandle(ibl_srv_index_));
 
             // Pass 2g: 5-Pass 3-Mip Circular Dual-Kawase HDR Bloom Pyramid (zero + halo artifacts!)
             const bool run_bloom = ((aaa_flags & 4u) != 0u) && bloom_m0_ && bloom_m1_ && bloom_m2_ && bloom_down_pso_ && bloom_up_pso_ && post_ext_cb_ring_;
@@ -5676,8 +5682,13 @@ private:
             gparams[32].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
             D3D12_STATIC_SAMPLER_DESC samps[3]{};
-            samps[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            samps[0].Filter = D3D12_FILTER_ANISOTROPIC;
             samps[0].AddressU = samps[0].AddressV = samps[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+            samps[0].MipLODBias = -0.5f;
+            samps[0].MaxAnisotropy = 16;
+            samps[0].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            samps[0].MinLOD = 0.0f;
+            samps[0].MaxLOD = D3D12_FLOAT32_MAX;
             samps[0].ShaderRegister = 0; samps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
             samps[1].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -6066,7 +6077,7 @@ PSOut aux_skin_ps(VSOut i) {
                 std::fprintf(stderr, "[DX12] HDR MRT shaders failed to compile\n");
             }
 
-            D3D12_DESCRIPTOR_RANGE pr[12]{};
+            D3D12_DESCRIPTOR_RANGE pr[13]{};
             pr[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};  // t5 hdr
             pr[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};  // t6 nr
             pr[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};  // t7 depth
@@ -6079,7 +6090,8 @@ PSOut aux_skin_ps(VSOut i) {
             pr[9] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 38, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}; // t38 fluid_dens
             pr[10] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 58, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}; // t58 rt_refl_ao
             pr[11] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 59, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}; // t59 albedo_metal
-            D3D12_ROOT_PARAMETER pp[17]{};
+            pr[12] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 29, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}; // t29 g_sky_ibl_cubemap
+            D3D12_ROOT_PARAMETER pp[20]{};
             pp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pp[0].Descriptor = {0, 0};
             for (int i = 0; i < 6; ++i) {
                 pp[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -6112,6 +6124,13 @@ PSOut aux_skin_ps(VSOut i) {
             pp[16].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             pp[16].DescriptorTable = {1, &pr[11]}; // t59 albedo_metal
             pp[16].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            pp[17].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pp[17].Descriptor = {28, 0}; // t28 g_rt_tlas
+            pp[17].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            pp[18].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pp[18].Descriptor = {37, 0}; // t37 g_rt_inst_meta
+            pp[18].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            pp[19].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            pp[19].DescriptorTable = {1, &pr[12]}; // t29 g_sky_ibl_cubemap
+            pp[19].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
             D3D12_STATIC_SAMPLER_DESC psamps[3]{};
             psamps[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -6124,7 +6143,7 @@ PSOut aux_skin_ps(VSOut i) {
             psamps[2].AddressU = psamps[2].AddressV = psamps[2].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
             psamps[2].ShaderRegister = 2; psamps[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-            D3D12_ROOT_SIGNATURE_DESC prs{17, pp, 3, psamps, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            D3D12_ROOT_SIGNATURE_DESC prs{20, pp, 3, psamps, D3D12_ROOT_SIGNATURE_FLAG_NONE};
             if (SerializeRootSig(prs, post_root_sig_)) {
                 auto makePostPso = [&](const char* entry, DXGI_FORMAT fmt0, DXGI_FORMAT fmt1, ComPtr<ID3D12PipelineState>& out, int blend_mode = 0) {
                     std::vector<uint8_t> psb;
@@ -6306,7 +6325,7 @@ PSOut aux_skin_ps(VSOut i) {
                 mp[27].DescriptorTable = {1, &mr[10]}; // t7 depth
                 mp[27].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
                 D3D12_STATIC_SAMPLER_DESC msamps[3]{};
-                msamps[0] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
+                msamps[0] = {D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, -0.5f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 msamps[1] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 msamps[2] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 D3D12_ROOT_SIGNATURE_DESC mrs{28, mp, 3, msamps, D3D12_ROOT_SIGNATURE_FLAG_NONE};

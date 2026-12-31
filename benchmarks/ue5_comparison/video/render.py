@@ -263,8 +263,8 @@ def draw_compare(im, d, t, u, ue_im, ooo_im):
     fy = dy + 334
     d.rounded_rectangle((sx, fy, sx + sw, H - 24), radius=12, fill=(13, 18, 28), outline=BORDER, width=1)
     d.text((sx + 14, fy + 10), 'FEATURES ENABLED (NO FPS CAP)', font=fnt(15, mono=True), fill=TXT)
-    d.text((sx + 14, fy + 36), 'UE: ' + ', '.join(UE['features'][:3]), font=fnt(14, bold=False), fill=UE_C)
-    d.text((sx + 14, fy + 60), 'ooo: ' + ', '.join(OOO['features'][:3]), font=fnt(14, bold=False), fill=OOO_C)
+    d.text((sx + 14, fy + 36), 'UE: ' + ', '.join(UE['features'][:3]), font=fnt(13, bold=False), fill=UE_C)
+    d.text((sx + 14, fy + 60), 'ooo: ' + ', '.join(OOO['features'][:3]), font=fnt(13, bold=False), fill=OOO_C)
     d.text((sx + 14, fy + 88), f"Scene: Bistro ({SCN['license']}, {SCN['attribution']})", font=fnt(14, mono=True, bold=False), fill=MUTED)
 
     # Bottom progress bar

@@ -1461,8 +1461,25 @@ OOOVIO_TEST(P1_LiveMpcGpuUniformsAndCropoutMaterialFunctions) {
             CHECK(c_base.ok);
             CHECK(c_grass.ok);
             if (renderer.Device()) {
-                CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), c_base.source, false));
-                CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), c_grass.source, false));
+                const auto bt = renderer.Device()->BackendType();
+                if (bt == RHIBackendType::DirectX12) {
+                    auto h_base = CompileMaterialGraphFullPbrHlsl(m_base.material.graph);
+                    auto h_grass = CompileMaterialGraphFullPbrHlsl(m_grass.material.graph);
+                    CHECK(h_base.ok);
+                    CHECK(h_grass.ok);
+                    CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), h_base.source, false));
+                    CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), h_grass.source, false));
+                } else if (bt == RHIBackendType::Vulkan) {
+                    auto v_base = CompileMaterialGraphFullPbrGlsl(m_base.material.graph);
+                    auto v_grass = CompileMaterialGraphFullPbrGlsl(m_grass.material.graph);
+                    CHECK(v_base.ok);
+                    CHECK(v_grass.ok);
+                    CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), v_base.source, false));
+                    CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), v_grass.source, false));
+                } else {
+                    CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), c_base.source, false));
+                    CHECK(renderer.Device()->CompileCustomMaterialShader(Uuid7::New(), c_grass.source, false));
+                }
             }
         }
 

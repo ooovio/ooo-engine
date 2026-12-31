@@ -53,7 +53,8 @@ endif
 
 CORE_C_SRCS := \
 	src/core/uuid7.c \
-	src/core/blake3.c
+	src/core/blake3.c \
+	src/third_party/monocypher/monocypher.c
 
 CORE_CPP_SRCS := \
 	src/core/telemetry.cpp \

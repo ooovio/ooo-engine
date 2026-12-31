@@ -60,6 +60,72 @@ constexpr uint8_t kJitStepsLeft  = kR13;
 constexpr uint8_t kJitStatusPtr  = kR14;
 
 #if OOOVIO_X64_JIT_HOST
+static uint64_t ReadXcr0Low() noexcept {
+#ifdef _WIN32
+    return _xgetbv(0);
+#else
+    uint32_t eax = 0u, edx = 0u;
+    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return (static_cast<uint64_t>(edx) << 32) | eax;
+#endif
+}
+
+static bool HostSupportsAvx2FmaInternal() noexcept {
+    static int s_avx2 = -1;
+    if (s_avx2 >= 0) return s_avx2 != 0;
+#ifdef _WIN32
+    int info1[4]{}, info7[4]{};
+    __cpuid(info1, 1);
+    const bool osxsave = (info1[2] & (1 << 27)) != 0;
+    const bool avx = (info1[2] & (1 << 28)) != 0;
+    const bool fma = (info1[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !fma || (ReadXcr0Low() & 0x06ull) != 0x06ull) {
+        s_avx2 = 0;
+        return false;
+    }
+    __cpuidex(info7, 7, 0);
+    s_avx2 = ((info7[1] & (1 << 5)) != 0) ? 1 : 0;
+#else
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) { s_avx2 = 0; return false; }
+    const bool osxsave = (c & (1u << 27)) != 0u;
+    const bool avx = (c & (1u << 28)) != 0u;
+    const bool fma = (c & (1u << 12)) != 0u;
+    if (!osxsave || !avx || !fma || (ReadXcr0Low() & 0x06ull) != 0x06ull) {
+        s_avx2 = 0;
+        return false;
+    }
+    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+        s_avx2 = ((b & (1u << 5)) != 0u) ? 1 : 0;
+    } else {
+        s_avx2 = 0;
+    }
+#endif
+    return s_avx2 != 0;
+}
+
+static bool HostSupportsAvx512FInternal() noexcept {
+    static int s_avx512 = -1;
+    if (s_avx512 >= 0) return s_avx512 != 0;
+    if (!HostSupportsAvx2FmaInternal() || (ReadXcr0Low() & 0xE6ull) != 0xE6ull) {
+        s_avx512 = 0;
+        return false;
+    }
+#ifdef _WIN32
+    int info7[4]{};
+    __cpuidex(info7, 7, 0);
+    s_avx512 = ((info7[1] & (1 << 16)) != 0) ? 1 : 0;
+#else
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+        s_avx512 = ((b & (1u << 16)) != 0u) ? 1 : 0;
+    } else {
+        s_avx512 = 0;
+    }
+#endif
+    return s_avx512 != 0;
+}
+
 static bool HostSupportsSse41() noexcept {
     static int s_sse41 = -1;
     if (s_sse41 >= 0) return s_sse41 != 0;
@@ -185,6 +251,477 @@ static size_t X64PcgHashNoiseBatchSse41(const FVioSimdVec4* positions,
     return i;
 }
 
+// ============================================================================
+// 8-wide AVX2 + FMA standalone kernels (zero nested lambdas for Linux Clang)
+// ============================================================================
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2,fma")))
+#endif
+static inline void LoadVec4x8ToSoa(const FVioSimdVec4* p, __m256& vx, __m256& vy, __m256& vz) noexcept {
+    // Lane order: [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]
+    const __m256 r0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&p[0].x)), _mm_loadu_ps(&p[4].x), 1);
+    const __m256 r1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&p[1].x)), _mm_loadu_ps(&p[5].x), 1);
+    const __m256 r2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&p[2].x)), _mm_loadu_ps(&p[6].x), 1);
+    const __m256 r3 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&p[3].x)), _mm_loadu_ps(&p[7].x), 1);
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+    const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+    const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+    vx = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    vy = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    vz = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2,fma")))
+#endif
+static inline void StoreSoaToVec4x8(FVioSimdVec4* out, __m256 ox, __m256 oy, __m256 oz) noexcept {
+    const __m256 vz0 = _mm256_setzero_ps();
+    const __m256 u0 = _mm256_unpacklo_ps(ox, oy);
+    const __m256 u1 = _mm256_unpackhi_ps(ox, oy);
+    const __m256 u2 = _mm256_unpacklo_ps(oz, vz0);
+    const __m256 u3 = _mm256_unpackhi_ps(oz, vz0);
+    const __m256 o04 = _mm256_shuffle_ps(u0, u2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 o15 = _mm256_shuffle_ps(u0, u2, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 o26 = _mm256_shuffle_ps(u1, u3, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 o37 = _mm256_shuffle_ps(u1, u3, _MM_SHUFFLE(3, 2, 3, 2));
+    _mm_storeu_ps(&out[0].x, _mm256_castps256_ps128(o04));
+    _mm_storeu_ps(&out[4].x, _mm256_extractf128_ps(o04, 1));
+    _mm_storeu_ps(&out[1].x, _mm256_castps256_ps128(o15));
+    _mm_storeu_ps(&out[5].x, _mm256_extractf128_ps(o15, 1));
+    _mm_storeu_ps(&out[2].x, _mm256_castps256_ps128(o26));
+    _mm_storeu_ps(&out[6].x, _mm256_extractf128_ps(o26, 1));
+    _mm_storeu_ps(&out[3].x, _mm256_castps256_ps128(o37));
+    _mm_storeu_ps(&out[7].x, _mm256_extractf128_ps(o37, 1));
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2,fma")))
+#endif
+static inline __m256 X64Hash3Avx2(__m256i ix, __m256i iy, __m256i iz, __m256i vs,
+                                  __m256i c_px, __m256i c_py, __m256i c_pz,
+                                  __m256i c_m1, __m256i c_m2, __m256i c_one,
+                                  __m256 v_inv) noexcept {
+    __m256i h = _mm256_xor_si256(
+        _mm256_xor_si256(_mm256_mullo_epi32(ix, c_px), _mm256_mullo_epi32(iy, c_py)),
+        _mm256_xor_si256(_mm256_mullo_epi32(iz, c_pz), vs));
+    h = _mm256_mullo_epi32(_mm256_xor_si256(h, _mm256_srli_epi32(h, 15)), c_m1);
+    h = _mm256_mullo_epi32(_mm256_xor_si256(h, _mm256_srli_epi32(h, 13)), c_m2);
+    h = _mm256_xor_si256(h, _mm256_srli_epi32(h, 16));
+    __m256i hi = _mm256_srli_epi32(h, 1);
+    __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(hi), _mm256_set1_ps(2.0f / 4294967296.0f));
+    return _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256(h, c_one)), v_inv, f);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2,fma")))
+#endif
+static size_t X64PcgHashNoiseBatchAvx2(const FVioSimdVec4* positions,
+                                       float* io_densities,
+                                       size_t count,
+                                       float scale,
+                                       float pers,
+                                       uint32_t octaves,
+                                       uint32_t seed_base,
+                                       bool mul_existing) noexcept {
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_three = _mm256_set1_ps(3.0f);
+    const __m256 v_two = _mm256_set1_ps(2.0f);
+    const __m256 v_neg_two = _mm256_set1_ps(-2.0f);
+    const __m256 v_inv = _mm256_set1_ps(1.0f / 4294967296.0f);
+    const __m256 v_pers = _mm256_set1_ps(pers);
+    const __m256i c_px = _mm256_set1_epi32(static_cast<int32_t>(73856093u));
+    const __m256i c_py = _mm256_set1_epi32(static_cast<int32_t>(19349663u));
+    const __m256i c_pz = _mm256_set1_epi32(static_cast<int32_t>(83492791u));
+    const __m256i c_m1 = _mm256_set1_epi32(static_cast<int32_t>(0x27d4eb2du));
+    const __m256i c_m2 = _mm256_set1_epi32(static_cast<int32_t>(0x165667b1u));
+    const __m256i c_one = _mm256_set1_epi32(1);
+
+    size_t i = 0;
+    for (; i + 8u <= count; i += 8u) {
+        __m256 px, py, pz;
+        LoadVec4x8ToSoa(positions + i, px, py, pz);
+        __m256 freq = _mm256_set1_ps(scale);
+        __m256 amp = v_one;
+        __m256 sum = v_zero;
+        __m256 norm = v_zero;
+
+        for (uint32_t o = 0; o < octaves; ++o) {
+            const __m256i vseed = _mm256_set1_epi32(static_cast<int32_t>(seed_base + o * 0x9E3779B9u));
+            const __m256 sx = _mm256_mul_ps(px, freq);
+            const __m256 sy = _mm256_mul_ps(py, freq);
+            const __m256 sz = _mm256_mul_ps(pz, freq);
+            const __m256 fx0 = _mm256_floor_ps(sx);
+            const __m256 fy0 = _mm256_floor_ps(sy);
+            const __m256 fz0 = _mm256_floor_ps(sz);
+            const __m256i ix = _mm256_cvtps_epi32(fx0);
+            const __m256i iy = _mm256_cvtps_epi32(fy0);
+            const __m256i iz = _mm256_cvtps_epi32(fz0);
+            const __m256 ux = _mm256_sub_ps(sx, fx0);
+            const __m256 uy = _mm256_sub_ps(sy, fy0);
+            const __m256 uz = _mm256_sub_ps(sz, fz0);
+            const __m256 su = _mm256_mul_ps(_mm256_mul_ps(ux, ux), _mm256_fmadd_ps(v_neg_two, ux, v_three));
+            const __m256 sv = _mm256_mul_ps(_mm256_mul_ps(uy, uy), _mm256_fmadd_ps(v_neg_two, uy, v_three));
+            const __m256 sw = _mm256_mul_ps(_mm256_mul_ps(uz, uz), _mm256_fmadd_ps(v_neg_two, uz, v_three));
+
+            const __m256i ix1 = _mm256_add_epi32(ix, c_one);
+            const __m256i iy1 = _mm256_add_epi32(iy, c_one);
+            const __m256i iz1 = _mm256_add_epi32(iz, c_one);
+
+            const __m256 c000 = X64Hash3Avx2(ix,  iy,  iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m256 c100 = X64Hash3Avx2(ix1, iy,  iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m256 c010 = X64Hash3Avx2(ix,  iy1, iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m256 c110 = X64Hash3Avx2(ix1, iy1, iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m256 c001 = X64Hash3Avx2(ix,  iy,  iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m256 c101 = X64Hash3Avx2(ix1, iy,  iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m256 c011 = X64Hash3Avx2(ix,  iy1, iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m256 c111 = X64Hash3Avx2(ix1, iy1, iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+
+            const __m256 x00 = _mm256_fmadd_ps(su, _mm256_sub_ps(c100, c000), c000);
+            const __m256 x10 = _mm256_fmadd_ps(su, _mm256_sub_ps(c110, c010), c010);
+            const __m256 x01 = _mm256_fmadd_ps(su, _mm256_sub_ps(c101, c001), c001);
+            const __m256 x11 = _mm256_fmadd_ps(su, _mm256_sub_ps(c111, c011), c011);
+            const __m256 y0  = _mm256_fmadd_ps(sv, _mm256_sub_ps(x10, x00), x00);
+            const __m256 y1  = _mm256_fmadd_ps(sv, _mm256_sub_ps(x11, x01), x01);
+            const __m256 nval = _mm256_fmadd_ps(sw, _mm256_sub_ps(y1, y0), y0);
+
+            sum = _mm256_fmadd_ps(nval, amp, sum);
+            norm = _mm256_add_ps(norm, amp);
+            freq = _mm256_mul_ps(freq, v_two);
+            amp = _mm256_mul_ps(amp, v_pers);
+        }
+
+        __m256 out = _mm256_min_ps(v_one, _mm256_max_ps(v_zero, _mm256_div_ps(sum, norm)));
+        if (mul_existing) {
+            out = _mm256_mul_ps(out, _mm256_loadu_ps(io_densities + i));
+        }
+        _mm256_storeu_ps(io_densities + i, out);
+    }
+    return i;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2,fma")))
+#endif
+static size_t X64PcgTransformFilterBatchAvx2(const FVioSimdVec4* in_pos,
+                                             const float* in_dens,
+                                             FVioSimdVec4* out_pos,
+                                             uint8_t* out_keep,
+                                             size_t count,
+                                             float lo,
+                                             float hi,
+                                             bool invert,
+                                             const float scale_xyz[4],
+                                             const float offset_xyz[4],
+                                             size_t& io_kept) noexcept {
+    const __m128 sc128 = _mm_loadu_ps(scale_xyz);
+    const __m128 of128 = _mm_loadu_ps(offset_xyz);
+    const __m256 sc256 = _mm256_set_m128(sc128, sc128);
+    const __m256 of256 = _mm256_set_m128(of128, of128);
+    const __m256 v_lo = _mm256_set1_ps(lo);
+    const __m256 v_hi = _mm256_set1_ps(hi);
+
+    size_t i = 0;
+    for (; i + 8u <= count; i += 8u) {
+        for (size_t k = 0; k < 8u; k += 2u) {
+            const __m256 p = _mm256_loadu_ps(&in_pos[i + k].x);
+            _mm256_storeu_ps(&out_pos[i + k].x, _mm256_fmadd_ps(p, sc256, of256));
+        }
+        const __m256 d = _mm256_loadu_ps(in_dens + i);
+        const __m256 in_r = _mm256_and_ps(_mm256_cmp_ps(d, v_lo, _CMP_GE_OQ),
+                                          _mm256_cmp_ps(d, v_hi, _CMP_LE_OQ));
+        uint32_t mask = static_cast<uint32_t>(_mm256_movemask_ps(in_r));
+        if (invert) mask = (~mask) & 0xFFu;
+        for (uint32_t k = 0; k < 8u; ++k) {
+            const uint8_t keep = static_cast<uint8_t>((mask >> k) & 1u);
+            out_keep[i + k] = keep;
+            io_kept += keep;
+        }
+    }
+    return i;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2,fma")))
+#endif
+static size_t X64VectorBatchAvx2(EVioNeonVecOp op,
+                                 const FVioSimdVec4* a,
+                                 const FVioSimdVec4* b,
+                                 FVioSimdVec4* out,
+                                 float* out_scalars,
+                                 size_t count,
+                                 float param) noexcept {
+    size_t i = 0;
+    const __m256 v_param = _mm256_set1_ps(param);
+    if (op == EVioNeonVecOp::Add && b && out) {
+        for (; i + 2u <= count; i += 2u) {
+            _mm256_storeu_ps(&out[i].x, _mm256_add_ps(_mm256_loadu_ps(&a[i].x), _mm256_loadu_ps(&b[i].x)));
+        }
+    } else if (op == EVioNeonVecOp::Sub && b && out) {
+        for (; i + 2u <= count; i += 2u) {
+            _mm256_storeu_ps(&out[i].x, _mm256_sub_ps(_mm256_loadu_ps(&a[i].x), _mm256_loadu_ps(&b[i].x)));
+        }
+    } else if (op == EVioNeonVecOp::Scale && out) {
+        for (; i + 2u <= count; i += 2u) {
+            _mm256_storeu_ps(&out[i].x, _mm256_mul_ps(_mm256_loadu_ps(&a[i].x), v_param));
+        }
+    } else if (op == EVioNeonVecOp::Mad && b && out) {
+        for (; i + 2u <= count; i += 2u) {
+            _mm256_storeu_ps(&out[i].x, _mm256_fmadd_ps(_mm256_loadu_ps(&a[i].x), v_param, _mm256_loadu_ps(&b[i].x)));
+        }
+    } else if (op == EVioNeonVecOp::Lerp && b && out) {
+        for (; i + 2u <= count; i += 2u) {
+            const __m256 va = _mm256_loadu_ps(&a[i].x);
+            const __m256 vb = _mm256_loadu_ps(&b[i].x);
+            _mm256_storeu_ps(&out[i].x, _mm256_fmadd_ps(_mm256_sub_ps(vb, va), v_param, va));
+        }
+    } else if (op == EVioNeonVecOp::Dot && b && out_scalars) {
+        for (; i + 8u <= count; i += 8u) {
+            __m256 ax, ay, az, bx, by, bz;
+            LoadVec4x8ToSoa(a + i, ax, ay, az);
+            LoadVec4x8ToSoa(b + i, bx, by, bz);
+            const __m256 d = _mm256_fmadd_ps(az, bz, _mm256_fmadd_ps(ay, by, _mm256_mul_ps(ax, bx)));
+            _mm256_storeu_ps(out_scalars + i, d);
+        }
+    } else if (op == EVioNeonVecOp::Length && out_scalars) {
+        for (; i + 8u <= count; i += 8u) {
+            __m256 ax, ay, az;
+            LoadVec4x8ToSoa(a + i, ax, ay, az);
+            const __m256 sq = _mm256_fmadd_ps(az, az, _mm256_fmadd_ps(ay, ay, _mm256_mul_ps(ax, ax)));
+            _mm256_storeu_ps(out_scalars + i, _mm256_sqrt_ps(sq));
+        }
+    } else if (op == EVioNeonVecOp::Normalize && out) {
+        const __m256 v_one = _mm256_set1_ps(1.0f);
+        const __m256 v_zero = _mm256_setzero_ps();
+        const __m256 v_eps = _mm256_set1_ps(1e-12f);
+        for (; i + 8u <= count; i += 8u) {
+            __m256 ax, ay, az;
+            LoadVec4x8ToSoa(a + i, ax, ay, az);
+            const __m256 len = _mm256_sqrt_ps(_mm256_fmadd_ps(az, az, _mm256_fmadd_ps(ay, ay, _mm256_mul_ps(ax, ax))));
+            const __m256 valid = _mm256_cmp_ps(len, v_eps, _CMP_GT_OQ);
+            const __m256 inv = _mm256_blendv_ps(v_zero, _mm256_div_ps(v_one, _mm256_max_ps(len, v_eps)), valid);
+            StoreSoaToVec4x8(out + i, _mm256_mul_ps(ax, inv), _mm256_mul_ps(ay, inv), _mm256_mul_ps(az, inv));
+        }
+    } else if (op == EVioNeonVecOp::Cross && b && out) {
+        for (; i + 8u <= count; i += 8u) {
+            __m256 ax, ay, az, bx, by, bz;
+            LoadVec4x8ToSoa(a + i, ax, ay, az);
+            LoadVec4x8ToSoa(b + i, bx, by, bz);
+            StoreSoaToVec4x8(out + i,
+                             _mm256_fmsub_ps(ay, bz, _mm256_mul_ps(az, by)),
+                             _mm256_fmsub_ps(az, bx, _mm256_mul_ps(ax, bz)),
+                             _mm256_fmsub_ps(ax, by, _mm256_mul_ps(ay, bx)));
+        }
+    }
+    return i;
+}
+
+// ============================================================================
+// 16-wide AVX-512F standalone kernels (runtime CPUID + OSXSAVE gated)
+// ============================================================================
+#if defined(__GNUC__) || defined(__clang__) || (defined(_MSC_VER) && _MSC_VER >= 1920)
+#define OOOVIO_HAS_AVX512_INTRIN 1
+#else
+#define OOOVIO_HAS_AVX512_INTRIN 0
+#endif
+
+#if OOOVIO_HAS_AVX512_INTRIN
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512f")))
+#endif
+static inline __m512 X64Hash3Avx512(__m512i ix, __m512i iy, __m512i iz, __m512i vs,
+                                    __m512i c_px, __m512i c_py, __m512i c_pz,
+                                    __m512i c_m1, __m512i c_m2, __m512i c_one,
+                                    __m512 v_inv) noexcept {
+    __m512i h = _mm512_xor_si512(
+        _mm512_xor_si512(_mm512_mullo_epi32(ix, c_px), _mm512_mullo_epi32(iy, c_py)),
+        _mm512_xor_si512(_mm512_mullo_epi32(iz, c_pz), vs));
+    h = _mm512_mullo_epi32(_mm512_xor_si512(h, _mm512_srli_epi32(h, 15)), c_m1);
+    h = _mm512_mullo_epi32(_mm512_xor_si512(h, _mm512_srli_epi32(h, 13)), c_m2);
+    h = _mm512_xor_si512(h, _mm512_srli_epi32(h, 16));
+    __m512i hi = _mm512_srli_epi32(h, 1);
+    __m512 f = _mm512_mul_ps(_mm512_cvtepi32_ps(hi), _mm512_set1_ps(2.0f / 4294967296.0f));
+    return _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_and_si512(h, c_one)), v_inv, f);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512f")))
+#endif
+static size_t X64PcgHashNoiseBatchAvx512(const FVioSimdVec4* positions,
+                                         float* io_densities,
+                                         size_t count,
+                                         float scale,
+                                         float pers,
+                                         uint32_t octaves,
+                                         uint32_t seed_base,
+                                         bool mul_existing) noexcept {
+    const __m512 v_one = _mm512_set1_ps(1.0f);
+    const __m512 v_zero = _mm512_setzero_ps();
+    const __m512 v_three = _mm512_set1_ps(3.0f);
+    const __m512 v_two = _mm512_set1_ps(2.0f);
+    const __m512 v_neg_two = _mm512_set1_ps(-2.0f);
+    const __m512 v_inv = _mm512_set1_ps(1.0f / 4294967296.0f);
+    const __m512 v_pers = _mm512_set1_ps(pers);
+    const __m512i c_px = _mm512_set1_epi32(static_cast<int32_t>(73856093u));
+    const __m512i c_py = _mm512_set1_epi32(static_cast<int32_t>(19349663u));
+    const __m512i c_pz = _mm512_set1_epi32(static_cast<int32_t>(83492791u));
+    const __m512i c_m1 = _mm512_set1_epi32(static_cast<int32_t>(0x27d4eb2du));
+    const __m512i c_m2 = _mm512_set1_epi32(static_cast<int32_t>(0x165667b1u));
+    const __m512i c_one = _mm512_set1_epi32(1);
+
+    size_t i = 0;
+    for (; i + 16u <= count; i += 16u) {
+        alignas(64) float ax[16], ay[16], az[16];
+        for (size_t k = 0; k < 16u; ++k) {
+            ax[k] = positions[i + k].x;
+            ay[k] = positions[i + k].y;
+            az[k] = positions[i + k].z;
+        }
+        const __m512 px = _mm512_load_ps(ax);
+        const __m512 py = _mm512_load_ps(ay);
+        const __m512 pz = _mm512_load_ps(az);
+        __m512 freq = _mm512_set1_ps(scale);
+        __m512 amp = v_one;
+        __m512 sum = v_zero;
+        __m512 norm = v_zero;
+
+        for (uint32_t o = 0; o < octaves; ++o) {
+            const __m512i vseed = _mm512_set1_epi32(static_cast<int32_t>(seed_base + o * 0x9E3779B9u));
+            const __m512 sx = _mm512_mul_ps(px, freq);
+            const __m512 sy = _mm512_mul_ps(py, freq);
+            const __m512 sz = _mm512_mul_ps(pz, freq);
+            const __m512 fx0 = _mm512_roundscale_ps(sx, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+            const __m512 fy0 = _mm512_roundscale_ps(sy, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+            const __m512 fz0 = _mm512_roundscale_ps(sz, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+            const __m512i ix = _mm512_cvtps_epi32(fx0);
+            const __m512i iy = _mm512_cvtps_epi32(fy0);
+            const __m512i iz = _mm512_cvtps_epi32(fz0);
+            const __m512 ux = _mm512_sub_ps(sx, fx0);
+            const __m512 uy = _mm512_sub_ps(sy, fy0);
+            const __m512 uz = _mm512_sub_ps(sz, fz0);
+            const __m512 su = _mm512_mul_ps(_mm512_mul_ps(ux, ux), _mm512_fmadd_ps(v_neg_two, ux, v_three));
+            const __m512 sv = _mm512_mul_ps(_mm512_mul_ps(uy, uy), _mm512_fmadd_ps(v_neg_two, uy, v_three));
+            const __m512 sw = _mm512_mul_ps(_mm512_mul_ps(uz, uz), _mm512_fmadd_ps(v_neg_two, uz, v_three));
+            const __m512i ix1 = _mm512_add_epi32(ix, c_one);
+            const __m512i iy1 = _mm512_add_epi32(iy, c_one);
+            const __m512i iz1 = _mm512_add_epi32(iz, c_one);
+
+            const __m512 c000 = X64Hash3Avx512(ix,  iy,  iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m512 c100 = X64Hash3Avx512(ix1, iy,  iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m512 c010 = X64Hash3Avx512(ix,  iy1, iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m512 c110 = X64Hash3Avx512(ix1, iy1, iz,  vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m512 c001 = X64Hash3Avx512(ix,  iy,  iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m512 c101 = X64Hash3Avx512(ix1, iy,  iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m512 c011 = X64Hash3Avx512(ix,  iy1, iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+            const __m512 c111 = X64Hash3Avx512(ix1, iy1, iz1, vseed, c_px, c_py, c_pz, c_m1, c_m2, c_one, v_inv);
+
+            const __m512 x00 = _mm512_fmadd_ps(su, _mm512_sub_ps(c100, c000), c000);
+            const __m512 x10 = _mm512_fmadd_ps(su, _mm512_sub_ps(c110, c010), c010);
+            const __m512 x01 = _mm512_fmadd_ps(su, _mm512_sub_ps(c101, c001), c001);
+            const __m512 x11 = _mm512_fmadd_ps(su, _mm512_sub_ps(c111, c011), c011);
+            const __m512 y0  = _mm512_fmadd_ps(sv, _mm512_sub_ps(x10, x00), x00);
+            const __m512 y1  = _mm512_fmadd_ps(sv, _mm512_sub_ps(x11, x01), x01);
+            const __m512 nval = _mm512_fmadd_ps(sw, _mm512_sub_ps(y1, y0), y0);
+
+            sum = _mm512_fmadd_ps(nval, amp, sum);
+            norm = _mm512_add_ps(norm, amp);
+            freq = _mm512_mul_ps(freq, v_two);
+            amp = _mm512_mul_ps(amp, v_pers);
+        }
+
+        __m512 out = _mm512_min_ps(v_one, _mm512_max_ps(v_zero, _mm512_div_ps(sum, norm)));
+        if (mul_existing) out = _mm512_mul_ps(out, _mm512_loadu_ps(io_densities + i));
+        _mm512_storeu_ps(io_densities + i, out);
+    }
+    return i;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512f")))
+#endif
+static size_t X64PcgTransformFilterBatchAvx512(const FVioSimdVec4* in_pos,
+                                               const float* in_dens,
+                                               FVioSimdVec4* out_pos,
+                                               uint8_t* out_keep,
+                                               size_t count,
+                                               float lo,
+                                               float hi,
+                                               bool invert,
+                                               const float scale_xyz[4],
+                                               const float offset_xyz[4],
+                                               size_t& io_kept) noexcept {
+    const __m512 sc = _mm512_set_ps(
+        scale_xyz[3], scale_xyz[2], scale_xyz[1], scale_xyz[0],
+        scale_xyz[3], scale_xyz[2], scale_xyz[1], scale_xyz[0],
+        scale_xyz[3], scale_xyz[2], scale_xyz[1], scale_xyz[0],
+        scale_xyz[3], scale_xyz[2], scale_xyz[1], scale_xyz[0]);
+    const __m512 of = _mm512_set_ps(
+        offset_xyz[3], offset_xyz[2], offset_xyz[1], offset_xyz[0],
+        offset_xyz[3], offset_xyz[2], offset_xyz[1], offset_xyz[0],
+        offset_xyz[3], offset_xyz[2], offset_xyz[1], offset_xyz[0],
+        offset_xyz[3], offset_xyz[2], offset_xyz[1], offset_xyz[0]);
+    const __m512 v_lo = _mm512_set1_ps(lo);
+    const __m512 v_hi = _mm512_set1_ps(hi);
+
+    size_t i = 0;
+    for (; i + 16u <= count; i += 16u) {
+        for (size_t k = 0; k < 16u; k += 4u) {
+            const __m512 p = _mm512_loadu_ps(&in_pos[i + k].x);
+            _mm512_storeu_ps(&out_pos[i + k].x, _mm512_fmadd_ps(p, sc, of));
+        }
+        const __m512 d = _mm512_loadu_ps(in_dens + i);
+        __mmask16 mask = _mm512_cmp_ps_mask(d, v_lo, _CMP_GE_OQ) &
+                         _mm512_cmp_ps_mask(d, v_hi, _CMP_LE_OQ);
+        if (invert) mask = static_cast<__mmask16>(~mask);
+        for (uint32_t k = 0; k < 16u; ++k) {
+            const uint8_t keep = static_cast<uint8_t>((mask >> k) & 1u);
+            out_keep[i + k] = keep;
+            io_kept += keep;
+        }
+    }
+    return i;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512f")))
+#endif
+static size_t X64VectorBatchAvx512(EVioNeonVecOp op,
+                                   const FVioSimdVec4* a,
+                                   const FVioSimdVec4* b,
+                                   FVioSimdVec4* out,
+                                   float* /*out_scalars*/,
+                                   size_t count,
+                                   float param) noexcept {
+    size_t i = 0;
+    const __m512 v_param = _mm512_set1_ps(param);
+    if (op == EVioNeonVecOp::Add && b && out) {
+        for (; i + 4u <= count; i += 4u) {
+            _mm512_storeu_ps(&out[i].x, _mm512_add_ps(_mm512_loadu_ps(&a[i].x), _mm512_loadu_ps(&b[i].x)));
+        }
+    } else if (op == EVioNeonVecOp::Sub && b && out) {
+        for (; i + 4u <= count; i += 4u) {
+            _mm512_storeu_ps(&out[i].x, _mm512_sub_ps(_mm512_loadu_ps(&a[i].x), _mm512_loadu_ps(&b[i].x)));
+        }
+    } else if (op == EVioNeonVecOp::Scale && out) {
+        for (; i + 4u <= count; i += 4u) {
+            _mm512_storeu_ps(&out[i].x, _mm512_mul_ps(_mm512_loadu_ps(&a[i].x), v_param));
+        }
+    } else if (op == EVioNeonVecOp::Mad && b && out) {
+        for (; i + 4u <= count; i += 4u) {
+            _mm512_storeu_ps(&out[i].x, _mm512_fmadd_ps(_mm512_loadu_ps(&a[i].x), v_param, _mm512_loadu_ps(&b[i].x)));
+        }
+    } else if (op == EVioNeonVecOp::Lerp && b && out) {
+        for (; i + 4u <= count; i += 4u) {
+            const __m512 va = _mm512_loadu_ps(&a[i].x);
+            const __m512 vb = _mm512_loadu_ps(&b[i].x);
+            _mm512_storeu_ps(&out[i].x, _mm512_fmadd_ps(_mm512_sub_ps(vb, va), v_param, va));
+        }
+    }
+    return i;
+}
+#endif
+
 // Fast scalar/SIMD vector kernels called via emitted x86-64 stub trampoline on non-AVX2 or complex ops,
 // and direct emitted x86-64 SSE2/AVX machine code for pure-numeric script & batch ops.
 static void X64PcgHashNoiseBatchImpl(const FVioSimdVec4* positions,
@@ -199,8 +736,16 @@ static void X64PcgHashNoiseBatchImpl(const FVioSimdVec4* positions,
     const bool mul_existing = (params->multiply_existing != 0u);
 
     size_t i = 0;
-    if (HostSupportsSse41()) {
-        i = X64PcgHashNoiseBatchSse41(positions, io_densities, count, scale, pers, octaves, seed_base, mul_existing);
+#if OOOVIO_HAS_AVX512_INTRIN
+    if (HostSupportsAvx512FInternal()) {
+        i = X64PcgHashNoiseBatchAvx512(positions, io_densities, count, scale, pers, octaves, seed_base, mul_existing);
+    }
+#endif
+    if (i < count && HostSupportsAvx2FmaInternal()) {
+        i += X64PcgHashNoiseBatchAvx2(positions + i, io_densities + i, count - i, scale, pers, octaves, seed_base, mul_existing);
+    }
+    if (i < count && HostSupportsSse41()) {
+        i += X64PcgHashNoiseBatchSse41(positions + i, io_densities + i, count - i, scale, pers, octaves, seed_base, mul_existing);
     }
 
     for (; i < count; ++i) {
@@ -257,9 +802,20 @@ static size_t X64PcgTransformFilterBatchImpl(const FVioSimdVec4* in_pos,
     size_t kept = 0u;
 
 #if OOOVIO_X64_JIT_HOST
+    size_t i = 0;
+#if OOOVIO_HAS_AVX512_INTRIN
+    if (HostSupportsAvx512FInternal()) {
+        i = X64PcgTransformFilterBatchAvx512(in_pos, in_dens, out_pos, out_keep, count, lo, hi, invert,
+                                             params->scale_xyz, params->offset_xyz, kept);
+    }
+#endif
+    if (i < count && HostSupportsAvx2FmaInternal()) {
+        i += X64PcgTransformFilterBatchAvx2(in_pos + i, in_dens + i, out_pos + i, out_keep + i, count - i, lo, hi, invert,
+                                            params->scale_xyz, params->offset_xyz, kept);
+    }
     const __m128 v_scale = _mm_loadu_ps(params->scale_xyz);
     const __m128 v_offset = _mm_loadu_ps(params->offset_xyz);
-    for (size_t i = 0; i < count; ++i) {
+    for (; i < count; ++i) {
         const __m128 p = _mm_loadu_ps(&in_pos[i].x);
         const __m128 tp = _mm_add_ps(_mm_mul_ps(p, v_scale), v_offset);
         _mm_storeu_ps(&out_pos[i].x, tp);
@@ -293,7 +849,19 @@ static void X64VectorBatchImpl(EVioNeonVecOp op,
                                size_t count,
                                float param) noexcept {
     if (!a || count == 0u) return;
-    for (size_t i = 0; i < count; ++i) {
+    size_t i = 0;
+#if OOOVIO_X64_JIT_HOST
+#if OOOVIO_HAS_AVX512_INTRIN
+    if (HostSupportsAvx512FInternal()) {
+        i = X64VectorBatchAvx512(op, a, b, out, out_scalars, count, param);
+    }
+#endif
+    if (i < count && HostSupportsAvx2FmaInternal()) {
+        i += X64VectorBatchAvx2(op, a + i, b ? (b + i) : nullptr, out ? (out + i) : nullptr,
+                                out_scalars ? (out_scalars + i) : nullptr, count - i, param);
+    }
+#endif
+    for (; i < count; ++i) {
         const FVioSimdVec4 av = a[i];
         const FVioSimdVec4 bv = b ? b[i] : FVioSimdVec4{};
         switch (op) {
@@ -561,7 +1129,7 @@ FVioX64JitBlock::FVioX64JitBlock(FVioX64JitBlock&& other) noexcept
     : block_id(other.block_id), code_ptr(other.code_ptr), code_bytes(other.code_bytes),
       mapped_bytes(other.mapped_bytes), instr_count(other.instr_count), num_regs(other.num_regs),
       is_double_mode(other.is_double_mode), is_simd_batch(other.is_simd_batch),
-      is_pcg_kernel(other.is_pcg_kernel), uses_avx2(other.uses_avx2),
+      is_pcg_kernel(other.is_pcg_kernel), uses_avx2(other.uses_avx2), uses_avx512(other.uses_avx512),
       vec_op(other.vec_op), pcg_op(other.pcg_op) {
     other.code_ptr = nullptr;
     other.code_bytes = 0;
@@ -574,7 +1142,7 @@ FVioX64JitBlock& FVioX64JitBlock::operator=(FVioX64JitBlock&& other) noexcept {
         block_id = other.block_id; code_ptr = other.code_ptr; code_bytes = other.code_bytes;
         mapped_bytes = other.mapped_bytes; instr_count = other.instr_count; num_regs = other.num_regs;
         is_double_mode = other.is_double_mode; is_simd_batch = other.is_simd_batch;
-        is_pcg_kernel = other.is_pcg_kernel; uses_avx2 = other.uses_avx2;
+        is_pcg_kernel = other.is_pcg_kernel; uses_avx2 = other.uses_avx2; uses_avx512 = other.uses_avx512;
         vec_op = other.vec_op; pcg_op = other.pcg_op;
         other.code_ptr = nullptr; other.code_bytes = 0; other.mapped_bytes = 0;
     }
@@ -600,6 +1168,7 @@ std::string FVioX64JitBlock::DisassembleSummary() const {
     std::ostringstream ss;
     ss << "x86-64 JIT block " << block_id.ToString()
        << " (" << code_bytes << " bytes, avx2=" << (uses_avx2 ? "yes" : "no")
+       << ", avx512=" << (uses_avx512 ? "yes" : "no")
        << ", mode=" << (is_pcg_kernel ? "pcg" : (is_simd_batch ? "simd" : (is_double_mode ? "f64" : "i64")))
        << ", instrs=" << instr_count << ")";
     return ss.str();
@@ -614,21 +1183,15 @@ bool FVioX64JitCompiler::IsSupportedOnHost() {
 
 bool FVioX64JitCompiler::HostSupportsAvx2() {
 #if OOOVIO_X64_JIT_HOST
-    static int s_avx2 = -1;
-    if (s_avx2 >= 0) return s_avx2 != 0;
-#ifdef _WIN32
-    int info[4]{};
-    __cpuidex(info, 7, 0);
-    s_avx2 = ((info[1] & (1 << 5)) != 0) ? 1 : 0;
+    return HostSupportsAvx2FmaInternal();
 #else
-    unsigned int a = 0, b = 0, c = 0, d = 0;
-    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
-        s_avx2 = ((b & (1u << 5)) != 0u) ? 1 : 0;
-    } else {
-        s_avx2 = 0;
-    }
+    return false;
 #endif
-    return s_avx2 != 0;
+}
+
+bool FVioX64JitCompiler::HostSupportsAvx512F() {
+#if OOOVIO_X64_JIT_HOST && OOOVIO_HAS_AVX512_INTRIN
+    return HostSupportsAvx512FInternal();
 #else
     return false;
 #endif
@@ -951,24 +1514,46 @@ bool FVioX64JitCompiler::ExecuteDouble(const FVioX64JitBlock& block,
     return out_status == kStatusOk;
 }
 
+template <EVioNeonVecOp Op>
+static void X64VecBatchTrampoline(const FVioSimdVec4* a,
+                                  const FVioSimdVec4* b,
+                                  FVioSimdVec4* out,
+                                  float* out_scalars,
+                                  size_t count,
+                                  float param) noexcept {
+    X64VectorBatchImpl(Op, a, b, out, out_scalars, count, param);
+}
+
 std::shared_ptr<FVioX64JitBlock> FVioX64JitCompiler::CompileVectorBatchOp(EVioNeonVecOp op, std::string* out_err) {
 #if !OOOVIO_X64_JIT_HOST
     if (out_err) *out_err = "x86-64 JIT unsupported";
     return nullptr;
 #else
+    VecBatchFn target = nullptr;
+    switch (op) {
+        case EVioNeonVecOp::Add:       target = &X64VecBatchTrampoline<EVioNeonVecOp::Add>; break;
+        case EVioNeonVecOp::Sub:       target = &X64VecBatchTrampoline<EVioNeonVecOp::Sub>; break;
+        case EVioNeonVecOp::Scale:     target = &X64VecBatchTrampoline<EVioNeonVecOp::Scale>; break;
+        case EVioNeonVecOp::Mad:       target = &X64VecBatchTrampoline<EVioNeonVecOp::Mad>; break;
+        case EVioNeonVecOp::Dot:       target = &X64VecBatchTrampoline<EVioNeonVecOp::Dot>; break;
+        case EVioNeonVecOp::Cross:     target = &X64VecBatchTrampoline<EVioNeonVecOp::Cross>; break;
+        case EVioNeonVecOp::Length:    target = &X64VecBatchTrampoline<EVioNeonVecOp::Length>; break;
+        case EVioNeonVecOp::Normalize: target = &X64VecBatchTrampoline<EVioNeonVecOp::Normalize>; break;
+        case EVioNeonVecOp::Lerp:      target = &X64VecBatchTrampoline<EVioNeonVecOp::Lerp>; break;
+    }
+    if (!target) {
+        if (out_err) *out_err = "Unsupported vector batch op";
+        return nullptr;
+    }
     auto blk = std::make_shared<FVioX64JitBlock>();
     blk->is_simd_batch = true;
     blk->vec_op = op;
     blk->uses_avx2 = HostSupportsAvx2();
-    // Emit a compact native stub trampoline preserving exact VecBatchFn ABI
+    blk->uses_avx512 = HostSupportsAvx512F();
+    // Tail-jump directly into the AVX-512F / AVX2+FMA / SSE4.1 dispatched kernel with exact VecBatchFn ABI
     FVioX64Emitter e;
-    e.EmitPush(kRBP);
-    e.EmitMovRegReg64(kRBP, kRSP);
-    e.EmitSubRspImm8(48u);
-    e.EmitMovImm64(kRAX, reinterpret_cast<uint64_t>(&X64VectorBatchImpl));
-    e.EmitAddRspImm8(48u);
-    e.EmitPop(kRBP);
-    e.EmitRet();
+    e.EmitMovImm64(kRAX, reinterpret_cast<uint64_t>(target));
+    e.EmitU8(0xFFu); e.EmitU8(0xE0u); // jmp rax
     blk->code_bytes = e.Size();
     blk->code_ptr = AllocateExecutablePage(e.Bytes(), blk->mapped_bytes);
     if (!blk->code_ptr) {
@@ -989,7 +1574,8 @@ bool FVioX64JitCompiler::ExecuteVectorBatch(const FVioX64JitBlock& blk,
                                             float scalar_param) {
     if (!blk.code_ptr || !blk.is_simd_batch || blk.vec_op != op || !a) return false;
 #if OOOVIO_X64_JIT_HOST
-    X64VectorBatchImpl(op, a, b, out, out_scalars, count, scalar_param);
+    auto fn = reinterpret_cast<VecBatchFn>(blk.code_ptr);
+    fn(a, b, out, out_scalars, count, scalar_param);
     return true;
 #else
     (void)b; (void)out; (void)out_scalars; (void)count; (void)scalar_param;
@@ -1015,6 +1601,7 @@ std::shared_ptr<FVioX64JitBlock> FVioX64JitCompiler::CompilePcgKernel(EVioPcgJit
     blk->is_pcg_kernel = true;
     blk->pcg_op = op;
     blk->uses_avx2 = HostSupportsAvx2();
+    blk->uses_avx512 = HostSupportsAvx512F();
     blk->code_bytes = e.Size();
     blk->code_ptr = AllocateExecutablePage(e.Bytes(), blk->mapped_bytes);
     if (!blk->code_ptr) {

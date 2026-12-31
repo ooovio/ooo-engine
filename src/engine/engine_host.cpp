@@ -55,6 +55,44 @@ namespace fs = std::filesystem;
 namespace ooovio {
 namespace {
 
+#ifdef _WIN32
+static HMODULE CopyDllAndPdbToShadowAndLoad(const fs::path& src_lib, fs::path& out_copy_path, std::string& out_err) {
+    std::error_code ec;
+    const std::string hr_tag = Uuid7::New().ToString().substr(0, 13);
+    fs::path tmp_dir = src_lib.parent_path() / ".ooovio_shadow";
+    fs::create_directories(tmp_dir, ec);
+    if (ec) {
+        tmp_dir = fs::temp_directory_path(ec) / "ooovio_hotreload";
+        fs::create_directories(tmp_dir, ec);
+    }
+    fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hot_" + hr_tag + src_lib.extension().string());
+    fs::copy_file(src_lib, copy_path, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        out_err = "Failed to stage shadow DLL copy: " + ec.message();
+        return nullptr;
+    }
+    // Copy sibling PDB if present so original PDB is never locked by Windows loader/debugger
+    fs::path src_pdb = src_lib;
+    src_pdb.replace_extension(".pdb");
+    if (fs::is_regular_file(src_pdb, ec)) {
+        fs::path dst_pdb = copy_path;
+        dst_pdb.replace_extension(".pdb");
+        std::error_code pdb_ec;
+        fs::copy_file(src_pdb, dst_pdb, fs::copy_options::overwrite_existing, pdb_ec);
+    }
+    out_copy_path = copy_path;
+    const std::string copy_utf8 = copy_path.string();
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, copy_utf8.c_str(), -1, nullptr, 0);
+    std::wstring copy_w(wlen > 0 ? static_cast<size_t>(wlen - 1) : 0, L'\0');
+    if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, copy_utf8.c_str(), -1, copy_w.data(), wlen);
+    HMODULE h = LoadLibraryW(copy_w.c_str());
+    if (!h) {
+        out_err = "LoadLibraryW failed on " + copy_utf8 + " (Win32 error " + std::to_string(GetLastError()) + ")";
+    }
+    return h;
+}
+#endif
+
 struct IniConfig {
     std::string global_default_game_mode;
     std::string game_default_map;
@@ -294,9 +332,11 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
         using CreateFn = IModuleInterface* (*)();
         using AbiSigFn = const char* (*)();
 #ifdef _WIN32
-        HMODULE h = LoadLibraryA(lib_path.string().c_str());
+        fs::path shadow_path;
+        std::string load_err;
+        HMODULE h = CopyDllAndPdbToShadowAndLoad(lib_path, shadow_path, load_err);
         if (!h) {
-            out.error = "Failed to load module " + lib_path.string() + " (Win32 error " + std::to_string(GetLastError()) + ")";
+            out.error = "Failed to load module " + lib_path.string() + ": " + load_err;
             return false;
         }
         if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooovio_module_abi_signature"))) {
@@ -1093,42 +1133,20 @@ HotReloadResult ReloadGameModule(UWorld* world,
     }
 
     // 2. Copy library to a UUIDv7-stamped temp path so OS loader loads a fresh image
-    const std::string hr_tag = Uuid7::New().ToString().substr(0, 13);
-    fs::path tmp_dir = fs::temp_directory_path(ec) / "ooovio_hotreload";
-    fs::create_directories(tmp_dir, ec);
-    fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hr_" + hr_tag + src_lib.extension().string());
-    fs::copy_file(src_lib, copy_path, fs::copy_options::overwrite_existing, ec);
-    if (ec) {
-        res.error = "Failed to stage hot-reload copy: " + ec.message();
-        return res;
-    }
-    res.loaded_copy_path = copy_path.string();
-
-    // 3. Load fresh module image, check optional ABI signature, and invoke StartupModule()
     using CreateFn = IModuleInterface* (*)();
     using AbiSigFn = const char* (*)();
     const std::string expected_abi = ComputeEngineAbiSignature();
 
 #ifdef _WIN32
-    // Copy sibling PDB if present so incremental rebuilds never lock the original PDB
-    {
-        fs::path src_pdb = src_lib;
-        src_pdb.replace_extension(".pdb");
-        if (fs::is_regular_file(src_pdb, ec)) {
-            fs::path dst_pdb = copy_path;
-            dst_pdb.replace_extension(".pdb");
-            fs::copy_file(src_pdb, dst_pdb, fs::copy_options::overwrite_existing, ec);
-        }
-    }
-    const std::string copy_utf8 = copy_path.string();
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, copy_utf8.c_str(), -1, nullptr, 0);
-    std::wstring copy_w(wlen > 0 ? static_cast<size_t>(wlen - 1) : 0, L'\0');
-    if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, copy_utf8.c_str(), -1, copy_w.data(), wlen);
-    HMODULE h = LoadLibraryW(copy_w.c_str());
+    fs::path shadow_copy;
+    std::string load_err;
+    HMODULE h = CopyDllAndPdbToShadowAndLoad(src_lib, shadow_copy, load_err);
     if (!h) {
-        res.error = "LoadLibraryW failed on " + copy_utf8 + " (Win32 error " + std::to_string(GetLastError()) + ")";
+        res.error = load_err;
         return res;
     }
+    const std::string copy_utf8 = shadow_copy.string();
+    res.loaded_copy_path = copy_utf8;
     if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooovio_module_abi_signature"))) {
         const char* got = abi_fn();
         if (!got || expected_abi != got) {
@@ -1140,6 +1158,16 @@ HotReloadResult ReloadGameModule(UWorld* world,
         if (IModuleInterface* mi = fn()) mi->StartupModule();
     }
 #else
+    const std::string hr_tag = Uuid7::New().ToString().substr(0, 13);
+    fs::path tmp_dir = fs::temp_directory_path(ec) / "ooovio_hotreload";
+    fs::create_directories(tmp_dir, ec);
+    fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hr_" + hr_tag + src_lib.extension().string());
+    fs::copy_file(src_lib, copy_path, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        res.error = "Failed to stage hot-reload copy: " + ec.message();
+        return res;
+    }
+    res.loaded_copy_path = copy_path.string();
     void* h = dlopen(copy_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         const char* derr = dlerror();

@@ -771,6 +771,17 @@ BuildResult BuildProject(const BuildOptions& opts) {
         std::string lcmd_str;
 #ifdef _WIN32
         if (toolchain == EToolchainKind::MsvcWindows || toolchain == EToolchainKind::ClangClWindows) {
+            // Best-effort cleanup of stale UUIDv7-stamped PDBs so repeated hot-reloads never lock or leak disk
+            const std::string pdb_prefix = mod_name + "_";
+            for (const auto& ent : fs::directory_iterator(bin_dir, ec)) {
+                if (!ent.is_regular_file(ec)) continue;
+                const std::string fname = ent.path().filename().string();
+                if (fname.rfind(pdb_prefix, 0) == 0 && ent.path().extension() == ".pdb") {
+                    std::error_code rm_ec;
+                    fs::remove(ent.path(), rm_ec);
+                }
+            }
+            const fs::path unique_pdb = bin_dir / (mod_name + "_" + Uuid7::New().ToString().substr(0, 13) + ".pdb");
             // Use a linker response file (@link.rsp) to avoid Windows cmd.exe's 8,191-char command-line limit
             fs::path rsp_path = obj_dir / (mod_name + "_link.rsp");
             std::string lib_path = lspec.engine_lib_dir.empty()
@@ -778,7 +789,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
                 : (fs::path(lspec.engine_lib_dir) / "ooovio.lib").string();
             {
                 std::ofstream rf(rsp_path, std::ios::binary | std::ios::trunc);
-                rf << "/nologo\n/DLL\n/OUT:" << WinQuote(lspec.out_lib_path) << "\n";
+                rf << "/nologo\n/DLL\n/DEBUG\n/PDB:" << WinQuote(unique_pdb.string()) << "\n/OUT:" << WinQuote(lspec.out_lib_path) << "\n";
                 for (const auto& obj : lspec.obj_paths) {
                     if (!obj.empty()) rf << WinQuote(obj) << "\n";
                 }
@@ -791,18 +802,30 @@ BuildResult BuildProject(const BuildOptions& opts) {
             if (toolchain == EToolchainKind::MsvcWindows && !vcvars_bat.empty()) {
                 lcmd_str = WrapWithVsEnv(lcmd_str, vcvars_bat);
             }
+            int lrc_win = std::system(lcmd_str.c_str());
+            if (lrc_win != 0) {
+                res.error = "Link failed for " + out_lib.string() + " (exit " + std::to_string(lrc_win) + ")";
+                return res;
+            }
+            // Mirror unique PDB to canonical <mod>.pdb best-effort (never fails if a debugger holds the old one)
+            std::error_code cp_ec;
+            fs::copy_file(unique_pdb, bin_dir / (mod_name + ".pdb"), fs::copy_options::overwrite_existing, cp_ec);
         } else {
             lcmd_str = FormatModuleLinkCommand(lspec);
+            int lrc = std::system(lcmd_str.c_str());
+            if (lrc != 0) {
+                res.error = "Link failed for " + out_lib.string() + " (exit " + std::to_string(lrc) + ")";
+                return res;
+            }
         }
 #else
         lcmd_str = FormatModuleLinkCommand(lspec);
-#endif
-
         int lrc = std::system(lcmd_str.c_str());
         if (lrc != 0) {
             res.error = "Link failed for " + out_lib.string() + " (exit " + std::to_string(lrc) + ")";
             return res;
         }
+#endif
 
         // Write sidecar .abi signature file for fast pre-dlopen ABI validation
         {

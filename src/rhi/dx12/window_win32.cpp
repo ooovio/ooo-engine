@@ -10,9 +10,24 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <unknwn.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
+
+#ifndef WM_INPUT_DEVICE_CHANGE
+#define WM_INPUT_DEVICE_CHANGE 0x00FE
+#endif
+#ifndef GIDC_ARRIVAL
+#define GIDC_ARRIVAL 1
+#endif
+#ifndef GIDC_REMOVAL
+#define GIDC_REMOVAL 2
+#endif
+#ifndef RIDEV_DEVNOTIFY
+#define RIDEV_DEVNOTIFY 0x00002000
+#endif
 
 namespace ooovio {
 
@@ -104,12 +119,56 @@ FKey MapWin32VirtualKey(WPARAM vk) {
 
 } // namespace
 
+float ApplyAxisDeadzone(float v, float dz = 0.12f) {
+    const float av = std::fabs(v);
+    if (av <= dz) return 0.0f;
+    const float s = (av - dz) / (1.0f - dz);
+    return (v < 0.0f) ? -s : s;
+}
+
+// Dynamic Windows.Gaming.Input activation probe (zero WinRT link dependency).
+using VioRoInitializeFn = HRESULT(WINAPI*)(int);
+using VioWindowsCreateStringReferenceFn = HRESULT(WINAPI*)(LPCWSTR, UINT32, void*, void**);
+using VioRoGetActivationFactoryFn = HRESULT(WINAPI*)(void*, REFIID, void**);
+
+bool ProbeWindowsGamingInputAvailable(HMODULE& io_combase) {
+    if (!io_combase) io_combase = LoadLibraryW(L"combase.dll");
+    if (!io_combase) return false;
+    auto ro_init = reinterpret_cast<VioRoInitializeFn>(GetProcAddress(io_combase, "RoInitialize"));
+    auto mk_str = reinterpret_cast<VioWindowsCreateStringReferenceFn>(
+        GetProcAddress(io_combase, "WindowsCreateStringReference"));
+    auto get_factory = reinterpret_cast<VioRoGetActivationFactoryFn>(
+        GetProcAddress(io_combase, "RoGetActivationFactory"));
+    if (!ro_init || !mk_str || !get_factory) return false;
+    ro_init(1 /* RO_INIT_MULTITHREADED */);
+    // HSTRING_HEADER is 24 bytes on x64
+    alignas(8) uint8_t hstr_hdr[32]{};
+    void* hstr = nullptr;
+    const wchar_t* cls_name = L"Windows.Gaming.Input.Gamepad";
+    const UINT32 cls_len = static_cast<UINT32>(wcslen(cls_name));
+    if (FAILED(mk_str(cls_name, cls_len, hstr_hdr, &hstr)) || !hstr) return false;
+    // IID_IInspectable = {AF86E2E0-B12D-4c6a-9C5A-D7AA65101E90}
+    static const GUID kIidIInspectable = {0xAF86E2E0u, 0xB12Du, 0x4C6Au, {0x9Cu, 0x5Au, 0xD7u, 0xAAu, 0x65u, 0x10u, 0x1Eu, 0x90u}};
+    IUnknown* factory = nullptr;
+    if (SUCCEEDED(get_factory(hstr, kIidIInspectable, reinterpret_cast<void**>(&factory))) && factory) {
+        factory->Release();
+        return true;
+    }
+    return false;
+}
+
 struct PlatformWindow::Impl {
     bool headless = true;
     bool should_close = false;
     bool cursor_captured = false;
     bool escape_released_cursor = false;
     bool raw_mouse_registered = false;
+    bool raw_keyboard_registered = false;
+    bool raw_gamepad_registered = false;
+    bool wgi_available = false;
+    bool reprobe_gamepads = true;
+    uint32_t connected_gamepads = 0;
+    uint32_t hotplug_events = 0;
     int width = 1280;
     int height = 720;
     HWND hwnd = nullptr;
@@ -117,25 +176,32 @@ struct PlatformWindow::Impl {
     float last_mouse_x = 0.f;
     float last_mouse_y = 0.f;
     bool has_mouse = false;
+    HMODULE combase_mod = nullptr;
     HMODULE xinput_mod = nullptr;
     VioXInputGetStateFn xinput_get_state = nullptr;
     GamepadPrevState gp_prev{};
 
-    void LoadXInput() {
-        if (xinput_get_state) return;
-        xinput_mod = LoadLibraryW(L"xinput1_4.dll");
-        if (!xinput_mod) xinput_mod = LoadLibraryW(L"xinput9_1_0.dll");
-        if (xinput_mod) {
-            xinput_get_state = reinterpret_cast<VioXInputGetStateFn>(
-                GetProcAddress(xinput_mod, "XInputGetState"));
+    void LoadXInputAndWgi() {
+        if (!xinput_get_state) {
+            xinput_mod = LoadLibraryW(L"xinput1_4.dll");
+            if (!xinput_mod) xinput_mod = LoadLibraryW(L"xinput9_1_0.dll");
+            if (xinput_mod) {
+                xinput_get_state = reinterpret_cast<VioXInputGetStateFn>(
+                    GetProcAddress(xinput_mod, "XInputGetState"));
+            }
         }
+        wgi_available = ProbeWindowsGamingInputAvailable(combase_mod);
     }
 
-    void UnloadXInput() {
+    void UnloadXInputAndWgi() {
         xinput_get_state = nullptr;
         if (xinput_mod) {
             FreeLibrary(xinput_mod);
             xinput_mod = nullptr;
+        }
+        if (combase_mod) {
+            FreeLibrary(combase_mod);
+            combase_mod = nullptr;
         }
     }
 
@@ -221,18 +287,26 @@ intptr_t PlatformWindow::DispatchWin32Message(void* hwnd_ptr, uint32_t msg, uint
         case WM_MBUTTONUP:
             if (impl && impl->active_pc) impl->active_pc->OnKeyUp(EKeys::MiddleMouseButton);
             return 0;
+        case WM_INPUT_DEVICE_CHANGE:
+            if (impl && (wParam == GIDC_ARRIVAL || wParam == GIDC_REMOVAL)) {
+                impl->hotplug_events++;
+                impl->reprobe_gamepads = true;
+            }
+            return 0;
         case WM_INPUT:
-            if (impl && impl->active_pc && impl->cursor_captured) {
+            if (impl && impl->active_pc) {
                 UINT dwSize = 0;
                 GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &dwSize, sizeof(RAWINPUTHEADER));
-                if (dwSize > 0 && dwSize <= 256u) {
-                    alignas(8) BYTE lpb[256]{};
+                if (dwSize > 0 && dwSize <= 512u) {
+                    alignas(8) BYTE lpb[512]{};
                     if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, lpb, &dwSize, sizeof(RAWINPUTHEADER)) == dwSize) {
                         auto* raw = reinterpret_cast<const RAWINPUT*>(lpb);
-                        if (raw->header.dwType == RIM_TYPEMOUSE &&
+                        if (raw->header.dwType == RIM_TYPEMOUSE && impl->cursor_captured &&
                             (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
                             impl->active_pc->MouseDeltaX += static_cast<float>(raw->data.mouse.lLastX);
                             impl->active_pc->MouseDeltaY += static_cast<float>(raw->data.mouse.lLastY);
+                        } else if (raw->header.dwType == RIM_TYPEHID && impl->reprobe_gamepads) {
+                            impl->reprobe_gamepads = false;
                         }
                     }
                 }
@@ -273,7 +347,7 @@ static LRESULT CALLBACK OoovioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 PlatformWindow::PlatformWindow() : impl_(new Impl()) {}
 PlatformWindow::~PlatformWindow() {
     Destroy();
-    impl_->UnloadXInput();
+    impl_->UnloadXInputAndWgi();
     delete impl_;
 }
 
@@ -287,7 +361,7 @@ bool PlatformWindow::Create(const std::string& title, int width, int height, boo
     if (headless) return true;
 
     EnablePerMonitorDpiAwarenessOnce();
-    impl_->LoadXInput();
+    impl_->LoadXInputAndWgi();
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     static const wchar_t* kClassName = L"OoovioWindowClass";
@@ -315,13 +389,14 @@ bool PlatformWindow::Create(const std::string& title, int width, int height, boo
 
     SetWindowLongPtrW(impl_->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(impl_));
 
-    // Register Raw Input mouse for unclamped relative FPS camera deltas
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01; // Generic Desktop Controls
-    rid.usUsage = 0x02;     // Mouse
-    rid.dwFlags = 0;
-    rid.hwndTarget = impl_->hwnd;
-    impl_->raw_mouse_registered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE);
+    // Register Raw Input for mouse (unclamped FPS deltas), keyboard, and HID gamepads with hot-plug notifications
+    RAWINPUTDEVICE rids[3]{};
+    rids[0] = {0x01, 0x02, RIDEV_DEVNOTIFY, impl_->hwnd}; // Mouse
+    rids[1] = {0x01, 0x06, RIDEV_DEVNOTIFY, impl_->hwnd}; // Keyboard
+    rids[2] = {0x01, 0x05, RIDEV_DEVNOTIFY, impl_->hwnd}; // HID Gamepad
+    impl_->raw_mouse_registered = (RegisterRawInputDevices(&rids[0], 1, sizeof(RAWINPUTDEVICE)) == TRUE);
+    impl_->raw_keyboard_registered = (RegisterRawInputDevices(&rids[1], 1, sizeof(RAWINPUTDEVICE)) == TRUE);
+    impl_->raw_gamepad_registered = (RegisterRawInputDevices(&rids[2], 1, sizeof(RAWINPUTDEVICE)) == TRUE);
 
     ShowWindow(impl_->hwnd, SW_SHOW);
     UpdateWindow(impl_->hwnd);
@@ -335,6 +410,8 @@ void PlatformWindow::Destroy() {
         impl_->hwnd = nullptr;
     }
     impl_->raw_mouse_registered = false;
+    impl_->raw_keyboard_registered = false;
+    impl_->raw_gamepad_registered = false;
 }
 
 void PlatformWindow::PumpEvents(APlayerController* pc) {
@@ -356,26 +433,33 @@ void PlatformWindow::PumpEvents(APlayerController* pc) {
     }
     impl_->active_pc = nullptr;
 
-    // Poll XInput gamepads (Xbox / compatible controllers)
-    if (pc && impl_->xinput_get_state) {
+    // Poll XInput / WGI gamepads (Xbox & compatible controllers) with deadzone + hot-plug tracking
+    if (impl_->xinput_get_state) {
         GamepadInputState gp{};
+        uint32_t found = 0;
         for (DWORD idx = 0; idx < 4; ++idx) {
             VioXInputState st{};
             if (impl_->xinput_get_state(idx, &st) == ERROR_SUCCESS) {
-                gp.left_x = NormalizeThumb(st.Gamepad.sThumbLX);
-                gp.left_y = NormalizeThumb(st.Gamepad.sThumbLY);
-                gp.right_x = NormalizeThumb(st.Gamepad.sThumbRX);
-                gp.right_y = NormalizeThumb(st.Gamepad.sThumbRY);
-                gp.left_trigger = static_cast<float>(st.Gamepad.bLeftTrigger) / 255.0f;
-                gp.right_trigger = static_cast<float>(st.Gamepad.bRightTrigger) / 255.0f;
-                gp.face_bottom = (st.Gamepad.wButtons & kXInputBtnA) != 0;
-                gp.face_right  = (st.Gamepad.wButtons & kXInputBtnB) != 0;
-                gp.face_left   = (st.Gamepad.wButtons & kXInputBtnX) != 0;
-                gp.face_top    = (st.Gamepad.wButtons & kXInputBtnY) != 0;
-                break;
+                if (found == 0) {
+                    gp.left_x = ApplyAxisDeadzone(NormalizeThumb(st.Gamepad.sThumbLX));
+                    gp.left_y = ApplyAxisDeadzone(NormalizeThumb(st.Gamepad.sThumbLY));
+                    gp.right_x = ApplyAxisDeadzone(NormalizeThumb(st.Gamepad.sThumbRX));
+                    gp.right_y = ApplyAxisDeadzone(NormalizeThumb(st.Gamepad.sThumbRY));
+                    gp.left_trigger = static_cast<float>(st.Gamepad.bLeftTrigger) / 255.0f;
+                    gp.right_trigger = static_cast<float>(st.Gamepad.bRightTrigger) / 255.0f;
+                    gp.face_bottom = (st.Gamepad.wButtons & kXInputBtnA) != 0;
+                    gp.face_right  = (st.Gamepad.wButtons & kXInputBtnB) != 0;
+                    gp.face_left   = (st.Gamepad.wButtons & kXInputBtnX) != 0;
+                    gp.face_top    = (st.Gamepad.wButtons & kXInputBtnY) != 0;
+                }
+                found++;
             }
         }
-        ApplyGamepadStateToPlayerController(pc, gp, impl_->gp_prev);
+        impl_->connected_gamepads = found;
+        impl_->reprobe_gamepads = false;
+        if (pc) {
+            ApplyGamepadStateToPlayerController(pc, gp, impl_->gp_prev);
+        }
     }
 }
 
@@ -383,6 +467,20 @@ bool PlatformWindow::ShouldClose() const { return impl_->should_close; }
 void* PlatformWindow::GetNativeHandle() const { return static_cast<void*>(impl_->hwnd); }
 int PlatformWindow::Width() const { return impl_->width; }
 int PlatformWindow::Height() const { return impl_->height; }
+
+PlatformInputDiagnostics PlatformWindow::GetInputDiagnostics() const {
+    PlatformInputDiagnostics d{};
+    if (impl_) {
+        d.raw_mouse_registered = impl_->raw_mouse_registered;
+        d.raw_keyboard_registered = impl_->raw_keyboard_registered;
+        d.raw_gamepad_registered = impl_->raw_gamepad_registered;
+        d.xinput_loaded = (impl_->xinput_get_state != nullptr);
+        d.wgi_available = impl_->wgi_available;
+        d.connected_gamepads = impl_->connected_gamepads;
+        d.hotplug_events = impl_->hotplug_events;
+    }
+    return d;
+}
 
 } // namespace ooovio
 

@@ -28,8 +28,27 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <thread>
 #include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#ifndef WM_INPUT_DEVICE_CHANGE
+#define WM_INPUT_DEVICE_CHANGE 0x00FE
+#endif
+#ifndef GIDC_ARRIVAL
+#define GIDC_ARRIVAL 1
+#endif
+#ifndef GIDC_REMOVAL
+#define GIDC_REMOVAL 2
+#endif
 
 namespace fs = std::filesystem;
 
@@ -831,6 +850,168 @@ OOOVIO_TEST(WindowsNative_Vulkan13Win32SwapchainAndCudaInterop) {
     std::printf("  [Win32 Vulkan1.3] spirv=%u presents=%u vk_cuda_interop_max_err=%.6f\n",
                 st1.spirv_modules_compiled, st1.swapchain_presents, max_err);
 #endif
+}
+
+OOOVIO_TEST(WindowsNative_InputHotReloadWasapiAndMediaFoundation) {
+    // 1. Windowed PlatformWindow: Raw Input (mouse/keyboard/HID gamepad), XInput, WGI probe, hot-plug messages
+    {
+        PlatformWindow win;
+        const bool created = win.Create("ooovio-win-input-diag", 320, 180, false);
+        CHECK(created);
+        if (created) {
+            const PlatformInputDiagnostics d0 = win.GetInputDiagnostics();
+            std::printf("  [Win32 Input] raw_mouse=%d raw_kb=%d raw_gp=%d xinput=%d wgi=%d gp_count=%u\n",
+                        d0.raw_mouse_registered ? 1 : 0, d0.raw_keyboard_registered ? 1 : 0,
+                        d0.raw_gamepad_registered ? 1 : 0, d0.xinput_loaded ? 1 : 0,
+                        d0.wgi_available ? 1 : 0, d0.connected_gamepads);
+            CHECK(d0.raw_mouse_registered);
+            CHECK(d0.raw_keyboard_registered);
+            CHECK(d0.raw_gamepad_registered);
+            CHECK(d0.xinput_loaded);
+
+            void* hwnd = win.GetNativeHandle();
+            CHECK(hwnd != nullptr);
+            PlatformWindow::DispatchWin32Message(hwnd, WM_INPUT_DEVICE_CHANGE, GIDC_ARRIVAL, 0);
+            PlatformWindow::DispatchWin32Message(hwnd, WM_INPUT_DEVICE_CHANGE, GIDC_REMOVAL, 0);
+            const PlatformInputDiagnostics d1 = win.GetInputDiagnostics();
+            CHECK(d1.hotplug_events >= 2u);
+
+            UWorld* w = NewObject<UWorld>(nullptr, TEXT("WinInputDiagWorld"));
+            APlayerController* pc = w->SpawnActor<APlayerController>();
+            PlatformWindow::DispatchWin32Message(hwnd, WM_KEYDOWN, 'W', 0);
+            win.PumpEvents(pc);
+            PlatformWindow::DispatchWin32Message(hwnd, WM_KEYUP, 'W', 0);
+
+            GamepadInputState gs{};
+            gs.left_x = -0.8f; gs.left_y = 0.9f; gs.face_bottom = true; gs.right_trigger = 0.9f;
+            GamepadPrevState prev{};
+            ApplyGamepadStateToPlayerController(pc, gs, prev, 0.15f);
+            CHECK(prev.move_fwd && prev.move_left && prev.face_bottom && prev.right_trigger);
+
+            // Deadzone rejection check
+            GamepadInputState gz{};
+            gz.left_x = 0.05f; gz.left_y = -0.04f;
+            ApplyGamepadStateToPlayerController(pc, gz, prev, 0.15f);
+            CHECK(!prev.move_fwd && !prev.move_left && !prev.move_right);
+
+            win.Destroy();
+        }
+    }
+
+    // 2. 3x consecutive BuildProject + FVioModuleHotReloader::ReloadProjectModule (shadow DLL + PDB copy, zero locks)
+    {
+        const fs::path proj_dir = ooovio_test::TempFilePath("ooovio_win_hotreload_3x");
+        std::error_code ec;
+        fs::remove_all(proj_dir, ec);
+        const fs::path src_dir = proj_dir / "Source" / "HotMod";
+        fs::create_directories(src_dir, ec);
+        const fs::path uproj = proj_dir / "HotProj.uproject";
+        const fs::path cpp_file = src_dir / "HotMod.cpp";
+        {
+            std::ofstream up(uproj, std::ios::trunc);
+            up << "{\"FileVersion\":3,\"Modules\":[{\"Name\":\"HotMod\",\"Type\":\"Runtime\"}]}\n";
+        }
+
+        UWorld* w = NewObject<UWorld>(nullptr, FName(TEXT("WinHotReloadWorld")));
+        AActor* act = w->SpawnActor<AActor>(FVector(10.0, 20.0, 30.0), FRotator(0.0, 45.0, 0.0));
+        act->SetRootComponent(act->CreateDefaultSubobject<USceneComponent>(FName(TEXT("Root"))));
+        act->SetActorLocationAndRotation(FVector(10.0, 20.0, 30.0), FRotator(0.0, 45.0, 0.0));
+
+        FVioModuleHotReloader mhr;
+        std::set<std::string> seen_paths;
+        for (int iter = 1; iter <= 3; ++iter) {
+            {
+                std::ofstream cpp(cpp_file, std::ios::trunc);
+                cpp << "extern \"C\" __declspec(dllexport) int HotReloadTestVersion() { return " << iter << "; }\n";
+            }
+            const auto rep = mhr.ReloadProjectModule(uproj.string(), w);
+            if (!rep.ok) {
+                std::printf("  [Win32 HotReload iter=%d] error: %s\n", iter, rep.error.c_str());
+            }
+            CHECK(rep.ok);
+            CHECK(!rep.rolled_back);
+            CHECK_EQ(rep.version, static_cast<uint32_t>(iter));
+            CHECK(rep.restored_actors >= 1u);
+            CHECK(!rep.active_dylib_path.empty());
+            CHECK(seen_paths.insert(rep.active_dylib_path).second);
+            CHECK(rep.active_dylib_path.find(".ooovio_shadow") != std::string::npos);
+
+            fs::path shadow_pdb = fs::path(rep.active_dylib_path);
+            shadow_pdb.replace_extension(".pdb");
+            CHECK(fs::is_regular_file(shadow_pdb, ec));
+
+            // Load the shadow DLL and verify the freshly compiled version symbol
+            const std::string p_utf8 = rep.active_dylib_path;
+            const int wlen = MultiByteToWideChar(CP_UTF8, 0, p_utf8.c_str(), -1, nullptr, 0);
+            std::wstring p_w(wlen > 0 ? static_cast<size_t>(wlen - 1) : 0, L'\0');
+            if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, p_utf8.c_str(), -1, p_w.data(), wlen);
+            HMODULE hm = LoadLibraryW(p_w.c_str());
+            CHECK(hm != nullptr);
+            if (hm) {
+                using VerFn = int (*)();
+                auto fn = reinterpret_cast<VerFn>(GetProcAddress(hm, "HotReloadTestVersion"));
+                CHECK(fn != nullptr);
+                if (fn) CHECK_EQ(fn(), iter);
+                FreeLibrary(hm);
+            }
+            CHECK((act->GetActorLocation() - FVector(10.0, 20.0, 30.0)).Size() < 1e-3);
+        }
+        std::printf("  [Win32 HotReload] 3x reload passed with unique shadow DLLs + PDBs\n");
+        fs::remove_all(proj_dir, ec);
+    }
+
+    // 3. WASAPI 48 kHz backend query + start/stop
+    {
+        auto backends = AudioEngine::QueryAvailableBackends();
+        bool found_wasapi = false;
+        for (const auto& b : backends) {
+            if (b.backend == EVioAudioBackend::WASAPI) found_wasapi = true;
+        }
+        CHECK(found_wasapi);
+        auto& ae = AudioEngine::Get();
+        (void)ae.SelectBackend(EVioAudioBackend::WASAPI);
+        (void)ae.StartOutputDevice();
+        ae.StopOutputDevice();
+        CHECK(ae.SelectBackend(EVioAudioBackend::Null));
+    }
+
+    // 4. Media Foundation H.264 MP4 encode + decode round-trip
+    {
+        const int VW = 160, VH = 96;
+        std::vector<FVioVideoFrame> src(6);
+        for (int f = 0; f < 6; ++f) {
+            src[f].Width = VW; src[f].Height = VH;
+            src[f].RGBA8.resize(static_cast<size_t>(VW * VH * 4), 255u);
+            for (int y = 0; y < VH; ++y) {
+                for (int x = 0; x < VW; ++x) {
+                    const size_t o = static_cast<size_t>((y * VW + x) * 4);
+                    src[f].RGBA8[o + 0] = static_cast<uint8_t>((f < 3) ? 200 : 30);
+                    src[f].RGBA8[o + 1] = static_cast<uint8_t>((x * 2) % 255);
+                    src[f].RGBA8[o + 2] = static_cast<uint8_t>((f < 3) ? 30 : 210);
+                    src[f].RGBA8[o + 3] = 255u;
+                }
+            }
+        }
+        const std::string mp4 = ooovio_test::TempFilePath("ooovio_win_mf_b2_roundtrip.mp4");
+        std::error_code ec;
+        fs::remove(mp4, ec);
+        if (EncodeTestMp4VideoHardware(mp4, src, 30.0f)) {
+            CHECK(fs::is_regular_file(mp4, ec) && fs::file_size(mp4) > 512u);
+            std::vector<FVioVideoFrame> dec;
+            float fps = 0.0f;
+            CHECK(DecodeVideoFileHardware(mp4, dec, fps, 16));
+            CHECK(dec.size() >= 3u);
+            CHECK_EQ(dec[0].Width, VW);
+            CHECK_EQ(dec[0].Height, VH);
+            std::printf("  [Win32 MediaFoundation] encoded+decoded %zu frames (%dx%d %.1ffps)\n",
+                        dec.size(), dec[0].Width, dec[0].Height, fps);
+        } else if (ooovio_test::RequireLiveGpu()) {
+            CHECK(false);
+        } else {
+            std::printf("  [SKIP] Media Foundation H.264 MFT unavailable on host\n");
+        }
+        fs::remove(mp4, ec);
+    }
 }
 
 #endif // _WIN32

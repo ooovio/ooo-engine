@@ -104,6 +104,7 @@ struct FVioX64JitBlock {
     bool is_simd_batch = false;
     bool is_pcg_kernel = false;
     bool uses_avx2 = false;
+    bool uses_avx512 = false;
     EVioNeonVecOp vec_op = EVioNeonVecOp::Add;
     EVioPcgJitKernelOp pcg_op = EVioPcgJitKernelOp::PcgHashNoiseBatch;
 
@@ -149,6 +150,7 @@ public:
 
     static bool IsSupportedOnHost();
     static bool HostSupportsAvx2();
+    static bool HostSupportsAvx512F();
     static bool IsPureNumericProgram(const FVioRegProgram& prog);
 
     static std::shared_ptr<FVioX64JitBlock> Compile(const FVioRegProgram& prog,

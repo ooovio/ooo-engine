@@ -9,6 +9,7 @@
 #include "ooovio/rhi_cuda.h"
 #include "ooovio/rhi_dx12.h"
 #include "ooovio/rhi_vulkan.h"
+#include "ooovio/vio_gpu_scene.h"
 #include "ooovio/vio_media.h"
 #include "ooovio/vio_meshlet.h"
 #include "ooovio/vio_pcg.h"
@@ -598,6 +599,202 @@ OOOVIO_TEST(WindowsNative_AudioMediaWindowWatcherJit) {
         auto b2 = cache.CompileOrGet(sid, 2ULL, p, &cms, &swapped);
         CHECK(b2 != nullptr && swapped && cache.HotSwapCount() == 1u);
     }
+}
+
+OOOVIO_TEST(WindowsNative_Dx12VisBufSm66BindlessAndPersistentPerf) {
+    DX12DeviceInfo info = QueryDX12DeviceInfo();
+    if (!info.available) {
+        OOOVIO_SKIP_TEST("WindowsNative_Dx12VisBufSm66BindlessAndPersistentPerf: no live hardware DX12 GPU");
+    }
+
+    auto dev = CreateDX12RHIDevice();
+    CHECK(dev != nullptr);
+    CHECK(dev->Initialize(1280, 720, true, nullptr));
+    CHECK(dev->SupportsVisibilityBuffer());
+    CHECK(dev->SupportsVisBufBindlessSm66());
+
+    // Build meshlet cube + off-frustum cube to verify GPU task frustum culling
+    std::vector<GpuVertex> cv;
+    std::vector<uint32_t> ci;
+    WinMakeCube(60.0f, 220, 140, 80, cv, ci);
+    std::vector<FVector3f> pos(cv.size());
+    std::vector<FVector3f> nrm(cv.size());
+    std::vector<FVector2f> uvs(cv.size());
+    std::vector<FColor> cols(cv.size());
+    for (size_t i = 0; i < cv.size(); ++i) {
+        pos[i] = FVector3f(cv[i].pos[0], cv[i].pos[1], cv[i].pos[2]);
+        nrm[i] = FVector3f(cv[i].normal[0] / 32767.f, cv[i].normal[1] / 32767.f, cv[i].normal[2] / 32767.f);
+        uvs[i] = FVector2f(cv[i].u, cv[i].v);
+        cols[i] = FColor(cv[i].color[0], cv[i].color[1], cv[i].color[2], 255);
+    }
+    FVioMeshletMesh mm;
+    BuildMeshlets(pos.data(), static_cast<uint32_t>(pos.size()),
+                  ci.data(), static_cast<uint32_t>(ci.size()), mm, 64, 128);
+    mm.lod_positions = pos;
+    mm.lod_normals = nrm;
+    mm.lod_uvs = uvs;
+    mm.lod_colors = cols;
+    CHECK(!mm.meshlets.empty());
+
+    Uuid7 cube_id = Uuid7::New();
+    CHECK(dev->UploadStaticMesh(cube_id, cv.data(), static_cast<uint32_t>(cv.size()),
+                                ci.data(), static_cast<uint32_t>(ci.size()), 1u));
+    CHECK(dev->UploadMeshletMesh(cube_id, mm));
+
+    // Simple camera at (-300, 0, 120) looking at (0, 0, 60)
+    GpuFrameConstants fc{};
+    const FVector eye(-300.0, 0.0, 120.0);
+    const FVector target(0.0, 0.0, 60.0);
+    const GpuMat4 view_m = MakeLookAtMatrixZUp(eye, target, FVector(0.0, 0.0, 1.0));
+    const GpuMat4 proj_m = MakePerspectiveMatrixZUp(60.0f, 1280.f / 720.f, 5.0f, 50000.0f);
+    fc.view_proj = MultiplyMat4(proj_m, view_m);
+    fc.inv_view_proj = InvertMat4(fc.view_proj);
+    fc.prev_view_proj = fc.view_proj;
+    fc.camera_pos[0] = static_cast<float>(eye.X);
+    fc.camera_pos[1] = static_cast<float>(eye.Y);
+    fc.camera_pos[2] = static_cast<float>(eye.Z);
+    fc.sun_dir[0] = -0.4f; fc.sun_dir[1] = 0.3f; fc.sun_dir[2] = 0.86f; fc.sun_dir[3] = 3.0f;
+    fc.sun_color[0] = fc.sun_color[1] = fc.sun_color[2] = fc.sun_color[3] = 1.0f;
+    fc.sky_color[0] = 0.3f; fc.sky_color[1] = 0.5f; fc.sky_color[2] = 0.9f; fc.sky_color[3] = 1.0f;
+    fc.scene_tint[0] = fc.scene_tint[1] = fc.scene_tint[2] = fc.scene_tint[3] = 1.0f;
+
+    std::vector<RenderDrawItem> draws(16);
+    for (size_t i = 0; i < draws.size(); ++i) {
+        draws[i].mesh_id = cube_id;
+        // First 8 draws on-screen, last 8 far behind camera (culled by GPU visbuf_build_tasks_cs)
+        const float px = (i < 8) ? 0.0f : -5000.0f;
+        const float py = (i < 8) ? (static_cast<float>(static_cast<int>(i) - 4) * 90.0f) : 0.0f;
+        draws[i].uniforms.model = WinMakeTranslate(px, py, 60.0f);
+        draws[i].uniforms.base_color[0] = 0.85f; draws[i].uniforms.base_color[1] = 0.55f;
+        draws[i].uniforms.base_color[2] = 0.30f; draws[i].uniforms.base_color[3] = 1.0f;
+        draws[i].uniforms.material_params[0] = 0.35f;
+        draws[i].uniforms.material_params[1] = 0.1f;
+    }
+
+    dev->SetVisibilityBufferEnabled(true);
+
+    // 1. SM 6.6 ResourceDescriptorHeap bindless path
+    dev->SetVisBufBindlessSm66Enabled(true);
+    CHECK(dev->IsVisBufBindlessSm66Enabled());
+    CHECK(dev->RenderFrame(fc, draws, {}, nullptr)); // warmup (allocates persistent pools once)
+    CHECK(dev->RenderFrame(fc, draws, {}, nullptr)); // steady-state (0 transient allocs)
+    const GpuVisBufStats st66 = dev->LastVisBufStats();
+    CHECK(st66.sm66_bindless_active);
+    CHECK(st66.gpu_indirect_tasks);
+    CHECK_EQ(st66.transient_allocs_last_frame, 0u);
+    CHECK_EQ(st66.persistent_pool_meshes, 1u);
+    CHECK(st66.sw_tris_rasterized > 0u);
+    CHECK(st66.visbuf_pixels_shaded > 0u);
+    CHECK(st66.tasks_culled > 0u);
+    std::vector<uint8_t> img66; int w66 = 0, h66 = 0;
+    CHECK(dev->ReadbackColorRGBA8(img66, w66, h66));
+
+    // 2. SM 6.5 bounded descriptor-table fallback path
+    dev->SetVisBufBindlessSm66Enabled(false);
+    CHECK(!dev->IsVisBufBindlessSm66Enabled());
+    CHECK(dev->RenderFrame(fc, draws, {}, nullptr));
+    const GpuVisBufStats st65 = dev->LastVisBufStats();
+    CHECK(!st65.sm66_bindless_active);
+    CHECK(st65.gpu_indirect_tasks);
+    CHECK_EQ(st65.transient_allocs_last_frame, 0u);
+    CHECK_EQ(st65.sw_tris_rasterized, st66.sw_tris_rasterized);
+    CHECK_EQ(st65.visbuf_pixels_shaded, st66.visbuf_pixels_shaded);
+    std::vector<uint8_t> img65; int w65 = 0, h65 = 0;
+    CHECK(dev->ReadbackColorRGBA8(img65, w65, h65));
+    CHECK_EQ(w66, w65);
+    CHECK_EQ(h66, h65);
+    CHECK_EQ(img66.size(), img65.size());
+    int max_diff = 0;
+    for (size_t i = 0; i < img66.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs(int(img66[i]) - int(img65[i])));
+    }
+    CHECK(max_diff <= 2);
+
+    // 3. Steady-state 20-frame performance check on SM 6.6 path (< 10 ms/frame vs legacy 215.9 ms)
+    dev->SetVisBufBindlessSm66Enabled(true);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 20; ++f) {
+        CHECK(dev->RenderFrame(fc, draws, {}, nullptr));
+    }
+    const double avg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20.0;
+    double vb_gpu_ms = 0.0;
+    double total_gpu_ms = 0.0;
+    std::string pass_summary;
+    for (const auto& pt : dev->LastPassTimings()) {
+        total_gpu_ms += pt.gpu_ms;
+        if (pt.name == "VioVisBuf_SW_Classify_Shade") vb_gpu_ms = pt.gpu_ms;
+        pass_summary += " " + pt.name + "=" + std::to_string(pt.gpu_ms).substr(0, 5) + "ms";
+    }
+    std::printf("  [DX12 VisBuf SM6.6] avg=%.2fms/frame last_frame_gpu=%.3fms vb_gpu=%.3fms total_gpu=%.3fms vis_tasks=%u culled=%u tris=%u shaded_px=%u allocs=%u max_diff_vs_sm65=%d\n",
+                avg_ms, dev->LastFrameGpuMs(), vb_gpu_ms, total_gpu_ms, st66.meshlets_sw, st66.tasks_culled, st66.sw_tris_rasterized,
+                st66.visbuf_pixels_shaded, st66.transient_allocs_last_frame, max_diff);
+    std::printf("  [DX12 VisBuf Passes]%s\n", pass_summary.c_str());
+    CHECK(avg_ms < 10.0);
+
+    dev->Shutdown();
+}
+
+OOOVIO_TEST(WindowsNative_Dx12GpuSceneRing100kDirtyStreaming) {
+    DX12DeviceInfo info = QueryDX12DeviceInfo();
+    if (!info.available) {
+        OOOVIO_SKIP_TEST("WindowsNative_Dx12GpuSceneRing100kDirtyStreaming: no live hardware DX12 GPU");
+    }
+
+    auto dev = CreateDX12RHIDevice();
+    CHECK(dev != nullptr);
+    CHECK(dev->Initialize(320, 180, true, nullptr));
+
+    constexpr uint32_t kInstanceCount = 100000u;
+    FVioGpuSceneBuffer scene;
+    scene.Reserve(kInstanceCount);
+    std::vector<Uuid7> ids(kInstanceCount);
+    for (uint32_t i = 0; i < kInstanceCount; ++i) {
+        ids[i] = Uuid7::New();
+        scene.UpsertInstance(ids[i],
+                             FTransform(FRotator::ZeroRotator, FVector(static_cast<double>(i % 500u) * 100.0,
+                                                                       static_cast<double>(i / 500u) * 100.0, 0.0)),
+                             FVector::ZeroVector, 50.0f, i & 7u, i & 3u, i + 1u);
+    }
+
+    // Initial full upload (100k * 128B = ~12.8 MB)
+    CHECK(dev->SyncGpuSceneBuffer(scene));
+    const GpuSceneRingStats s0 = dev->LastGpuSceneRingStats();
+    CHECK(s0.capacity_instances >= kInstanceCount);
+    CHECK_EQ(s0.active_instances, kInstanceCount);
+    CHECK_EQ(s0.last_dirty_instances, kInstanceCount);
+    CHECK(s0.srv_descriptor_index > 0u);
+    const uint32_t stable_srv = s0.srv_descriptor_index;
+
+    // 250 dirty updates across 150 frames (~16.78 MiB total > 16 MiB ring -> forces ring wraparound without descriptor leaks)
+    uint64_t total_dirty_mutated = 0;
+    for (uint32_t f = 0; f < 150u; ++f) {
+        const uint32_t base = (f * 250u) % kInstanceCount;
+        for (uint32_t k = 0; k < 250u; ++k) {
+            const uint32_t idx = (base + k) % kInstanceCount;
+            CHECK(scene.UpdateTransform(ids[idx], FTransform(FRotator::ZeroRotator,
+                                                             FVector(static_cast<double>(idx % 500u) * 100.0,
+                                                                     static_cast<double>(idx / 500u) * 100.0,
+                                                                     static_cast<double>(f + 1u) * 5.0))));
+        }
+        total_dirty_mutated += 250u;
+        CHECK(dev->SyncGpuSceneBuffer(scene));
+        const GpuSceneRingStats sf = dev->LastGpuSceneRingStats();
+        CHECK_EQ(sf.srv_descriptor_index, stable_srv);
+        CHECK_EQ(sf.last_dirty_instances, 250u);
+        CHECK(sf.last_dirty_ranges <= 2u);
+    }
+
+    const GpuSceneRingStats s_end = dev->LastGpuSceneRingStats();
+    CHECK_EQ(s_end.total_dirty_uploads, kInstanceCount + total_dirty_mutated);
+    CHECK(s_end.ring_bytes_uploaded > 16ULL * 1024ULL * 1024ULL);
+    CHECK(s_end.ring_wraps >= 1u);
+    std::printf("  [DX12 GpuScene Ring] cap=%u active=%u total_uploads=%llu ring_mb=%.2f wraps=%u srv=%u\n",
+                s_end.capacity_instances, s_end.active_instances,
+                static_cast<unsigned long long>(s_end.total_dirty_uploads),
+                static_cast<double>(s_end.ring_bytes_uploaded) / (1024.0 * 1024.0),
+                s_end.ring_wraps, s_end.srv_descriptor_index);
+
+    dev->Shutdown();
 }
 
 OOOVIO_TEST(WindowsNative_Vulkan13Win32SwapchainAndCudaInterop) {

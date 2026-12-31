@@ -14,6 +14,7 @@
 #undef PlaySound
 #include "ue/Engine/Engine.h"
 #include "ue/Hash/Blake3.h"
+#include "ooovio/vio_gpu_scene.h"
 #include "ooovio/vio_virtual_texture.h"
 #include "ooovio/vio_volumetrics_fluid.h"
 #include "ooovio/vio_vsm.h"
@@ -68,7 +69,9 @@ struct alignas(16) VisBufDrawDescData {
     float mat_params[4];
     uint32_t mesh_offsets[4];
     uint32_t tex_indices[4];
+    uint32_t meshlet_range[4]; // x=local_meshlet_count, y=prefix_meshlet_start, z=draw_idx, w=pad
 };
+static_assert(sizeof(VisBufDrawDescData) == 144, "VisBufDrawDescData must match HLSL VisBufDrawDescHlsl");
 
 struct alignas(16) VisBufSwTaskData {
     uint32_t draw_idx;
@@ -91,7 +94,11 @@ struct alignas(16) VisBufCBData {
     float sun_col[4];
     float sky_col[4];
     GpuMat4 view_proj;
+    float frustum_planes[6][4];
+    uint32_t bindless_indices[4];
+    uint32_t bindless_indices2[4];
 };
+static_assert(sizeof(VisBufCBData) == 288, "VisBufCBData must match HLSL VisBufCB");
 
 struct alignas(16) SparseSdfCBData {
     float grid_min_voxel[4];
@@ -656,6 +663,18 @@ public:
         dxc_.Initialize();
         hlsl_source_ = ReadTextFile(GetDX12ShaderSourcePath());
 
+        // Detect Shader Model 6.6 + Resource Binding Tier 3 for ResourceDescriptorHeap bindless VisBuf
+        {
+            D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+            D3D12_FEATURE_DATA_D3D12_OPTIONS opts0{};
+            const bool has_sm66 = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+                                  sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+            const bool has_tier3 = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts0, sizeof(opts0))) &&
+                                   opts0.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+            visbuf_sm66_supported_ = (has_sm66 && has_tier3);
+            visbuf_sm66_enabled_ = visbuf_sm66_supported_;
+        }
+
         // Default disk DXIL cache path under temp dir unless overridden
         if (shader_cache_path_.empty()) {
             std::error_code ec;
@@ -891,7 +910,41 @@ public:
         rt_refl_ao_raw_.Reset(); rt_refl_ao_hist_[0].Reset(); rt_refl_ao_hist_[1].Reset();
         rt_temporal_valid_ = false; rt_restir_idx_ = 0; rt_svgf_idx_ = 0; rt_refl_ao_idx_ = 0;
         visbuf_sw_depth_.Reset(); visbuf_sw_vis_.Reset(); visbuf_tiles_.Reset();
-        visbuf_stats_buf_.Reset(); visbuf_stats_rb_.Reset();
+        visbuf_stats_buf_.Reset();
+        vb_zero_stats_buf_.Reset();
+        vb_indirect_args_buf_.Reset();
+        vb_init_indirect_buf_.Reset();
+        for (int i = 0; i < 2; ++i) {
+            if (visbuf_stats_rb_[i] && visbuf_stats_mapped_[i]) {
+                visbuf_stats_rb_[i]->Unmap(0, nullptr);
+            }
+            visbuf_stats_rb_[i].Reset();
+            visbuf_stats_mapped_[i] = nullptr;
+            visbuf_stats_fence_[i] = 0;
+            visbuf_stats_pending_[i] = false;
+        }
+        if (vb_cb_buf_ && vb_cb_mapped_) vb_cb_buf_->Unmap(0, nullptr);
+        vb_cb_buf_.Reset(); vb_cb_mapped_ = nullptr;
+        if (vb_draws_buf_ && vb_draws_mapped_) vb_draws_buf_->Unmap(0, nullptr);
+        vb_draws_buf_.Reset(); vb_draws_mapped_ = nullptr; vb_draws_cap_ = 0;
+        vb_tasks_buf_.Reset(); vb_tasks_cap_ = 0;
+        vb_pool_verts_.Reset(); vb_pool_verts_cap_ = 0; vb_pool_verts_count_ = 0;
+        vb_pool_meshlets_.Reset(); vb_pool_meshlets_cap_ = 0; vb_pool_meshlets_count_ = 0;
+        vb_pool_mverts_.Reset(); vb_pool_mverts_cap_ = 0; vb_pool_mverts_count_ = 0;
+        vb_pool_mtris_.Reset(); vb_pool_mtris_cap_ = 0; vb_pool_mtris_count_ = 0;
+        vb_mesh_pool_allocs_.clear();
+        vb_draw_list_scratch_.clear();
+        if (gpu_scene_upload_ring_ && gpu_scene_ring_mapped_) gpu_scene_upload_ring_->Unmap(0, nullptr);
+        gpu_scene_upload_ring_.Reset(); gpu_scene_ring_mapped_ = nullptr;
+        gpu_scene_ring_size_ = 0; gpu_scene_ring_head_ = 0;
+        gpu_scene_buf_.Reset(); gpu_scene_capacity_ = 0;
+        gpu_scene_srv_index_ = UINT_MAX;
+        vb_srv_draws_ = vb_srv_tasks_ = vb_srv_meshlets_ = vb_srv_mverts_ = vb_srv_mtris_ = vb_srv_verts_ = UINT_MAX;
+        last_gpu_scene_stats_ = {};
+        visbuf_dispatch_cmd_sig_.Reset();
+        visbuf_build_tasks_pso_.Reset(); visbuf_build_tasks_rs_.Reset();
+        visbuf_sw_raster_sm66_pso_.Reset(); visbuf_raster_sm66_rs_.Reset();
+        visbuf_shade_sm66_pso_.Reset(); visbuf_shade_sm66_rs_.Reset();
         frame_cb_.Reset(); mpc_cb_.Reset(); ibl_cb_.Reset();
         point_shadow_cb_.Reset(); surface_cache_cb_.Reset();
         cluster_info_cb_.Reset(); clouds_cb_.Reset(); fluid_vol_cb_.Reset(); sdf_gi_cb_.Reset();
@@ -1243,6 +1296,7 @@ public:
             }
             mesh_cache_.erase(it);
         }
+        vb_mesh_pool_allocs_.erase(mesh_id);
     }
 
     uint64_t AllocatedGpuBytes() const override { return allocated_gpu_bytes_; }
@@ -1711,20 +1765,20 @@ public:
             }
         }
 
-        // Update optional Wave 7/8 VisBuf pass buffers before recording frame commands
-        ComPtr<ID3D12Resource> vb_cb_buf, vb_draws_buf, vb_tasks_buf, vb_meshlets_buf, vb_mverts_buf, vb_mtris_buf, vb_verts_buf;
-        uint32_t vb_task_count = 0, vb_draw_count = 0;
+        // Update persistent Wave 7/8 VisBuf buffers (Issue #23 & #21) — ZERO per-frame allocations on steady state
+        uint32_t vb_cand_meshlets = 0, vb_draw_count = 0, vb_transient_allocs = 0;
+        const bool use_visbuf_indirect = (visbuf_build_tasks_pso_ && visbuf_dispatch_cmd_sig_);
+        const bool use_visbuf_sm66 = (visbuf_sm66_supported_ && visbuf_sm66_enabled_ &&
+                                      visbuf_sw_raster_sm66_pso_ && visbuf_shade_sm66_pso_);
         if (run_visbuf) {
-            std::vector<VisBufDrawDescData> vb_draws;
-            std::vector<VisBufSwTaskData> vb_tasks;
-            std::vector<FVioMeshlet> vb_meshlets;
-            std::vector<uint32_t> vb_mverts;
-            std::vector<uint32_t> vb_mtris;
-            std::vector<VisBufVertexData> vb_verts;
+            vb_draw_list_scratch_.clear();
             for (const auto& d : draws) {
                 auto mit = meshlet_cache_.find(d.mesh_id);
                 if (mit == meshlet_cache_.end() || mit->second.cpu.meshlets.empty() || mit->second.verts.empty()) continue;
                 const auto& cm = mit->second;
+                VisBufPoolAlloc alloc{};
+                if (!EnsureVisBufMeshInPool(d.mesh_id, cm, alloc, vb_transient_allocs)) continue;
+
                 VisBufDrawDescData dd{};
                 dd.model = d.uniforms.model;
                 std::memcpy(dd.base_color, d.uniforms.base_color, sizeof(dd.base_color));
@@ -1732,53 +1786,63 @@ public:
                 dd.mat_params[1] = d.uniforms.material_params[0]; // roughness
                 dd.mat_params[2] = d.uniforms.material_params[2]; // wet
                 dd.mat_params[3] = d.uniforms.material_flags[2];
-                dd.mesh_offsets[0] = static_cast<uint32_t>(vb_verts.size());
-                dd.mesh_offsets[1] = static_cast<uint32_t>(vb_meshlets.size());
-                dd.mesh_offsets[2] = static_cast<uint32_t>(vb_mverts.size());
-                dd.mesh_offsets[3] = static_cast<uint32_t>(vb_mtris.size());
-                dd.tex_indices[3] = static_cast<uint32_t>(vb_draws.size() & 31u);
-                uint32_t di = static_cast<uint32_t>(vb_draws.size());
-                vb_draws.push_back(dd);
-
-                vb_verts.insert(vb_verts.end(), cm.verts.begin(), cm.verts.end());
-                vb_mverts.insert(vb_mverts.end(), cm.cpu.meshlet_vertices.begin(), cm.cpu.meshlet_vertices.end());
-                vb_mtris.insert(vb_mtris.end(), cm.mtris_u32.begin(), cm.mtris_u32.end());
-                for (uint32_t mi = 0; mi < static_cast<uint32_t>(cm.cpu.meshlets.size()); ++mi) {
-                    uint32_t gm = static_cast<uint32_t>(vb_meshlets.size());
-                    vb_meshlets.push_back(cm.cpu.meshlets[mi]);
-                    vb_tasks.push_back({di, mi, gm, 0u});
-                }
+                dd.mesh_offsets[0] = alloc.vert_off;
+                dd.mesh_offsets[1] = alloc.meshlet_off;
+                dd.mesh_offsets[2] = alloc.mvert_off;
+                dd.mesh_offsets[3] = alloc.mtri_off;
+                dd.tex_indices[0] = 0u; // keeps SM 6.6 bindless path visually identical to SM 6.5 unless explicitly bound
+                dd.tex_indices[3] = static_cast<uint32_t>(vb_draw_list_scratch_.size() & 31u);
+                dd.meshlet_range[0] = alloc.meshlet_count;
+                dd.meshlet_range[1] = vb_cand_meshlets;
+                dd.meshlet_range[2] = static_cast<uint32_t>(vb_draw_list_scratch_.size());
+                dd.meshlet_range[3] = 0u;
+                vb_cand_meshlets += alloc.meshlet_count;
+                vb_draw_list_scratch_.push_back(dd);
             }
-            if (!vb_tasks.empty()) {
-                vb_draw_count = static_cast<uint32_t>(vb_draws.size());
-                vb_task_count = std::min<uint32_t>(static_cast<uint32_t>(vb_tasks.size()), 4096u);
-                auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
-                auto uploadBuf = [&](const void* src, size_t bytes, ComPtr<ID3D12Resource>& out) {
-                    auto rd = MakeBufferDesc(std::max<UINT64>(bytes, 16u));
-                    device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&out));
-                    void* mp = nullptr;
-                    if (out && SUCCEEDED(out->Map(0, nullptr, &mp))) { std::memcpy(mp, src, bytes); out->Unmap(0, nullptr); }
-                };
-                VisBufCBData vcb{};
-                vcb.dims_counts[0] = static_cast<uint32_t>(width_);
-                vcb.dims_counts[1] = static_cast<uint32_t>(height_);
-                vcb.dims_counts[2] = vb_task_count;
-                vcb.dims_counts[3] = vb_draw_count;
-                vcb.tile_flags[0] = (static_cast<uint32_t>(width_) + 15u) / 16u;
-                vcb.tile_flags[1] = (static_cast<uint32_t>(height_) + 15u) / 16u;
-                vcb.tile_flags[3] = (visbuf_depth_resolve_ ? 1u : 0u);
-                std::memcpy(vcb.cam_pos, frame.camera_pos, 12); vcb.cam_pos[3] = frame.sun_dir[3];
-                std::memcpy(vcb.sun_dir, frame.sun_dir, 12); vcb.sun_dir[3] = frame.sun_color[3];
-                std::memcpy(vcb.sun_col, frame.sun_color, 16);
-                std::memcpy(vcb.sky_col, frame.sky_color, 16);
-                vcb.view_proj = frame.view_proj;
-                uploadBuf(&vcb, sizeof(vcb), vb_cb_buf);
-                uploadBuf(vb_draws.data(), vb_draws.size() * sizeof(VisBufDrawDescData), vb_draws_buf);
-                uploadBuf(vb_tasks.data(), vb_task_count * sizeof(VisBufSwTaskData), vb_tasks_buf);
-                uploadBuf(vb_meshlets.data(), vb_meshlets.size() * sizeof(FVioMeshlet), vb_meshlets_buf);
-                uploadBuf(vb_mverts.data(), vb_mverts.size() * sizeof(uint32_t), vb_mverts_buf);
-                uploadBuf(vb_mtris.data(), vb_mtris.size() * sizeof(uint32_t), vb_mtris_buf);
-                uploadBuf(vb_verts.data(), vb_verts.size() * sizeof(VisBufVertexData), vb_verts_buf);
+            if (vb_cand_meshlets > 0u && use_visbuf_indirect) {
+                vb_draw_count = static_cast<uint32_t>(vb_draw_list_scratch_.size());
+                if (!EnsureVisBufFrameBuffers(vb_draw_count, vb_cand_meshlets, vb_transient_allocs)) {
+                    vb_cand_meshlets = 0u;
+                } else {
+                    std::memcpy(vb_draws_mapped_, vb_draw_list_scratch_.data(),
+                                static_cast<size_t>(vb_draw_count) * sizeof(VisBufDrawDescData));
+                    VisBufCBData vcb{};
+                    vcb.dims_counts[0] = static_cast<uint32_t>(width_);
+                    vcb.dims_counts[1] = static_cast<uint32_t>(height_);
+                    vcb.dims_counts[2] = 0u; // driven by GPU ExecuteIndirect count
+                    vcb.dims_counts[3] = vb_draw_count;
+                    vcb.tile_flags[0] = (static_cast<uint32_t>(width_) + 15u) / 16u;
+                    vcb.tile_flags[1] = (static_cast<uint32_t>(height_) + 15u) / 16u;
+                    vcb.tile_flags[3] = (visbuf_depth_resolve_ ? 1u : 0u);
+                    std::memcpy(vcb.cam_pos, frame.camera_pos, 12); vcb.cam_pos[3] = frame.sun_dir[3];
+                    std::memcpy(vcb.sun_dir, frame.sun_dir, 12); vcb.sun_dir[3] = frame.sun_color[3];
+                    std::memcpy(vcb.sun_col, frame.sun_color, 16);
+                    std::memcpy(vcb.sky_col, frame.sky_color, 16);
+                    vcb.view_proj = frame.view_proj;
+                    const float* m = frame.view_proj.m;
+                    auto setVbPlane = [&](int idx, float a, float b, float c, float d) {
+                        float inv = 1.0f / std::max(std::sqrt(a * a + b * b + c * c), 1e-6f);
+                        vcb.frustum_planes[idx][0] = a * inv;
+                        vcb.frustum_planes[idx][1] = b * inv;
+                        vcb.frustum_planes[idx][2] = c * inv;
+                        vcb.frustum_planes[idx][3] = d * inv;
+                    };
+                    setVbPlane(0, m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]);
+                    setVbPlane(1, m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]);
+                    setVbPlane(2, m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]);
+                    setVbPlane(3, m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]);
+                    setVbPlane(4, m[2],        m[6],        m[10],         m[14]);
+                    setVbPlane(5, m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]);
+                    vcb.bindless_indices[0] = vb_srv_draws_;
+                    vcb.bindless_indices[1] = vb_srv_tasks_;
+                    vcb.bindless_indices[2] = vb_srv_meshlets_;
+                    vcb.bindless_indices[3] = vb_srv_mverts_;
+                    vcb.bindless_indices2[0] = vb_srv_mtris_;
+                    vcb.bindless_indices2[1] = vb_srv_verts_;
+                    vcb.bindless_indices2[2] = vb_tasks_cap_;
+                    vcb.bindless_indices2[3] = vb_cand_meshlets;
+                    std::memcpy(vb_cb_mapped_, &vcb, sizeof(vcb));
+                }
             }
         }
 
@@ -3606,51 +3670,76 @@ public:
             cmd_list_->OMSetRenderTargets(1, &rtv_handle, FALSE, &dsv_handle);
         }
 
-        // Pass 3: Optional Wave 7/8 Uber-Material VioVisBuf (Clear -> SW Micro-Tri Raster -> 16x16 Classify -> Shade)
-        if (run_visbuf && vb_task_count > 0 && vb_cb_buf) {
+        // Pass 3: Persistent Wave 7/8 Uber-Material VioVisBuf (GPU Task/Cull -> Clear -> ExecuteIndirect SW Raster [SM6.6/SM6.5] -> Classify -> Shade [SM6.6/SM6.5])
+        if (run_visbuf && vb_cand_meshlets > 0u && vb_cb_buf_ && use_visbuf_indirect) {
             const int ts_vb = tsBegin("VioVisBuf_SW_Classify_Shade");
             auto hToUav = MakeTransition(hdr_color_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             cmd_list_->ResourceBarrier(1, &hToUav);
-            // Reset GPU stats buffer (4 x uint32)
-            auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
-            auto zrd = MakeBufferDesc(16u);
-            ComPtr<ID3D12Resource> zero_stats;
-            if (SUCCEEDED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &zrd,
-                                                           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&zero_stats)))) {
-                void* zp = nullptr;
-                if (SUCCEEDED(zero_stats->Map(0, nullptr, &zp))) { std::memset(zp, 0, 16u); zero_stats->Unmap(0, nullptr); }
-                auto stToDest = MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-                cmd_list_->ResourceBarrier(1, &stToDest);
-                cmd_list_->CopyBufferRegion(visbuf_stats_buf_.Get(), 0, zero_stats.Get(), 0, 16u);
-                auto stToUav = MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                cmd_list_->ResourceBarrier(1, &stToUav);
-                transient_bufs.push_back(std::move(zero_stats));
-            }
 
-            // Clear
+            // Reset GPU stats & indirect args from persistent zero/init upload buffers (zero transient allocs!)
+            D3D12_RESOURCE_BARRIER reset_pre[2] = {
+                MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                MakeTransition(vb_indirect_args_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)
+            };
+            cmd_list_->ResourceBarrier(2, reset_pre);
+            cmd_list_->CopyBufferRegion(visbuf_stats_buf_.Get(), 0, vb_zero_stats_buf_.Get(), 0, 16u);
+            cmd_list_->CopyBufferRegion(vb_indirect_args_buf_.Get(), 0, vb_init_indirect_buf_.Get(), 0, 16u);
+            D3D12_RESOURCE_BARRIER reset_post[2] = {
+                MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                MakeTransition(vb_indirect_args_buf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            };
+            cmd_list_->ResourceBarrier(2, reset_post);
+
+            // Clear visibility & depth buffers
             cmd_list_->SetComputeRootSignature(visbuf_clear_rs_.Get());
             cmd_list_->SetPipelineState(visbuf_clear_pso_.Get());
-            cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf->GetGPUVirtualAddress());
+            cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf_->GetGPUVirtualAddress());
             cmd_list_->SetComputeRootUnorderedAccessView(1, visbuf_sw_depth_->GetGPUVirtualAddress());
             cmd_list_->SetComputeRootUnorderedAccessView(2, visbuf_sw_vis_->GetGPUVirtualAddress());
             cmd_list_->Dispatch((static_cast<UINT>(width_) + 15u) / 16u, (static_cast<UINT>(height_) + 15u) / 16u, 1);
-            D3D12_RESOURCE_BARRIER ubs[2] = {MakeUavBarrier(visbuf_sw_depth_.Get()), MakeUavBarrier(visbuf_sw_vis_.Get())};
-            cmd_list_->ResourceBarrier(2, ubs);
 
-            // SW Micro-Triangle Rasterizer
-            cmd_list_->SetComputeRootSignature(visbuf_raster_rs_.Get());
-            cmd_list_->SetPipelineState(visbuf_sw_raster_pso_.Get());
-            cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(1, vb_draws_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(2, vb_tasks_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(3, vb_meshlets_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(4, vb_mverts_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(5, vb_mtris_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(6, vb_verts_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootUnorderedAccessView(7, visbuf_sw_depth_->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootUnorderedAccessView(8, visbuf_sw_vis_->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootUnorderedAccessView(9, visbuf_stats_buf_->GetGPUVirtualAddress());
-            cmd_list_->Dispatch(vb_task_count, 1, 1);
+            // GPU Meshlet Task Generation & Frustum Culling
+            cmd_list_->SetComputeRootSignature(visbuf_build_tasks_rs_.Get());
+            cmd_list_->SetPipelineState(visbuf_build_tasks_pso_.Get());
+            cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf_->GetGPUVirtualAddress());
+            cmd_list_->SetComputeRootShaderResourceView(1, vb_draws_buf_->GetGPUVirtualAddress());
+            cmd_list_->SetComputeRootShaderResourceView(2, vb_pool_meshlets_->GetGPUVirtualAddress());
+            cmd_list_->SetComputeRootUnorderedAccessView(3, vb_tasks_buf_->GetGPUVirtualAddress());
+            cmd_list_->SetComputeRootUnorderedAccessView(4, vb_indirect_args_buf_->GetGPUVirtualAddress());
+            cmd_list_->Dispatch((vb_cand_meshlets + 63u) / 64u, 1, 1);
+
+            D3D12_RESOURCE_BARRIER pre_raster[4] = {
+                MakeUavBarrier(visbuf_sw_depth_.Get()),
+                MakeUavBarrier(visbuf_sw_vis_.Get()),
+                MakeTransition(vb_tasks_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                MakeTransition(vb_indirect_args_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+            };
+            cmd_list_->ResourceBarrier(4, pre_raster);
+
+            // SW Micro-Triangle Rasterizer via ExecuteIndirect (SM 6.6 ResourceDescriptorHeap or SM 6.5 fallback)
+            if (use_visbuf_sm66) {
+                cmd_list_->SetComputeRootSignature(visbuf_raster_sm66_rs_.Get());
+                cmd_list_->SetPipelineState(visbuf_sw_raster_sm66_pso_.Get());
+                cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(1, visbuf_sw_depth_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(2, visbuf_sw_vis_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(3, visbuf_stats_buf_->GetGPUVirtualAddress());
+            } else {
+                cmd_list_->SetComputeRootSignature(visbuf_raster_rs_.Get());
+                cmd_list_->SetPipelineState(visbuf_sw_raster_pso_.Get());
+                cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(1, vb_draws_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(2, vb_tasks_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(3, vb_pool_meshlets_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(4, vb_pool_mverts_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(5, vb_pool_mtris_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(6, vb_pool_verts_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(7, visbuf_sw_depth_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(8, visbuf_sw_vis_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(9, visbuf_stats_buf_->GetGPUVirtualAddress());
+            }
+            cmd_list_->ExecuteIndirect(visbuf_dispatch_cmd_sig_.Get(), 1u, vb_indirect_args_buf_.Get(), 0u, nullptr, 0u);
+
             D3D12_RESOURCE_BARRIER ubs2[3] = {MakeUavBarrier(visbuf_sw_depth_.Get()), MakeUavBarrier(visbuf_sw_vis_.Get()), MakeUavBarrier(visbuf_stats_buf_.Get())};
             cmd_list_->ResourceBarrier(3, ubs2);
 
@@ -3658,8 +3747,8 @@ public:
             if (visbuf_tile_classify_) {
                 cmd_list_->SetComputeRootSignature(visbuf_classify_rs_.Get());
                 cmd_list_->SetPipelineState(visbuf_classify_pso_.Get());
-                cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf->GetGPUVirtualAddress());
-                cmd_list_->SetComputeRootShaderResourceView(1, vb_draws_buf->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(1, vb_draws_buf_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootUnorderedAccessView(2, visbuf_sw_vis_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootUnorderedAccessView(3, visbuf_tiles_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootUnorderedAccessView(4, visbuf_stats_buf_->GetGPUVirtualAddress());
@@ -3668,27 +3757,47 @@ public:
                 cmd_list_->ResourceBarrier(1, &ub3);
             }
 
-            // Deferred Uber Shade
-            cmd_list_->SetComputeRootSignature(visbuf_shade_rs_.Get());
-            cmd_list_->SetPipelineState(visbuf_shade_pso_.Get());
-            cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(1, vb_draws_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(2, vb_meshlets_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(3, vb_mverts_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(4, vb_mtris_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(5, vb_verts_buf->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootUnorderedAccessView(6, visbuf_sw_vis_->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootUnorderedAccessView(7, visbuf_stats_buf_->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootDescriptorTable(8, srvGpuHandle(hdr_uav_index_));
+            // Deferred Uber Shade (SM 6.6 ResourceDescriptorHeap or SM 6.5 fallback)
+            if (use_visbuf_sm66) {
+                cmd_list_->SetComputeRootSignature(visbuf_shade_sm66_rs_.Get());
+                cmd_list_->SetPipelineState(visbuf_shade_sm66_pso_.Get());
+                cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(1, visbuf_sw_vis_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(2, visbuf_stats_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootDescriptorTable(3, srvGpuHandle(hdr_uav_index_));
+            } else {
+                cmd_list_->SetComputeRootSignature(visbuf_shade_rs_.Get());
+                cmd_list_->SetPipelineState(visbuf_shade_pso_.Get());
+                cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(1, vb_draws_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(2, vb_pool_meshlets_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(3, vb_pool_mverts_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(4, vb_pool_mtris_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(5, vb_pool_verts_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(6, visbuf_sw_vis_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(7, visbuf_stats_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootDescriptorTable(8, srvGpuHandle(hdr_uav_index_));
+            }
             cmd_list_->Dispatch((static_cast<UINT>(width_) + 15u) / 16u, (static_cast<UINT>(height_) + 15u) / 16u, 1);
 
-            auto stToSrc = MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            cmd_list_->ResourceBarrier(1, &stToSrc);
-            cmd_list_->CopyBufferRegion(visbuf_stats_rb_.Get(), 0, visbuf_stats_buf_.Get(), 0, 16u);
-            auto stBack = MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            cmd_list_->ResourceBarrier(1, &stBack);
-            auto hToSr = MakeTransition(hdr_color_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            cmd_list_->ResourceBarrier(1, &hToSr);
+            // Double-buffered async readback of stats (16B) + indirect counts (16B)
+            const uint32_t rb_slot = visbuf_stats_ring_idx_ & 1u;
+            D3D12_RESOURCE_BARRIER copy_pre[2] = {
+                MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                MakeTransition(vb_indirect_args_buf_.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)
+            };
+            cmd_list_->ResourceBarrier(2, copy_pre);
+            if (visbuf_stats_rb_[rb_slot]) {
+                cmd_list_->CopyBufferRegion(visbuf_stats_rb_[rb_slot].Get(), 0u, visbuf_stats_buf_.Get(), 0u, 16u);
+                cmd_list_->CopyBufferRegion(visbuf_stats_rb_[rb_slot].Get(), 16u, vb_indirect_args_buf_.Get(), 0u, 16u);
+            }
+            D3D12_RESOURCE_BARRIER copy_post[4] = {
+                MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                MakeTransition(vb_indirect_args_buf_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                MakeTransition(vb_tasks_buf_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                MakeTransition(hdr_color_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+            };
+            cmd_list_->ResourceBarrier(4, copy_post);
             tsEnd(ts_vb);
         }
 
@@ -3770,19 +3879,40 @@ public:
             }
         }
 
-        // Read back VisBuf counters
-        if (run_visbuf && vb_task_count > 0 && visbuf_stats_rb_) {
-            uint32_t* sp = nullptr;
-            if (SUCCEEDED(visbuf_stats_rb_->Map(0, nullptr, reinterpret_cast<void**>(&sp))) && sp) {
+        // Double-buffered async VisBuf stats readback (zero per-frame Map/Unmap stalls)
+        if (run_visbuf && vb_cand_meshlets > 0u && use_visbuf_indirect) {
+            const uint32_t cur_slot = visbuf_stats_ring_idx_ & 1u;
+            visbuf_stats_fence_[cur_slot] = fence_val_;
+            visbuf_stats_pending_[cur_slot] = true;
+            visbuf_stats_ring_idx_++;
+
+            // Harvest the oldest completed slot (always valid after WaitForGpu or completed fence)
+            const uint64_t completed = fence_ ? fence_->GetCompletedValue() : fence_val_;
+            int harvest_slot = -1;
+            if (visbuf_stats_pending_[cur_slot] && completed >= visbuf_stats_fence_[cur_slot] && visbuf_stats_mapped_[cur_slot]) {
+                harvest_slot = static_cast<int>(cur_slot);
+            } else {
+                const uint32_t prev_slot = (cur_slot ^ 1u);
+                if (visbuf_stats_pending_[prev_slot] && completed >= visbuf_stats_fence_[prev_slot] && visbuf_stats_mapped_[prev_slot]) {
+                    harvest_slot = static_cast<int>(prev_slot);
+                }
+            }
+            if (harvest_slot >= 0) {
+                const uint32_t* sp = visbuf_stats_mapped_[harvest_slot];
                 last_visbuf_stats_.visbuf_passes++;
-                last_visbuf_stats_.meshlets_sw = vb_task_count;
-                last_visbuf_stats_.meshlets_hw = vb_task_count;
                 last_visbuf_stats_.sw_tris_rasterized = sp[0];
                 last_visbuf_stats_.visbuf_pixels_shaded = sp[1];
                 last_visbuf_stats_.tiles_classified = sp[2];
                 last_visbuf_stats_.material_buckets_active = static_cast<uint32_t>(std::popcount(sp[3]));
+                last_visbuf_stats_.meshlets_sw = sp[4]; // visible indirect task count
+                last_visbuf_stats_.meshlets_hw = sp[4];
+                last_visbuf_stats_.tasks_culled = sp[7];
                 last_visbuf_stats_.sw_depth_resolved = visbuf_depth_resolve_ ? 1u : 0u;
-                visbuf_stats_rb_->Unmap(0, nullptr);
+                last_visbuf_stats_.persistent_pool_meshes = static_cast<uint32_t>(vb_mesh_pool_allocs_.size());
+                last_visbuf_stats_.transient_allocs_last_frame = vb_transient_allocs;
+                last_visbuf_stats_.sm66_bindless_active = use_visbuf_sm66;
+                last_visbuf_stats_.gpu_indirect_tasks = true;
+                visbuf_stats_pending_[harvest_slot] = false;
             }
         }
 
@@ -3799,6 +3929,156 @@ public:
     void SetVisBufDepthResolveEnabled(bool enabled) override { visbuf_depth_resolve_ = enabled; }
     bool IsVisBufDepthResolveEnabled() const override { return visbuf_depth_resolve_; }
     GpuVisBufStats LastVisBufStats() const override { return last_visbuf_stats_; }
+    bool SupportsVisBufBindlessSm66() const override { return initialized_ && visbuf_sm66_supported_ && visbuf_sw_raster_sm66_pso_ != nullptr && visbuf_shade_sm66_pso_ != nullptr; }
+    void SetVisBufBindlessSm66Enabled(bool enabled) override { visbuf_sm66_enabled_ = enabled && SupportsVisBufBindlessSm66(); }
+    bool IsVisBufBindlessSm66Enabled() const override { return visbuf_sm66_enabled_ && SupportsVisBufBindlessSm66(); }
+
+    // ---- Persistent FVioGpuScene Upload-Heap Ring-Buffer Streaming (Issue #21) ----
+    bool SyncGpuSceneBuffer(FVioGpuSceneBuffer& gpu_scene) override {
+        if (!initialized_ || !device_ || !srv_heap_ || !cmd_list_ || !cmd_alloc_ || !queue_) return false;
+        const auto& instances = gpu_scene.Instances();
+        const uint32_t instance_count = static_cast<uint32_t>(instances.size());
+
+        std::vector<std::pair<uint32_t, uint32_t>> dirty_ranges;
+        gpu_scene.CollectDirtyRanges(dirty_ranges);
+
+        bool grew_buffer = false;
+        if (instance_count > gpu_scene_capacity_) {
+            uint32_t new_cap = std::max<uint32_t>(gpu_scene_capacity_ > 0u ? gpu_scene_capacity_ * 2u : 1024u, instance_count);
+            auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+            auto rd = MakeBufferDesc(static_cast<UINT64>(new_cap) * sizeof(FVioGpuSceneInstance), D3D12_RESOURCE_FLAG_NONE);
+            ComPtr<ID3D12Resource> new_buf;
+            if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                        nullptr, IID_PPV_ARGS(&new_buf)))) {
+                return false;
+            }
+            gpu_scene_buf_ = std::move(new_buf);
+            gpu_scene_capacity_ = new_cap;
+            grew_buffer = true;
+
+            // Allocate SRV slot ONCE and update descriptor in-place (zero descriptor leaks!)
+            if (gpu_scene_srv_index_ == UINT_MAX) {
+                if (next_srv_index_ >= 4096u) return false;
+                gpu_scene_srv_index_ = next_srv_index_++;
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Format = DXGI_FORMAT_UNKNOWN;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Buffer.FirstElement = 0;
+            srv.Buffer.NumElements = gpu_scene_capacity_;
+            srv.Buffer.StructureByteStride = sizeof(FVioGpuSceneInstance);
+            D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<SIZE_T>(gpu_scene_srv_index_) * srv_step_;
+            device_->CreateShaderResourceView(gpu_scene_buf_.Get(), &srv, h);
+        }
+
+        if (grew_buffer && instance_count > 0u) {
+            dirty_ranges.clear();
+            dirty_ranges.emplace_back(0u, instance_count);
+        }
+
+        last_gpu_scene_stats_.capacity_instances = gpu_scene_capacity_;
+        last_gpu_scene_stats_.active_instances = gpu_scene.GetStats().active_instances;
+        last_gpu_scene_stats_.srv_descriptor_index = (gpu_scene_srv_index_ == UINT_MAX) ? 0u : gpu_scene_srv_index_;
+
+        if (dirty_ranges.empty() || !gpu_scene_buf_) {
+            last_gpu_scene_stats_.last_dirty_ranges = 0u;
+            last_gpu_scene_stats_.last_dirty_instances = 0u;
+            return true;
+        }
+
+        UINT64 total_dirty_bytes = 0u;
+        uint32_t total_dirty_instances = 0u;
+        for (const auto& [start, count] : dirty_ranges) {
+            if (count == 0u || start >= instance_count) continue;
+            const uint32_t clamped = std::min(count, instance_count - start);
+            total_dirty_instances += clamped;
+            total_dirty_bytes += (static_cast<UINT64>(clamped) * sizeof(FVioGpuSceneInstance) + 15u) & ~15u;
+        }
+        if (total_dirty_bytes == 0u) {
+            last_gpu_scene_stats_.last_dirty_ranges = 0u;
+            last_gpu_scene_stats_.last_dirty_instances = 0u;
+            return true;
+        }
+
+        // Ensure persistent upload-heap ring buffer (default 16 MB, auto-grow if a single batch exceeds it)
+        const UINT64 min_ring = std::max<UINT64>(16ULL * 1024ULL * 1024ULL, total_dirty_bytes);
+        if (!gpu_scene_upload_ring_ || gpu_scene_ring_size_ < min_ring) {
+            if (gpu_scene_upload_ring_ && gpu_scene_ring_mapped_) {
+                gpu_scene_upload_ring_->Unmap(0, nullptr);
+            }
+            gpu_scene_upload_ring_.Reset();
+            gpu_scene_ring_mapped_ = nullptr;
+            auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+            auto rrd = MakeBufferDesc(min_ring);
+            if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &rrd,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&gpu_scene_upload_ring_)))) {
+                return false;
+            }
+            void* mp = nullptr;
+            if (FAILED(gpu_scene_upload_ring_->Map(0, nullptr, &mp)) || !mp) {
+                gpu_scene_upload_ring_.Reset();
+                return false;
+            }
+            gpu_scene_ring_mapped_ = static_cast<uint8_t*>(mp);
+            gpu_scene_ring_size_ = min_ring;
+            gpu_scene_ring_head_ = 0u;
+        }
+
+        // Wrap ring head if the entire batch doesn't fit contiguously in the remaining tail
+        if (gpu_scene_ring_head_ + total_dirty_bytes > gpu_scene_ring_size_) {
+            gpu_scene_ring_head_ = 0u;
+            last_gpu_scene_stats_.ring_wraps++;
+        }
+
+        cmd_alloc_->Reset();
+        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+        auto toDest = MakeTransition(gpu_scene_buf_.Get(),
+                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                     D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd_list_->ResourceBarrier(1, &toDest);
+
+        uint32_t uploaded_ranges = 0u;
+        for (const auto& [start, count] : dirty_ranges) {
+            if (count == 0u || start >= instance_count) continue;
+            const uint32_t clamped = std::min(count, instance_count - start);
+            const UINT64 bytes = static_cast<UINT64>(clamped) * sizeof(FVioGpuSceneInstance);
+            const UINT64 aligned = (bytes + 15u) & ~15u;
+            if (gpu_scene_ring_head_ + aligned > gpu_scene_ring_size_) {
+                gpu_scene_ring_head_ = 0u;
+                last_gpu_scene_stats_.ring_wraps++;
+            }
+            std::memcpy(gpu_scene_ring_mapped_ + gpu_scene_ring_head_,
+                        instances.data() + start, static_cast<size_t>(bytes));
+            cmd_list_->CopyBufferRegion(gpu_scene_buf_.Get(),
+                                        static_cast<UINT64>(start) * sizeof(FVioGpuSceneInstance),
+                                        gpu_scene_upload_ring_.Get(),
+                                        gpu_scene_ring_head_,
+                                        bytes);
+            gpu_scene_ring_head_ += aligned;
+            uploaded_ranges++;
+        }
+
+        auto toSr = MakeTransition(gpu_scene_buf_.Get(),
+                                   D3D12_RESOURCE_STATE_COPY_DEST,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmd_list_->ResourceBarrier(1, &toSr);
+        cmd_list_->Close();
+        ID3D12CommandList* lists[] = {cmd_list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+
+        last_gpu_scene_stats_.last_dirty_ranges = uploaded_ranges;
+        last_gpu_scene_stats_.last_dirty_instances = total_dirty_instances;
+        last_gpu_scene_stats_.total_dirty_uploads += total_dirty_instances;
+        last_gpu_scene_stats_.ring_bytes_uploaded += total_dirty_bytes;
+        return true;
+    }
+
+    GpuSceneRingStats LastGpuSceneRingStats() const override { return last_gpu_scene_stats_; }
 
     // ---- Global SDF, Surface Cache & Sparse Brick SDF GI ----
     bool UploadGlobalSDF(const FVioGlobalSDF& sdf) override {
@@ -5502,9 +5782,9 @@ private:
         return true;
     }
 
-    bool CreateComputePSO(const char* entry, ID3D12RootSignature* rs, ComPtr<ID3D12PipelineState>& out) {
+    bool CreateComputePSO(const char* entry, ID3D12RootSignature* rs, ComPtr<ID3D12PipelineState>& out, const char* target = "cs_6_5") {
         std::vector<uint8_t> dxil;
-        if (!CompileShaderCached(hlsl_source_, entry, "cs_6_5", dxil, false)) return false;
+        if (!CompileShaderCached(hlsl_source_, entry, target, dxil, false)) return false;
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs;
         d.CS = {dxil.data(), dxil.size()};
@@ -5583,6 +5863,61 @@ private:
             psh[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; psh[8].DescriptorTable = {1, &uavRng};
             D3D12_ROOT_SIGNATURE_DESC rssh{9, psh, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
             if (SerializeRootSig(rssh, visbuf_shade_rs_)) CreateComputePSO("visbuf_shade_cs", visbuf_shade_rs_.Get(), visbuf_shade_pso_);
+
+            // GPU Task Generation & Frustum Culling RS/PSO (b23, t51, t53, u39, u40)
+            D3D12_ROOT_PARAMETER pbt[5]{};
+            pbt[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pbt[0].Descriptor = {23, 0};
+            pbt[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pbt[1].Descriptor = {51, 0};
+            pbt[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pbt[2].Descriptor = {53, 0};
+            pbt[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[3].Descriptor = {39, 0};
+            pbt[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[4].Descriptor = {40, 0};
+            D3D12_ROOT_SIGNATURE_DESC rsbt{5, pbt, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            if (SerializeRootSig(rsbt, visbuf_build_tasks_rs_)) {
+                CreateComputePSO("visbuf_build_tasks_cs", visbuf_build_tasks_rs_.Get(), visbuf_build_tasks_pso_);
+            }
+
+            // ExecuteIndirect dispatch command signature (stride 12 bytes: ThreadGroupCountX/Y/Z)
+            D3D12_INDIRECT_ARGUMENT_DESC iarg{};
+            iarg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            D3D12_COMMAND_SIGNATURE_DESC csdesc{};
+            csdesc.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+            csdesc.NumArgumentDescs = 1u;
+            csdesc.pArgumentDescs = &iarg;
+            device_->CreateCommandSignature(&csdesc, nullptr, IID_PPV_ARGS(&visbuf_dispatch_cmd_sig_));
+
+            // SM 6.6 ResourceDescriptorHeap bindless VisBuf RS/PSOs (falls back cleanly to SM 6.5 if unavailable)
+            if (visbuf_sm66_supported_) {
+                D3D12_ROOT_PARAMETER pr66[4]{};
+                pr66[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pr66[0].Descriptor = {23, 0};
+                pr66[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[1].Descriptor = {27, 0};
+                pr66[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[2].Descriptor = {28, 0};
+                pr66[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[3].Descriptor = {30, 0};
+                D3D12_ROOT_SIGNATURE_DESC rsr66{4, pr66, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+                const bool ok_r = SerializeRootSig(rsr66, visbuf_raster_sm66_rs_) &&
+                                  CreateComputePSO("visbuf_sw_raster_sm66_cs", visbuf_raster_sm66_rs_.Get(), visbuf_sw_raster_sm66_pso_, "cs_6_6");
+
+                D3D12_STATIC_SAMPLER_DESC ss{};
+                ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+                ss.MaxLOD = D3D12_FLOAT32_MAX;
+                ss.ShaderRegister = 0;
+                ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                D3D12_ROOT_PARAMETER psh66[4]{};
+                psh66[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; psh66[0].Descriptor = {23, 0};
+                psh66[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[1].Descriptor = {28, 0};
+                psh66[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[2].Descriptor = {30, 0};
+                psh66[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; psh66[3].DescriptorTable = {1, &uavRng};
+                D3D12_ROOT_SIGNATURE_DESC rssh66{4, psh66, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+                const bool ok_s = SerializeRootSig(rssh66, visbuf_shade_sm66_rs_) &&
+                                  CreateComputePSO("visbuf_shade_sm66_cs", visbuf_shade_sm66_rs_.Get(), visbuf_shade_sm66_pso_, "cs_6_6");
+
+                if (!ok_r || !ok_s) {
+                    visbuf_sm66_supported_ = false;
+                    visbuf_sm66_enabled_ = false;
+                    visbuf_sw_raster_sm66_pso_.Reset();
+                    visbuf_shade_sm66_pso_.Reset();
+                }
+            }
         }
 
         // 5. Cloth XPBD & Hair Groom RS & PSOs
@@ -6776,18 +7111,50 @@ PSOut aux_skin_ps(VSOut i) {
         dsrv_h.ptr += static_cast<SIZE_T>(offscreen_depth_srv_index_) * srv_step_;
         device_->CreateShaderResourceView(offscreen_depth_.Get(), &dsrvd, dsrv_h);
 
-        // VisBuf buffers
+        // VisBuf buffers (persistent UAVs + double-buffered async 32B stats/indirect readbacks)
         const uint32_t pixels = static_cast<uint32_t>(w) * static_cast<uint32_t>(h);
         const uint32_t tiles = ((static_cast<uint32_t>(w) + 15u) / 16u) * ((static_cast<uint32_t>(h) + 15u) / 16u);
         auto sw_rd = MakeBufferDesc(sizeof(uint32_t) * pixels, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         auto tl_rd = MakeBufferDesc(sizeof(uint32_t) * std::max(1u, tiles), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         auto st_rd = MakeBufferDesc(16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        auto strb_rd = MakeBufferDesc(16u);
+        auto strb_rd = MakeBufferDesc(32u); // [0..3]=stats, [4..7]=indirect args+culled
+        auto up_hp_vb = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
         device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &sw_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&visbuf_sw_depth_));
         device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &sw_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&visbuf_sw_vis_));
         device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &tl_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&visbuf_tiles_));
         device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &st_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&visbuf_stats_buf_));
-        device_->CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &strb_rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&visbuf_stats_rb_));
+        if (!vb_indirect_args_buf_) {
+            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &st_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&vb_indirect_args_buf_));
+        }
+        if (!vb_zero_stats_buf_) {
+            auto zrd = MakeBufferDesc(16u);
+            if (SUCCEEDED(device_->CreateCommittedResource(&up_hp_vb, D3D12_HEAP_FLAG_NONE, &zrd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vb_zero_stats_buf_)))) {
+                void* zp = nullptr;
+                if (SUCCEEDED(vb_zero_stats_buf_->Map(0, nullptr, &zp)) && zp) { std::memset(zp, 0, 16u); vb_zero_stats_buf_->Unmap(0, nullptr); }
+            }
+        }
+        if (!vb_init_indirect_buf_) {
+            auto ird = MakeBufferDesc(16u);
+            if (SUCCEEDED(device_->CreateCommittedResource(&up_hp_vb, D3D12_HEAP_FLAG_NONE, &ird, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vb_init_indirect_buf_)))) {
+                void* ip = nullptr;
+                if (SUCCEEDED(vb_init_indirect_buf_->Map(0, nullptr, &ip)) && ip) {
+                    const uint32_t init_args[4] = {0u, 1u, 1u, 0u};
+                    std::memcpy(ip, init_args, sizeof(init_args));
+                    vb_init_indirect_buf_->Unmap(0, nullptr);
+                }
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!visbuf_stats_rb_[i]) {
+                if (SUCCEEDED(device_->CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &strb_rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&visbuf_stats_rb_[i])))) {
+                    void* mp = nullptr;
+                    if (SUCCEEDED(visbuf_stats_rb_[i]->Map(0, nullptr, &mp)) && mp) {
+                        visbuf_stats_mapped_[i] = static_cast<uint32_t*>(mp);
+                        std::memset(mp, 0, 32u);
+                    }
+                }
+            }
+        }
 
         // Readback buffers
         UINT64 c_bytes = 0, v_bytes = 0, p_bytes = 0;
@@ -7191,6 +7558,8 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<ID3D12RootSignature> indirect_cull_rs_;
     ComPtr<ID3D12RootSignature> particle_sim_rs_;
     ComPtr<ID3D12RootSignature> visbuf_clear_rs_, visbuf_raster_rs_, visbuf_classify_rs_, visbuf_shade_rs_;
+    ComPtr<ID3D12RootSignature> visbuf_build_tasks_rs_, visbuf_raster_sm66_rs_, visbuf_shade_sm66_rs_;
+    ComPtr<ID3D12CommandSignature> visbuf_dispatch_cmd_sig_;
     ComPtr<ID3D12RootSignature> cloth_rs_, hair_rs_;
     ComPtr<ID3D12RootSignature> ocean_wave_rs_, ocean_fft_rs_;
     ComPtr<ID3D12RootSignature> contact_sheet_rs_, brdf_lut_rs_;
@@ -7207,6 +7576,7 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<ID3D12PipelineState> pbr_opaque_pso_, pbr_instanced_pso_, pbr_translucent_pso_, aux_mrt_pso_, aux_mrt_skin_pso_, hud_pso_;
     ComPtr<ID3D12PipelineState> indirect_cull_pso_, particle_sim_pso_;
     ComPtr<ID3D12PipelineState> visbuf_clear_pso_, visbuf_sw_raster_pso_, visbuf_classify_pso_, visbuf_shade_pso_;
+    ComPtr<ID3D12PipelineState> visbuf_build_tasks_pso_, visbuf_sw_raster_sm66_pso_, visbuf_shade_sm66_pso_;
     ComPtr<ID3D12PipelineState> cloth_predict_pso_, cloth_solve_pso_, cloth_apply_pso_, hair_sim_pso_;
     ComPtr<ID3D12PipelineState> ocean_wave_pso_, ocean_fft_spec_pso_, ocean_fft_pass_pso_, ocean_fft_final_pso_;
     ComPtr<ID3D12PipelineState> fluid_inject_pso_, fluid_advect_pso_, fluid_div_pso_, fluid_jacobi_pso_, fluid_project_pso_;
@@ -7240,7 +7610,231 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<ID3D12Resource> offscreen_color_, offscreen_depth_;
     ComPtr<ID3D12Resource> readback_buf_, velocity_rb_, pick_rb_;
     ComPtr<ID3D12Resource> contact_sheet_tex_, contact_sheet_rb_;
-    ComPtr<ID3D12Resource> visbuf_sw_depth_, visbuf_sw_vis_, visbuf_tiles_, visbuf_stats_buf_, visbuf_stats_rb_;
+    struct VisBufPoolAlloc {
+        uint32_t vert_off = 0;
+        uint32_t meshlet_off = 0;
+        uint32_t mvert_off = 0;
+        uint32_t mtri_off = 0;
+        uint32_t meshlet_count = 0;
+        uint32_t vert_count = 0;
+    };
+
+    void UpdateBufferSrvInPlace(UINT& slot, ID3D12Resource* buf, uint32_t num_elems, uint32_t stride) {
+        if (!device_ || !srv_heap_ || !buf || num_elems == 0u) return;
+        if (slot == UINT_MAX) {
+            if (next_srv_index_ >= 4096u) return;
+            slot = next_srv_index_++;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Format = DXGI_FORMAT_UNKNOWN;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Buffer.FirstElement = 0;
+        srv.Buffer.NumElements = num_elems;
+        srv.Buffer.StructureByteStride = stride;
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(slot) * srv_step_;
+        device_->CreateShaderResourceView(buf, &srv, h);
+    }
+
+    bool GrowDefaultPoolBuffer(ComPtr<ID3D12Resource>& buf, uint32_t& cap, uint32_t needed,
+                               uint32_t stride, uint32_t used, UINT& srv_slot, uint32_t& out_allocs) {
+        if (buf && needed <= cap) return true;
+        uint32_t new_cap = std::max<uint32_t>(cap > 0u ? cap * 2u : 1024u, needed);
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto rd = MakeBufferDesc(static_cast<UINT64>(new_cap) * stride);
+        ComPtr<ID3D12Resource> new_buf;
+        if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                    (buf && used > 0u) ? D3D12_RESOURCE_STATE_COPY_DEST
+                                                                       : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                    nullptr, IID_PPV_ARGS(&new_buf)))) {
+            return false;
+        }
+        if (buf && used > 0u && cmd_alloc_ && cmd_list_ && queue_) {
+            cmd_alloc_->Reset();
+            cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER pre = MakeTransition(buf.Get(),
+                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                        D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd_list_->ResourceBarrier(1, &pre);
+            cmd_list_->CopyBufferRegion(new_buf.Get(), 0u, buf.Get(), 0u, static_cast<UINT64>(used) * stride);
+            D3D12_RESOURCE_BARRIER post = MakeTransition(new_buf.Get(),
+                                                         D3D12_RESOURCE_STATE_COPY_DEST,
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmd_list_->ResourceBarrier(1, &post);
+            cmd_list_->Close();
+            ID3D12CommandList* lists[] = {cmd_list_.Get()};
+            queue_->ExecuteCommandLists(1, lists);
+            WaitForGpu();
+        }
+        buf = std::move(new_buf);
+        cap = new_cap;
+        UpdateBufferSrvInPlace(srv_slot, buf.Get(), cap, stride);
+        out_allocs++;
+        return true;
+    }
+
+    bool EnsureVisBufMeshInPool(const Uuid7& mesh_id, const CachedDX12Meshlet& cm,
+                                VisBufPoolAlloc& out_alloc, uint32_t& out_allocs) {
+        auto it = vb_mesh_pool_allocs_.find(mesh_id);
+        if (it != vb_mesh_pool_allocs_.end()) {
+            out_alloc = it->second;
+            return true;
+        }
+        const uint32_t vc = static_cast<uint32_t>(cm.verts.size());
+        const uint32_t mc = static_cast<uint32_t>(cm.cpu.meshlets.size());
+        const uint32_t mvc = static_cast<uint32_t>(cm.cpu.meshlet_vertices.size());
+        const uint32_t mtc = static_cast<uint32_t>(cm.mtris_u32.size());
+        if (vc == 0u || mc == 0u || mvc == 0u || mtc == 0u) return false;
+
+        if (!GrowDefaultPoolBuffer(vb_pool_verts_, vb_pool_verts_cap_, vb_pool_verts_count_ + vc,
+                                   sizeof(VisBufVertexData), vb_pool_verts_count_, vb_srv_verts_, out_allocs) ||
+            !GrowDefaultPoolBuffer(vb_pool_meshlets_, vb_pool_meshlets_cap_, vb_pool_meshlets_count_ + mc,
+                                   sizeof(FVioMeshlet), vb_pool_meshlets_count_, vb_srv_meshlets_, out_allocs) ||
+            !GrowDefaultPoolBuffer(vb_pool_mverts_, vb_pool_mverts_cap_, vb_pool_mverts_count_ + mvc,
+                                   sizeof(uint32_t), vb_pool_mverts_count_, vb_srv_mverts_, out_allocs) ||
+            !GrowDefaultPoolBuffer(vb_pool_mtris_, vb_pool_mtris_cap_, vb_pool_mtris_count_ + mtc,
+                                   sizeof(uint32_t), vb_pool_mtris_count_, vb_srv_mtris_, out_allocs)) {
+            return false;
+        }
+
+        // Batch all 4 new mesh spans into a single staging upload -> DEFAULT VRAM copy
+        const UINT64 v_bytes  = static_cast<UINT64>(vc)  * sizeof(VisBufVertexData);
+        const UINT64 m_bytes  = static_cast<UINT64>(mc)  * sizeof(FVioMeshlet);
+        const UINT64 mv_bytes = static_cast<UINT64>(mvc) * sizeof(uint32_t);
+        const UINT64 mt_bytes = static_cast<UINT64>(mtc) * sizeof(uint32_t);
+        const UINT64 off_v  = 0u;
+        const UINT64 off_m  = (off_v  + v_bytes  + 15u) & ~15u;
+        const UINT64 off_mv = (off_m  + m_bytes  + 15u) & ~15u;
+        const UINT64 off_mt = (off_mv + mv_bytes + 15u) & ~15u;
+        const UINT64 total_bytes = off_mt + mt_bytes;
+
+        auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        auto srd = MakeBufferDesc(std::max<UINT64>(total_bytes, 16u));
+        ComPtr<ID3D12Resource> staging;
+        if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &srd,
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                    IID_PPV_ARGS(&staging)))) {
+            return false;
+        }
+        uint8_t* sp = nullptr;
+        if (FAILED(staging->Map(0, nullptr, reinterpret_cast<void**>(&sp))) || !sp) return false;
+        std::memcpy(sp + off_v,  cm.verts.data(),                static_cast<size_t>(v_bytes));
+        std::memcpy(sp + off_m,  cm.cpu.meshlets.data(),         static_cast<size_t>(m_bytes));
+        std::memcpy(sp + off_mv, cm.cpu.meshlet_vertices.data(), static_cast<size_t>(mv_bytes));
+        std::memcpy(sp + off_mt, cm.mtris_u32.data(),            static_cast<size_t>(mt_bytes));
+        staging->Unmap(0, nullptr);
+
+        cmd_alloc_->Reset();
+        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER pre[4] = {
+            MakeTransition(vb_pool_verts_.Get(),    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            MakeTransition(vb_pool_meshlets_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            MakeTransition(vb_pool_mverts_.Get(),   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            MakeTransition(vb_pool_mtris_.Get(),    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
+        };
+        cmd_list_->ResourceBarrier(4, pre);
+        cmd_list_->CopyBufferRegion(vb_pool_verts_.Get(),    static_cast<UINT64>(vb_pool_verts_count_)    * sizeof(VisBufVertexData), staging.Get(), off_v,  v_bytes);
+        cmd_list_->CopyBufferRegion(vb_pool_meshlets_.Get(), static_cast<UINT64>(vb_pool_meshlets_count_) * sizeof(FVioMeshlet),      staging.Get(), off_m,  m_bytes);
+        cmd_list_->CopyBufferRegion(vb_pool_mverts_.Get(),   static_cast<UINT64>(vb_pool_mverts_count_)   * sizeof(uint32_t),         staging.Get(), off_mv, mv_bytes);
+        cmd_list_->CopyBufferRegion(vb_pool_mtris_.Get(),    static_cast<UINT64>(vb_pool_mtris_count_)    * sizeof(uint32_t),         staging.Get(), off_mt, mt_bytes);
+        D3D12_RESOURCE_BARRIER post[4] = {
+            MakeTransition(vb_pool_verts_.Get(),    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            MakeTransition(vb_pool_meshlets_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            MakeTransition(vb_pool_mverts_.Get(),   D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            MakeTransition(vb_pool_mtris_.Get(),    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        };
+        cmd_list_->ResourceBarrier(4, post);
+        cmd_list_->Close();
+        ID3D12CommandList* lists[] = {cmd_list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+        out_allocs++;
+
+        out_alloc.vert_off = vb_pool_verts_count_;
+        out_alloc.meshlet_off = vb_pool_meshlets_count_;
+        out_alloc.mvert_off = vb_pool_mverts_count_;
+        out_alloc.mtri_off = vb_pool_mtris_count_;
+        out_alloc.meshlet_count = mc;
+        out_alloc.vert_count = vc;
+        vb_pool_verts_count_ += vc;
+        vb_pool_meshlets_count_ += mc;
+        vb_pool_mverts_count_ += mvc;
+        vb_pool_mtris_count_ += mtc;
+        vb_mesh_pool_allocs_[mesh_id] = out_alloc;
+        return true;
+    }
+
+    bool EnsureVisBufFrameBuffers(uint32_t draw_count, uint32_t cand_meshlets, uint32_t& out_allocs) {
+        auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        if (!vb_cb_buf_) {
+            auto cbrd = MakeBufferDesc((sizeof(VisBufCBData) + 255u) & ~255u);
+            if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &cbrd,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&vb_cb_buf_)))) return false;
+            void* mp = nullptr;
+            if (FAILED(vb_cb_buf_->Map(0, nullptr, &mp)) || !mp) return false;
+            vb_cb_mapped_ = static_cast<uint8_t*>(mp);
+            out_allocs++;
+        }
+        if (!vb_draws_buf_ || draw_count > vb_draws_cap_) {
+            if (vb_draws_buf_ && vb_draws_mapped_) vb_draws_buf_->Unmap(0, nullptr);
+            vb_draws_buf_.Reset(); vb_draws_mapped_ = nullptr;
+            uint32_t new_cap = std::max<uint32_t>(vb_draws_cap_ > 0u ? vb_draws_cap_ * 2u : 256u, draw_count);
+            auto drd = MakeBufferDesc(static_cast<UINT64>(new_cap) * sizeof(VisBufDrawDescData));
+            if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &drd,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&vb_draws_buf_)))) return false;
+            void* mp = nullptr;
+            if (FAILED(vb_draws_buf_->Map(0, nullptr, &mp)) || !mp) return false;
+            vb_draws_mapped_ = static_cast<uint8_t*>(mp);
+            vb_draws_cap_ = new_cap;
+            UpdateBufferSrvInPlace(vb_srv_draws_, vb_draws_buf_.Get(), vb_draws_cap_, sizeof(VisBufDrawDescData));
+            out_allocs++;
+        }
+        if (!vb_tasks_buf_ || cand_meshlets > vb_tasks_cap_) {
+            uint32_t new_cap = std::max<uint32_t>(vb_tasks_cap_ > 0u ? vb_tasks_cap_ * 2u : 8192u, cand_meshlets);
+            auto trd = MakeBufferDesc(static_cast<UINT64>(new_cap) * sizeof(VisBufSwTaskData),
+                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &trd,
+                                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                        IID_PPV_ARGS(&vb_tasks_buf_)))) return false;
+            vb_tasks_cap_ = new_cap;
+            UpdateBufferSrvInPlace(vb_srv_tasks_, vb_tasks_buf_.Get(), vb_tasks_cap_, sizeof(VisBufSwTaskData));
+            out_allocs++;
+        }
+        return true;
+    }
+
+    ComPtr<ID3D12Resource> visbuf_sw_depth_, visbuf_sw_vis_, visbuf_tiles_, visbuf_stats_buf_;
+    ComPtr<ID3D12Resource> vb_zero_stats_buf_, vb_indirect_args_buf_, vb_init_indirect_buf_;
+    ComPtr<ID3D12Resource> visbuf_stats_rb_[2];
+    uint32_t* visbuf_stats_mapped_[2] = {nullptr, nullptr};
+    uint64_t visbuf_stats_fence_[2] = {0, 0};
+    bool visbuf_stats_pending_[2] = {false, false};
+    uint32_t visbuf_stats_ring_idx_ = 0;
+
+    ComPtr<ID3D12Resource> vb_cb_buf_, vb_draws_buf_, vb_tasks_buf_;
+    uint8_t* vb_cb_mapped_ = nullptr;
+    uint8_t* vb_draws_mapped_ = nullptr;
+    uint32_t vb_draws_cap_ = 0, vb_tasks_cap_ = 0;
+    ComPtr<ID3D12Resource> vb_pool_verts_, vb_pool_meshlets_, vb_pool_mverts_, vb_pool_mtris_;
+    uint32_t vb_pool_verts_cap_ = 0, vb_pool_verts_count_ = 0;
+    uint32_t vb_pool_meshlets_cap_ = 0, vb_pool_meshlets_count_ = 0;
+    uint32_t vb_pool_mverts_cap_ = 0, vb_pool_mverts_count_ = 0;
+    uint32_t vb_pool_mtris_cap_ = 0, vb_pool_mtris_count_ = 0;
+    UINT vb_srv_draws_ = UINT_MAX, vb_srv_tasks_ = UINT_MAX, vb_srv_meshlets_ = UINT_MAX;
+    UINT vb_srv_mverts_ = UINT_MAX, vb_srv_mtris_ = UINT_MAX, vb_srv_verts_ = UINT_MAX;
+    std::unordered_map<Uuid7, VisBufPoolAlloc> vb_mesh_pool_allocs_;
+    std::vector<VisBufDrawDescData> vb_draw_list_scratch_;
+
+    ComPtr<ID3D12Resource> gpu_scene_buf_, gpu_scene_upload_ring_;
+    uint8_t* gpu_scene_ring_mapped_ = nullptr;
+    UINT64 gpu_scene_ring_size_ = 0, gpu_scene_ring_head_ = 0;
+    uint32_t gpu_scene_capacity_ = 0;
+    UINT gpu_scene_srv_index_ = UINT_MAX;
+    GpuSceneRingStats last_gpu_scene_stats_{};
     ComPtr<ID3D12Resource> fluid_dens_tex_, fluid_dens_b_, fluid_vel_tex_, fluid_vel_b_, fluid_div_tex_, fluid_pres_tex_, fluid_pres_b_;
     ComPtr<ID3D12Resource> sparse_brick_table_buf_, sparse_brick_pool_buf_, sparse_probes_buf_, sparse_hash_buf_, sparse_probe_idx_buf_, sparse_gi_uav_tex_, sparse_gi_ping_tex_;
     ComPtr<ID3D12Resource> global_sdf_tex_, vt_page_table_tex_, vt_phys_atlas_tex_, gpu_particles_buf_;
@@ -7326,6 +7920,8 @@ PSOut aux_skin_ps(VSOut i) {
     bool visbuf_enabled_ = false;
     bool visbuf_tile_classify_ = true;
     bool visbuf_depth_resolve_ = true;
+    bool visbuf_sm66_supported_ = false;
+    bool visbuf_sm66_enabled_ = false;
     GpuVisBufStats last_visbuf_stats_{};
     GpuIndirectStats last_indirect_stats_{};
     std::vector<PassTimingEntry> last_pass_timings_;

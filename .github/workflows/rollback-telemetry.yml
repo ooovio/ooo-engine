@@ -48,11 +48,13 @@ jobs:
             cmake -B build_cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
             cmake --build build_cmake -j
           elif [ "${{ matrix.label }}" = "windows-x64" ]; then
-            cmake -B build_cmake -A x64
-            cmake --build build_cmake --config Release -j
+            vcpkg install sqlite3:x64-windows zlib:x64-windows
+            VCPKG_TC="${VCPKG_INSTALLATION_ROOT:-C:/vcpkg}/scripts/buildsystems/vcpkg.cmake"
+            cmake -B build_cmake -A x64 -DCMAKE_TOOLCHAIN_FILE="${VCPKG_TC}"
+            cmake --build build_cmake --config Release --parallel
           else
             cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
-            cmake --build build_cmake -j
+            cmake --build build_cmake --parallel "$(sysctl -n hw.ncpu)"
           fi
 
       - name: Capture cross-OS rollback and MCP perf telemetry

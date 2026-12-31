@@ -524,7 +524,7 @@ def bench_ue_uncapped(work_dir: Path, ue_exe: Path, width: int, height: int,
     last_size = -1
     stable_ticks = 0
     latest_csv: Path | None = None
-    deadline = t0 + 110.0
+    deadline = t0 + 300.0
     while time.perf_counter() < deadline:
         if proc.poll() is not None:
             break
@@ -541,7 +541,7 @@ def bench_ue_uncapped(work_dir: Path, ue_exe: Path, width: int, height: int,
             else:
                 stable_ticks = 0
                 last_size = sz
-        if time.perf_counter() - t0 > 70.0 and latest_csv and latest_csv.stat().st_size > 20_000:
+        if time.perf_counter() - t0 > 180.0 and latest_csv and latest_csv.stat().st_size > 20_000:
             break
         time.sleep(1.0)
 
@@ -699,11 +699,14 @@ def capture_ue_mrq(work_dir: Path, ue_exe: Path, ffmpeg: Path, ffprobe: Path,
             "-Log=ue_mrq_full.log",
         ], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
         elapsed = round(time.perf_counter() - t0, 1)
-        if rc != 0:
-            raise RuntimeError(f"UE5 MRQ failed with exit code {rc}")
         jpegs = sorted(tmp_dir.glob("frame_*.jpeg"))
         if len(jpegs) < n_frames:
             jpegs = sorted(tmp_dir.glob("frame_*.jpg"))
+        if rc != 0:
+            if len(jpegs) >= n_frames:
+                log(f"WARNING: UE5 MRQ exited rc={rc} during shutdown after writing {len(jpegs)}/{n_frames} frames; continuing")
+            else:
+                raise RuntimeError(f"UE5 MRQ failed with exit code {rc} ({len(jpegs)}/{n_frames} frames in {tmp_dir})")
         if len(jpegs) < n_frames:
             raise RuntimeError(f"UE5 MRQ produced {len(jpegs)}/{n_frames} frames in {tmp_dir}")
         ext = jpegs[0].suffix
@@ -1318,7 +1321,7 @@ def main() -> None:
             **ue_stats,
             "capture": ue_cap,
             "features": [
-                "DX12 SM6" if rhi == "dx12" else f"{rhi.upper()}",
+                "DX12 SM6" if rhi == "dx12" else ("Vulkan 1.3 SM6" if rhi == "vulkan" else f"{rhi.upper()}"),
                 "Lumen GI & Refl (HW RT)",
                 "RT Shadows & Skylight",
                 "Virtual Shadow Maps",
@@ -1331,8 +1334,8 @@ def main() -> None:
             **ooo_stats,
             "capture": ooo_cap,
             "features": [
-                "DX12 SM 6.5 / CUDA Interop" if rhi == "dx12" else f"{rhi.upper()}",
-                "DXR 1.1 RayQuery + ReSTIR + SVGF GI",
+                "DX12 SM 6.5 / CUDA Interop" if rhi == "dx12" else ("Vulkan 1.3 / CUDA Interop" if rhi == "vulkan" else f"{rhi.upper()}"),
+                "DXR 1.1 RayQuery + ReSTIR + SVGF GI" if rhi == "dx12" else "GPU ReSTIR + SVGF GI + RT/SDF Reflections",
                 "16K VSM + Clustered Forward+",
                 "GTAO + Contact Shadows + VioGI",
                 "3D Froxel Fog + 3-Mip Circular Bloom",

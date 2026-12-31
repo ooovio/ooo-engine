@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/vio_ai_ext.h"
-#include "ooovio/vio_mass_ecs.h"
+#include "ooo/vio_ai_ext.h"
+#include "ooo/vio_mass_ecs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -12,7 +12,7 @@
 // 1. Environment Query System (UVioEQS) — BVH Wall Cover + Generators + NavMesh
 // ============================================================================
 
-OOOVIO_TEST(vio_eqs_cover_behind_wall_and_generators) {
+OOO_TEST(vio_eqs_cover_behind_wall_and_generators) {
     UWorld* world = NewObject<UWorld>();
 
     // Floor slab at Z = 0 (top face at Z = 0)
@@ -132,7 +132,7 @@ OOOVIO_TEST(vio_eqs_cover_behind_wall_and_generators) {
 // 2. AI Perception — Sight Cone, BVH Wall LOS Occlusion, Hearing, Damage, Expiry
 // ============================================================================
 
-OOOVIO_TEST(vio_ai_perception_sight_occlusion_hearing_damage_expiry) {
+OOO_TEST(vio_ai_perception_sight_occlusion_hearing_damage_expiry) {
     UWorld* world = NewObject<UWorld>();
 
     // Observer at (0, 0, 100) facing +X (Yaw = 0)
@@ -153,7 +153,7 @@ OOOVIO_TEST(vio_ai_perception_sight_occlusion_hearing_damage_expiry) {
 
     int callback_count = 0;
     FVioStimulus last_cb_stim;
-    perception->OnTargetPerceptionUpdated = [&](const ooovio::Uuid7&, const FVioStimulus& s) {
+    perception->OnTargetPerceptionUpdated = [&](const ooo::Uuid7&, const FVioStimulus& s) {
         ++callback_count;
         last_cb_stim = s;
     };
@@ -206,7 +206,7 @@ OOOVIO_TEST(vio_ai_perception_sight_occlusion_hearing_damage_expiry) {
     CHECK(perception->GetPerceivedActors(EVioSenseType::Sight).empty());
 
     // 5. Hearing event: out-of-range noise ignored, in-range noise detected & expires
-    const ooovio::Uuid7 noisy_id = ooovio::Uuid7::New();
+    const ooo::Uuid7 noisy_id = ooo::Uuid7::New();
     sys.ReportNoiseEvent(FVector(2000.0, 0.0, 100.0), 1.0f, 1500.0f, noisy_id);
     CHECK(perception->GetPerceivedActors(EVioSenseType::Hearing).empty());
 
@@ -221,7 +221,7 @@ OOOVIO_TEST(vio_ai_perception_sight_occlusion_hearing_damage_expiry) {
     CHECK(perception->GetStimulus(noisy_id) == nullptr);
 
     // 6. Damage event delivered to victim by UUIDv7
-    const ooovio::Uuid7 attacker_id = ooovio::Uuid7::New();
+    const ooo::Uuid7 attacker_id = ooo::Uuid7::New();
     sys.ReportDamageEvent(observer->GetObjectId(), attacker_id, 35.0f, FVector(10.0, 0.0, 100.0));
     auto dmg = perception->GetPerceivedActors(EVioSenseType::Damage);
     CHECK_EQ(dmg.size(), static_cast<size_t>(1));
@@ -235,26 +235,26 @@ OOOVIO_TEST(vio_ai_perception_sight_occlusion_hearing_damage_expiry) {
 // 3. Hierarchical StateTree (UVioStateTree) — LCA Exit-Up / Enter-Down & Events
 // ============================================================================
 
-OOOVIO_TEST(vio_state_tree_lca_hierarchical_transitions_and_events) {
+OOO_TEST(vio_state_tree_lca_hierarchical_transitions_and_events) {
     UVioStateTree* tree = NewObject<UVioStateTree>();
     FVioStateTreeContext ctx;
 
-    const ooovio::Uuid7 key_eval_ticks = ooovio::Uuid7::New();
-    const ooovio::Uuid7 key_allow_b1 = ooovio::Uuid7::New();
-    const ooovio::Uuid7 ev_alert = ooovio::Uuid7::New();
-    const ooovio::Uuid7 ev_advance = ooovio::Uuid7::New();
+    const ooo::Uuid7 key_eval_ticks = ooo::Uuid7::New();
+    const ooo::Uuid7 key_allow_b1 = ooo::Uuid7::New();
+    const ooo::Uuid7 ev_alert = ooo::Uuid7::New();
+    const ooo::Uuid7 ev_advance = ooo::Uuid7::New();
 
     ctx.SetInt(key_eval_ticks, 0);
     ctx.SetBool(key_allow_b1, false);
 
     std::vector<std::string> log;
 
-    const ooovio::Uuid7 id_root = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id_branch_a = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id_leaf_a1 = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id_leaf_a2 = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id_branch_b = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id_leaf_b1 = ooovio::Uuid7::New();
+    const ooo::Uuid7 id_root = ooo::Uuid7::New();
+    const ooo::Uuid7 id_branch_a = ooo::Uuid7::New();
+    const ooo::Uuid7 id_leaf_a1 = ooo::Uuid7::New();
+    const ooo::Uuid7 id_leaf_a2 = ooo::Uuid7::New();
+    const ooo::Uuid7 id_branch_b = ooo::Uuid7::New();
+    const ooo::Uuid7 id_leaf_b1 = ooo::Uuid7::New();
 
     // Evaluator increments tick counter in UUIDv7 blackboard
     FVioStateTreeEvaluator eval;
@@ -392,7 +392,7 @@ OOOVIO_TEST(vio_state_tree_lca_hierarchical_transitions_and_events) {
 // 4. Smart Objects (UVioSmartObjectSubsystem) — Tag Filter & Exclusive Claim
 // ============================================================================
 
-OOOVIO_TEST(vio_smart_objects_tag_filter_and_exclusive_claim) {
+OOO_TEST(vio_smart_objects_tag_filter_and_exclusive_claim) {
     UWorld* world = NewObject<UWorld>();
     UVioSmartObjectSubsystem* sos = world->GetSubsystem<UVioSmartObjectSubsystem>();
     CHECK(sos != nullptr);
@@ -413,9 +413,9 @@ OOOVIO_TEST(vio_smart_objects_tag_filter_and_exclusive_claim) {
     TArray<FTransform> anvil_offsets;
     anvil_offsets.Add(FTransform(FVector(0.0, 0.0, 0.0)));
 
-    const ooovio::Uuid7 bench_id = sos->RegisterSmartObject(
+    const ooo::Uuid7 bench_id = sos->RegisterSmartObject(
         FTransform(FVector(200.0, 0.0, 0.0)), bench_offsets, bench_tags);
-    const ooovio::Uuid7 anvil_id = sos->RegisterSmartObject(
+    const ooo::Uuid7 anvil_id = sos->RegisterSmartObject(
         FTransform(FVector(300.0, 0.0, 0.0)), anvil_offsets, anvil_tags);
 
     CHECK(bench_id.IsValid());
@@ -433,9 +433,9 @@ OOOVIO_TEST(vio_smart_objects_tag_filter_and_exclusive_claim) {
     CHECK_NEAR(found[0].WorldTransform.GetLocation().X, 150.0, 1e-3);
     CHECK_NEAR(found[1].WorldTransform.GetLocation().X, 250.0, 1e-3);
 
-    const ooovio::Uuid7 npc_a = ooovio::Uuid7::New();
-    const ooovio::Uuid7 npc_b = ooovio::Uuid7::New();
-    const ooovio::Uuid7 target_slot_id = found[0].SlotId;
+    const ooo::Uuid7 npc_a = ooo::Uuid7::New();
+    const ooo::Uuid7 npc_b = ooo::Uuid7::New();
+    const ooo::Uuid7 target_slot_id = found[0].SlotId;
 
     // Exclusive claim by NPC A succeeds; second claim by NPC B fails
     FVioSmartObjectClaimHandle handle_a = sos->ClaimSlot(target_slot_id, npc_a);
@@ -470,14 +470,14 @@ OOOVIO_TEST(vio_smart_objects_tag_filter_and_exclusive_claim) {
 // 5. RVO / ORCA Crowd Avoidance — 20 Agents Crossing a Circle with Zero Overlaps
 // ============================================================================
 
-OOOVIO_TEST(vio_rvo_crowd_20_agents_circle_crossing_zero_overlaps) {
+OOO_TEST(vio_rvo_crowd_20_agents_circle_crossing_zero_overlaps) {
     FVioCrowdManager crowd;
     constexpr int kNumAgents = 20;
     constexpr double kCircleRadiusCm = 650.0;
     constexpr float kAgentRadiusCm = 35.0f;
     constexpr float kMaxSpeedCmS = 260.0f;
 
-    std::vector<ooovio::Uuid7> agent_ids;
+    std::vector<ooo::Uuid7> agent_ids;
     std::vector<FVector> goals;
     agent_ids.reserve(kNumAgents);
     goals.reserve(kNumAgents);
@@ -548,7 +548,7 @@ OOOVIO_TEST(vio_rvo_crowd_20_agents_circle_crossing_zero_overlaps) {
     link.Start = FVector(0.0, 0.0, 0.0);
     link.End = FVector(200.0, 0.0, 100.0);
     link.bBidirectional = true;
-    const ooovio::Uuid7 link_id = crowd.AddNavLink(link);
+    const ooo::Uuid7 link_id = crowd.AddNavLink(link);
     CHECK(link_id.IsValid());
 
     std::vector<FNavLinkProxy> near_links;
@@ -570,7 +570,7 @@ OOOVIO_TEST(vio_rvo_crowd_20_agents_circle_crossing_zero_overlaps) {
 // 6. Mass ECS — 10,000 Entities Parallel Tick, Swap-Remove, Spatial Query & ISM
 // ============================================================================
 
-OOOVIO_TEST(vio_mass_ecs_10000_entities_parallel_spatial_and_ism_sync) {
+OOO_TEST(vio_mass_ecs_10000_entities_parallel_spatial_and_ism_sync) {
     FVioMassEntityManager ecs;
     constexpr size_t kEntityCount = 10000;
     const uint32_t mask = FMassArchetypeMask::Transform |
@@ -578,7 +578,7 @@ OOOVIO_TEST(vio_mass_ecs_10000_entities_parallel_spatial_and_ism_sync) {
                           FMassArchetypeMask::Avoidance |
                           FMassArchetypeMask::Goal;
 
-    std::vector<ooovio::Uuid7> ids;
+    std::vector<ooo::Uuid7> ids;
     ecs.SpawnEntities(kEntityCount, mask, &ids);
     CHECK_EQ(ids.size(), kEntityCount);
     CHECK_EQ(ecs.GetEntityCount(), kEntityCount);
@@ -614,7 +614,7 @@ OOOVIO_TEST(vio_mass_ecs_10000_entities_parallel_spatial_and_ism_sync) {
     ecs.AddDefaultMovementProcessor();
 
     std::atomic<uint32_t> processed_entities{0};
-    const ooovio::Uuid7 custom_proc_id = ooovio::Uuid7::New();
+    const ooo::Uuid7 custom_proc_id = ooo::Uuid7::New();
     ecs.AddProcessor(custom_proc_id, mask, [&](FMassChunk& chunk, float) {
         processed_entities.fetch_add(chunk.Count, std::memory_order_relaxed);
     });
@@ -636,11 +636,11 @@ OOOVIO_TEST(vio_mass_ecs_10000_entities_parallel_spatial_and_ism_sync) {
     ecs.RebuildSpatialHash(250.0f);
     const FVector query_center(2550.0, 2550.0, 0.0);
     const float query_radius = 260.0f;
-    std::vector<ooovio::Uuid7> spatial_hits;
+    std::vector<ooo::Uuid7> spatial_hits;
     ecs.QueryRadius(query_center, query_radius, spatial_hits);
     CHECK(!spatial_hits.empty());
 
-    std::unordered_set<ooovio::Uuid7> expected_hits;
+    std::unordered_set<ooo::Uuid7> expected_hits;
     for (size_t i = 0; i < kEntityCount; ++i) {
         FVector p;
         if (!ecs.GetEntityTransform(ids[i], p)) continue;

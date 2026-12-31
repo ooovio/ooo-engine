@@ -1,15 +1,15 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uht.h"
-#include "ooovio/vio_meshlet.h"
+#include "ooo/engine_host.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uht.h"
+#include "ooo/vio_meshlet.h"
 #include "ue/CoreMinimal.h"
 #include "ue/Engine/SkeletalMesh.h"
 #include "ue/Engine/World.h"
@@ -32,13 +32,13 @@ namespace fs = std::filesystem;
 namespace {
 
 class ATestPoolHostActor : public AActor {
-    OOOVIO_DECLARE_CLASS(ATestPoolHostActor, AActor, TestItems14)
+    OOO_DECLARE_CLASS(ATestPoolHostActor, AActor, TestItems14)
 public:
     TMap<TSubclassOf<AActor>, int32> ActorPoolClasses;
 };
 
 class UTestTickableCoinSubsystem : public UTickableWorldSubsystem {
-    OOOVIO_DECLARE_CLASS(UTestTickableCoinSubsystem, UTickableWorldSubsystem, TestItems14)
+    OOO_DECLARE_CLASS(UTestTickableCoinSubsystem, UTickableWorldSubsystem, TestItems14)
 public:
     bool bHadWorldInInit = false;
     int32 TickCalls = 0;
@@ -60,13 +60,13 @@ struct FTestGameplayAttr {
 };
 
 class UTestAttrSet : public UObject {
-    OOOVIO_DECLARE_CLASS(UTestAttrSet, UObject, TestItems14)
+    OOO_DECLARE_CLASS(UTestAttrSet, UObject, TestItems14)
 public:
     FTestGameplayAttr Credits{0.0f, 0.0f};
 };
 
 class UTestAttrActionComp : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UTestAttrActionComp, UActorComponent, TestItems14)
+    OOO_DECLARE_CLASS(UTestAttrActionComp, UActorComponent, TestItems14)
 public:
     TObjectPtr<UTestAttrSet> AttributeSet;
 };
@@ -107,7 +107,7 @@ static void MakeSubdividedGridMesh(int n,
 }
 
 static void MakeBoxMesh(float hx, float hy, float hz,
-                        std::vector<ooovio::GpuVertex>& verts,
+                        std::vector<ooo::GpuVertex>& verts,
                         std::vector<uint32_t>& indices) {
     verts.clear();
     indices.clear();
@@ -123,13 +123,13 @@ static void MakeBoxMesh(float hx, float hy, float hz,
     for (int f = 0; f < 6; ++f) {
         uint32_t base = static_cast<uint32_t>(verts.size());
         for (int v = 0; v < 4; ++v) {
-            ooovio::GpuVertex gv{};
+            ooo::GpuVertex gv{};
             gv.pos[0] = kFaces[f].p[v][0] * hx;
             gv.pos[1] = kFaces[f].p[v][1] * hy;
             gv.pos[2] = kFaces[f].p[v][2] * hz;
-            gv.normal[0] = ooovio::PackSNorm16(kFaces[f].n[0]);
-            gv.normal[1] = ooovio::PackSNorm16(kFaces[f].n[1]);
-            gv.normal[2] = ooovio::PackSNorm16(kFaces[f].n[2]);
+            gv.normal[0] = ooo::PackSNorm16(kFaces[f].n[0]);
+            gv.normal[1] = ooo::PackSNorm16(kFaces[f].n[1]);
+            gv.normal[2] = ooo::PackSNorm16(kFaces[f].n[2]);
             gv.color[0] = gv.color[1] = gv.color[2] = gv.color[3] = 255u;
             verts.push_back(gv);
         }
@@ -138,11 +138,11 @@ static void MakeBoxMesh(float hx, float hy, float hz,
     }
 }
 
-static ooovio::GpuMat4 MakeLookAtMat(const FVector& eye, const FVector& target, const FVector& up) {
+static ooo::GpuMat4 MakeLookAtMat(const FVector& eye, const FVector& target, const FVector& up) {
     FVector fwd = (target - eye).GetSafeNormal();
     FVector right = FVector::CrossProduct(up, fwd).GetSafeNormal();
     FVector tru = FVector::CrossProduct(fwd, right).GetSafeNormal();
-    ooovio::GpuMat4 V{};
+    ooo::GpuMat4 V{};
     V.m[0] = static_cast<float>(right.X); V.m[4] = static_cast<float>(right.Y); V.m[8]  = static_cast<float>(right.Z); V.m[12] = static_cast<float>(-FVector::DotProduct(right, eye));
     V.m[1] = static_cast<float>(tru.X);   V.m[5] = static_cast<float>(tru.Y);   V.m[9]  = static_cast<float>(tru.Z);   V.m[13] = static_cast<float>(-FVector::DotProduct(tru, eye));
     V.m[2] = static_cast<float>(fwd.X);   V.m[6] = static_cast<float>(fwd.Y);   V.m[10] = static_cast<float>(fwd.Z);   V.m[14] = static_cast<float>(-FVector::DotProduct(fwd, eye));
@@ -150,18 +150,18 @@ static ooovio::GpuMat4 MakeLookAtMat(const FVector& eye, const FVector& target, 
     return V;
 }
 
-static ooovio::GpuMat4 MakePerspMat(float fov_deg, float aspect, float nz, float fz) {
+static ooo::GpuMat4 MakePerspMat(float fov_deg, float aspect, float nz, float fz) {
     float sx = 1.0f / std::tan(fov_deg * 0.5f * 3.14159265f / 180.0f);
     float sy = sx * aspect;
     float sz = fz / (fz - nz);
     float tz = -(nz * fz) / (fz - nz);
-    ooovio::GpuMat4 P{};
+    ooo::GpuMat4 P{};
     P.m[0] = sx; P.m[5] = sy; P.m[10] = sz; P.m[11] = 1.0f; P.m[14] = tz;
     return P;
 }
 
-static ooovio::GpuMat4 MulMat4(const ooovio::GpuMat4& a, const ooovio::GpuMat4& b) {
-    ooovio::GpuMat4 r{};
+static ooo::GpuMat4 MulMat4(const ooo::GpuMat4& a, const ooo::GpuMat4& b) {
+    ooo::GpuMat4 r{};
     for (int col = 0; col < 4; ++col) {
         for (int row = 0; row < 4; ++row) {
             float s = 0.0f;
@@ -172,8 +172,8 @@ static ooovio::GpuMat4 MulMat4(const ooovio::GpuMat4& a, const ooovio::GpuMat4& 
     return r;
 }
 
-static ooovio::GpuMat4 TransMat(float x, float y, float z) {
-    ooovio::GpuMat4 m{};
+static ooo::GpuMat4 TransMat(float x, float y, float z) {
+    ooo::GpuMat4 m{};
     m.m[0] = 1.0f; m.m[5] = 1.0f; m.m[10] = 1.0f; m.m[15] = 1.0f;
     m.m[12] = x; m.m[13] = y; m.m[14] = z;
     return m;
@@ -181,11 +181,11 @@ static ooovio::GpuMat4 TransMat(float x, float y, float z) {
 
 } // namespace
 
-OOOVIO_TEST(Items1_4_UhtBalancedMetaTMapClassKeysAndViewportCleanup) {
-    using namespace ooovio;
+OOO_TEST(Items1_4_UhtBalancedMetaTMapClassKeysAndViewportCleanup) {
+    using namespace ooo;
 
-    // 1. Verify ooovio-uht parses nested meta=(...) UPROPERTYs AND comma-bearing TMap<K, V> declarations
-    fs::path tmp_dir = fs::temp_directory_path() / ("ooovio_uht_i14_" + Uuid7::New().ToString());
+    // 1. Verify ooo-uht parses nested meta=(...) UPROPERTYs AND comma-bearing TMap<K, V> declarations
+    fs::path tmp_dir = fs::temp_directory_path() / ("ooo_uht_i14_" + Uuid7::New().ToString());
     fs::create_directories(tmp_dir);
     fs::path hdr = tmp_dir / "TestDirectorGM.h";
     {
@@ -281,7 +281,7 @@ OOOVIO_TEST(Items1_4_UhtBalancedMetaTMapClassKeysAndViewportCleanup) {
     }
 
     // 4. Guarded verification on real ActionRoguelike GameModeBP.uasset
-    const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
+    const std::string ar_root = ooo_test::ActionRoguelikeRoot();
     std::error_code ec;
     if (fs::is_regular_file(ar_root + "/Content/ActionRoguelike/GameModeBP.uasset", ec)) {
         FPaths::SetProjectDir(FString(ar_root.c_str()));
@@ -294,8 +294,8 @@ OOOVIO_TEST(Items1_4_UhtBalancedMetaTMapClassKeysAndViewportCleanup) {
     }
 }
 
-OOOVIO_TEST(Items1_4_MeshletColorsDdcRoundtripAndMetalBufferDedup) {
-    using namespace ooovio;
+OOO_TEST(Items1_4_MeshletColorsDdcRoundtripAndMetalBufferDedup) {
+    using namespace ooo;
 
     // 1. Vertex-color preservation across LOD0..LOD3 + compact MLT2 binary DDC roundtrip
     std::vector<FVector3f> pos, nrm;
@@ -330,8 +330,8 @@ OOOVIO_TEST(Items1_4_MeshletColorsDdcRoundtripAndMetalBufferDedup) {
     CHECK_EQ(mm2.lod_colors[0].G, 205u);
 
     // 2. Metal 3 GPU buffer deduplication + MTLResourceStorageModePrivate upload (>64 KB)
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Items1_4_GpuBufferDeduplication");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Items1_4_GpuBufferDeduplication");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(128, 72, true, nullptr));
 
@@ -459,8 +459,8 @@ OOOVIO_TEST(Items1_4_MeshletColorsDdcRoundtripAndMetalBufferDedup) {
     CHECK(lazy_mt->HasDataForLOD(0));
 }
 
-OOOVIO_TEST(Items1_4_RestirGiFireflySuppressionAndMultiBackendParity) {
-    using namespace ooovio;
+OOO_TEST(Items1_4_RestirGiFireflySuppressionAndMultiBackendParity) {
+    using namespace ooo;
 
     // 1. DX12 (45 stages) & Vulkan (16 stages) ReSTIR GI parity verification
     std::string dx_rep;
@@ -470,8 +470,8 @@ OOOVIO_TEST(Items1_4_RestirGiFireflySuppressionAndMultiBackendParity) {
     CHECK(ValidateVulkanShaderParity(&vk_rep));
 
     // 2. Live Metal 3 ReSTIR GI + 2-Bounce Reflection emissive bounce smoothness test
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Items1_4_ReStirGi");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Items1_4_ReStirGi");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(256, 144, true, nullptr));
 
@@ -562,9 +562,9 @@ OOOVIO_TEST(Items1_4_RestirGiFireflySuppressionAndMultiBackendParity) {
     dev->Shutdown();
 }
 
-OOOVIO_TEST(Items1_4_CropoutVillageAndMainMenuDeepVerification) {
-    using namespace ooovio;
-    const std::string root = ooovio_test::CropoutRoot();
+OOO_TEST(Items1_4_CropoutVillageAndMainMenuDeepVerification) {
+    using namespace ooo;
+    const std::string root = ooo_test::CropoutRoot();
     std::error_code ec;
     if (!fs::is_regular_file(root + "/CropoutSampleProject.uproject", ec)) {
         return; // Guarded when optional external Cropout sample is absent

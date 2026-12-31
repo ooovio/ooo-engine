@@ -3,12 +3,12 @@
 #include "CoreMinimal.h"
 #include "StaticMeshResources.h"
 #include "Materials/MaterialInterface.h"
-#include "ooovio/bvh.h"
-#include "ooovio/vio_meshlet.h"
+#include "ooo/bvh.h"
+#include "ooo/vio_meshlet.h"
 
 #include <memory>
 
-namespace ooovio { struct FVioBodySetupData; }
+namespace ooo { struct FVioBodySetupData; }
 
 struct FStaticMaterial {
     UMaterialInterface* MaterialInterface = nullptr;
@@ -23,14 +23,14 @@ struct FStaticMaterial {
 };
 
 class UStaticMesh : public UObject {
-    OOOVIO_DECLARE_CLASS(UStaticMesh, UObject, Engine)
+    OOO_DECLARE_CLASS(UStaticMesh, UObject, Engine)
 public:
     TUniquePtr<FStaticMeshRenderData> RenderData;
     TArray<FStaticMaterial> StaticMaterials;
     TArray<FName> MaterialSlotNames;
-    std::shared_ptr<ooovio::BVHMesh> CollisionBVH;
-    std::shared_ptr<ooovio::FVioMeshletMesh> MeshletData;
-    std::shared_ptr<ooovio::FVioBodySetupData> BodySetup;
+    std::shared_ptr<ooo::BVHMesh> CollisionBVH;
+    std::shared_ptr<ooo::FVioMeshletMesh> MeshletData;
+    std::shared_ptr<ooo::FVioBodySetupData> BodySetup;
     bool bAnyCollidingInstance = false;
     std::string DdcMeshKey;
     std::string SourceDiskPath;

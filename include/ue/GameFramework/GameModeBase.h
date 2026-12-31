@@ -3,7 +3,7 @@
 #include "Engine/World.h"
 
 class AGameModeBase : public AActor {
-    OOOVIO_DECLARE_CLASS(AGameModeBase, AActor, Engine)
+    OOO_DECLARE_CLASS(AGameModeBase, AActor, Engine)
 public:
     UClass* HUDClass = nullptr;
     UClass* DefaultPawnClass = nullptr;
@@ -34,7 +34,7 @@ public:
 };
 
 class AGameMode : public AGameModeBase {
-    OOOVIO_DECLARE_CLASS(AGameMode, AGameModeBase, Engine)
+    OOO_DECLARE_CLASS(AGameMode, AGameModeBase, Engine)
 public:
     FName MatchState = FName(TEXT("InProgress"));
 

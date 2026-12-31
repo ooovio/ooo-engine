@@ -2,14 +2,14 @@
 
 #include "CoreMinimal.h"
 #include "Engine/World.h"
-#include "ooovio/vio_ai_ext.h"
+#include "ooo/vio_ai_ext.h"
 #include "StateTreeTaskBase.h"
 
 #include <memory>
 #include <unordered_map>
 
 struct FStateTreeActiveStates {
-    TArray<ooovio::Uuid7> States;
+    TArray<ooo::Uuid7> States;
 
     int32 Num() const { return States.Num(); }
     bool IsEmpty() const { return States.IsEmpty(); }
@@ -65,7 +65,7 @@ struct FStateTreeExecutionContext {
         InstanceDataMap[static_cast<const void*>(&Node)] = std::move(Data);
     }
 
-    bool Start(const ooovio::Uuid7& RootStateId) {
+    bool Start(const ooo::Uuid7& RootStateId) {
         return StateTree ? StateTree->Start(VioContext, RootStateId) : false;
     }
 

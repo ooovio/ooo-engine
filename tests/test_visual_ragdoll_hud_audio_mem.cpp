@@ -1,13 +1,13 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uasset_physics.h"
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/audio.h"
-#include "ooovio/vio_audio_ext.h"
-#include "ooovio/renderer.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uasset_physics.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/material_compiler.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/audio.h"
+#include "ooo/vio_audio_ext.h"
+#include "ooo/renderer.h"
 #include "ue/Engine/World.h"
 #include "ue/Engine/SkeletalMesh.h"
 #include "ue/Engine/StaticMesh.h"
@@ -28,10 +28,10 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(Visual_MannyMraChannelMasksAndLinearNormalSampling) {
-    using namespace ooovio;
+OOO_TEST(Visual_MannyMraChannelMasksAndLinearNormalSampling) {
+    using namespace ooo;
     const FString prev_proj = FPaths::ProjectDir();
-    const fs::path ar_root = ooovio_test::ActionRoguelikeRoot();
+    const fs::path ar_root = ooo_test::ActionRoguelikeRoot();
     if (fs::is_directory(ar_root / "Content")) {
         FPaths::SetProjectDir(FString(ar_root.string()));
         ParsedUAsset mm;
@@ -81,9 +81,9 @@ OOOVIO_TEST(Visual_MannyMraChannelMasksAndLinearNormalSampling) {
     FPaths::SetProjectDir(prev_proj);
 }
 
-OOOVIO_TEST(Visual_TaaDepthDisocclusionShaderAndNoGhosting) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Visual_TaaDepthDisocclusionShaderAndNoGhosting");
+OOO_TEST(Visual_TaaDepthDisocclusionShaderAndNoGhosting) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Visual_TaaDepthDisocclusionShaderAndNoGhosting");
     auto world = std::make_unique<UWorld>();
     auto* cam = world->SpawnActor<ACameraActor>(FVector(-400.0, 0.0, 100.0), FRotator(0.0, 0.0, 0.0));
     auto* pc = world->SpawnActor<APlayerController>();
@@ -141,10 +141,10 @@ OOOVIO_TEST(Visual_TaaDepthDisocclusionShaderAndNoGhosting) {
     renderer.Shutdown();
 }
 
-OOOVIO_TEST(Physics_RealMinionPhysicsAsset17BodiesAndRagdollImpulse) {
-    using namespace ooovio;
+OOO_TEST(Physics_RealMinionPhysicsAsset17BodiesAndRagdollImpulse) {
+    using namespace ooo;
     const FString prev_proj = FPaths::ProjectDir();
-    const fs::path ar_root = ooovio_test::ActionRoguelikeRoot();
+    const fs::path ar_root = ooo_test::ActionRoguelikeRoot();
     if (fs::is_directory(ar_root / "Content")) {
         FPaths::SetProjectDir(FString(ar_root.string()));
         FVioPhysicsAssetData pa;
@@ -207,10 +207,10 @@ OOOVIO_TEST(Physics_RealMinionPhysicsAsset17BodiesAndRagdollImpulse) {
     FPaths::SetProjectDir(prev_proj);
 }
 
-OOOVIO_TEST(Gameplay_HudAudioAndExplosiveBarrelIntegration) {
-    using namespace ooovio;
+OOO_TEST(Gameplay_HudAudioAndExplosiveBarrelIntegration) {
+    using namespace ooo;
     const FString prev_proj = FPaths::ProjectDir();
-    const fs::path ar_root = ooovio_test::ActionRoguelikeRoot();
+    const fs::path ar_root = ooo_test::ActionRoguelikeRoot();
     if (fs::is_directory(ar_root / "Content")) {
         FPaths::SetProjectDir(FString(ar_root.string()));
 
@@ -266,10 +266,10 @@ OOOVIO_TEST(Gameplay_HudAudioAndExplosiveBarrelIntegration) {
     FPaths::SetProjectDir(prev_proj);
 }
 
-OOOVIO_TEST(Memory_StreamingDownsample4KTextureAndAnimRateThrottle) {
-    using namespace ooovio;
+OOO_TEST(Memory_StreamingDownsample4KTextureAndAnimRateThrottle) {
+    using namespace ooo;
     const FString prev_proj = FPaths::ProjectDir();
-    const fs::path ar_root = ooovio_test::ActionRoguelikeRoot();
+    const fs::path ar_root = ooo_test::ActionRoguelikeRoot();
     if (fs::is_directory(ar_root / "Content")) {
         FPaths::SetProjectDir(FString(ar_root.string()));
         const fs::path tex_path = ar_root / "Content/ParagonMinions/Characters/Minions/Down_Minions/Textures/Ranged/T_Minion_Dawn_Ranged_D.uasset";

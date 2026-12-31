@@ -69,11 +69,11 @@ static double IntegrateHermiteSegmentLength(const FVector& P0,
 // USplineComponent
 // ============================================================================
 
-ooovio::Uuid7 USplineComponent::AddSplinePoint(const FVector& Pos, bool bWorldSpace) {
+ooo::Uuid7 USplineComponent::AddSplinePoint(const FVector& Pos, bool bWorldSpace) {
     const FVector localPos = bWorldSpace ? GetComponentTransform().InverseTransformPosition(Pos) : Pos;
     const float key = static_cast<float>(SplinePoints.Num());
     FSplinePoint pt(key, localPos);
-    const ooovio::Uuid7 id = pt.PointId;
+    const ooo::Uuid7 id = pt.PointId;
     SplinePoints.Add(std::move(pt));
     UpdateSpline();
     return id;
@@ -104,7 +104,7 @@ void USplineComponent::SetClosedLoop(bool bInClosedLoop, bool bUpdateSpline) {
     }
 }
 
-FSplinePoint* USplineComponent::FindPointById(const ooovio::Uuid7& PointId) {
+FSplinePoint* USplineComponent::FindPointById(const ooo::Uuid7& PointId) {
     if (!PointId.IsValid()) return nullptr;
     for (int32 i = 0; i < SplinePoints.Num(); ++i) {
         if (SplinePoints[i].PointId == PointId) return &SplinePoints[i];
@@ -112,7 +112,7 @@ FSplinePoint* USplineComponent::FindPointById(const ooovio::Uuid7& PointId) {
     return nullptr;
 }
 
-const FSplinePoint* USplineComponent::FindPointById(const ooovio::Uuid7& PointId) const {
+const FSplinePoint* USplineComponent::FindPointById(const ooo::Uuid7& PointId) const {
     if (!PointId.IsValid()) return nullptr;
     for (int32 i = 0; i < SplinePoints.Num(); ++i) {
         if (SplinePoints[i].PointId == PointId) return &SplinePoints[i];

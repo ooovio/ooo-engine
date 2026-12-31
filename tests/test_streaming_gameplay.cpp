@@ -1,5 +1,5 @@
 #include "test_framework.h"
-#include "ooovio/vio_streaming.h"
+#include "ooo/vio_streaming.h"
 #include "ue/Camera/CameraComponent.h"
 #include "ue/Components/SpotLightComponent.h"
 #include "ue/Components/SpringArmComponent.h"
@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-OOOVIO_TEST(viostream_spatial_grid_hysteresis_and_parallel_load) {
+OOO_TEST(viostream_spatial_grid_hysteresis_and_parallel_load) {
     auto* Streamer = NewObject<UVioWorldStreamer>();
     CHECK(Streamer != nullptr);
     CHECK(Streamer->ObjectId.IsValid());
@@ -22,19 +22,19 @@ OOOVIO_TEST(viostream_spatial_grid_hysteresis_and_parallel_load) {
     std::atomic<int32> unload_invocations{0};
 
     // Register a 5x5 spatial grid centered at origin: gx in [-2, 2], gy in [-2, 2]
-    std::vector<ooovio::Uuid7> cell_ids;
-    ooovio::Uuid7 id_center;
-    ooovio::Uuid7 id_neg2_0;
-    ooovio::Uuid7 id_pos2_pos2;
+    std::vector<ooo::Uuid7> cell_ids;
+    ooo::Uuid7 id_center;
+    ooo::Uuid7 id_neg2_0;
+    ooo::Uuid7 id_pos2_pos2;
 
     for (int32_t gx = -2; gx <= 2; ++gx) {
         for (int32_t gy = -2; gy <= 2; ++gy) {
-            ooovio::Uuid7 cid = Streamer->RegisterCell(
+            ooo::Uuid7 cid = Streamer->RegisterCell(
                 gx,
                 gy,
                 [&](FVioStreamCell& cell) {
                     load_invocations.fetch_add(1, std::memory_order_relaxed);
-                    cell.actor_ids.push_back(ooovio::Uuid7::New());
+                    cell.actor_ids.push_back(ooo::Uuid7::New());
                 },
                 [&](FVioStreamCell& cell) {
                     unload_invocations.fetch_add(1, std::memory_order_relaxed);
@@ -99,7 +99,7 @@ OOOVIO_TEST(viostream_spatial_grid_hysteresis_and_parallel_load) {
     CHECK(json.find("\"total_cells\":25") != std::string::npos);
 }
 
-OOOVIO_TEST(spring_arm_collision_pullback_and_spotlight) {
+OOO_TEST(spring_arm_collision_pullback_and_spotlight) {
     UWorld* W = NewObject<UWorld>();
     CHECK(W != nullptr);
 

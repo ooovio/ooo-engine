@@ -7,10 +7,10 @@
 struct FStateTreeExecutionContext;
 
 struct FStateTreePropertyRef {
-    ooovio::Uuid7 RefId;
+    ooo::Uuid7 RefId;
     int32 RefAccessIndex = INDEX_NONE;
 
-    FStateTreePropertyRef() : RefId(ooovio::Uuid7::New()) {}
+    FStateTreePropertyRef() : RefId(ooo::Uuid7::New()) {}
 };
 
 template <typename T>

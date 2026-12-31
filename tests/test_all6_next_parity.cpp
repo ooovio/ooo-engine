@@ -1,21 +1,21 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/mcp_server.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_audio_ext.h"
-#include "ooovio/vio_dynamic_mesh.h"
-#include "ooovio/vio_framework_ext.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/vio_ui.h"
-#include "ooovio/vio_virtual_texture.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/material_compiler.h"
+#include "ooo/mcp_server.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/texture_decode.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_audio_ext.h"
+#include "ooo/vio_dynamic_mesh.h"
+#include "ooo/vio_framework_ext.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/vio_ui.h"
+#include "ooo/vio_virtual_texture.h"
 
 #include "ue/AbilitySystemComponent.h"
 #include "ue/Dom/JsonObject.h"
@@ -44,7 +44,7 @@ static TSharedPtr<FJsonObject> ParseJsonObj6(const std::string& s) {
     return o;
 }
 
-static TSharedPtr<FJsonObject> CallMcp6(ooovio::McpServer& srv, int id,
+static TSharedPtr<FJsonObject> CallMcp6(ooo::McpServer& srv, int id,
                                         const std::string& tool,
                                         const std::string& args_json) {
     std::string req = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
@@ -64,8 +64,8 @@ static TSharedPtr<FJsonObject> CallMcp6(ooovio::McpServer& srv, int id,
     return ParseJsonObj6(txt.Std());
 }
 
-static ooovio::GpuMat4 MulMat4Local(const ooovio::GpuMat4& A, const ooovio::GpuMat4& B) {
-    ooovio::GpuMat4 C{};
+static ooo::GpuMat4 MulMat4Local(const ooo::GpuMat4& A, const ooo::GpuMat4& B) {
+    ooo::GpuMat4 C{};
     for (int c = 0; c < 4; ++c)
         for (int r = 0; r < 4; ++r)
             for (int k = 0; k < 4; ++k)
@@ -73,7 +73,7 @@ static ooovio::GpuMat4 MulMat4Local(const ooovio::GpuMat4& A, const ooovio::GpuM
     return C;
 }
 
-static void BuildUnitBoxMesh(std::vector<ooovio::GpuVertex>& verts, std::vector<uint32_t>& idx,
+static void BuildUnitBoxMesh(std::vector<ooo::GpuVertex>& verts, std::vector<uint32_t>& idx,
                              float hx, float hy, float hz, uint8_t r, uint8_t g, uint8_t b) {
     struct Face { float n[3]; float c[4][3]; };
     const Face faces[6] = {
@@ -88,12 +88,12 @@ static void BuildUnitBoxMesh(std::vector<ooovio::GpuVertex>& verts, std::vector<
     for (int f = 0; f < 6; ++f) {
         uint32_t base = static_cast<uint32_t>(verts.size());
         for (int k = 0; k < 4; ++k) {
-            ooovio::GpuVertex v{};
+            ooo::GpuVertex v{};
             v.pos[0] = faces[f].c[k][0]; v.pos[1] = faces[f].c[k][1]; v.pos[2] = faces[f].c[k][2];
             v.u = uvs[k][0]; v.v = uvs[k][1];
-            v.normal[0] = ooovio::PackSNorm16(faces[f].n[0]);
-            v.normal[1] = ooovio::PackSNorm16(faces[f].n[1]);
-            v.normal[2] = ooovio::PackSNorm16(faces[f].n[2]);
+            v.normal[0] = ooo::PackSNorm16(faces[f].n[0]);
+            v.normal[1] = ooo::PackSNorm16(faces[f].n[1]);
+            v.normal[2] = ooo::PackSNorm16(faces[f].n[2]);
             v.normal[3] = 0;
             v.color[0] = r; v.color[1] = g; v.color[2] = b; v.color[3] = 255;
             verts.push_back(v);
@@ -133,8 +133,8 @@ static double ComputeImageSSIM6(const std::vector<uint8_t>& a, const std::vector
 // ============================================================================
 // Track A: Cropout Full Blueprint GeometryScript, Vector2D & Local Out-Params
 // ============================================================================
-OOOVIO_TEST(All6Parity_TrackA_CropoutGeometryScriptAndVector2DOutParams) {
-    using namespace ooovio;
+OOO_TEST(All6Parity_TrackA_CropoutGeometryScriptAndVector2DOutParams) {
+    using namespace ooo;
 
     auto* dm = NewObject<UVioDynamicMeshComponent>(nullptr, TEXT("TrackA_IslandMesh"));
     CHECK(dm != nullptr);
@@ -174,7 +174,7 @@ OOOVIO_TEST(All6Parity_TrackA_CropoutGeometryScriptAndVector2DOutParams) {
     CHECK(std::fabs(ret.AsDouble() - 5800.0) < 1e-3);
 
     // 3. If Cropout UE 5.3 sample is present, confirm Vector2D CDO decoding extracts Islands Size = [800, 5000, 0]
-    const std::string bp_island = ooovio_test::CropoutRoot() + "/Content/Blueprint/Core/GameMode/BP_IslandGen.uasset";
+    const std::string bp_island = ooo_test::CropoutRoot() + "/Content/Blueprint/Core/GameMode/BP_IslandGen.uasset";
     std::error_code ec;
     if (fs::is_regular_file(bp_island, ec)) {
         std::unordered_map<std::string, FReflectedPropValue> props;
@@ -190,11 +190,11 @@ OOOVIO_TEST(All6Parity_TrackA_CropoutGeometryScriptAndVector2DOutParams) {
 // ============================================================================
 // Track B: GPU-Driven Custom Material PSO Buckets + Persistent Scene + Live RVT
 // ============================================================================
-OOOVIO_TEST(All6Parity_TrackB_GpuDrivenCustomPsoBucketsAndLiveRvt) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("All6Parity_TrackB_GpuDrivenCustomPsoBucketsAndLiveRvt");
+OOO_TEST(All6Parity_TrackB_GpuDrivenCustomPsoBucketsAndLiveRvt) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_PLATFORM_GPU("All6Parity_TrackB_GpuDrivenCustomPsoBucketsAndLiveRvt");
 
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev->Initialize(320, 180, true, nullptr));
 
     // Build custom opaque material graph using RuntimeVirtualTextureSample
@@ -293,11 +293,11 @@ OOOVIO_TEST(All6Parity_TrackB_GpuDrivenCustomPsoBucketsAndLiveRvt) {
 // ============================================================================
 // Track C: Native .uasset UAnimBlueprint Graph Parsing, Execution & Telemetry
 // ============================================================================
-OOOVIO_TEST(All6Parity_TrackC_NativeAnimBlueprintUAssetExecution) {
-    using namespace ooovio;
+OOO_TEST(All6Parity_TrackC_NativeAnimBlueprintUAssetExecution) {
+    using namespace ooo;
 
-    const std::string ar_abp = ooovio_test::ActionRoguelikeRoot() + "/Content/ParagonMinions/Characters/Minions/Down_Minions/Meshes/MinionRanged_AnimBP.uasset";
-    const std::string crop_abp = ooovio_test::CropoutRoot() + "/Content/Characters/Animations/ABP_Villager.uasset";
+    const std::string ar_abp = ooo_test::ActionRoguelikeRoot() + "/Content/ParagonMinions/Characters/Minions/Down_Minions/Meshes/MinionRanged_AnimBP.uasset";
+    const std::string crop_abp = ooo_test::CropoutRoot() + "/Content/Characters/Animations/ABP_Villager.uasset";
     std::error_code ec;
 
     if (fs::is_regular_file(ar_abp, ec)) {
@@ -321,7 +321,7 @@ OOOVIO_TEST(All6Parity_TrackC_NativeAnimBlueprintUAssetExecution) {
     CHECK(srv.Initialize(cfg));
     (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
 
-    const std::string gideon_abp = ooovio_test::ActionRoguelikeRoot() + "/Content/ControlRig/Characters/Mannequins/Animations/Gideon/GideonManny_AnimBlueprint.uasset";
+    const std::string gideon_abp = ooo_test::ActionRoguelikeRoot() + "/Content/ControlRig/Characters/Mannequins/Animations/Gideon/GideonManny_AnimBlueprint.uasset";
     const std::string target_abp = fs::is_regular_file(gideon_abp, ec) ? gideon_abp
                                  : (fs::is_regular_file(ar_abp, ec) ? ar_abp : crop_abp);
     if (!target_abp.empty() && fs::is_regular_file(target_abp, ec)) {
@@ -356,17 +356,17 @@ OOOVIO_TEST(All6Parity_TrackC_NativeAnimBlueprintUAssetExecution) {
 // ============================================================================
 // Track D: Live Hardware Vulkan 1.3 via Native arm64 MoltenVK & SPIR-V 1.3 Parity
 // ============================================================================
-OOOVIO_TEST(All6Parity_TrackD_LiveVulkan13MoltenVkSpirvParity) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("All6Parity_TrackD_LiveVulkan13MoltenVkSpirvParity");
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("All6Parity_TrackD_LiveVulkan13MoltenVkSpirvParity");
+OOO_TEST(All6Parity_TrackD_LiveVulkan13MoltenVkSpirvParity) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_VULKAN_GPU("All6Parity_TrackD_LiveVulkan13MoltenVkSpirvParity");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("All6Parity_TrackD_LiveVulkan13MoltenVkSpirvParity");
 
     auto vk_info = QueryVulkanDeviceInfo();
     CHECK(vk_info.available);
     CHECK(vk_info.physical_device_count >= 1);
 
     const int W = 640, H = 360;
-    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
+    auto metal = ooo_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     CHECK(metal->Initialize(W, H, true, nullptr));
     CHECK(vk->Initialize(W, H, true, nullptr));
@@ -444,10 +444,10 @@ OOOVIO_TEST(All6Parity_TrackD_LiveVulkan13MoltenVkSpirvParity) {
 // ============================================================================
 // Track E: 5 New MCP Authoring & A/V Playtest Assertion Tools (92 Total)
 // ============================================================================
-OOOVIO_TEST(All6Parity_TrackE_McpAuthoringBlueprintVfxMetaSoundAndAVAssert) {
-    using namespace ooovio;
+OOO_TEST(All6Parity_TrackE_McpAuthoringBlueprintVfxMetaSoundAndAVAssert) {
+    using namespace ooo;
 
-    fs::path tmp_proj = fs::temp_directory_path() / ("ooovio_trackE_" + Uuid7::New().ToString().substr(0, 8));
+    fs::path tmp_proj = fs::temp_directory_path() / ("ooo_trackE_" + Uuid7::New().ToString().substr(0, 8));
     fs::create_directories(tmp_proj / "Content");
     const FString saved_dir = FPaths::ProjectDir();
     FPaths::SetProjectDir(FString(tmp_proj.string()));
@@ -512,7 +512,7 @@ OOOVIO_TEST(All6Parity_TrackE_McpAuthoringBlueprintVfxMetaSoundAndAVAssert) {
 
     // 4. playtest_assert_av (visual + audio + actor property assertion in one call)
     CHECK(CallMcp6(srv, 7, "camera_set_view", "{\"location\":[-120,0,130],\"look_at\":[240,0,80],\"fov\":60}").IsValid());
-    if (ooovio_test::HasLivePlatformGpu()) {
+    if (ooo_test::HasLivePlatformGpu()) {
         auto av = CallMcp6(srv, 8, "playtest_assert_av",
             "{\"require_non_blank\":true,\"min_luma_stddev\":1.0,\"audio_duration_ms\":100,"
             "\"min_audio_rms\":0.0005,\"require_audio_event\":true,"
@@ -520,7 +520,7 @@ OOOVIO_TEST(All6Parity_TrackE_McpAuthoringBlueprintVfxMetaSoundAndAVAssert) {
         CHECK(av.IsValid());
         bool av_passed = false;
         CHECK(av->TryGetBoolField(TEXT("passed"), av_passed) && av_passed);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 
@@ -533,10 +533,10 @@ OOOVIO_TEST(All6Parity_TrackE_McpAuthoringBlueprintVfxMetaSoundAndAVAssert) {
 // ============================================================================
 // Track F: UE 5.5+ Stress-Test Project "VioGauntlet55" + Cooked IoStore Package
 // ============================================================================
-OOOVIO_TEST(All6Parity_TrackF_VioGauntlet55StressTestAndCookedIoStore) {
-    using namespace ooovio;
+OOO_TEST(All6Parity_TrackF_VioGauntlet55StressTestAndCookedIoStore) {
+    using namespace ooo;
 
-    const fs::path proj_root = fs::temp_directory_path() / ("ooovio_VioGauntlet55_" + Uuid7::New().ToString().substr(0, 8));
+    const fs::path proj_root = fs::temp_directory_path() / ("ooo_VioGauntlet55_" + Uuid7::New().ToString().substr(0, 8));
     const fs::path pkg_out = proj_root / "Packaged";
     fs::create_directories(proj_root / "Content" / "Maps");
     fs::create_directories(proj_root / "Plugins" / "GauntletArena" / "Content");
@@ -663,8 +663,8 @@ OOOVIO_TEST(All6Parity_TrackF_VioGauntlet55StressTestAndCookedIoStore) {
         "{\"location\":[-180,0,165],\"look_at\":[260,0,75],\"fov\":58}").IsValid());
     CHECK(CallMcp6(srv, 17, "world_tick", "{\"dt\":0.033,\"steps\":4}").IsValid());
 
-    if (ooovio_test::HasLivePlatformGpu()) {
-        const std::string showcase_png = ooovio_test::ArtifactDir() + "/trackF_gauntlet55_showcase.png";
+    if (ooo_test::HasLivePlatformGpu()) {
+        const std::string showcase_png = ooo_test::ArtifactDir() + "/trackF_gauntlet55_showcase.png";
         auto av_res = CallMcp6(srv, 18, "playtest_assert_av",
             "{\"capture_path\":\"" + Telemetry::EscapeJson(showcase_png) + "\",\"require_non_blank\":true,\"min_luma_stddev\":5.0,\"audio_duration_ms\":80}");
         CHECK(av_res.IsValid());
@@ -673,7 +673,7 @@ OOOVIO_TEST(All6Parity_TrackF_VioGauntlet55StressTestAndCookedIoStore) {
             CHECK(av_res->TryGetBoolField(TEXT("passed"), av_ok) && av_ok);
         }
         CHECK(fs::exists(showcase_png) && fs::file_size(showcase_png) > 2000u);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 

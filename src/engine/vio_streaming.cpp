@@ -1,6 +1,6 @@
-#include "ooovio/vio_streaming.h"
-#include "ooovio/job_system.h"
-#include "ooovio/telemetry.h"
+#include "ooo/vio_streaming.h"
+#include "ooo/job_system.h"
+#include "ooo/telemetry.h"
 
 #include <algorithm>
 #include <sstream>
@@ -34,7 +34,7 @@ FBox UVioWorldStreamer::ComputeCellBounds(int32_t gx, int32_t gy) const {
                 FVector(cx + half, cy + half, kHalfHeightCm));
 }
 
-ooovio::Uuid7 UVioWorldStreamer::RegisterCell(int32_t gx,
+ooo::Uuid7 UVioWorldStreamer::RegisterCell(int32_t gx,
                                               int32_t gy,
                                               std::function<void(FVioStreamCell&)> on_load,
                                               std::function<void(FVioStreamCell&)> on_unload) {
@@ -50,7 +50,7 @@ ooovio::Uuid7 UVioWorldStreamer::RegisterCell(int32_t gx,
     }
 
     auto cell = std::make_unique<FVioStreamCell>();
-    cell->cell_id = ooovio::Uuid7::New();
+    cell->cell_id = ooo::Uuid7::New();
     cell->grid_x = gx;
     cell->grid_y = gy;
     cell->bounds = ComputeCellBounds(gx, gy);
@@ -58,7 +58,7 @@ ooovio::Uuid7 UVioWorldStreamer::RegisterCell(int32_t gx,
     cell->on_load = std::move(on_load);
     cell->on_unload = std::move(on_unload);
 
-    const ooovio::Uuid7 id = cell->cell_id;
+    const ooo::Uuid7 id = cell->cell_id;
     FVioStreamCell* raw = cell.get();
     cells_.push_back(std::move(cell));
     cells_by_id_.emplace(id, raw);
@@ -92,7 +92,7 @@ FVioStreamingResult UVioWorldStreamer::UpdateStreaming(const FVector& viewer_loc
     }
 
     if (!to_load.empty()) {
-        ooovio::JobSystem::Get().ParallelFor(to_load.size(), 1, [&](size_t begin, size_t end) {
+        ooo::JobSystem::Get().ParallelFor(to_load.size(), 1, [&](size_t begin, size_t end) {
             for (size_t i = begin; i < end; ++i) {
                 FVioStreamCell* cell = to_load[i];
                 if (cell->on_load) {
@@ -199,12 +199,12 @@ double UVioWorldStreamer::GetP99StreamStepMs() const {
     return sorted[idx];
 }
 
-FVioStreamCell* UVioWorldStreamer::FindCellById(const ooovio::Uuid7& cell_id) {
+FVioStreamCell* UVioWorldStreamer::FindCellById(const ooo::Uuid7& cell_id) {
     auto it = cells_by_id_.find(cell_id);
     return it != cells_by_id_.end() ? it->second : nullptr;
 }
 
-const FVioStreamCell* UVioWorldStreamer::FindCellById(const ooovio::Uuid7& cell_id) const {
+const FVioStreamCell* UVioWorldStreamer::FindCellById(const ooo::Uuid7& cell_id) const {
     auto it = cells_by_id_.find(cell_id);
     return it != cells_by_id_.end() ? it->second : nullptr;
 }
@@ -237,7 +237,7 @@ std::string UVioWorldStreamer::DumpStreamingJson() const {
             << "\"cell_id\":\"" << cell->cell_id.ToString() << "\","
             << "\"grid_x\":" << cell->grid_x << ","
             << "\"grid_y\":" << cell->grid_y << ","
-            << "\"state\":\"" << ooovio::Telemetry::EscapeJson(CellStateToString(cell->state)) << "\","
+            << "\"state\":\"" << ooo::Telemetry::EscapeJson(CellStateToString(cell->state)) << "\","
             << "\"actor_count\":" << cell->actor_ids.size() << ","
             << "\"center\":[" << center.X << "," << center.Y << "," << center.Z << "]"
             << "}";

@@ -5,7 +5,7 @@
 #include "Materials/MaterialInterface.h"
 
 class UImage : public UWidget {
-    OOOVIO_DECLARE_CLASS(UImage, UWidget, UMG)
+    OOO_DECLARE_CLASS(UImage, UWidget, UMG)
 public:
     std::shared_ptr<FVioImage> VioImage;
     FSlateBrush Brush;
@@ -45,9 +45,9 @@ public:
                 VioImage->TextureId = Tex->GpuTextureId;
             } else if (UMaterialInterface* Mat = Cast<UMaterialInterface>(Brush.GetResourceObject())) {
                 UTexture2D* BaseTex = Mat->GetEffectiveBaseColorTexture();
-                VioImage->TextureId = BaseTex ? BaseTex->GpuTextureId : ooovio::Uuid7::Nil();
+                VioImage->TextureId = BaseTex ? BaseTex->GpuTextureId : ooo::Uuid7::Nil();
             } else {
-                VioImage->TextureId = ooovio::Uuid7::Nil();
+                VioImage->TextureId = ooo::Uuid7::Nil();
             }
         }
     }
@@ -72,7 +72,7 @@ public:
                 VioImage->ImageSize = Brush.ImageSize;
             }
         } else if (VioImage) {
-            VioImage->TextureId = ooovio::Uuid7::Nil();
+            VioImage->TextureId = ooo::Uuid7::Nil();
         }
     }
 
@@ -81,7 +81,7 @@ public:
         DynamicMaterial = Cast<UMaterialInstanceDynamic>(Material);
         if (VioImage) {
             UTexture2D* BaseTex = Material ? Material->GetEffectiveBaseColorTexture() : nullptr;
-            VioImage->TextureId = BaseTex ? BaseTex->GpuTextureId : ooovio::Uuid7::Nil();
+            VioImage->TextureId = BaseTex ? BaseTex->GpuTextureId : ooo::Uuid7::Nil();
         }
     }
 

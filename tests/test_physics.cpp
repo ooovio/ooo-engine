@@ -1,5 +1,5 @@
 #include "test_framework.h"
-#include "ooovio/bvh.h"
+#include "ooo/bvh.h"
 #include "ue/Engine/World.h"
 #include "ue/ProceduralMeshComponent.h"
 #include "ue/Components/PoseableMeshComponent.h"
@@ -10,30 +10,30 @@
 #include <memory>
 #include <vector>
 
-static std::shared_ptr<ooovio::BVHMesh> MakeGroundQuad(float size, float z) {
-    auto mesh = std::make_shared<ooovio::BVHMesh>();
-    std::vector<ooovio::BVHTriangle> tris(2);
+static std::shared_ptr<ooo::BVHMesh> MakeGroundQuad(float size, float z) {
+    auto mesh = std::make_shared<ooo::BVHMesh>();
+    std::vector<ooo::BVHTriangle> tris(2);
     tris[0] = {{-size, -size, z}, { size, -size, z}, { size,  size, z}, 0};
     tris[1] = {{-size, -size, z}, { size,  size, z}, {-size,  size, z}, 0};
     mesh->Build(std::move(tris));
     return mesh;
 }
 
-OOOVIO_TEST(bvh_raycast_and_overlap) {
-    ooovio::CollisionWorld cw;
+OOO_TEST(bvh_raycast_and_overlap) {
+    ooo::CollisionWorld cw;
     auto ground = MakeGroundQuad(500.f, 0.f);
     auto wall = MakeGroundQuad(100.f, 0.f);
 
     int comp_ground = 1, comp_wall = 2;
-    auto id_ground = cw.AddOrUpdateBody(ooovio::Uuid7::Nil(), ground, FTransform::Identity, true, 0x1u | 0x2u, &comp_ground, nullptr);
+    auto id_ground = cw.AddOrUpdateBody(ooo::Uuid7::Nil(), ground, FTransform::Identity, true, 0x1u | 0x2u, &comp_ground, nullptr);
     // Rotate wall 90 deg pitch so it stands vertically at X=200
     FTransform wall_xf(FRotator(90.0, 0.0, 0.0), FVector(200.0, 0.0, 100.0), FVector::OneVector);
-    auto id_wall = cw.AddOrUpdateBody(ooovio::Uuid7::Nil(), wall, wall_xf, true, 0x1u, &comp_wall, nullptr);
+    auto id_wall = cw.AddOrUpdateBody(ooo::Uuid7::Nil(), wall, wall_xf, true, 0x1u, &comp_wall, nullptr);
     CHECK(id_ground.IsValid());
     CHECK(id_wall.IsValid());
 
     std::unordered_set<const void*> empty_set;
-    ooovio::BVHRayHit hit;
+    ooo::BVHRayHit hit;
 
     // Downward ray hits ground at Z=0
     CHECK(cw.LineTraceSingle(FVector(10.0, 20.0, 50.0), FVector(10.0, 20.0, -50.0), 0x1u, empty_set, empty_set, hit));
@@ -54,29 +54,29 @@ OOOVIO_TEST(bvh_raycast_and_overlap) {
     CHECK(!cw.LineTraceTest(FVector(0.0, 0.0, 100.0), FVector(300.0, 0.0, 100.0), 0x1u, ignore_wall, empty_set));
 
     // Capsule overlap standing near ground vs hovering above ground
-    ooovio::CollisionShapeDesc cap{ooovio::CollisionShapeKind::Capsule, FVector(22.4, 0.0, 83.9)};
-    std::vector<ooovio::BVHOverlap> overlaps;
+    ooo::CollisionShapeDesc cap{ooo::CollisionShapeKind::Capsule, FVector(22.4, 0.0, 83.9)};
+    std::vector<ooo::BVHOverlap> overlaps;
     CHECK(cw.OverlapMulti(FVector(0.0, 0.0, 80.0), FQuat::Identity, cap, 0x1u, empty_set, empty_set, overlaps));
     CHECK_EQ(overlaps.size(), 1u);
     CHECK(overlaps[0].body_id == id_ground);
     CHECK(!cw.OverlapBlockingTest(FVector(0.0, 0.0, 100.0), FQuat::Identity, cap, 0x1u, empty_set, empty_set));
 
     // Sphere overlap against vertical wall
-    ooovio::CollisionShapeDesc sph{ooovio::CollisionShapeKind::Sphere, FVector(15.0, 0.0, 0.0)};
+    ooo::CollisionShapeDesc sph{ooo::CollisionShapeKind::Sphere, FVector(15.0, 0.0, 0.0)};
     CHECK(cw.OverlapBlockingTest(FVector(190.0, 0.0, 100.0), FQuat::Identity, sph, 0x1u, empty_set, empty_set));
     CHECK(!cw.OverlapBlockingTest(FVector(170.0, 0.0, 100.0), FQuat::Identity, sph, 0x1u, empty_set, empty_set));
 
     // Regression: vertical downward ray right on shared triangle seam at large coordinates (~25,000 cm)
-    auto far_floor = std::make_shared<ooovio::BVHMesh>();
+    auto far_floor = std::make_shared<ooo::BVHMesh>();
     {
         float cx = -10561.598f, cy = 24482.336f, cz = 513.649f;
-        std::vector<ooovio::BVHTriangle> ftris(2);
+        std::vector<ooo::BVHTriangle> ftris(2);
         ftris[0] = {{cx - 200.f, cy - 200.f, cz}, {cx + 200.f, cy - 200.f, cz}, {cx, cy, cz}, 0};
         ftris[1] = {{cx, cy, cz}, {cx + 200.f, cy - 200.f, cz}, {cx + 200.f, cy + 200.f, cz}, 0};
         far_floor->Build(std::move(ftris));
     }
     int comp_far = 3;
-    cw.AddOrUpdateBody(ooovio::Uuid7::Nil(), far_floor, FTransform::Identity, true, 0x1u, &comp_far, nullptr);
+    cw.AddOrUpdateBody(ooo::Uuid7::Nil(), far_floor, FTransform::Identity, true, 0x1u, &comp_far, nullptr);
     CHECK(cw.LineTraceSingle(FVector(-10561.598, 24482.336, 529.649),
                              FVector(-10561.598, 24482.336, 503.649), 0x1u, empty_set, empty_set, hit));
     CHECK_NEAR(hit.impact_point.Z, 513.649, 0.02);
@@ -84,12 +84,12 @@ OOOVIO_TEST(bvh_raycast_and_overlap) {
     // Regression: non-uniformly scaled body must not inflate capsule overlap radius along unscaled axes
     int comp_thin = 4;
     FTransform thin_xf(FRotator(0.0, 0.0, 0.0), FVector(0.0, 2000.0, 100.0), FVector(0.1, 1.0, 1.0));
-    cw.AddOrUpdateBody(ooovio::Uuid7::Nil(), wall, thin_xf, true, 0x1u, &comp_thin, nullptr);
+    cw.AddOrUpdateBody(ooo::Uuid7::Nil(), wall, thin_xf, true, 0x1u, &comp_thin, nullptr);
     // Wall spans Y in [1900, 2100]; capsule at Y=2200 (100 cm away > 22.4 cm radius) MUST NOT overlap!
     CHECK(!cw.OverlapBlockingTest(FVector(0.0, 2200.0, 100.0), FQuat::Identity, cap, 0x1u, empty_set, empty_set));
 }
 
-OOOVIO_TEST(uworld_procmesh_and_poseable_bones) {
+OOO_TEST(uworld_procmesh_and_poseable_bones) {
     UWorld* W = NewObject<UWorld>();
     AActor* Scene = W->SpawnActor<AActor>();
     USceneComponent* Origin = NewObject<USceneComponent>(Scene);
@@ -165,14 +165,14 @@ OOOVIO_TEST(uworld_procmesh_and_poseable_bones) {
     CHECK(scene_json.find("\"actor_count\":1") != std::string::npos);
 }
 
-OOOVIO_TEST(bvh_lazy_skip_nocollision_and_parallel_build) {
-    ooovio::CollisionWorld cw;
+OOO_TEST(bvh_lazy_skip_nocollision_and_parallel_build) {
+    ooo::CollisionWorld cw;
     int build_calls = 0;
     FBox local(FVector(-100.0, -100.0, -5.0), FVector(100.0, 100.0, 5.0));
     int comp_tag = 77;
     auto body_id = cw.AddOrUpdateLazyBody(
-        ooovio::Uuid7::Nil(), local,
-        [&]() -> std::shared_ptr<ooovio::BVHMesh> {
+        ooo::Uuid7::Nil(), local,
+        [&]() -> std::shared_ptr<ooo::BVHMesh> {
             build_calls++;
             return MakeGroundQuad(100.f, 0.f);
         },
@@ -180,7 +180,7 @@ OOOVIO_TEST(bvh_lazy_skip_nocollision_and_parallel_build) {
         false /* disabled initially like NoCollision foliage */, 0x1u, &comp_tag, nullptr);
 
     std::unordered_set<const void*> empty_set;
-    ooovio::BVHRayHit hit;
+    ooo::BVHRayHit hit;
     // Disabled body MUST NOT invoke lazy builder
     CHECK(!cw.LineTraceSingle(FVector(500.0, 0.0, 50.0), FVector(500.0, 0.0, -50.0), 0x1u, empty_set, empty_set, hit));
     CHECK_EQ(build_calls, 0);
@@ -200,7 +200,7 @@ OOOVIO_TEST(bvh_lazy_skip_nocollision_and_parallel_build) {
     CHECK_EQ(build_calls, 1);
 
     // Parallel BVHMesh::Build on 20,000 triangles (>= 16,384 parallel threshold)
-    std::vector<ooovio::BVHTriangle> big_tris;
+    std::vector<ooo::BVHTriangle> big_tris;
     big_tris.reserve(20000);
     for (int gx = 0; gx < 100; ++gx) {
         for (int gy = 0; gy < 100; ++gy) {
@@ -211,7 +211,7 @@ OOOVIO_TEST(bvh_lazy_skip_nocollision_and_parallel_build) {
             big_tris.push_back({{x0, y0, z}, {x0 + 10.f, y0 + 10.f, z}, {x0, y0 + 10.f, z}, 0u});
         }
     }
-    auto big_bvh = std::make_shared<ooovio::BVHMesh>();
+    auto big_bvh = std::make_shared<ooo::BVHMesh>();
     big_bvh->Build(std::move(big_tris));
     CHECK(!big_bvh->IsEmpty());
     double t = 0.0;

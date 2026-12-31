@@ -1,17 +1,17 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/mcp_server.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/vio_media.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_physics_wave6.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/vio_usd.h"
+#include "ooo/mcp_server.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/telemetry.h"
+#include "ooo/vio_media.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_physics_wave6.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/vio_usd.h"
 
 #include "ue/Animation/AnimSequence.h"
 #include "ue/Camera/CameraActor.h"
@@ -41,9 +41,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave6ArtifactDir2 = ooovio_test::ArtifactDir();
+static const std::string kWave6ArtifactDir2 = ooo_test::ArtifactDir();
 
 GpuMat4 MulMat4W6B(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -180,7 +180,7 @@ UStaticMesh* MakeStaticBoxW6B(float hx, float hy, float hz) {
 // ============================================================================
 // 9. Wave 6 Track 5a: Multi-Material Seam-Stitched VioMeshlet LOD DAG
 // ============================================================================
-OOOVIO_TEST(Wave6_Track5_MultiMaterialSeamStitchedMeshletDag) {
+OOO_TEST(Wave6_Track5_MultiMaterialSeamStitchedMeshletDag) {
     // Build a dense 3-material banded UV sphere (36 x 64 = 4,608 tris) with shared inter-material seams
     const int rings = 36;
     const int segs = 64;
@@ -252,7 +252,7 @@ OOOVIO_TEST(Wave6_Track5_MultiMaterialSeamStitchedMeshletDag) {
 // ============================================================================
 // 10. Wave 6 Track 5b: Sparse 3D Brick SDF + Leak-Free World-Space Radiance Cache + Visual Render
 // ============================================================================
-OOOVIO_TEST(Wave6_Track5_SparseSdfBrickGridAndLeakFreeRadianceCache) {
+OOO_TEST(Wave6_Track5_SparseSdfBrickGridAndLeakFreeRadianceCache) {
     // 100m x 100m x 20m sparse world with a thin dividing wall between a sunlit courtyard and a dark bunker
     std::vector<SdfPrimitiveInput> prims;
 
@@ -314,8 +314,8 @@ OOOVIO_TEST(Wave6_Track5_SparseSdfBrickGridAndLeakFreeRadianceCache) {
     CHECK(dark_q.R < 0.15f); // zero light leak across the thin wall!
 
     // Render 960x540 Metal 3 showcase of multi-material seam-stitched VioMeshlet sphere + GI room!
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track5_SparseSdfBrickGridAndLeakFreeRadianceCache");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track5_SparseSdfBrickGridAndLeakFreeRadianceCache");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(960, 540, true, nullptr));
 
@@ -427,7 +427,7 @@ OOOVIO_TEST(Wave6_Track5_SparseSdfBrickGridAndLeakFreeRadianceCache) {
 // ============================================================================
 // 11. Wave 6 Track 6a & 6b: Featherstone 6D ABA + XPBD Neo-Hookean Tet Soft Body
 // ============================================================================
-OOOVIO_TEST(Wave6_Track6_FeatherstoneAbaAndXpbdTetSoftBody) {
+OOO_TEST(Wave6_Track6_FeatherstoneAbaAndXpbdTetSoftBody) {
     // 1. 3-link 100:1 mass-ratio Featherstone ABA pendulum (100 kg -> 10 kg -> 1 kg)
     FVioFeatherstoneChain chain;
     chain.root_transform = FTransform(FQuat::Identity, FVector(0.0, 0.0, 400.0), FVector::OneVector);
@@ -483,7 +483,7 @@ OOOVIO_TEST(Wave6_Track6_FeatherstoneAbaAndXpbdTetSoftBody) {
 // ============================================================================
 // 12. Wave 6 Track 6c: 4-Wheel Pacejka Vehicle Physics & 3-Physics Showcase Render
 // ============================================================================
-OOOVIO_TEST(Wave6_Track6_PacejkaVehiclePhysicsAndSceneRender) {
+OOO_TEST(Wave6_Track6_PacejkaVehiclePhysicsAndSceneRender) {
     FVioVehicleSim veh;
     veh.pos = FVector(0.0, 0.0, 72.0);
     veh.SetHeightFunction([](double, double) { return 0.0; });
@@ -524,8 +524,8 @@ OOOVIO_TEST(Wave6_Track6_PacejkaVehiclePhysicsAndSceneRender) {
     CHECK(abs_triggered);
 
     // Render 960x540 Metal 3 showcase of Vehicle + Deformed SoftBody + Featherstone Chain!
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track6_PacejkaVehiclePhysicsAndSceneRender");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track6_PacejkaVehiclePhysicsAndSceneRender");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(960, 540, true, nullptr));
 
@@ -619,8 +619,8 @@ OOOVIO_TEST(Wave6_Track6_PacejkaVehiclePhysicsAndSceneRender) {
 // ============================================================================
 // 13. Wave 6 Track 7a & 7b: OpenUSD UsdSkel + Layer Composition (subLayers, references, over)
 // ============================================================================
-OOOVIO_TEST(Wave6_Track7_UsdSkelExportImportAndLayerComposition) {
-    fs::path tmp = fs::temp_directory_path() / ("ooovio_w6_usd_" + Uuid7::New().ToString().substr(0, 8));
+OOO_TEST(Wave6_Track7_UsdSkelExportImportAndLayerComposition) {
+    fs::path tmp = fs::temp_directory_path() / ("ooo_w6_usd_" + Uuid7::New().ToString().substr(0, 8));
     fs::create_directories(tmp);
 
     // 1. Build a 3-bone animated USkeletalMesh + UAnimSequence and round-trip via both .usda and .usdc!
@@ -736,8 +736,8 @@ OOOVIO_TEST(Wave6_Track7_UsdSkelExportImportAndLayerComposition) {
 // ============================================================================
 // 14. Wave 6 Track 7c: OpenUSD Binary Crate (.usdc) Full World Round-Trip + Render
 // ============================================================================
-OOOVIO_TEST(Wave6_Track7_UsdBinaryCrateRoundTripAndRender) {
-    fs::path tmp = fs::temp_directory_path() / ("ooovio_w6_crate_" + Uuid7::New().ToString().substr(0, 8));
+OOO_TEST(Wave6_Track7_UsdBinaryCrateRoundTripAndRender) {
+    fs::path tmp = fs::temp_directory_path() / ("ooo_w6_crate_" + Uuid7::New().ToString().substr(0, 8));
     fs::create_directories(tmp);
 
     // Build a multi-actor world (floor + 3 colored pillars + sun + camera)
@@ -799,9 +799,9 @@ OOOVIO_TEST(Wave6_Track7_UsdBinaryCrateRoundTripAndRender) {
     cam->GetCameraComponent()->FieldOfView = 55.f;
     pc->SetViewTarget(cam);
 
-    if (ooovio_test::HasLivePlatformGpu()) {
+    if (ooo_test::HasLivePlatformGpu()) {
         Renderer ren;
-        CHECK(ren.Initialize(960, 540, true, nullptr, ooovio_test::PlatformTestBackendPref()));
+        CHECK(ren.Initialize(960, 540, true, nullptr, ooo_test::PlatformTestBackendPref()));
         FrameMetrics fm{};
         CHECK(ren.RenderWorld(dst, nullptr, nullptr, fm));
         CHECK(fm.draw_calls >= 4u);
@@ -809,7 +809,7 @@ OOOVIO_TEST(Wave6_Track7_UsdBinaryCrateRoundTripAndRender) {
         CHECK(ren.SaveScreenshotPNG(png_out));
         CHECK(fs::exists(png_out) && fs::file_size(png_out) > 12000u);
         ren.Shutdown();
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 
@@ -820,8 +820,8 @@ OOOVIO_TEST(Wave6_Track7_UsdBinaryCrateRoundTripAndRender) {
 // ============================================================================
 // 15. Wave 6 Track 8a: 110 MCP Tools — playtest_record_video, playtest_assert_semantic_iou, physics_create_vehicle_or_softbody
 // ============================================================================
-OOOVIO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
-    fs::path tmp = fs::temp_directory_path() / ("ooovio_w6_mcp_" + Uuid7::New().ToString().substr(0, 8));
+OOO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
+    fs::path tmp = fs::temp_directory_path() / ("ooo_w6_mcp_" + Uuid7::New().ToString().substr(0, 8));
     fs::create_directories(tmp);
 
     McpServer srv;
@@ -925,7 +925,7 @@ OOOVIO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
         float dec_fps = 0.f;
         CHECK(DecodeVideoFileHardware(mp4_out, decoded, dec_fps, 24));
         CHECK(decoded.size() >= 8u);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 
@@ -937,8 +937,8 @@ OOOVIO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
 // ============================================================================
 // 16. Wave 6 Track 8b: Multi-Subsystem Stress & Video Showcase Visual Render
 // ============================================================================
-OOOVIO_TEST(Wave6_Track8_FourProjectStressAndVisualRender) {
-    fs::path tmp = fs::temp_directory_path() / ("ooovio_w6_stress_" + Uuid7::New().ToString().substr(0, 8));
+OOO_TEST(Wave6_Track8_FourProjectStressAndVisualRender) {
+    fs::path tmp = fs::temp_directory_path() / ("ooo_w6_stress_" + Uuid7::New().ToString().substr(0, 8));
     fs::create_directories(tmp);
 
     McpServer srv;
@@ -968,14 +968,14 @@ OOOVIO_TEST(Wave6_Track8_FourProjectStressAndVisualRender) {
         CHECK(CallMcpW6(srv, 10 + i, "actor_spawn", sp.str()).IsValid());
     }
     CallMcpW6(srv, 40, "ui_create_widget",
-        R"({"title":"OOOVIO ENGINE — WAVE 6 4-PROJECT PARITY & VIDEO","rich_text":"Metal 3 + Vulkan 1.3 TAAU | ARM64 JIT | OpenUSD Crate | Pacejka + FEM + ABA","slider_value":0.88,"checked":true})");
+        R"({"title":"OOO ENGINE — WAVE 6 4-PROJECT PARITY & VIDEO","rich_text":"Metal 3 + Vulkan 1.3 TAAU | ARM64 JIT | OpenUSD Crate | Pacejka + FEM + ABA","slider_value":0.88,"checked":true})");
     CallMcpW6(srv, 41, "camera_set_view",
         R"({"location":[-560,-420,275],"look_at":[0,0,55],"fov":52})");
     CallMcpW6(srv, 42, "physics_create_vehicle_or_softbody",
         R"({"kind":"vehicle","origin":[0,0,75],"throttle":0.85,"steps":60})");
     CallMcpW6(srv, 43, "world_tick", R"({"steps":20,"dt":0.0166667})");
 
-    if (ooovio_test::HasLivePlatformGpu()) {
+    if (ooo_test::HasLivePlatformGpu()) {
         const std::string png_out = std::string(kWave6ArtifactDir2) + "/wave6_track8_4project_stress_and_video.png";
         auto cap = CallMcpW6(srv, 44, "render_frame_and_capture",
             std::string(R"({"output_path":")") + Telemetry::EscapeJson(png_out) + "\"}");
@@ -987,7 +987,7 @@ OOOVIO_TEST(Wave6_Track8_FourProjectStressAndVisualRender) {
             std::string(R"({"output_path":")") + Telemetry::EscapeJson(mp4_out) + R"(","steps":10,"fps":30})");
         CHECK(vid.IsValid());
         CHECK(fs::exists(mp4_out) && fs::file_size(mp4_out) > 4000u);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 

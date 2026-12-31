@@ -4,7 +4,7 @@
 #include "GameFramework/PlayerController.h"
 
 class UCheatManager : public UObject {
-    OOOVIO_DECLARE_CLASS(UCheatManager, UObject, Engine)
+    OOO_DECLARE_CLASS(UCheatManager, UObject, Engine)
 public:
     APlayerController* GetOuterAPlayerController() const {
         return Cast<APlayerController>(GetOuter());

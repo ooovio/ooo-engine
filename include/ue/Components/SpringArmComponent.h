@@ -3,7 +3,7 @@
 #include "Engine/World.h"
 
 class USpringArmComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(USpringArmComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(USpringArmComponent, USceneComponent, Engine)
 public:
     float TargetArmLength = 300.f;
     FVector SocketOffset = FVector::ZeroVector;

@@ -1,10 +1,10 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "ooovio/vio_media.h"
+#include "ooo/vio_media.h"
 
 class UMediaSource : public UObject {
-    OOOVIO_DECLARE_CLASS(UMediaSource, UObject, MediaAssets)
+    OOO_DECLARE_CLASS(UMediaSource, UObject, MediaAssets)
 public:
     FString SourceUrl;
 
@@ -12,7 +12,7 @@ public:
 };
 
 class UFileMediaSource : public UMediaSource {
-    OOOVIO_DECLARE_CLASS(UFileMediaSource, UMediaSource, MediaAssets)
+    OOO_DECLARE_CLASS(UFileMediaSource, UMediaSource, MediaAssets)
 public:
     FString FilePath;
 

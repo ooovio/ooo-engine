@@ -1,18 +1,18 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/asset_importer.h"
-#include "ooovio/hot_reload.h"
-#include "ooovio/mcp_server.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/vio_joints.h"
-#include "ooovio/vio_script_jit.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/vio_usd.h"
-#include "ooovio/vio_world_checkpoint.h"
+#include "ooo/asset_importer.h"
+#include "ooo/hot_reload.h"
+#include "ooo/mcp_server.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/vio_joints.h"
+#include "ooo/vio_script_jit.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/vio_usd.h"
+#include "ooo/vio_world_checkpoint.h"
 
 #include "ue/AbilitySystemComponent.h"
 #include "ue/Dom/JsonObject.h"
@@ -37,9 +37,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave5ArtifactDir2 = ooovio_test::ArtifactDir();
+static const std::string kWave5ArtifactDir2 = ooo_test::ArtifactDir();
 
 TSharedPtr<FJsonObject> ParseJsonW5B(const std::string& raw) {
     TSharedPtr<FJsonObject> obj;
@@ -162,8 +162,8 @@ void BuildBoxW5B(std::vector<GpuVertex>& v, std::vector<uint32_t>& idx, float hx
 // ============================================================================
 // Wave 5 Track 5a: GPU R32Uint Semantic Actor-UUID Pick Buffer & 2D BBoxes MCP
 // ============================================================================
-OOOVIO_TEST(Wave5_Track5a_SemanticActorUuidPickBufferAnd2dBboxesMcp) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track5a_SemanticActorUuidPickBufferAnd2dBboxesMcp");
+OOO_TEST(Wave5_Track5a_SemanticActorUuidPickBufferAnd2dBboxesMcp) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track5a_SemanticActorUuidPickBufferAnd2dBboxesMcp");
     McpServer srv;
     McpServerConfig cfg;
     cfg.headless = true; cfg.width = 960; cfg.height = 540;
@@ -218,7 +218,7 @@ OOOVIO_TEST(Wave5_Track5a_SemanticActorUuidPickBufferAnd2dBboxesMcp) {
 // ============================================================================
 // Wave 5 Track 5b: Deterministic World Checkpointing, Diff, Rollback & Fork
 // ============================================================================
-OOOVIO_TEST(Wave5_Track5b_DeterministicWorldCheckpointForkAndRollback) {
+OOO_TEST(Wave5_Track5b_DeterministicWorldCheckpointForkAndRollback) {
     UWorld* w = NewObject<UWorld>(nullptr, FName(TEXT("W5CheckpointWorld")));
     AActor* hero = w->SpawnActor<AActor>(FVector(100, 200, 50), FRotator(0, 45, 0));
     hero->SetRootComponent(hero->CreateDefaultSubobject<USceneComponent>(FName(TEXT("Root"))));
@@ -266,7 +266,7 @@ OOOVIO_TEST(Wave5_Track5b_DeterministicWorldCheckpointForkAndRollback) {
 // ============================================================================
 // Wave 5 Track 5c: Parallel Multi-World Batch Simulation (32 Worlds x 50 Steps)
 // ============================================================================
-OOOVIO_TEST(Wave5_Track5c_ParallelMultiWorldBatchSimulation32Worlds) {
+OOO_TEST(Wave5_Track5c_ParallelMultiWorldBatchSimulation32Worlds) {
     McpServer srv;
     McpServerConfig cfg;
     cfg.headless = true; cfg.width = 320; cfg.height = 180;
@@ -312,7 +312,7 @@ OOOVIO_TEST(Wave5_Track5c_ParallelMultiWorldBatchSimulation32Worlds) {
 // ============================================================================
 // Wave 5 Track 6a: Parallel Physics Constraint Island Solver, Sleep & Warm-Start
 // ============================================================================
-OOOVIO_TEST(Wave5_Track6a_ParallelPhysicsIslandSolverSleepAndWarmStart) {
+OOO_TEST(Wave5_Track6a_ParallelPhysicsIslandSolverSleepAndWarmStart) {
     CollisionWorld static_bvh;
     {
         std::vector<GpuVertex> fv; std::vector<uint32_t> fi;
@@ -379,8 +379,8 @@ OOOVIO_TEST(Wave5_Track6a_ParallelPhysicsIslandSolverSleepAndWarmStart) {
     CHECK(!phys.FindBody(tower_bodies[1])->is_sleeping);
 
     // Render live Metal 3 showcase of the multi-island tower collision
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track6a_ParallelPhysicsIslandSolverSleepAndWarmStart");
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track6a_ParallelPhysicsIslandSolverSleepAndWarmStart");
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(rhi && rhi->Initialize(960, 540, true, nullptr));
     std::vector<GpuVertex> fv, bv; std::vector<uint32_t> fi, bi;
     BuildBoxW5B(fv, fi, 1200.f, 1200.f, 10.f);
@@ -426,7 +426,7 @@ OOOVIO_TEST(Wave5_Track6a_ParallelPhysicsIslandSolverSleepAndWarmStart) {
 // ============================================================================
 // Wave 5 Track 6b: Clean-Room OpenUSD (.usda) Export & Import Round-Trip
 // ============================================================================
-OOOVIO_TEST(Wave5_Track6b_OpenUsdAsciiImportExportRoundTrip) {
+OOO_TEST(Wave5_Track6b_OpenUsdAsciiImportExportRoundTrip) {
     McpServer srv;
     McpServerConfig cfg;
     cfg.headless = true; cfg.width = 320; cfg.height = 180;
@@ -438,7 +438,7 @@ OOOVIO_TEST(Wave5_Track6b_OpenUsdAsciiImportExportRoundTrip) {
     CallMcpToolW5B(srv, "actor_spawn",
         "{\"kind\":\"point_light\",\"location\":[0,100,220],\"intensity\":4500,\"radius\":600,\"color\":[1,0.9,0.7,1]}");
 
-    const std::string usda_path = ooovio_test::TempFilePath("ooovio_w5_roundtrip.usda");
+    const std::string usda_path = ooo_test::TempFilePath("ooo_w5_roundtrip.usda");
     auto exp = CallMcpToolW5B(srv, "world_export_usd", "{\"output_path\":\"" + usda_path + "\"}");
     CHECK(exp.IsValid() && exp->GetBoolField(TEXT("ok")));
     CHECK(exp->GetNumberField(TEXT("bytes")) > 500.0);
@@ -463,7 +463,7 @@ OOOVIO_TEST(Wave5_Track6b_OpenUsdAsciiImportExportRoundTrip) {
 // ============================================================================
 // Wave 5 Track 7a: Register-Based Optimizing Kismet Compiler Parity & Speedup
 // ============================================================================
-OOOVIO_TEST(Wave5_Track7a_RegisterKismetOptimizingCompilerParityAndSpeedup) {
+OOO_TEST(Wave5_Track7a_RegisterKismetOptimizingCompilerParityAndSpeedup) {
     // Build Kismet function:
     //   local[0] = N (arg 0)
     //   local[1] = (10 + 20) * 3 + 0   (constant-foldable -> 90!)
@@ -535,8 +535,8 @@ OOOVIO_TEST(Wave5_Track7a_RegisterKismetOptimizingCompilerParityAndSpeedup) {
 // ============================================================================
 // Wave 5 Track 7b: Native macOS kqueue Watcher & Atomic Rollback on Compile Error
 // ============================================================================
-OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
-    const std::string test_shader = ooovio_test::TempFilePath("ooovio_w5_kqueue_test.metal");
+OOO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
+    const std::string test_shader = ooo_test::TempFilePath("ooo_w5_kqueue_test.metal");
     {
         std::ofstream f(test_shader, std::ios::trunc);
         f << "// v1 shader\n";
@@ -565,7 +565,7 @@ OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
     hr.Clear();
 
     // Test atomic rollback when a project module fails to compile
-    const fs::path broken_dir = ooovio_test::TempFilePath("ooovio_w5_broken_proj");
+    const fs::path broken_dir = ooo_test::TempFilePath("ooo_w5_broken_proj");
     std::error_code ec;
     fs::remove_all(broken_dir, ec);
     fs::create_directories(broken_dir / "Source" / "BrokenMod", ec);
@@ -594,10 +594,10 @@ OOOVIO_TEST(Wave5_Track7b_KqueueLiveFileWatcherAndAtomicRollbackHotReload) {
 // ============================================================================
 // Wave 5 Track 8: Live Vulkan 1.3 Pick, Per-Object Velocity & Ocean Compute Parity
 // ============================================================================
-OOOVIO_TEST(Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity");
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity");
-    auto mtl = ooovio_test::CreatePlatformTestRHIDevice();
+OOO_TEST(Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track8_Vulkan13PickVelocityAndOceanComputeParity");
+    auto mtl = ooo_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     const int W = 640, H = 360;
     CHECK(mtl && mtl->Initialize(W, H, true, nullptr));

@@ -1,21 +1,21 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/mcp_server.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/vio_dynamic_mesh.h"
-#include "ooovio/vio_gpu_scene.h"
-#include "ooovio/vio_groom.h"
-#include "ooovio/vio_mass_ecs.h"
-#include "ooovio/vio_net_advanced.h"
-#include "ooovio/vio_pcg.h"
-#include "ooovio/vio_script_arm64_jit.h"
-#include "ooovio/vio_script_x64_jit.h"
-#include "ooovio/vio_sim_ext.h"
-#include "ooovio/vio_world_checkpoint.h"
+#include "ooo/mcp_server.h"
+#include "ooo/telemetry.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/vio_dynamic_mesh.h"
+#include "ooo/vio_gpu_scene.h"
+#include "ooo/vio_groom.h"
+#include "ooo/vio_mass_ecs.h"
+#include "ooo/vio_net_advanced.h"
+#include "ooo/vio_pcg.h"
+#include "ooo/vio_script_arm64_jit.h"
+#include "ooo/vio_script_x64_jit.h"
+#include "ooo/vio_sim_ext.h"
+#include "ooo/vio_world_checkpoint.h"
 
 #include "ue/Camera/CameraActor.h"
 #include "ue/Camera/CameraComponent.h"
@@ -40,9 +40,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave8ArtifactDirB = ooovio_test::ArtifactDir();
+static const std::string kWave8ArtifactDirB = ooo_test::ArtifactDir();
 
 TSharedPtr<FJsonObject> CallMcpW8(McpServer& srv, int id, const std::string& name, const std::string& args_json) {
     std::string req = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
@@ -69,7 +69,7 @@ TSharedPtr<FJsonObject> CallMcpW8(McpServer& srv, int id, const std::string& nam
 // ============================================================================
 // 9. Wave 8 Track 5a: Persistent GPU-Resident Scene SoA (100,000 Dynamic Instances)
 // ============================================================================
-OOOVIO_TEST(Wave8_Track5_PersistentGpuSceneSoA100k) {
+OOO_TEST(Wave8_Track5_PersistentGpuSceneSoA100k) {
     FVioGpuSceneBuffer scene;
     CHECK(scene.SceneId().IsValid());
     scene.Reserve(100000u);
@@ -137,8 +137,8 @@ OOOVIO_TEST(Wave8_Track5_PersistentGpuSceneSoA100k) {
 // ============================================================================
 // 10. Wave 8 Track 5b: Live Renderer GPU Cloth & Groom Stepping + 1280x720 PNG
 // ============================================================================
-OOOVIO_TEST(Wave8_Track5_LiveRendererGpuClothAndGroom) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track5_LiveRendererGpuClothAndGroom");
+OOO_TEST(Wave8_Track5_LiveRendererGpuClothAndGroom) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track5_LiveRendererGpuClothAndGroom");
     UWorld* world = NewObject<UWorld>();
 
     // Floor & backdrop
@@ -221,7 +221,7 @@ OOOVIO_TEST(Wave8_Track5_LiveRendererGpuClothAndGroom) {
     pc->SetViewTarget(cam);
 
     Renderer renderer;
-    CHECK(renderer.Initialize(1280, 720, true, nullptr, ooovio_test::PlatformTestBackendPref()));
+    CHECK(renderer.Initialize(1280, 720, true, nullptr, ooo_test::PlatformTestBackendPref()));
     if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Physics.GpuClothHair"))) {
         cv->Set(1);
     }
@@ -247,7 +247,7 @@ OOOVIO_TEST(Wave8_Track5_LiveRendererGpuClothAndGroom) {
 // ============================================================================
 // 11. Wave 8 Track 6: ARM64 NEON JIT Expansion for PCG & Hot-Reload Script Cache
 // ============================================================================
-OOOVIO_TEST(Wave8_Track6_Arm64NeonJitPcgAndHotReload) {
+OOO_TEST(Wave8_Track6_Arm64NeonJitPcgAndHotReload) {
 #if defined(__x86_64__) || defined(_M_X64)
     using HostJit8 = FVioX64JitCompiler;
     using HostJitCache8 = FVioX64JitHotCache;
@@ -324,7 +324,7 @@ OOOVIO_TEST(Wave8_Track6_Arm64NeonJitPcgAndHotReload) {
 // ============================================================================
 // 12. Wave 8 Track 7: Deterministic Rollback Netcode & .vioreplay Verification
 // ============================================================================
-OOOVIO_TEST(Wave8_Track7_DeterministicRollbackNetcodeConvergence) {
+OOO_TEST(Wave8_Track7_DeterministicRollbackNetcodeConvergence) {
     UWorld* w_oracle = NewObject<UWorld>(nullptr, TEXT("W8Oracle"));
     UWorld* w_client = NewObject<UWorld>(nullptr, TEXT("W8Client"));
 
@@ -381,7 +381,7 @@ OOOVIO_TEST(Wave8_Track7_DeterministicRollbackNetcodeConvergence) {
     CHECK_NEAR(o2->GetActorLocation().X, c2->GetActorLocation().X, 1e-4);
 
     // Export, save, load, and verify deterministic .vioreplay round-trip
-    const std::string rep_path = ooovio_test::TempFilePath("ooovio_w8_rollback_test.vioreplay");
+    const std::string rep_path = ooo_test::TempFilePath("ooo_w8_rollback_test.vioreplay");
     std::error_code ec;
     fs::remove(rep_path, ec);
     auto rec = oracle.ExportReplay("determinism_check");
@@ -398,8 +398,8 @@ OOOVIO_TEST(Wave8_Track7_DeterministicRollbackNetcodeConvergence) {
 // ============================================================================
 // 13. Wave 8 Track 8a: MCP Scene Intelligence & Composition Analysis
 // ============================================================================
-OOOVIO_TEST(Wave8_Track8_McpSceneIntelligenceAndComposition) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track8_McpSceneIntelligenceAndComposition");
+OOO_TEST(Wave8_Track8_McpSceneIntelligenceAndComposition) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track8_McpSceneIntelligenceAndComposition");
     McpServer srv;
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 640; cfg.height = 360;
@@ -431,7 +431,7 @@ OOOVIO_TEST(Wave8_Track8_McpSceneIntelligenceAndComposition) {
 // ============================================================================
 // 14. Wave 8 Track 8b: MCP Autonomous Playtest QA Swarm + Auto .vioreplay Export
 // ============================================================================
-OOOVIO_TEST(Wave8_Track8_McpAutonomousQaPlaytestSwarm) {
+OOO_TEST(Wave8_Track8_McpAutonomousQaPlaytestSwarm) {
     McpServer srv;
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 320; cfg.height = 180;
@@ -447,7 +447,7 @@ OOOVIO_TEST(Wave8_Track8_McpAutonomousQaPlaytestSwarm) {
     CHECK(clean->TryGetNumberField(TEXT("failed"), failed) && failed == 0.0);
 
     // 2. Fault-injected swarm must catch invariant violation and auto-export .vioreplay
-    const std::string rep_path = ooovio_test::TempFilePath("ooovio_w8_qa_swarm_fail.vioreplay");
+    const std::string rep_path = ooo_test::TempFilePath("ooo_w8_qa_swarm_fail.vioreplay");
     std::error_code ec;
     fs::remove(rep_path, ec);
     auto fault = CallMcpW8(srv, 2, "qa_run_autonomous_playtest_swarm",
@@ -469,7 +469,7 @@ OOOVIO_TEST(Wave8_Track8_McpAutonomousQaPlaytestSwarm) {
 // ============================================================================
 // 15. Wave 8 Track 8c: All 6 New Wave 8 MCP Tools & Exact 120 Tool Count
 // ============================================================================
-OOOVIO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
+OOO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
     McpServer srv;
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 480; cfg.height = 270;
@@ -493,7 +493,7 @@ OOOVIO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
         CHECK(soa.IsValid());
         double active_inst = 0.0;
         CHECK(soa->TryGetNumberField(TEXT("active_instances"), active_inst) && active_inst >= 1.0);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 
@@ -527,7 +527,7 @@ OOOVIO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
         // 5. scene_analyze_composition_and_lighting
         auto ca = CallMcpW8(srv, 6, "scene_analyze_composition_and_lighting", R"({"render_first":true})");
         CHECK(ca.IsValid());
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
     // 6. qa_run_autonomous_playtest_swarm
@@ -539,8 +539,8 @@ OOOVIO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
 // ============================================================================
 // 16. Wave 8 Track 8d: Wave 8 Hero Showcase & G-Buffer Contact Sheet (1280x720)
 // ============================================================================
-OOOVIO_TEST(Wave8_Track8_VisualShowcaseContactSheet) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track8_VisualShowcaseContactSheet");
+OOO_TEST(Wave8_Track8_VisualShowcaseContactSheet) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track8_VisualShowcaseContactSheet");
     McpServer srv;
     McpServerConfig cfg{};
     cfg.headless = true; cfg.width = 1280; cfg.height = 720;
@@ -565,7 +565,7 @@ OOOVIO_TEST(Wave8_Track8_VisualShowcaseContactSheet) {
         R"({"voxel_size_cm":25,"cell_size_cm":60,"upload_to_gpu":true})").IsValid());
     // Render frame 1, then move actors slightly for crisp per-object motion vectors in quadrant 4
     CHECK(CallMcpW8(srv, 7, "render_frame_and_capture",
-        std::string(R"({"output_path":")") + Telemetry::EscapeJson(ooovio_test::TempFilePath("ooovio_w8_prev.png")) + R"("})").IsValid());
+        std::string(R"({"output_path":")") + Telemetry::EscapeJson(ooo_test::TempFilePath("ooo_w8_prev.png")) + R"("})").IsValid());
     CHECK(CallMcpW8(srv, 8, "actor_set_transform",
         std::string(R"({"actor_id":")") + id1.Std() + R"(","location":[230,-75,72]})").IsValid());
     CHECK(CallMcpW8(srv, 9, "actor_set_transform",

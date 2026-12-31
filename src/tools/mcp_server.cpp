@@ -1,38 +1,38 @@
-#include "ooovio/mcp_server.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/vio_streaming.h"
-#include "ooovio/asset_importer.h"
-#include "ooovio/vio_usd.h"
-#include "ooovio/vio_media.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/vio_script_arm64_jit.h"
-#include "ooovio/vio_script_x64_jit.h"
-#include "ooovio/vio_gpu_scene.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/builder.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/umap_loader.h"
-#include "ooovio/audio.h"
-#include "ooovio/vio_audio_acoustics.h"
-#include "ooovio/vio_audio_ext.h"
+#include "ooo/mcp_server.h"
+#include "ooo/engine_paths.h"
+#include "ooo/vio_streaming.h"
+#include "ooo/asset_importer.h"
+#include "ooo/vio_usd.h"
+#include "ooo/vio_media.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/vio_script_arm64_jit.h"
+#include "ooo/vio_script_x64_jit.h"
+#include "ooo/vio_gpu_scene.h"
+#include "ooo/telemetry.h"
+#include "ooo/builder.h"
+#include "ooo/engine_host.h"
+#include "ooo/umap_loader.h"
+#include "ooo/audio.h"
+#include "ooo/vio_audio_acoustics.h"
+#include "ooo/vio_audio_ext.h"
 #include <zlib.h>
-#include "ooovio/vio_particles.h"
-#include "ooovio/vio_pcg.h"
-#include "ooovio/vio_ai_ext.h"
-#include "ooovio/vio_mass_ecs.h"
-#include "ooovio/vio_sim_ext.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_framework_ext.h"
-#include "ooovio/vio_net_replay.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/vio_font.h"
-#include "ooovio/vio_ui.h"
-#include "ooovio/vio_texture_stream.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/blueprint_runtime.h"
+#include "ooo/vio_particles.h"
+#include "ooo/vio_pcg.h"
+#include "ooo/vio_ai_ext.h"
+#include "ooo/vio_mass_ecs.h"
+#include "ooo/vio_sim_ext.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_framework_ext.h"
+#include "ooo/vio_net_replay.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/vio_font.h"
+#include "ooo/vio_ui.h"
+#include "ooo/vio_texture_stream.h"
+#include "ooo/texture_decode.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/blueprint_runtime.h"
 
 #include "ue/AI/NavigationSystem.h"
 #include "ue/AI/BehaviorTree.h"
@@ -103,7 +103,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -563,7 +563,7 @@ bool McpServer::Initialize(const McpServerConfig& config) {
         }
         window_ = std::make_unique<PlatformWindow>();
         if (!window_->Create(title, config_.width, config_.height, false)) {
-            Telemetry::Get().EmitLog("LogOoovioMcp", LogSeverity::Warning, "Failed to create desktop window; falling back to headless");
+            Telemetry::Get().EmitLog("LogOooMcp", LogSeverity::Warning, "Failed to create desktop window; falling back to headless");
             window_.reset();
             config_.headless = true;
         } else {
@@ -580,7 +580,7 @@ bool McpServer::Initialize(const McpServerConfig& config) {
     if (!config_.uproject_path.empty()) {
         std::string info, err;
         if (!LoadProjectIntoSession(config_.uproject_path, config_.project_args, info, err, config_.map_override, config_.module_dir_override)) {
-            Telemetry::Get().EmitLog("LogOoovioMcp", LogSeverity::Warning, "Project load fallback to sandbox: " + err);
+            Telemetry::Get().EmitLog("LogOooMcp", LogSeverity::Warning, "Project load fallback to sandbox: " + err);
             world_ = NewObject<UWorld>(nullptr, TEXT("McpWorld"));
             SetupDefaultScene();
         }
@@ -1116,11 +1116,11 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
 
 std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
     out_ok = true;
-    if (uri == "ooovio://world/snapshot") {
+    if (uri == "ooo://world/snapshot") {
         auto snap = CaptureWorldSnapshot(world_);
         return FormatWorldSnapshotJson(snap);
     }
-    if (uri == "ooovio://metrics/frame") {
+    if (uri == "ooo://metrics/frame") {
         std::ostringstream ss;
         ss << "{\"render_ms\":" << last_metrics_.render_ms
            << ",\"draw_calls\":" << last_metrics_.draw_calls
@@ -1137,7 +1137,7 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
         ss << "]}";
         return ss.str();
     }
-    if (uri == "ooovio://rhi/info") {
+    if (uri == "ooo://rhi/info") {
         const bool hw_rt = (renderer_ && renderer_->Device()) ? renderer_->Device()->SupportsHardwareRayTracing() : false;
         std::ostringstream ss;
         ss << "{\"ready\":" << (renderer_ready_ ? "true" : "false")
@@ -1149,7 +1149,7 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
            << ",\"features\":[\"3-Cascade CSM\",\"Local Spot Shadows\",\"RectLight\",\"HDR MRT\",\"Deferred Decals\",\"GTAO\",\"VioGI+SDF_SH\",\"Dual-Kawase Bloom\",\"VioTAA\",\"PostProcessVolume\",\"VioMeshlet\",\"SDF Typography\",\"Custom Material PSO\"]}";
         return ss.str();
     }
-    if (uri == "ooovio://world/datalayers") {
+    if (uri == "ooo://world/datalayers") {
         std::ostringstream ss;
         ss << "{\"data_layers\":[";
         if (world_) {
@@ -1167,7 +1167,7 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
         ss << "]}";
         return ss.str();
     }
-    if (uri == "ooovio://ai/perception") {
+    if (uri == "ooo://ai/perception") {
         std::ostringstream ss;
         size_t listeners = world_ ? world_->GetAIPerception().GetListenerCount() : 0;
         size_t sources = world_ ? world_->GetAIPerception().GetStimulusSourceCount() : 0;
@@ -1175,7 +1175,7 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
            << ",\"mass_entities\":" << mass_ecs_.GetEntityCount() << "}";
         return ss.str();
     }
-    if (uri == "ooovio://audio/submix") {
+    if (uri == "ooo://audio/submix") {
         std::ostringstream ss;
         ss << "{\"sample_rate\":" << audio_submix_.GetSampleRate()
            << ",\"submix_count\":" << audio_submix_.GetSubmixCount()
@@ -1185,7 +1185,7 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
            << ",\"reverb_rt60\":" << audio_submix_.GetLastBlendedDecayRT60() << "}";
         return ss.str();
     }
-    if (uri == "ooovio://net/session") {
+    if (uri == "ooo://net/session") {
         std::ostringstream ss;
         ss << "{\"replay_recording\":" << (replay_driver_ && replay_driver_->IsRecording() ? "true" : "false")
            << ",\"replay_playing\":" << (replay_driver_ && replay_driver_->IsPlaying() ? "true" : "false")
@@ -1193,7 +1193,7 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
            << ",\"replay_duration_s\":" << (replay_driver_ ? replay_driver_->GetDurationSeconds() : 0.0) << "}";
         return ss.str();
     }
-    if (uri == "ooovio://assets/list") {
+    if (uri == "ooo://assets/list") {
         std::ostringstream ss;
         ss << "{\"imported_meshes\":[";
         bool first = true;
@@ -1652,7 +1652,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
             renderer_->Resize(w, h);
         }
         std::error_code tmp_ec;
-        std::string out_path = GetStr(args, "output_path", (fs::temp_directory_path(tmp_ec) / "ooovio_mcp_frame.png").string());
+        std::string out_path = GetStr(args, "output_path", (fs::temp_directory_path(tmp_ec) / "ooo_mcp_frame.png").string());
         bool ret_b64 = GetBool(args, "return_base64", false);
 
         if (!renderer_->RenderWorld(world_, hud_, window_ ? window_->GetNativeHandle() : nullptr, last_metrics_)) {
@@ -2123,7 +2123,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
     // 26. profiler_get_metrics
     if (tool_name == "profiler_get_metrics") {
         bool ok = false;
-        return ReadResourceUri("ooovio://metrics/frame", ok);
+        return ReadResourceUri("ooo://metrics/frame", ok);
     }
 
     // 27. project_load
@@ -2974,11 +2974,11 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
             replay_driver_->SeekToTime(world_, GetNum(args, "time_s", 0.0));
         } else if (action == "save") {
             std::error_code tmp_ec;
-            std::string path = GetStr(args, "path", (fs::temp_directory_path(tmp_ec) / "ooovio_mcp.vioreplay").string());
+            std::string path = GetStr(args, "path", (fs::temp_directory_path(tmp_ec) / "ooo_mcp.vioreplay").string());
             if (!replay_driver_->SaveToFile(path)) return fail("Failed to save replay: " + path);
         } else if (action == "load") {
             std::error_code tmp_ec;
-            std::string path = GetStr(args, "path", (fs::temp_directory_path(tmp_ec) / "ooovio_mcp.vioreplay").string());
+            std::string path = GetStr(args, "path", (fs::temp_directory_path(tmp_ec) / "ooo_mcp.vioreplay").string());
             if (!replay_driver_->LoadFromFile(path)) return fail("Failed to load replay: " + path);
         } else {
             replay_driver_->StartRecording(world_, 0.5f);
@@ -3031,7 +3031,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
     // 51. savegame_slot
     if (tool_name == "savegame_slot") {
         std::error_code tmp_ec;
-        std::string dir = GetStr(args, "directory", (fs::temp_directory_path(tmp_ec) / "ooovio_mcp_saves").string());
+        std::string dir = GetStr(args, "directory", (fs::temp_directory_path(tmp_ec) / "ooo_mcp_saves").string());
         std::string slot = GetStr(args, "slot", "slot0");
         std::string action = LowerStr(GetStr(args, "action", "save"));
 
@@ -3072,7 +3072,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         std::string culture = GetStr(args, "culture", "en");
         std::string text_en = GetStr(args, "en_text", "Hello {0}");
         std::string text_es = GetStr(args, "es_text", "Hola {0}");
-        std::string arg0 = GetStr(args, "arg0", "ooovio");
+        std::string arg0 = GetStr(args, "arg0", "ooo");
 
         Uuid7 table_id = localization_->RegisterStringTable(TEXT("en"));
         Uuid7 key_id = Uuid7::New();
@@ -3093,7 +3093,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
 
     // 53. ui_create_widget
     if (tool_name == "ui_create_widget") {
-        std::string title = GetStr(args, "title", "OOOVIO ENGINE");
+        std::string title = GetStr(args, "title", "OOO ENGINE");
         std::string markup = GetStr(args, "rich_text", "Status: <color=#44FF88>ONLINE</> SDF");
         float slider_val = static_cast<float>(GetNum(args, "slider_value", 0.65));
         bool checked = GetBool(args, "checked", true);
@@ -3776,7 +3776,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
     // 77. profiler_export_trace
     if (tool_name == "profiler_export_trace") {
         std::string path = GetStr(args, "path");
-        if (path.empty()) { std::error_code tmp_ec; path = (fs::temp_directory_path(tmp_ec) / "ooovio_trace.json").string(); }
+        if (path.empty()) { std::error_code tmp_ec; path = (fs::temp_directory_path(tmp_ec) / "ooo_trace.json").string(); }
         size_t ev_count = 0;
         if (!Telemetry::Get().ExportChromeTraceJson(path, &ev_count)) {
             return fail("Failed to write Perfetto/Chrome trace JSON to: " + path);
@@ -4030,8 +4030,8 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         if (!mat) return fail("Material is null");
 
         std::error_code tmp_ec;
-        const std::string before_path = GetStr(args, "before_path", (fs::temp_directory_path(tmp_ec) / "ooovio_mat_before.png").string());
-        const std::string after_path = GetStr(args, "after_path", (fs::temp_directory_path(tmp_ec) / "ooovio_mat_after.png").string());
+        const std::string before_path = GetStr(args, "before_path", (fs::temp_directory_path(tmp_ec) / "ooo_mat_before.png").string());
+        const std::string after_path = GetStr(args, "after_path", (fs::temp_directory_path(tmp_ec) / "ooo_mat_after.png").string());
         void* layer = window_ ? window_->GetNativeHandle() : nullptr;
 
         FrameMetrics fm{};
@@ -4266,7 +4266,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
     if (tool_name == "audio_capture_wav") {
         const int duration_ms = std::clamp(static_cast<int>(GetNum(args, "duration_ms", 250.0)), 50, 4000);
         std::string out_path = GetStr(args, "out_path", "");
-        if (out_path.empty()) { std::error_code tmp_ec; out_path = (fs::temp_directory_path(tmp_ec) / ("ooovio_audio_" + Uuid7::New().ToString() + ".wav")).string(); }
+        if (out_path.empty()) { std::error_code tmp_ec; out_path = (fs::temp_directory_path(tmp_ec) / ("ooo_audio_" + Uuid7::New().ToString() + ".wav")).string(); }
         AudioCaptureMetrics m{};
         bool ok = AudioEngine::Get().CaptureAndAnalyze(duration_ms, out_path, m);
         std::ostringstream ss;
@@ -5099,7 +5099,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         }
 
         std::error_code tmp_ec;
-        const std::string tmp_wav = (fs::temp_directory_path(tmp_ec) / ("ooovio_av_assert_" + Uuid7::New().ToString() + ".wav")).string();
+        const std::string tmp_wav = (fs::temp_directory_path(tmp_ec) / ("ooo_av_assert_" + Uuid7::New().ToString() + ".wav")).string();
         AudioCaptureMetrics am{};
         AudioEngine::Get().CaptureAndAnalyze(audio_ms, tmp_wav, am);
         std::error_code rm_ec;
@@ -5368,7 +5368,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
 #endif
                 if (!validator.empty()) {
                     std::error_code tmp_ec;
-                    const std::string tmp_base = (fs::temp_directory_path(tmp_ec) / ("ooovio_mat_" + g.graph_id.ToString())).string();
+                    const std::string tmp_base = (fs::temp_directory_path(tmp_ec) / ("ooo_mat_" + g.graph_id.ToString())).string();
                     const std::string tmp_glsl = tmp_base + ".frag";
                     const std::string tmp_spv = tmp_base + ".spv";
                     {
@@ -7022,7 +7022,7 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         std::vector<std::string> world_hashes;
         world_hashes.reserve(static_cast<size_t>(world_cnt));
         FBlake3 swarm_hasher;
-        static const char kSwarmDomain[] = "ooovio-qa-swarm-v1";
+        static const char kSwarmDomain[] = "ooo-qa-swarm-v1";
         swarm_hasher.Update(kSwarmDomain, sizeof(kSwarmDomain) - 1);
         for (int i = 0; i < world_cnt; ++i) {
             FBlake3 wh;
@@ -7572,14 +7572,14 @@ int McpServer::RunUnixSocketLoop(const std::string& socket_path, int max_frames)
 std::string McpServer::BuildResourcesListJson() const {
     return R"({
   "resources": [
-    {"uri":"ooovio://world/snapshot","name":"Live World Snapshot","description":"UUIDv7 snapshot of all actors and transforms","mimeType":"application/json"},
-    {"uri":"ooovio://metrics/frame","name":"Live Frame & RDG Profiler Metrics","description":"Render ms, draw/cull stats, RSS/GPU memory, and per-pass timings","mimeType":"application/json"},
-    {"uri":"ooovio://rhi/info","name":"RHI Device & AAA Pipeline Info","description":"Active GPU backend, device name, hardware RT, SDF font, and enabled render passes","mimeType":"application/json"},
-    {"uri":"ooovio://assets/list","name":"Loaded & Created Asset Registry","description":"UUIDv7 list of imported meshes, material graphs, and meshlet DAGs","mimeType":"application/json"},
-    {"uri":"ooovio://world/datalayers","name":"VioStream Data Layers","description":"UUIDv7 runtime Data Layers and actor counts","mimeType":"application/json"},
-    {"uri":"ooovio://ai/perception","name":"AI Perception & Mass ECS","description":"Live AI perception listener/source counts and Mass ECS entity count","mimeType":"application/json"},
-    {"uri":"ooovio://audio/submix","name":"Audio Submix & Reverb Bus","description":"Submix bus IDs, sample rate, and blended reverb state","mimeType":"application/json"},
-    {"uri":"ooovio://net/session","name":"Network & Replay State","description":"Active replay recording/playback status and frame counts","mimeType":"application/json"}
+    {"uri":"ooo://world/snapshot","name":"Live World Snapshot","description":"UUIDv7 snapshot of all actors and transforms","mimeType":"application/json"},
+    {"uri":"ooo://metrics/frame","name":"Live Frame & RDG Profiler Metrics","description":"Render ms, draw/cull stats, RSS/GPU memory, and per-pass timings","mimeType":"application/json"},
+    {"uri":"ooo://rhi/info","name":"RHI Device & AAA Pipeline Info","description":"Active GPU backend, device name, hardware RT, SDF font, and enabled render passes","mimeType":"application/json"},
+    {"uri":"ooo://assets/list","name":"Loaded & Created Asset Registry","description":"UUIDv7 list of imported meshes, material graphs, and meshlet DAGs","mimeType":"application/json"},
+    {"uri":"ooo://world/datalayers","name":"VioStream Data Layers","description":"UUIDv7 runtime Data Layers and actor counts","mimeType":"application/json"},
+    {"uri":"ooo://ai/perception","name":"AI Perception & Mass ECS","description":"Live AI perception listener/source counts and Mass ECS entity count","mimeType":"application/json"},
+    {"uri":"ooo://audio/submix","name":"Audio Submix & Reverb Bus","description":"Submix bus IDs, sample rate, and blended reverb state","mimeType":"application/json"},
+    {"uri":"ooo://net/session","name":"Network & Replay State","description":"Active replay recording/playback status and frame counts","mimeType":"application/json"}
   ]
 })";
 }
@@ -7593,4 +7593,4 @@ std::string McpServer::BuildPromptsListJson() const {
 })";
 }
 
-} // namespace ooovio
+} // namespace ooo

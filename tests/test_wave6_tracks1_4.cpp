@@ -1,14 +1,14 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/vio_script_arm64_jit.h"
-#include "ooovio/vio_script_x64_jit.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/vio_volumetrics_fluid.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/vio_script_arm64_jit.h"
+#include "ooo/vio_script_x64_jit.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/vio_volumetrics_fluid.h"
 
 #include "ue/Dom/JsonObject.h"
 #include "ue/Engine/World.h"
@@ -36,9 +36,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave6ArtifactDir = ooovio_test::ArtifactDir();
+static const std::string kWave6ArtifactDir = ooo_test::ArtifactDir();
 
 GpuMat4 MulMat4W6(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -217,7 +217,7 @@ void MakeOceanSurfaceMeshW6(int N, float patch_cm, const std::vector<float>& hei
 }
 
 bool RunMcpSubprocessW6(const std::vector<std::string>& requests, std::vector<std::string>& out_lines) {
-    return ooovio_test::RunMcpSubprocess(requests, out_lines, 960, 540);
+    return ooo_test::RunMcpSubprocess(requests, out_lines, 960, 540);
 }
 
 
@@ -242,9 +242,9 @@ TSharedPtr<FJsonObject> ParseToolPayloadW6(const std::string& rpc_line) {
 // ============================================================================
 // 1. Wave 6 Track 1a: Cropout /Game/Village Populated Island Playability
 // ============================================================================
-OOOVIO_TEST(Wave6_Track1_CropoutPopulatedIslandPlayability) {
-    const std::string uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
-    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
+OOO_TEST(Wave6_Track1_CropoutPopulatedIslandPlayability) {
+    const std::string uproj = ooo_test::CropoutRoot() + "/CropoutSampleProject.uproject";
+    if (!fs::exists(uproj)) OOO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave6ArtifactDir) + "/wave6_track1_cropout_populated_island.png";
     std::vector<std::string> reqs = {
@@ -288,9 +288,9 @@ OOOVIO_TEST(Wave6_Track1_CropoutPopulatedIslandPlayability) {
 // ============================================================================
 // 2. Wave 6 Track 1b: ActionRoguelike TestLevel Live Combat, Kill & Ragdoll
 // ============================================================================
-OOOVIO_TEST(Wave6_Track1_ActionRoguelikeLiveCombatKillAndRagdoll) {
-    const std::string uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
-    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
+OOO_TEST(Wave6_Track1_ActionRoguelikeLiveCombatKillAndRagdoll) {
+    const std::string uproj = ooo_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
+    if (!fs::exists(uproj)) OOO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave6ArtifactDir) + "/wave6_track1_ar_combat_kill_ragdoll.png";
     std::vector<std::string> reqs = {
@@ -331,9 +331,9 @@ OOOVIO_TEST(Wave6_Track1_ActionRoguelikeLiveCombatKillAndRagdoll) {
 // ============================================================================
 // 3. Wave 6 Track 2a & 2b: Pure-GPU 3D Navier-Stokes Fluid + Stockham 2D FFT Ocean
 // ============================================================================
-OOOVIO_TEST(Wave6_Track2_PureGpuFluid3DAndStockhamFftOceanMetal) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track2_PureGpuFluid3DAndStockhamFftOceanMetal");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+OOO_TEST(Wave6_Track2_PureGpuFluid3DAndStockhamFftOceanMetal) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track2_PureGpuFluid3DAndStockhamFftOceanMetal");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(960, 540, true, nullptr));
 
@@ -446,8 +446,8 @@ OOOVIO_TEST(Wave6_Track2_PureGpuFluid3DAndStockhamFftOceanMetal) {
 // ============================================================================
 // 4. Wave 6 Track 2c: Vulkan 1.3 (MoltenVK) Volumetrics Clouds + Fluid3D + FFT Ocean
 // ============================================================================
-OOOVIO_TEST(Wave6_Track2_Vulkan13VolumetricsCloudsFluidAndFftOcean) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave6_Track2_Vulkan13VolumetricsCloudsFluidAndFftOcean");
+OOO_TEST(Wave6_Track2_Vulkan13VolumetricsCloudsFluidAndFftOcean) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave6_Track2_Vulkan13VolumetricsCloudsFluidAndFftOcean");
     auto dev = CreateVulkanRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(960, 540, true, nullptr));
@@ -562,7 +562,7 @@ OOOVIO_TEST(Wave6_Track2_Vulkan13VolumetricsCloudsFluidAndFftOcean) {
 // ============================================================================
 // 5. Wave 6 Track 3a: True Per-Bone Skinned Motion Vectors on Metal 3 + Vulkan 1.3
 // ============================================================================
-OOOVIO_TEST(Wave6_Track3_PerBoneSkinnedVelocityMetalAndVulkan) {
+OOO_TEST(Wave6_Track3_PerBoneSkinnedVelocityMetalAndVulkan) {
     // Build a 2-bone skinned mesh: bone 0 = static torso box on left, bone 1 = moving arm box on right
     std::vector<GpuVertex> torso_v, arm_v;
     std::vector<uint32_t> torso_i, arm_i;
@@ -660,14 +660,14 @@ OOOVIO_TEST(Wave6_Track3_PerBoneSkinnedVelocityMetalAndVulkan) {
         dev->Shutdown();
     };
 
-    if (ooovio_test::HasLivePlatformGpu()) {
-        verifyBackend(ooovio_test::CreatePlatformTestRHIDevice(), false);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    if (ooo_test::HasLivePlatformGpu()) {
+        verifyBackend(ooo_test::CreatePlatformTestRHIDevice(), false);
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
-    if (ooovio_test::HasLiveVulkanHardware()) {
+    if (ooo_test::HasLiveVulkanHardware()) {
         verifyBackend(CreateVulkanRHIDevice(), true);
-    } else if (ooovio_test::RequireLiveGpu()) {
+    } else if (ooo_test::RequireLiveGpu()) {
         CHECK(false);
     }
 }
@@ -675,8 +675,8 @@ OOOVIO_TEST(Wave6_Track3_PerBoneSkinnedVelocityMetalAndVulkan) {
 // ============================================================================
 // 6. Wave 6 Track 3b & 3c: Vulkan 1.3 Cross-Platform TAAU + Split SVGF Render
 // ============================================================================
-OOOVIO_TEST(Wave6_Track3_Vulkan13TaauUpscalerAndSplitSvgfMetal) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave6_Track3_Vulkan13TaauUpscalerAndSplitSvgfMetal");
+OOO_TEST(Wave6_Track3_Vulkan13TaauUpscalerAndSplitSvgfMetal) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave6_Track3_Vulkan13TaauUpscalerAndSplitSvgfMetal");
     auto vk = CreateVulkanRHIDevice();
     CHECK(vk != nullptr);
     CHECK(vk->Initialize(960, 540, true, nullptr));
@@ -756,8 +756,8 @@ OOOVIO_TEST(Wave6_Track3_Vulkan13TaauUpscalerAndSplitSvgfMetal) {
     vk->Shutdown();
 
     // Also verify Metal 3 split diffuse/specular SVGF + 3x3 firefly clamping with Hardware RT + ReSTIR active
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track3_SplitSvgfPlatform");
-    auto mtl = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave6_Track3_SplitSvgfPlatform");
+    auto mtl = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(mtl != nullptr);
     CHECK(mtl->Initialize(320, 180, true, nullptr));
     Uuid7 m_fl = Uuid7::New(), m_bx = Uuid7::New();
@@ -806,7 +806,7 @@ OOOVIO_TEST(Wave6_Track3_Vulkan13TaauUpscalerAndSplitSvgfMetal) {
 // ============================================================================
 // 7. Wave 6 Track 4a: Native Apple Silicon ARM64 Machine-Code JIT Compiler
 // ============================================================================
-OOOVIO_TEST(Wave6_Track4_Arm64NativeJitMachineCodeExecution) {
+OOO_TEST(Wave6_Track4_Arm64NativeJitMachineCodeExecution) {
 #if defined(__x86_64__) || defined(_M_X64)
     using HostJit = FVioX64JitCompiler;
 #else
@@ -895,7 +895,7 @@ OOOVIO_TEST(Wave6_Track4_Arm64NativeJitMachineCodeExecution) {
 // ============================================================================
 // 8. Wave 6 Track 4b: VioScriptVM Lazy Native ARM64 JIT Integration & Speedup
 // ============================================================================
-OOOVIO_TEST(Wave6_Track4_Arm64JitVioScriptVmIntegration) {
+OOO_TEST(Wave6_Track4_Arm64JitVioScriptVmIntegration) {
     FVioScriptBytecodeBuilder b;
     // Function "SumToN"(local 0 = N): local 1 = acc, local 2 = i
     b.EmitIntConst(0).EmitStoreLocal(1);

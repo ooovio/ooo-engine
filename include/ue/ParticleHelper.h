@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "ooovio/vio_particles.h"
+#include "ooo/vio_particles.h"
 
 enum class EParticleSignificanceLevel : uint8 {
     Low = 0,

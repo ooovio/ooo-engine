@@ -1,14 +1,14 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_sdf_gi.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/material_compiler.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_sdf_gi.h"
 
 #include "ue/Dom/JsonObject.h"
 #include "ue/Engine/World.h"
@@ -38,9 +38,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave7ArtifactDirA = ooovio_test::ArtifactDir();
+static const std::string kWave7ArtifactDirA = ooo_test::ArtifactDir();
 
 GpuMat4 MulMat4W7A(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -177,7 +177,7 @@ void BuildSphereMeshW7A(float radius, int rings, int segs, uint8_t r, uint8_t g,
 
 bool RunMcpSubprocessW7(const std::vector<std::string>& requests, std::vector<std::string>& out_lines,
                         int width = 1280, int height = 720) {
-    return ooovio_test::RunMcpSubprocess(requests, out_lines, width, height);
+    return ooo_test::RunMcpSubprocess(requests, out_lines, width, height);
 }
 
 
@@ -202,7 +202,7 @@ TSharedPtr<FJsonObject> ParseToolPayloadW7(const std::string& rpc_line) {
 // ============================================================================
 // 1. Wave 7 Track 1a: Cropout Stylized Terrain/Water Materials & Live Villagers
 // ============================================================================
-OOOVIO_TEST(Wave7_Track1_CropoutStylizedVillageAndVillagers) {
+OOO_TEST(Wave7_Track1_CropoutStylizedVillageAndVillagers) {
     // 1. Verify new stylized material expressions compile to valid Metal 3 & Vulkan GLSL
     CHECK(MapUE5MaterialExpressionClass("MaterialExpressionDistanceToNearestSurface") == EMaterialExprKind::DistanceToNearestSurface);
     CHECK(MapUE5MaterialExpressionClass("MaterialExpressionSmoothStep") == EMaterialExprKind::SmoothStep);
@@ -241,8 +241,8 @@ OOOVIO_TEST(Wave7_Track1_CropoutStylizedVillageAndVillagers) {
     CHECK(glsl.ok && glsl.source.find("VioDistanceToNearestSurface") != std::string::npos);
 
     // Live-compile generated MSL into a real Metal 3 PSO!
-    if (ooovio_test::HasLivePlatformGpu()) {
-        auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    if (ooo_test::HasLivePlatformGpu()) {
+        auto dev = ooo_test::CreatePlatformTestRHIDevice();
         CHECK(dev && dev->Initialize(320, 180, true, nullptr));
 #ifdef _WIN32
         auto plat_sh = CompileMaterialGraphFullPbrHlsl(water_graph);
@@ -290,8 +290,8 @@ OOOVIO_TEST(Wave7_Track1_CropoutStylizedVillageAndVillagers) {
     }
 
     // 3. Load real Cropout /Game/Village & render 1280x720 stylized showcase PNG
-    const std::string uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
-    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
+    const std::string uproj = ooo_test::CropoutRoot() + "/CropoutSampleProject.uproject";
+    if (!fs::exists(uproj)) OOO_SKIP_TEST("optional sample project not present");
     const std::string png_out = std::string(kWave7ArtifactDirA) + "/wave7_track1_cropout_stylized_village.png";
     std::vector<std::string> reqs = {
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})",
@@ -308,9 +308,9 @@ OOOVIO_TEST(Wave7_Track1_CropoutStylizedVillageAndVillagers) {
 // ============================================================================
 // 2. Wave 7 Track 1b: ActionRoguelike Full Live Combat Loop + 1280x720 PNG
 // ============================================================================
-OOOVIO_TEST(Wave7_Track1_ActionRoguelikeFullCombatLoop) {
-    const std::string uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
-    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
+OOO_TEST(Wave7_Track1_ActionRoguelikeFullCombatLoop) {
+    const std::string uproj = ooo_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
+    if (!fs::exists(uproj)) OOO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave7ArtifactDirA) + "/wave7_track1_ar_full_combat_loop.png";
     std::vector<std::string> reqs = {
@@ -335,14 +335,14 @@ OOOVIO_TEST(Wave7_Track1_ActionRoguelikeFullCombatLoop) {
 // ============================================================================
 // 3. Wave 7 Track 1c: Sample Project Live MCP Tour & Hardware H.264 MP4 Capture
 // ============================================================================
-OOOVIO_TEST(Wave7_Track1_SampleProjectLiveMcpTourAndVideo) {
-    const char* env_uproj = std::getenv("OOOVIO_SAMPLE_UPROJECT");
-    if (!env_uproj || env_uproj[0] == '\0') OOOVIO_SKIP_TEST("OOOVIO_SAMPLE_UPROJECT not set");
-    const std::string uproj = ooovio_test::NormalizeSlashes(env_uproj);
-    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
+OOO_TEST(Wave7_Track1_SampleProjectLiveMcpTourAndVideo) {
+    const char* env_uproj = std::getenv("OOO_SAMPLE_UPROJECT");
+    if (!env_uproj || env_uproj[0] == '\0') OOO_SKIP_TEST("OOO_SAMPLE_UPROJECT not set");
+    const std::string uproj = ooo_test::NormalizeSlashes(env_uproj);
+    if (!fs::exists(uproj)) OOO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave7ArtifactDirA) + "/wave7_track1_sample_tour_mcp.png";
-    const std::string mp4_tmp = ooovio_test::TempFilePath("ooovio_w7_sample_tour.mp4");
+    const std::string mp4_tmp = ooo_test::TempFilePath("ooo_w7_sample_tour.mp4");
     std::error_code ec;
     fs::remove(mp4_tmp, ec);
 
@@ -370,7 +370,7 @@ OOOVIO_TEST(Wave7_Track1_SampleProjectLiveMcpTourAndVideo) {
 // ============================================================================
 // 4. Wave 7 Track 2: GPU-Resident Sparse 3D Brick SDF & World-Space Radiance Cache
 // ============================================================================
-OOOVIO_TEST(Wave7_Track2_GpuSparseSdfAndRadianceCache) {
+OOO_TEST(Wave7_Track2_GpuSparseSdfAndRadianceCache) {
     std::vector<SdfPrimitiveInput> prims;
     SdfPrimitiveInput floor_p;
     floor_p.type = ESdfPrimitiveType::Box;
@@ -439,8 +439,8 @@ OOOVIO_TEST(Wave7_Track2_GpuSparseSdfAndRadianceCache) {
         vk->Shutdown();
     }
 
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track2_GpuSparseSdfAndRadianceCache");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track2_GpuSparseSdfAndRadianceCache");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     CHECK(dev->UploadSparseSdfAndRadianceCache(sdf, rc));
 
@@ -486,9 +486,9 @@ OOOVIO_TEST(Wave7_Track2_GpuSparseSdfAndRadianceCache) {
 // ============================================================================
 // 5. Wave 7 Track 3: Hardware Visibility Buffer & Compute Micro-Triangle Rasterizer
 // ============================================================================
-OOOVIO_TEST(Wave7_Track3_VisibilityBufferHwSwMicroTris) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track3_VisibilityBufferHwSwMicroTris");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+OOO_TEST(Wave7_Track3_VisibilityBufferHwSwMicroTris) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track3_VisibilityBufferHwSwMicroTris");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     CHECK(dev->SupportsVisibilityBuffer());
     dev->SetVisibilityBufferEnabled(true);
@@ -569,8 +569,8 @@ OOOVIO_TEST(Wave7_Track3_VisibilityBufferHwSwMicroTris) {
 // ============================================================================
 // 6. Wave 7 Track 4a: Vulkan 1.3 Pure-GPU 3D Navier-Stokes Fluid Compute
 // ============================================================================
-OOOVIO_TEST(Wave7_Track4_Vulkan13PureGpuFluid3D) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13PureGpuFluid3D");
+OOO_TEST(Wave7_Track4_Vulkan13PureGpuFluid3D) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13PureGpuFluid3D");
     auto vk = CreateVulkanRHIDevice();
     CHECK(vk && vk->Initialize(640, 360, true, nullptr));
 
@@ -596,8 +596,8 @@ OOOVIO_TEST(Wave7_Track4_Vulkan13PureGpuFluid3D) {
 // ============================================================================
 // 7. Wave 7 Track 4b/4c: Vulkan 1.3 Fluid + 128 Clustered Lights + Point Shadows + Meshlets
 // ============================================================================
-OOOVIO_TEST(Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows");
+OOO_TEST(Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows");
     auto vk = CreateVulkanRHIDevice();
     CHECK(vk && vk->Initialize(1280, 720, true, nullptr));
 
@@ -724,10 +724,10 @@ OOOVIO_TEST(Wave7_Track4_Vulkan13ClusteredLightsAndPointShadows) {
 // ============================================================================
 // 8. Wave 7 Track 4d/5: Cross-Backend Metal 3 vs Vulkan 1.3 Cloth & Hair Parity
 // ============================================================================
-OOOVIO_TEST(Wave7_Track4_Vulkan13AndMetalParityCheck) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13AndMetalParityCheck");
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track4_Vulkan13AndMetalParityCheck");
-    auto mtl = ooovio_test::CreatePlatformTestRHIDevice();
+OOO_TEST(Wave7_Track4_Vulkan13AndMetalParityCheck) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave7_Track4_Vulkan13AndMetalParityCheck");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave7_Track4_Vulkan13AndMetalParityCheck");
+    auto mtl = ooo_test::CreatePlatformTestRHIDevice();
     auto vk  = CreateVulkanRHIDevice();
     CHECK(mtl && mtl->Initialize(320, 180, true, nullptr));
     CHECK(vk  && vk->Initialize(320, 180, true, nullptr));

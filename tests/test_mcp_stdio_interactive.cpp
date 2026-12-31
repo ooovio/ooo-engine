@@ -1,7 +1,7 @@
 #include "test_framework.h"
 
-#include "ooovio/engine_paths.h"
-#include "ooovio/mcp_server.h"
+#include "ooo/engine_paths.h"
+#include "ooo/mcp_server.h"
 
 #include <cerrno>
 #include <cstring>
@@ -54,7 +54,7 @@ std::string ResolveCliBinaryPathForInteractiveTest() {
     candidates.push_back(fs::current_path(ec) / "build" / "ooo");
     candidates.push_back(fs::current_path(ec) / "build_cmake" / "ooo");
     {
-        const fs::path root = ooovio::ResolveEngineRootPath();
+        const fs::path root = ooo::ResolveEngineRootPath();
         candidates.push_back(root / "build" / "ooo");
         candidates.push_back(root / "build_cmake" / "ooo");
     }
@@ -131,11 +131,11 @@ bool ReadOneFramedReplyWithTimeout(int fd, std::string& buffer, std::string& out
 // Issue #36: Interactive MCP stdio loop must respond immediately without EOF
 // ============================================================================
 
-OOOVIO_TEST(McpStdio_InteractivePipeRespondsWithoutEof) {
+OOO_TEST(McpStdio_InteractivePipeRespondsWithoutEof) {
 #ifdef _WIN32
-    ooovio::McpServerConfig cfg{};
+    ooo::McpServerConfig cfg{};
     cfg.headless = true;
-    ooovio::McpServer srv;
+    ooo::McpServer srv;
     CHECK(srv.Initialize(cfg));
     std::istringstream in(
         MakeContentLengthFrame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") +
@@ -148,7 +148,7 @@ OOOVIO_TEST(McpStdio_InteractivePipeRespondsWithoutEof) {
 #else
     const std::string cli_path = ResolveCliBinaryPathForInteractiveTest();
     if (cli_path.empty()) {
-        OOOVIO_SKIP_TEST("ooovio CLI binary not found next to test runner");
+        OOO_SKIP_TEST("ooo CLI binary not found next to test runner");
     }
 
     int to_child[2]{-1, -1};
@@ -217,10 +217,10 @@ OOOVIO_TEST(McpStdio_InteractivePipeRespondsWithoutEof) {
 #endif
 }
 
-OOOVIO_TEST(McpStdio_InMemoryStreamPreservesBatchReads) {
-    ooovio::McpServerConfig cfg{};
+OOO_TEST(McpStdio_InMemoryStreamPreservesBatchReads) {
+    ooo::McpServerConfig cfg{};
     cfg.headless = true;
-    ooovio::McpServer srv;
+    ooo::McpServer srv;
     CHECK(srv.Initialize(cfg));
     std::istringstream in(
         MakeContentLengthFrame("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{}}") +

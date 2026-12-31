@@ -1,16 +1,16 @@
-#include "ooovio/rhi.h"
+#include "ooo/rhi.h"
 #include <cuda_runtime.h>
 #include <math.h>
 
 namespace {
 
-__device__ inline void mat4_mul_point(const ooovio::GpuMat4& m, const float p[3], float out[3]) {
+__device__ inline void mat4_mul_point(const ooo::GpuMat4& m, const float p[3], float out[3]) {
     out[0] = m.m[0] * p[0] + m.m[4] * p[1] + m.m[8]  * p[2] + m.m[12];
     out[1] = m.m[1] * p[0] + m.m[5] * p[1] + m.m[9]  * p[2] + m.m[13];
     out[2] = m.m[2] * p[0] + m.m[6] * p[1] + m.m[10] * p[2] + m.m[14];
 }
 
-__device__ inline void mat4_mul_vec(const ooovio::GpuMat4& m, const float v[3], float out[3]) {
+__device__ inline void mat4_mul_vec(const ooo::GpuMat4& m, const float v[3], float out[3]) {
     out[0] = m.m[0] * v[0] + m.m[4] * v[1] + m.m[8]  * v[2];
     out[1] = m.m[1] * v[0] + m.m[5] * v[1] + m.m[9]  * v[2];
     out[2] = m.m[2] * v[0] + m.m[6] * v[1] + m.m[10] * v[2];
@@ -58,15 +58,15 @@ __device__ inline int16_t pack_tangent_dev(const float n[3], const float t[3], f
 }
 
 __global__ void skin_and_morph_cuda_kernel(
-    const ooovio::GpuSkinVertex* __restrict__ in_verts, uint32_t vertex_count,
-    const ooovio::GpuMat4* __restrict__ bones, uint32_t bone_count,
-    const ooovio::GpuMorphDelta* __restrict__ deltas, uint32_t delta_count,
-    ooovio::GpuVertex* __restrict__ out_verts)
+    const ooo::GpuSkinVertex* __restrict__ in_verts, uint32_t vertex_count,
+    const ooo::GpuMat4* __restrict__ bones, uint32_t bone_count,
+    const ooo::GpuMorphDelta* __restrict__ deltas, uint32_t delta_count,
+    ooo::GpuVertex* __restrict__ out_verts)
 {
     uint32_t vid = blockIdx.x * blockDim.x + threadIdx.x;
     if (vid >= vertex_count) return;
 
-    const ooovio::GpuSkinVertex sv = in_verts[vid];
+    const ooo::GpuSkinVertex sv = in_verts[vid];
     float p[3] = {sv.pos[0], sv.pos[1], sv.pos[2]};
     float n[3] = {
         sv.normal[0] * (1.f / 32767.f),
@@ -80,7 +80,7 @@ __global__ void skin_and_morph_cuda_kernel(
     bool has_tan = unpack_tangent_dev(n0, sv.normal[3], tv, ts);
 
     if (sv.source_vertex_id < delta_count) {
-        const ooovio::GpuMorphDelta d = deltas[sv.source_vertex_id];
+        const ooo::GpuMorphDelta d = deltas[sv.source_vertex_id];
         p[0] += d.pos_delta[0];
         p[1] += d.pos_delta[1];
         p[2] += d.pos_delta[2];
@@ -125,7 +125,7 @@ __global__ void skin_and_morph_cuda_kernel(
         n[0] *= inv; n[1] *= inv; n[2] *= inv;
     }
 
-    ooovio::GpuVertex ov;
+    ooo::GpuVertex ov;
     ov.pos[0] = p[0]; ov.pos[1] = p[1]; ov.pos[2] = p[2]; ov.u = sv.u;
     ov.normal[0] = pack_snorm16_dev(n[0]);
     ov.normal[1] = pack_snorm16_dev(n[1]);
@@ -139,11 +139,11 @@ __global__ void skin_and_morph_cuda_kernel(
 
 } // namespace
 
-extern "C" int ooovio_cuda_skin_and_morph(
-    const ooovio::GpuSkinVertex* d_in_verts, uint32_t vertex_count,
-    const ooovio::GpuMat4* d_bones, uint32_t bone_count,
-    const ooovio::GpuMorphDelta* d_deltas, uint32_t delta_count,
-    ooovio::GpuVertex* d_out_verts, void* cuda_stream)
+extern "C" int ooo_cuda_skin_and_morph(
+    const ooo::GpuSkinVertex* d_in_verts, uint32_t vertex_count,
+    const ooo::GpuMat4* d_bones, uint32_t bone_count,
+    const ooo::GpuMorphDelta* d_deltas, uint32_t delta_count,
+    ooo::GpuVertex* d_out_verts, void* cuda_stream)
 {
     if (vertex_count == 0) return 0;
     constexpr uint32_t kBlock = 256;

@@ -70,8 +70,8 @@ jobs:
         run: |
           set -euo pipefail
           if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
-            xcrun -sdk macosx metal -std=metal3.0 -Wall -c src/rhi/metal/shaders/ooovio_metal.metal -o build/ooovio_metal.air
-            rm -f build/ooovio_metal.air
+            xcrun -sdk macosx metal -std=metal3.0 -Wall -c src/rhi/metal/shaders/ooo_metal.metal -o build/ooo_metal.air
+            rm -f build/ooo_metal.air
             echo "Offline Metal 3 shader validation PASSED (0 warnings)."
           else
             echo "::warning::Xcode MetalToolchain component not installed on runner; skipping offline xcrun metal validation (runtime MTLDevice shader compilation still verified in tests)."

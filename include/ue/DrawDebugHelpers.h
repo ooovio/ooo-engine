@@ -6,7 +6,7 @@
 #include <mutex>
 #include <vector>
 
-namespace ooovio_debug_draw {
+namespace ooo_debug_draw {
 
 enum class EPrimitiveType : uint8 {
     Line, Point, Arrow, Box, Sphere, Circle, Capsule, Cylinder, Cone, String
@@ -46,18 +46,18 @@ struct FDebugDrawStore {
     }
 };
 
-} // namespace ooovio_debug_draw
+} // namespace ooo_debug_draw
 
 inline void DrawDebugLine(const UWorld* InWorld, const FVector& LineStart, const FVector& LineEnd,
                           const FColor& Color, bool bPersistentLines = false, float LifeTime = -1.f,
                           uint8 DepthPriority = 0, float Thickness = 0.f) {
     if (!InWorld) return;
     (void)DepthPriority; (void)Thickness;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Line;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Line;
     P.A = LineStart; P.B = LineEnd; P.Color = Color;
     P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugPoint(const UWorld* InWorld, const FVector& Position, float Size,
@@ -65,11 +65,11 @@ inline void DrawDebugPoint(const UWorld* InWorld, const FVector& Position, float
                            uint8 DepthPriority = 0) {
     if (!InWorld) return;
     (void)DepthPriority;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Point;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Point;
     P.A = Position; P.Radius = Size; P.Color = PointColor;
     P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugDirectionalArrow(const UWorld* InWorld, const FVector& LineStart, const FVector& LineEnd,
@@ -77,11 +77,11 @@ inline void DrawDebugDirectionalArrow(const UWorld* InWorld, const FVector& Line
                                       float LifeTime = -1.f, uint8 DepthPriority = 0, float Thickness = 0.f) {
     if (!InWorld) return;
     (void)DepthPriority; (void)Thickness;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Arrow;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Arrow;
     P.A = LineStart; P.B = LineEnd; P.Radius = ArrowSize; P.Color = Color;
     P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugBox(const UWorld* InWorld, const FVector& Center, const FVector& Extent,
@@ -89,11 +89,11 @@ inline void DrawDebugBox(const UWorld* InWorld, const FVector& Center, const FVe
                          uint8 DepthPriority = 0, float Thickness = 0.f) {
     if (!InWorld) return;
     (void)DepthPriority; (void)Thickness;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Box;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Box;
     P.A = Center; P.B = Extent; P.Color = Color;
     P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugBox(const UWorld* InWorld, const FVector& Center, const FVector& Extent,
@@ -101,11 +101,11 @@ inline void DrawDebugBox(const UWorld* InWorld, const FVector& Center, const FVe
                          float LifeTime = -1.f, uint8 DepthPriority = 0, float Thickness = 0.f) {
     if (!InWorld) return;
     (void)DepthPriority; (void)Thickness;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Box;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Box;
     P.A = Center; P.B = Extent; P.Rotation = Rotation; P.Color = Color;
     P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugSphere(const UWorld* InWorld, const FVector& Center, float Radius, int32 Segments,
@@ -113,11 +113,11 @@ inline void DrawDebugSphere(const UWorld* InWorld, const FVector& Center, float 
                             uint8 DepthPriority = 0, float Thickness = 0.f) {
     if (!InWorld) return;
     (void)Segments; (void)DepthPriority; (void)Thickness;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Sphere;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Sphere;
     P.A = Center; P.Radius = Radius; P.Color = Color;
     P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugCircle(const UWorld* InWorld, const FVector& Center, float Radius, int32 Segments,
@@ -128,11 +128,11 @@ inline void DrawDebugCircle(const UWorld* InWorld, const FVector& Center, float 
                             bool bDrawAxis = true) {
     if (!InWorld) return;
     (void)Segments; (void)DepthPriority; (void)Thickness; (void)YAxis; (void)ZAxis; (void)bDrawAxis;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Circle;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Circle;
     P.A = Center; P.Radius = Radius; P.Color = Color;
     P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugCircle(const UWorld* InWorld, const FMatrix& TransformMatrix, float Radius,
@@ -150,11 +150,11 @@ inline void DrawDebugCapsule(const UWorld* InWorld, const FVector& Center, float
                              float LifeTime = -1.f, uint8 DepthPriority = 0, float Thickness = 0.f) {
     if (!InWorld) return;
     (void)DepthPriority; (void)Thickness;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Capsule;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Capsule;
     P.A = Center; P.Radius = Radius; P.HalfHeight = HalfHeight; P.Rotation = Rotation;
     P.Color = Color; P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugCylinder(const UWorld* InWorld, const FVector& Start, const FVector& End, float Radius,
@@ -162,11 +162,11 @@ inline void DrawDebugCylinder(const UWorld* InWorld, const FVector& Start, const
                               float LifeTime = -1.f, uint8 DepthPriority = 0, float Thickness = 0.f) {
     if (!InWorld) return;
     (void)Segments; (void)DepthPriority; (void)Thickness;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Cylinder;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Cylinder;
     P.A = Start; P.B = End; P.Radius = Radius; P.Color = Color;
     P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugCone(const UWorld* InWorld, const FVector& Origin, const FVector& Direction,
@@ -175,11 +175,11 @@ inline void DrawDebugCone(const UWorld* InWorld, const FVector& Origin, const FV
                           uint8 DepthPriority = 0, float Thickness = 0.f) {
     if (!InWorld) return;
     (void)AngleWidth; (void)AngleHeight; (void)NumSides; (void)DepthPriority; (void)Thickness;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::Cone;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::Cone;
     P.A = Origin; P.B = Origin + Direction * static_cast<double>(Length);
     P.Color = Color; P.bPersistent = bPersistentLines; P.LifeTime = LifeTime;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void DrawDebugString(const UWorld* InWorld, const FVector& TextLocation, const FString& Text,
@@ -187,13 +187,13 @@ inline void DrawDebugString(const UWorld* InWorld, const FVector& TextLocation, 
                             float Duration = -1.f, bool bDrawShadow = false, float FontScale = 1.f) {
     if (!InWorld) return;
     (void)TestBaseActor; (void)bDrawShadow; (void)FontScale;
-    ooovio_debug_draw::FDebugPrimitive P;
-    P.Type = ooovio_debug_draw::EPrimitiveType::String;
+    ooo_debug_draw::FDebugPrimitive P;
+    P.Type = ooo_debug_draw::EPrimitiveType::String;
     P.A = TextLocation; P.Text = Text; P.Color = TextColor; P.LifeTime = Duration;
-    ooovio_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
+    ooo_debug_draw::FDebugDrawStore::Get().Push(std::move(P));
 }
 
 inline void FlushPersistentDebugLines(const UWorld* InWorld) {
     (void)InWorld;
-    ooovio_debug_draw::FDebugDrawStore::Get().Flush();
+    ooo_debug_draw::FDebugDrawStore::Get().Flush();
 }

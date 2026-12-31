@@ -1,8 +1,8 @@
 #include "test_framework.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/uasset_reader.h"
+#include "ooo/material_compiler.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/uasset_reader.h"
 #include "ue/Camera/CameraActor.h"
 #include "ue/Components/DirectionalLightComponent.h"
 #include "ue/Components/SkyLightComponent.h"
@@ -38,8 +38,8 @@ static double MeanLumaRGB(const std::vector<uint8_t>& rgba, int w, int h, int y0
 
 } // namespace
 
-OOOVIO_TEST(Tier1_PhysicalSkyAndAutoExposure) {
-    ooovio::Renderer renderer;
+OOO_TEST(Tier1_PhysicalSkyAndAutoExposure) {
+    ooo::Renderer renderer;
     if (!renderer.Initialize(256, 144, true, nullptr)) {
         // Headless fallback if GPU unavailable
         return;
@@ -78,7 +78,7 @@ OOOVIO_TEST(Tier1_PhysicalSkyAndAutoExposure) {
     // Ensure AutoExposure CVar is active
     IConsoleManager::Get().FindConsoleVariable(TEXT("r.AutoExposure"))->Set(1);
 
-    ooovio::FrameMetrics fm{};
+    ooo::FrameMetrics fm{};
     for (int i = 0; i < 4; ++i) {
         CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
     }
@@ -131,26 +131,26 @@ OOOVIO_TEST(Tier1_PhysicalSkyAndAutoExposure) {
     renderer.Shutdown();
 }
 
-OOOVIO_TEST(Tier1_MaterialCompilerAppendAndPackedMRA) {
-    ooovio::UMaterialGraph g;
-    ooovio::FMaterialExprNode nu;
-    nu.kind = ooovio::EMaterialExprKind::Constant;
+OOO_TEST(Tier1_MaterialCompilerAppendAndPackedMRA) {
+    ooo::UMaterialGraph g;
+    ooo::FMaterialExprNode nu;
+    nu.kind = ooo::EMaterialExprKind::Constant;
     nu.scalar_value = 0.25f;
     auto n_u = g.AddNode(nu);
 
-    ooovio::FMaterialExprNode nv;
-    nv.kind = ooovio::EMaterialExprKind::Constant;
+    ooo::FMaterialExprNode nv;
+    nv.kind = ooo::EMaterialExprKind::Constant;
     nv.scalar_value = 0.75f;
     auto n_v = g.AddNode(nv);
 
-    ooovio::FMaterialExprNode napp;
-    napp.kind = ooovio::EMaterialExprKind::AppendVector;
+    ooo::FMaterialExprNode napp;
+    napp.kind = ooo::EMaterialExprKind::AppendVector;
     napp.input_a = n_u;
     napp.input_b = n_v;
     auto n_app = g.AddNode(napp);
     g.BaseColor = n_app;
 
-    ooovio::FCompiledMaterialShader compiled = ooovio::CompileMaterialGraphFullPbrMsl(g);
+    ooo::FCompiledMaterialShader compiled = ooo::CompileMaterialGraphFullPbrMsl(g);
     CHECK(compiled.ok);
     CHECK(compiled.source.find("float3(") != std::string::npos);
     CHECK(compiled.source.find("draw.material_flags.y > 1.5f") != std::string::npos);
@@ -159,8 +159,8 @@ OOOVIO_TEST(Tier1_MaterialCompilerAppendAndPackedMRA) {
     CHECK(compiled.source.find("mra.b") != std::string::npos);
 }
 
-OOOVIO_TEST(Tier1_ActionRoguelikeMannyMRAAndMultiSlot) {
-    const fs::path ar_content = ooovio_test::ActionRoguelikeRoot() + "/Content";
+OOO_TEST(Tier1_ActionRoguelikeMannyMRAAndMultiSlot) {
+    const fs::path ar_content = ooo_test::ActionRoguelikeRoot() + "/Content";
     const fs::path mi1_path = ar_content / "ActionRoguelike/Characters/Mannequins/Materials/Instances/Manny/MI_Manny_01_New.uasset";
     const fs::path mi2_path = ar_content / "ActionRoguelike/Characters/Mannequins/Materials/Instances/Manny/MI_Manny_02_New.uasset";
     const fs::path skm_path = ar_content / "ActionRoguelike/Characters/Mannequins/Meshes/SKM_Manny.uasset";
@@ -168,7 +168,7 @@ OOOVIO_TEST(Tier1_ActionRoguelikeMannyMRAAndMultiSlot) {
         return; // Skip if external project is not installed on this machine
     }
 
-    FPaths::SetProjectDir(FString(ooovio_test::ActionRoguelikeRoot()));
+    FPaths::SetProjectDir(FString(ooo_test::ActionRoguelikeRoot()));
 
     auto* mi1 = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/ActionRoguelike/Characters/Mannequins/Materials/Instances/Manny/MI_Manny_01_New"));
     CHECK(mi1 != nullptr);

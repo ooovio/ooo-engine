@@ -9,7 +9,7 @@ void FTimerManager::SetTimer(FTimerHandle& OutHandle, std::function<void()> Call
         OutHandle.Invalidate();
         return;
     }
-    ooovio::Uuid7 id = ooovio::Uuid7::New();
+    ooo::Uuid7 id = ooo::Uuid7::New();
     OutHandle.TimerId = id;
 
     TimerEntry e;
@@ -70,7 +70,7 @@ float FTimerManager::GetTimerElapsed(const FTimerHandle& Handle) const {
 }
 
 void FTimerManager::Tick(float DeltaTime) {
-    std::vector<ooovio::Uuid7> ids;
+    std::vector<ooo::Uuid7> ids;
     ids.reserve(Timers.size());
     for (const auto& kv : Timers) ids.push_back(kv.first);
 

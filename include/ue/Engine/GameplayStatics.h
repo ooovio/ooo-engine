@@ -6,18 +6,18 @@
 #include "Engine/DataTable.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
-#include "ooovio/telemetry.h"
+#include "ooo/telemetry.h"
 
 #include <sstream>
 
-namespace ooovio {
+namespace ooo {
 bool ProjectWorldPointToViewport(const APlayerController* pc,
                                  const FVector& world_pos,
                                  FVector2D& out_screen);
-} // namespace ooovio
+} // namespace ooo
 
 class UGameplayStatics : public UObject {
-    OOOVIO_DECLARE_CLASS(UGameplayStatics, UObject, Engine)
+    OOO_DECLARE_CLASS(UGameplayStatics, UObject, Engine)
 public:
     static APlayerController* GetPlayerController(const UWorld* World, int32 PlayerIndex = 0) {
         (void)PlayerIndex;
@@ -45,22 +45,22 @@ public:
         for (const auto& kv : SaveGameObject->StringFields) {
             if (!first) oss << ",";
             first = false;
-            oss << "\"" << ooovio::Telemetry::EscapeJson(kv.first.Std()) << "\":\""
-                << ooovio::Telemetry::EscapeJson(kv.second.Std()) << "\"";
+            oss << "\"" << ooo::Telemetry::EscapeJson(kv.first.Std()) << "\":\""
+                << ooo::Telemetry::EscapeJson(kv.second.Std()) << "\"";
         }
         oss << "},\"numbers\":{";
         first = true;
         for (const auto& kv : SaveGameObject->NumberFields) {
             if (!first) oss << ",";
             first = false;
-            oss << "\"" << ooovio::Telemetry::EscapeJson(kv.first.Std()) << "\":" << kv.second;
+            oss << "\"" << ooo::Telemetry::EscapeJson(kv.first.Std()) << "\":" << kv.second;
         }
         oss << "},\"ints\":{";
         first = true;
         for (const auto& kv : SaveGameObject->IntFields) {
             if (!first) oss << ",";
             first = false;
-            oss << "\"" << ooovio::Telemetry::EscapeJson(kv.first.Std()) << "\":" << kv.second;
+            oss << "\"" << ooo::Telemetry::EscapeJson(kv.first.Std()) << "\":" << kv.second;
         }
         oss << "}}";
         return FFileHelper::SaveStringToFile(FString(oss.str()), *path);
@@ -128,7 +128,7 @@ public:
     static bool ProjectWorldToScreen(APlayerController const* Player, const FVector& WorldPosition,
                                      FVector2D& ScreenPosition, bool bPlayerViewportRelative = false) {
         (void)bPlayerViewportRelative;
-        return ::ooovio::ProjectWorldPointToViewport(Player, WorldPosition, ScreenPosition);
+        return ::ooo::ProjectWorldPointToViewport(Player, WorldPosition, ScreenPosition);
     }
 
     static FString ParseOption(const FString& Options, const FString& Key) {

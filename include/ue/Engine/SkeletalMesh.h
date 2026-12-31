@@ -7,7 +7,7 @@
 
 #include <memory>
 
-namespace ooovio { struct FVioPhysicsAssetData; }
+namespace ooo { struct FVioPhysicsAssetData; }
 
 struct FMeshBoneInfo {
     FName Name;
@@ -39,7 +39,7 @@ struct FReferenceSkeleton {
 };
 
 class USkeleton : public UObject {
-    OOOVIO_DECLARE_CLASS(USkeleton, UObject, Engine)
+    OOO_DECLARE_CLASS(USkeleton, UObject, Engine)
 public:
     FReferenceSkeleton ReferenceSkeleton;
     const FReferenceSkeleton& GetReferenceSkeleton() const { return ReferenceSkeleton; }
@@ -51,7 +51,7 @@ struct FSkinVertexInfluence {
 };
 
 class USkinnedAsset : public UObject {
-    OOOVIO_DECLARE_CLASS(USkinnedAsset, UObject, Engine)
+    OOO_DECLARE_CLASS(USkinnedAsset, UObject, Engine)
 public:
     FReferenceSkeleton RefSkeleton;
     TArray<TObjectPtr<UMorphTarget>> MorphTargets;
@@ -103,10 +103,10 @@ public:
 };
 
 class USkeletalMesh : public USkinnedAsset {
-    OOOVIO_DECLARE_CLASS(USkeletalMesh, USkinnedAsset, Engine)
+    OOO_DECLARE_CLASS(USkeletalMesh, USkinnedAsset, Engine)
 public:
     USkeleton* Skeleton = nullptr;
-    std::shared_ptr<ooovio::FVioPhysicsAssetData> PhysicsAsset;
+    std::shared_ptr<ooo::FVioPhysicsAssetData> PhysicsAsset;
     USkeleton* GetSkeleton() const { return Skeleton; }
     int32 GetLODNum() const { return (BasePositions.IsEmpty() && CachedVertexCount == 0) ? 0 : 1; }
 };

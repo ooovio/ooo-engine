@@ -1,8 +1,8 @@
 #include "test_framework.h"
-#include "ooovio/gc.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/umap_loader.h"
-#include "ooovio/uht.h"
+#include "ooo/gc.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/umap_loader.h"
+#include "ooo/uht.h"
 #include "ue/Delegates/Delegate.h"
 #include "ue/TimerManager.h"
 #include "ue/Engine/GameInstance.h"
@@ -18,7 +18,7 @@
 namespace {
 
 class UTestNode : public UObject {
-    OOOVIO_DECLARE_CLASS(UTestNode, UObject, Test)
+    OOO_DECLARE_CLASS(UTestNode, UObject, Test)
 public:
     UTestNode* Child = nullptr;
     int32 Value = 0;
@@ -30,14 +30,14 @@ public:
 };
 
 class UTestWorldSub : public UWorldSubsystem {
-    OOOVIO_DECLARE_CLASS(UTestWorldSub, UWorldSubsystem, Test)
+    OOO_DECLARE_CLASS(UTestWorldSub, UWorldSubsystem, Test)
 public:
     bool bInitialized = false;
     virtual void Initialize() override { bInitialized = true; }
 };
 
 class UTestGISub : public UGameInstanceSubsystem {
-    OOOVIO_DECLARE_CLASS(UTestGISub, UGameInstanceSubsystem, Test)
+    OOO_DECLARE_CLASS(UTestGISub, UGameInstanceSubsystem, Test)
 public:
     int32 Counter = 0;
     virtual void Initialize() override { Counter = 7; }
@@ -45,16 +45,16 @@ public:
 
 } // namespace
 
-OOOVIO_TEST(gc_mark_and_sweep_and_reflection) {
+OOO_TEST(gc_mark_and_sweep_and_reflection) {
     auto* root = NewObject<UTestNode>();
     auto* child = NewObject<UTestNode>();
     auto* orphan = NewObject<UTestNode>();
     root->AddToRoot();
     root->Child = child;
 
-    ooovio::Uuid7 root_id = root->GetObjectId();
-    ooovio::Uuid7 child_id = child->GetObjectId();
-    ooovio::Uuid7 orphan_id = orphan->GetObjectId();
+    ooo::Uuid7 root_id = root->GetObjectId();
+    ooo::Uuid7 child_id = child->GetObjectId();
+    ooo::Uuid7 orphan_id = orphan->GetObjectId();
 
     CHECK(IsValid(root));
     CHECK(IsValid(orphan));
@@ -62,18 +62,18 @@ OOOVIO_TEST(gc_mark_and_sweep_and_reflection) {
     // Mark orphan explicitly and purge
     orphan->MarkAsGarbage();
     CHECK(!IsValid(orphan));
-    auto pstats = ooovio::GarbageCollector::Get().PurgeGarbageMarked();
+    auto pstats = ooo::GarbageCollector::Get().PurgeGarbageMarked();
     CHECK(pstats.collected >= 1u);
-    CHECK(ooovio::ObjectRegistry::Get().FindObjectById(orphan_id) == nullptr);
-    CHECK(ooovio::ObjectRegistry::Get().FindObjectById(root_id) == root);
-    CHECK(ooovio::ObjectRegistry::Get().FindObjectById(child_id) == child);
+    CHECK(ooo::ObjectRegistry::Get().FindObjectById(orphan_id) == nullptr);
+    CHECK(ooo::ObjectRegistry::Get().FindObjectById(root_id) == root);
+    CHECK(ooo::ObjectRegistry::Get().FindObjectById(child_id) == child);
 
     // Detach child -> full mark-and-sweep collects unreachable child while preserving root
     root->Child = nullptr;
-    auto gcstats = ooovio::GarbageCollector::Get().CollectGarbage();
+    auto gcstats = ooo::GarbageCollector::Get().CollectGarbage();
     CHECK(gcstats.collected >= 1u);
-    CHECK(ooovio::ObjectRegistry::Get().FindObjectById(child_id) == nullptr);
-    CHECK(ooovio::ObjectRegistry::Get().FindObjectById(root_id) == root);
+    CHECK(ooo::ObjectRegistry::Get().FindObjectById(child_id) == nullptr);
+    CHECK(ooo::ObjectRegistry::Get().FindObjectById(root_id) == root);
 
     // Property & function reflection on UClass
     UClass* cls = UTestNode::StaticClass();
@@ -88,7 +88,7 @@ OOOVIO_TEST(gc_mark_and_sweep_and_reflection) {
     delete root;
 }
 
-OOOVIO_TEST(delegates_timers_subsystems_datatables_savegame) {
+OOO_TEST(delegates_timers_subsystems_datatables_savegame) {
     // Delegates + Multicast Delegates
     DECLARE_DELEGATE_OneParam(FIntDel, int32);
     FIntDel single;
@@ -147,7 +147,7 @@ OOOVIO_TEST(delegates_timers_subsystems_datatables_savegame) {
     TSoftObjectPtr<UStaticMesh> softSphere(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
     CHECK(softSphere.LoadSynchronous() != nullptr);
 
-    FPaths::SetProjectDir(FString(ooovio_test::TempFilePath("ooovio_save_test")));
+    FPaths::SetProjectDir(FString(ooo_test::TempFilePath("ooo_save_test")));
     auto* sg = NewObject<USaveGame>();
     sg->StringFields.Add(TEXT("Player"), TEXT("Agent01"));
     sg->IntFields.Add(TEXT("Score"), 9001);
@@ -159,24 +159,24 @@ OOOVIO_TEST(delegates_timers_subsystems_datatables_savegame) {
     CHECK_EQ(loaded->IntFields.FindRef(TEXT("Score")), 9001);
 }
 
-OOOVIO_TEST(pak_vfs_and_umap_level_loader) {
-    // Write a compressed ooovio-style .pak archive, mount it, and read via FFileHelper!
-    const std::string pak_path = ooovio_test::TempFilePath("ooovio_test_archive.pak");
-    std::string payload = "Hello from ooo-engine compressed ooovio PakVFS! ";
+OOO_TEST(pak_vfs_and_umap_level_loader) {
+    // Write a compressed ooo-style .pak archive, mount it, and read via FFileHelper!
+    const std::string pak_path = ooo_test::TempFilePath("ooo_test_archive.pak");
+    std::string payload = "Hello from ooo-engine compressed ooo PakVFS! ";
     for (int i = 0; i < 8; ++i) payload += payload; // compressible
     std::vector<uint8_t> raw(payload.begin(), payload.end());
     std::string err;
-    CHECK(ooovio::PakVFS::WritePakArchive(pak_path, {{"Game/Config/TestPak.txt", raw}}, true, &err));
-    CHECK(ooovio::PakVFS::Get().MountPak(pak_path, "", &err));
-    CHECK(ooovio::PakVFS::Get().FileExists("Game/Config/TestPak.txt"));
+    CHECK(ooo::PakVFS::WritePakArchive(pak_path, {{"Game/Config/TestPak.txt", raw}}, true, &err));
+    CHECK(ooo::PakVFS::Get().MountPak(pak_path, "", &err));
+    CHECK(ooo::PakVFS::Get().FileExists("Game/Config/TestPak.txt"));
 
     FString read_back;
     CHECK(FFileHelper::LoadFileToString(read_back, TEXT("Game/Config/TestPak.txt")));
     CHECK_EQ(read_back.Std(), payload);
-    ooovio::PakVFS::Get().UnmountAll();
+    ooo::PakVFS::Get().UnmountAll();
 
     // Load a level descriptor via umap_loader
-    const std::string lvl_path = ooovio_test::TempFilePath("ooovio_test_level.json");
+    const std::string lvl_path = ooo_test::TempFilePath("ooo_test_level.json");
     FString lvl_json = TEXT(
         "{\"actors\":["
         "{\"type\":\"CameraActor\",\"location\":[0,0,200],\"rotation\":[-10,0,0]},"
@@ -186,7 +186,7 @@ OOOVIO_TEST(pak_vfs_and_umap_level_loader) {
     );
     CHECK(FFileHelper::SaveStringToFile(lvl_json, lvl_path.c_str()));
     UWorld* w = NewObject<UWorld>();
-    auto r = ooovio::LoadLevelIntoWorld(w, lvl_path);
+    auto r = ooo::LoadLevelIntoWorld(w, lvl_path);
     CHECK(r.ok);
     CHECK_EQ(r.actors_spawned, 3);
     CHECK(w->Actors.Num() == 3);

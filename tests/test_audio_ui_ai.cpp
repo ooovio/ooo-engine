@@ -1,9 +1,9 @@
 #include "test_framework.h"
-#include "ooovio/audio.h"
+#include "ooo/audio.h"
 #include "ue/Sound/SoundBase.h"
-#include "ooovio/vio_ui.h"
+#include "ooo/vio_ui.h"
 #include "ue/UI/UserWidget.h"
-#include "ooovio/vio_particles.h"
+#include "ooo/vio_particles.h"
 #include "ue/AI/NavigationSystem.h"
 #include "ue/AI/BehaviorTree.h"
 #include "ue/ProceduralMeshComponent.h"
@@ -126,8 +126,8 @@ static void AddBoxMeshSection(UProceduralMeshComponent* pmc, int32 secIdx,
 // ============================================================================
 // 1. Audio Engine: 3D Spatial Panning, Attenuation, WAV Loader, & Biquad DSP
 // ============================================================================
-OOOVIO_TEST(audio_3d_spatial_panning_attenuation_and_dsp) {
-    auto& audio = ooovio::AudioEngine::Get();
+OOO_TEST(audio_3d_spatial_panning_attenuation_and_dsp) {
+    auto& audio = ooo::AudioEngine::Get();
     audio.StopAll();
     audio.SetMasterVolume(1.0f);
 
@@ -197,9 +197,9 @@ OOOVIO_TEST(audio_3d_spatial_panning_attenuation_and_dsp) {
     audio.StopAll();
 
     // AudioDSPGraph: LowPass biquad attenuates 6000Hz far more than 150Hz
-    ooovio::AudioDSPGraph lp_low_graph;
-    auto osc_low = lp_low_graph.AddOscillator(ooovio::AudioOscillatorWaveform::Sine, 150.0f, 0.8f);
-    auto bq_low = lp_low_graph.AddBiquad(ooovio::AudioBiquadMode::LowPass, 500.0f, 0.7071f);
+    ooo::AudioDSPGraph lp_low_graph;
+    auto osc_low = lp_low_graph.AddOscillator(ooo::AudioOscillatorWaveform::Sine, 150.0f, 0.8f);
+    auto bq_low = lp_low_graph.AddBiquad(ooo::AudioBiquadMode::LowPass, 500.0f, 0.7071f);
     auto gain_low = lp_low_graph.AddGain(1.0f);
     auto delay_low = lp_low_graph.AddDelay(5.0f, 0.1f, 0.2f);
     CHECK(lp_low_graph.Connect(osc_low, bq_low));
@@ -207,9 +207,9 @@ OOOVIO_TEST(audio_3d_spatial_panning_attenuation_and_dsp) {
     CHECK(lp_low_graph.Connect(gain_low, delay_low));
     lp_low_graph.SetOutputNode(delay_low);
 
-    ooovio::AudioDSPGraph lp_high_graph;
-    auto osc_high = lp_high_graph.AddOscillator(ooovio::AudioOscillatorWaveform::Sine, 6000.0f, 0.8f);
-    auto bq_high = lp_high_graph.AddBiquad(ooovio::AudioBiquadMode::LowPass, 500.0f, 0.7071f);
+    ooo::AudioDSPGraph lp_high_graph;
+    auto osc_high = lp_high_graph.AddOscillator(ooo::AudioOscillatorWaveform::Sine, 6000.0f, 0.8f);
+    auto bq_high = lp_high_graph.AddBiquad(ooo::AudioBiquadMode::LowPass, 500.0f, 0.7071f);
     auto mix_high = lp_high_graph.AddMixer();
     CHECK(lp_high_graph.Connect(osc_high, bq_high));
     CHECK(lp_high_graph.Connect(bq_high, mix_high));
@@ -230,8 +230,8 @@ OOOVIO_TEST(audio_3d_spatial_panning_attenuation_and_dsp) {
 // ============================================================================
 // 2. VioUI / VioUI Layout, Viewport Quad Emission, & Mouse Hit-Testing
 // ============================================================================
-OOOVIO_TEST(vioui_layout_quads_and_button_click) {
-    ooovio::ClearUIViewport();
+OOO_TEST(vioui_layout_quads_and_button_click) {
+    ooo::ClearUIViewport();
 
     UWorld* W = NewObject<UWorld>();
     auto* PC = W->SpawnActor<APlayerController>();
@@ -282,8 +282,8 @@ OOOVIO_TEST(vioui_layout_quads_and_button_click) {
     CHECK(vbox_desired.Y >= 50.0);
 
     // Emit quads -> arranges widget tree and emits solid + text quads
-    std::vector<ooovio::GpuHudQuad> quads;
-    ooovio::EmitUIViewportQuads(1280, 720, PC, quads);
+    std::vector<ooo::GpuHudQuad> quads;
+    ooo::EmitUIViewportQuads(1280, 720, PC, quads);
     CHECK(!quads.empty());
 
     int solid_quads = 0, text_quads = 0;
@@ -303,11 +303,11 @@ OOOVIO_TEST(vioui_layout_quads_and_button_click) {
     PC->MouseY = 5.0f;
     PC->OnKeyDown(EKeys::LeftMouseButton);
     quads.clear();
-    ooovio::EmitUIViewportQuads(1280, 720, PC, quads);
+    ooo::EmitUIViewportQuads(1280, 720, PC, quads);
     PC->EndFrameInput();
     PC->OnKeyUp(EKeys::LeftMouseButton);
     quads.clear();
-    ooovio::EmitUIViewportQuads(1280, 720, PC, quads);
+    ooo::EmitUIViewportQuads(1280, 720, PC, quads);
     PC->EndFrameInput();
     CHECK_EQ(click_count, 0);
     CHECK(!button->IsHovered());
@@ -319,7 +319,7 @@ OOOVIO_TEST(vioui_layout_quads_and_button_click) {
 
     PC->OnKeyDown(EKeys::LeftMouseButton);
     quads.clear();
-    ooovio::EmitUIViewportQuads(1280, 720, PC, quads);
+    ooo::EmitUIViewportQuads(1280, 720, PC, quads);
     CHECK(button->IsHovered());
     CHECK(button->IsPressed());
     CHECK_EQ(hover_count, 1);
@@ -328,20 +328,20 @@ OOOVIO_TEST(vioui_layout_quads_and_button_click) {
 
     PC->OnKeyUp(EKeys::LeftMouseButton);
     quads.clear();
-    ooovio::EmitUIViewportQuads(1280, 720, PC, quads);
+    ooo::EmitUIViewportQuads(1280, 720, PC, quads);
     CHECK(!button->IsPressed());
     CHECK_EQ(click_count, 1);
     PC->EndFrameInput();
 
     Widget->RemoveFromParent();
     CHECK(!Widget->IsInViewport());
-    ooovio::ClearUIViewport();
+    ooo::ClearUIViewport();
 }
 
 // ============================================================================
 // 3. VioParticles SoA Particle Spawning, Gravity, Recycling, & Billboards
 // ============================================================================
-OOOVIO_TEST(vioparticles_soa_gravity_recycling_and_billboards) {
+OOO_TEST(vioparticles_soa_gravity_recycling_and_billboards) {
     auto* Emitter = NewObject<UVioParticleEmitter>();
     Emitter->MaxParticles = 128;
     Emitter->BurstCount = 32;
@@ -413,7 +413,7 @@ OOOVIO_TEST(vioparticles_soa_gravity_recycling_and_billboards) {
 // ============================================================================
 // 4. NavMesh A* Routing Around Wall Obstacle + Behavior Tree & Blackboard
 // ============================================================================
-OOOVIO_TEST(navmesh_astar_wall_routing_and_behavior_tree) {
+OOO_TEST(navmesh_astar_wall_routing_and_behavior_tree) {
     UWorld* W = NewObject<UWorld>();
 
     // Walkable floor at Z=0 spanning [-1000, 1000] x [-1000, 1000]
@@ -575,7 +575,7 @@ OOOVIO_TEST(navmesh_astar_wall_routing_and_behavior_tree) {
     TArray<FVector> gap_path;
     CHECK(!Nav2->FindPathToLocationSynchronously(W2, FVector(-400, 0, 0), FVector(400, 0, 0), gap_path));
 
-    ooovio::Uuid7 link_id = Nav2->AddNavLink(FVector(-250, 0, 0), FVector(250, 0, 0), true, 120.0);
+    ooo::Uuid7 link_id = Nav2->AddNavLink(FVector(-250, 0, 0), FVector(250, 0, 0), true, 120.0);
     CHECK(link_id.IsValid());
     CHECK(Nav2->FindPathToLocationSynchronously(W2, FVector(-400, 0, 0), FVector(400, 0, 0), gap_path));
     CHECK(gap_path.Num() >= 2);

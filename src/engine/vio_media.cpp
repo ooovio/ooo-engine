@@ -1,4 +1,4 @@
-#include "ooovio/vio_media.h"
+#include "ooo/vio_media.h"
 
 #include <algorithm>
 #include <cmath>
@@ -152,7 +152,7 @@ bool UVioMediaPlayer::OpenSource(const FString& SourceUri,
             }
         } else if (ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".webm") {
             float decoded_fps = FrameRate_;
-            if (ooovio::DecodeVideoFileHardware(p.string(), FrameSequence_, decoded_fps) &&
+            if (ooo::DecodeVideoFileHardware(p.string(), FrameSequence_, decoded_fps) &&
                 !FrameSequence_.empty()) {
                 bHardwareDecoded_ = true;
                 FrameRate_ = FMath::Max(1.0f, decoded_fps);
@@ -331,7 +331,7 @@ void UVioMediaPlayer::PushFrameToTexture() {
     TargetTexture_->SizeY = VideoHeight_;
     TargetTexture_->RGBA8Pixels = CurrentFrameRGBA8_;
     // Reset cached GPU handle so renderer uploads refreshed pixels on next frame
-    TargetTexture_->GpuTextureId = ooovio::Uuid7::Nil();
+    TargetTexture_->GpuTextureId = ooo::Uuid7::Nil();
 }
 
 void UVioMediaPlayer::AddReferencedObjects(FReferenceCollector& Collector) {
@@ -354,7 +354,7 @@ bool UVioMediaTexture::UpdateResourceFromPlayer() {
     SizeX = MediaPlayer->GetVideoWidth();
     SizeY = MediaPlayer->GetVideoHeight();
     RGBA8Pixels = pixels;
-    GpuTextureId = ooovio::Uuid7::Nil();
+    GpuTextureId = ooo::Uuid7::Nil();
     return true;
 }
 
@@ -364,7 +364,7 @@ void UVioMediaTexture::AddReferencedObjects(FReferenceCollector& Collector) {
 }
 
 #if !defined(__APPLE__) && !defined(_WIN32)
-namespace ooovio {
+namespace ooo {
 
 bool DecodeVideoFileHardware(const std::string& /*file_path*/,
                              std::vector<FVioVideoFrame>& /*out_frames*/,
@@ -379,5 +379,5 @@ bool EncodeTestMp4VideoHardware(const std::string& /*out_mp4_path*/,
     return false;
 }
 
-} // namespace ooovio
+} // namespace ooo
 #endif

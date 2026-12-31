@@ -6,8 +6,8 @@
 #include "Engine/SkeletalMesh.h"
 #include "Sound/SoundBase.h"
 #include "UI/UserWidget.h"
-#include "ooovio/audio.h"
-#include "ooovio/uuid7.h"
+#include "ooo/audio.h"
+#include "ooo/uuid7.h"
 
 #include <functional>
 #include <limits>
@@ -16,31 +16,31 @@
 #include <unordered_set>
 #include <vector>
 
-namespace ooovio {
+namespace ooo {
 using VioAudioEngine = AudioEngine;
-} // namespace ooovio
+} // namespace ooo
 
 // ============================================================================
 // Game State & Player State (UUIDv7-keyed)
 // ============================================================================
 
 class APlayerState : public AActor {
-    OOOVIO_DECLARE_CLASS(APlayerState, AActor, Engine)
+    OOO_DECLARE_CLASS(APlayerState, AActor, Engine)
 public:
-    ooovio::Uuid7 PlayerId;
+    ooo::Uuid7 PlayerId;
     float Score = 0.0f;
     float PingMs = 0.0f;
     FString DisplayName;
 
     struct FUniqueNetIdRepl {
-        ooovio::Uuid7 Id;
+        ooo::Uuid7 Id;
         bool IsValid() const { return Id.IsValid(); }
         FString ToString() const { return FString(Id.ToString()); }
     };
 
-    APlayerState() : PlayerId(ooovio::Uuid7::New()) {}
+    APlayerState() : PlayerId(ooo::Uuid7::New()) {}
 
-    ooovio::Uuid7 GetPlayerId() const { return PlayerId; }
+    ooo::Uuid7 GetPlayerId() const { return PlayerId; }
     APawn* GetPawn() const {
         if (auto* C = Cast<AController>(Owner)) return C->GetPawn();
         return nullptr;
@@ -55,20 +55,20 @@ public:
 };
 
 class AGameStateBase : public AActor {
-    OOOVIO_DECLARE_CLASS(AGameStateBase, AActor, Engine)
+    OOO_DECLARE_CLASS(AGameStateBase, AActor, Engine)
 public:
-    ooovio::Uuid7 GameStateId;
+    ooo::Uuid7 GameStateId;
     TArray<APlayerState*> PlayerArray;
     double ServerWorldTimeSeconds = 0.0;
     bool bMatchInProgress = false;
 
-    AGameStateBase() : GameStateId(ooovio::Uuid7::New()) {
+    AGameStateBase() : GameStateId(ooo::Uuid7::New()) {
         PrimaryActorTick.bCanEverTick = true;
     }
 
     void AddPlayerState(APlayerState* PlayerState);
     void RemovePlayerState(APlayerState* PlayerState);
-    APlayerState* FindPlayerStateById(const ooovio::Uuid7& InPlayerId) const;
+    APlayerState* FindPlayerStateById(const ooo::Uuid7& InPlayerId) const;
     double GetServerWorldTimeSeconds() const { return ServerWorldTimeSeconds; }
 
     virtual void Tick(float DeltaSeconds) override;
@@ -80,7 +80,7 @@ public:
 // ============================================================================
 
 class UBoxComponent : public UPrimitiveComponent {
-    OOOVIO_DECLARE_CLASS(UBoxComponent, UPrimitiveComponent, Engine)
+    OOO_DECLARE_CLASS(UBoxComponent, UPrimitiveComponent, Engine)
 public:
     FVector BoxExtent = FVector(32.0, 32.0, 32.0);
 
@@ -94,7 +94,7 @@ public:
 };
 
 class USphereComponent : public UPrimitiveComponent {
-    OOOVIO_DECLARE_CLASS(USphereComponent, UPrimitiveComponent, Engine)
+    OOO_DECLARE_CLASS(USphereComponent, UPrimitiveComponent, Engine)
 public:
     float SphereRadius = 32.0f;
 
@@ -112,7 +112,7 @@ public:
 // ============================================================================
 
 class UWidgetComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(UWidgetComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(UWidgetComponent, USceneComponent, Engine)
 public:
     UUserWidget* Widget = nullptr;
     FVector2D DrawSize = FVector2D(500.0, 500.0);
@@ -136,7 +136,7 @@ public:
 // ============================================================================
 
 struct FGameplayTag {
-    ooovio::Uuid7 TagId;
+    ooo::Uuid7 TagId;
     FString TagName;
 
     FGameplayTag() = default;
@@ -149,10 +149,10 @@ struct FGameplayTag {
         (void)ErrorIfNotFound;
         return RequestTag(TagName.ToString());
     }
-    static FGameplayTag FindTagById(const ooovio::Uuid7& InTagId);
+    static FGameplayTag FindTagById(const ooo::Uuid7& InTagId);
 
     bool IsValid() const { return TagId.IsValid(); }
-    ooovio::Uuid7 GetTagId() const { return TagId; }
+    ooo::Uuid7 GetTagId() const { return TagId; }
     const FString& GetTagName() const { return TagName; }
     FString ToString() const { return TagName; }
 
@@ -200,7 +200,7 @@ struct FGameplayTagContainer {
 
 private:
     std::vector<FGameplayTag> Tags_;
-    std::unordered_set<ooovio::Uuid7> TagIds_;
+    std::unordered_set<ooo::Uuid7> TagIds_;
 };
 
 // ============================================================================
@@ -208,19 +208,19 @@ private:
 // ============================================================================
 
 struct FVioAttribute {
-    ooovio::Uuid7 AttributeId;
+    ooo::Uuid7 AttributeId;
     FString DebugName;
     float BaseValue = 0.0f;
     float CurrentValue = 0.0f;
     float MinValue = -1e30f;
     float MaxValue = 1e30f;
 
-    FVioAttribute() : AttributeId(ooovio::Uuid7::New()) {}
+    FVioAttribute() : AttributeId(ooo::Uuid7::New()) {}
     explicit FVioAttribute(float InBaseValue)
-        : AttributeId(ooovio::Uuid7::New()), BaseValue(InBaseValue), CurrentValue(InBaseValue) {}
-    FVioAttribute(const ooovio::Uuid7& InId, float InBaseValue,
+        : AttributeId(ooo::Uuid7::New()), BaseValue(InBaseValue), CurrentValue(InBaseValue) {}
+    FVioAttribute(const ooo::Uuid7& InId, float InBaseValue,
                   float InMin = -1e30f, float InMax = 1e30f, const FString& InDebugName = TEXT(""))
-        : AttributeId(InId.IsValid() ? InId : ooovio::Uuid7::New()),
+        : AttributeId(InId.IsValid() ? InId : ooo::Uuid7::New()),
           DebugName(InDebugName),
           BaseValue(FMath::Clamp(InBaseValue, InMin, InMax)),
           CurrentValue(FMath::Clamp(InBaseValue, InMin, InMax)),
@@ -229,31 +229,31 @@ struct FVioAttribute {
 };
 
 class UVioAttributeSet : public UObject {
-    OOOVIO_DECLARE_CLASS(UVioAttributeSet, UObject, Engine)
+    OOO_DECLARE_CLASS(UVioAttributeSet, UObject, Engine)
 public:
-    ooovio::Uuid7 RegisterAttribute(float InitialValue,
+    ooo::Uuid7 RegisterAttribute(float InitialValue,
                                     float MinValue = -1e30f,
                                     float MaxValue = 1e30f,
                                     const FString& DebugName = TEXT(""));
-    bool RegisterAttributeWithId(const ooovio::Uuid7& AttributeId,
+    bool RegisterAttributeWithId(const ooo::Uuid7& AttributeId,
                                  float InitialValue,
                                  float MinValue = -1e30f,
                                  float MaxValue = 1e30f,
                                  const FString& DebugName = TEXT(""));
 
-    FVioAttribute* FindAttribute(const ooovio::Uuid7& AttributeId);
-    const FVioAttribute* FindAttribute(const ooovio::Uuid7& AttributeId) const;
+    FVioAttribute* FindAttribute(const ooo::Uuid7& AttributeId);
+    const FVioAttribute* FindAttribute(const ooo::Uuid7& AttributeId) const;
 
-    float GetBaseValue(const ooovio::Uuid7& AttributeId) const;
-    float GetCurrentValue(const ooovio::Uuid7& AttributeId) const;
-    void SetBaseValue(const ooovio::Uuid7& AttributeId, float NewValue);
-    void SetCurrentValue(const ooovio::Uuid7& AttributeId, float NewValue);
+    float GetBaseValue(const ooo::Uuid7& AttributeId) const;
+    float GetCurrentValue(const ooo::Uuid7& AttributeId) const;
+    void SetBaseValue(const ooo::Uuid7& AttributeId, float NewValue);
+    void SetCurrentValue(const ooo::Uuid7& AttributeId, float NewValue);
 
-    std::unordered_map<ooovio::Uuid7, FVioAttribute>& GetAttributesMutable() { return Attributes_; }
-    const std::unordered_map<ooovio::Uuid7, FVioAttribute>& GetAttributes() const { return Attributes_; }
+    std::unordered_map<ooo::Uuid7, FVioAttribute>& GetAttributesMutable() { return Attributes_; }
+    const std::unordered_map<ooo::Uuid7, FVioAttribute>& GetAttributes() const { return Attributes_; }
 
 private:
-    std::unordered_map<ooovio::Uuid7, FVioAttribute> Attributes_;
+    std::unordered_map<ooo::Uuid7, FVioAttribute> Attributes_;
 };
 
 enum class EVioEffectDuration : uint8 {
@@ -269,13 +269,13 @@ enum class EVioModifierOp : uint8 {
 };
 
 struct FVioAttributeModifier {
-    ooovio::Uuid7 AttributeId;
+    ooo::Uuid7 AttributeId;
     EVioModifierOp Op = EVioModifierOp::Additive;
     float Magnitude = 0.0f;
 };
 
 struct FVioGameplayEffect {
-    ooovio::Uuid7 EffectId;
+    ooo::Uuid7 EffectId;
     EVioEffectDuration DurationPolicy = EVioEffectDuration::Instant;
     float DurationSeconds = 0.0f;
     float PeriodSeconds = 0.0f;
@@ -284,11 +284,11 @@ struct FVioGameplayEffect {
     FGameplayTagContainer ApplicationRequiredTags;
     FGameplayTagContainer ApplicationBlockedTags;
 
-    FVioGameplayEffect() : EffectId(ooovio::Uuid7::New()) {}
+    FVioGameplayEffect() : EffectId(ooo::Uuid7::New()) {}
 };
 
 struct FVioActiveGameplayEffect {
-    ooovio::Uuid7 HandleId;
+    ooo::Uuid7 HandleId;
     FVioGameplayEffect Spec;
     float TimeRemaining = 0.0f;
     float PeriodTimer = 0.0f;
@@ -297,27 +297,27 @@ struct FVioActiveGameplayEffect {
 class UVioAbilitySystemComponent;
 
 class UVioGameplayAbility : public UObject {
-    OOOVIO_DECLARE_CLASS(UVioGameplayAbility, UObject, Engine)
+    OOO_DECLARE_CLASS(UVioGameplayAbility, UObject, Engine)
 public:
-    ooovio::Uuid7 AbilityId;
+    ooo::Uuid7 AbilityId;
     FGameplayTagContainer AbilityTags;
     FGameplayTagContainer ActivationRequiredTags;
     FGameplayTagContainer ActivationBlockedTags;
     float CooldownSeconds = 0.0f;
-    ooovio::Uuid7 CostAttribute;
+    ooo::Uuid7 CostAttribute;
     float CostAmount = 0.0f;
     TArray<FVioGameplayEffect> OnActivateEffects;
     std::function<void(UVioAbilitySystemComponent*, UVioGameplayAbility*)> OnActivatedCallback;
     int32 ActivationCount = 0;
 
-    UVioGameplayAbility() : AbilityId(ooovio::Uuid7::New()) {}
+    UVioGameplayAbility() : AbilityId(ooo::Uuid7::New()) {}
 
     virtual bool CanActivate(const UVioAbilitySystemComponent* ASC) const;
     virtual void ActivateAbility(UVioAbilitySystemComponent* ASC);
 };
 
 class UVioAbilitySystemComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UVioAbilitySystemComponent, UActorComponent, Engine)
+    OOO_DECLARE_CLASS(UVioAbilitySystemComponent, UActorComponent, Engine)
 public:
     UVioAttributeSet* AttributeSet = nullptr;
 
@@ -327,8 +327,8 @@ public:
     void SetAttributeSet(UVioAttributeSet* InSet) { AttributeSet = InSet; }
     UVioAttributeSet* GetAttributeSet() const { return AttributeSet; }
 
-    std::unordered_map<std::string, ooovio::Uuid7> NamedAttributeIds;
-    ooovio::Uuid7 SetNamedAttribute(FName AttrName, float Value) {
+    std::unordered_map<std::string, ooo::Uuid7> NamedAttributeIds;
+    ooo::Uuid7 SetNamedAttribute(FName AttrName, float Value) {
         auto* set = GetOrCreateAttributeSet();
         const std::string key = AttrName.ToString().Std();
         auto it = NamedAttributeIds.find(key);
@@ -337,7 +337,7 @@ public:
             set->SetCurrentValue(it->second, Value);
             return it->second;
         }
-        ooovio::Uuid7 id = set->RegisterAttribute(Value);
+        ooo::Uuid7 id = set->RegisterAttribute(Value);
         NamedAttributeIds[key] = id;
         return id;
     }
@@ -355,16 +355,16 @@ public:
     FGameplayTagContainer GetOwnedTags() const;
     bool HasMatchingTag(const FGameplayTag& Tag) const;
 
-    ooovio::Uuid7 ApplyEffect(const FVioGameplayEffect& Effect);
-    bool RemoveActiveEffect(const ooovio::Uuid7& HandleId);
+    ooo::Uuid7 ApplyEffect(const FVioGameplayEffect& Effect);
+    bool RemoveActiveEffect(const ooo::Uuid7& HandleId);
     size_t GetActiveEffectCount() const { return ActiveEffects_.size(); }
 
-    ooovio::Uuid7 GrantAbility(UVioGameplayAbility* Ability);
-    bool RevokeAbility(const ooovio::Uuid7& AbilityId);
-    UVioGameplayAbility* FindAbility(const ooovio::Uuid7& AbilityId) const;
-    bool CanActivateAbility(const ooovio::Uuid7& AbilityId) const;
-    bool TryActivateAbility(const ooovio::Uuid7& AbilityId);
-    float GetAbilityCooldownRemaining(const ooovio::Uuid7& AbilityId) const;
+    ooo::Uuid7 GrantAbility(UVioGameplayAbility* Ability);
+    bool RevokeAbility(const ooo::Uuid7& AbilityId);
+    UVioGameplayAbility* FindAbility(const ooo::Uuid7& AbilityId) const;
+    bool CanActivateAbility(const ooo::Uuid7& AbilityId) const;
+    bool TryActivateAbility(const ooo::Uuid7& AbilityId);
+    float GetAbilityCooldownRemaining(const ooo::Uuid7& AbilityId) const;
 
     void Tick(float DeltaSeconds);
     void RecalculateAttributes();
@@ -375,13 +375,13 @@ private:
     void ApplyModifierListToBase(const TArray<FVioAttributeModifier>& Modifiers);
 
     FGameplayTagContainer LooseTags_;
-    std::unordered_map<ooovio::Uuid7, FVioActiveGameplayEffect> ActiveEffects_;
-    std::unordered_map<ooovio::Uuid7, UVioGameplayAbility*> GrantedAbilities_;
-    std::unordered_map<ooovio::Uuid7, float> AbilityCooldowns_;
+    std::unordered_map<ooo::Uuid7, FVioActiveGameplayEffect> ActiveEffects_;
+    std::unordered_map<ooo::Uuid7, UVioGameplayAbility*> GrantedAbilities_;
+    std::unordered_map<ooo::Uuid7, float> AbilityCooldowns_;
 };
 
 // ============================================================================
 // Procedural Rig Solver & Control Rig VM (UVioControlRig)
 // ============================================================================
 
-#include "ooovio/vio_control_rig.h"
+#include "ooo/vio_control_rig.h"

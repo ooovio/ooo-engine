@@ -1,4 +1,4 @@
-#include "ooovio/vio_meshlet.h"
+#include "ooo/vio_meshlet.h"
 
 #include <cstring>
 #include <algorithm>
@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -1859,4 +1859,4 @@ VioMeshletHierarchy BuildMultiMaterialMeshletLodHierarchy(
     return out;
 }
 
-} // namespace ooovio
+} // namespace ooo

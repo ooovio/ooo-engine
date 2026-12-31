@@ -1,8 +1,8 @@
 #include "test_framework.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_cuda.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_cuda.h"
 #ifdef _WIN32
-#include "ooovio/rhi_dx12.h"
+#include "ooo/rhi_dx12.h"
 #endif
 
 #include <chrono>
@@ -17,7 +17,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
 static GpuMat4 CudaTestIdentity() {
     GpuMat4 m{};
@@ -68,10 +68,10 @@ static float PixelLuma(const std::vector<uint8_t>& rgba, int w, int x, int y) {
 
 } // namespace
 
-OOOVIO_TEST(CudaDirectRender_PbrShadowVisBufReadbackAndPng) {
+OOO_TEST(CudaDirectRender_PbrShadowVisBufReadbackAndPng) {
     CudaDeviceInfo cinfo = QueryCudaDeviceInfo();
     if (!cinfo.available) {
-        OOOVIO_SKIP_TEST("CudaDirectRender_PbrShadowVisBufReadbackAndPng: no live CUDA GPU on host");
+        OOO_SKIP_TEST("CudaDirectRender_PbrShadowVisBufReadbackAndPng: no live CUDA GPU on host");
     }
 
     auto dev = CreateCudaRHIDevice();
@@ -190,7 +190,7 @@ OOOVIO_TEST(CudaDirectRender_PbrShadowVisBufReadbackAndPng) {
     CHECK(floor_hits > 10000);
 
     // Save PNG & verify header
-    const std::string png_path = ooovio_test::TempFilePath("ooovio_cuda_direct_test.png");
+    const std::string png_path = ooo_test::TempFilePath("ooo_cuda_direct_test.png");
     std::error_code ec;
     fs::remove(png_path, ec);
     CHECK(dev->SaveLastFramePNG(png_path));

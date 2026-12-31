@@ -43,7 +43,7 @@ try {
         "-S", $RepoRoot,
         "-B", $BuildDir,
         "-A", "x64",
-        "-DOOOVIO_ENABLE_CUDA=$cudaVal"
+        "-DOOO_ENABLE_CUDA=$cudaVal"
     )
 
     $vcpkgToolchain = $null
@@ -110,7 +110,7 @@ try {
         }
 
         if ($dxcPath) {
-            $hlslFile = Join-Path $RepoRoot "src\rhi\dx12\shaders\ooovio_dx12.hlsl"
+            $hlslFile = Join-Path $RepoRoot "src\rhi\dx12\shaders\ooo_dx12.hlsl"
             Write-Host "Using DXC : $dxcPath"
             $shaderChecks = @(
                 @{ Entry = "auto_exposure_adapt_cs";       Profile = "cs_6_5" },

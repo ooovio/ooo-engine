@@ -1,4 +1,4 @@
-#include "ooovio/vio_ai_ext.h"
+#include "ooo/vio_ai_ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -257,8 +257,8 @@ void UVioEQS::RunQuery(UWorld* World,
 // 2. AI Perception (UVioAIPerceptionComponent & FVioAIPerceptionSystem)
 // ============================================================================
 
-std::vector<ooovio::Uuid7> UVioAIPerceptionComponent::GetPerceivedActors(EVioSenseType Sense) const {
-    std::vector<ooovio::Uuid7> result;
+std::vector<ooo::Uuid7> UVioAIPerceptionComponent::GetPerceivedActors(EVioSenseType Sense) const {
+    std::vector<ooo::Uuid7> result;
     const size_t idx = static_cast<size_t>(Sense);
     if (idx >= 3) return result;
 
@@ -272,7 +272,7 @@ std::vector<ooovio::Uuid7> UVioAIPerceptionComponent::GetPerceivedActors(EVioSen
     return result;
 }
 
-const FVioStimulus* UVioAIPerceptionComponent::GetStimulus(const ooovio::Uuid7& SourceActorId,
+const FVioStimulus* UVioAIPerceptionComponent::GetStimulus(const ooo::Uuid7& SourceActorId,
                                                            EVioSenseType Sense) const {
     const size_t idx = static_cast<size_t>(Sense);
     if (idx >= 3) return nullptr;
@@ -282,7 +282,7 @@ const FVioStimulus* UVioAIPerceptionComponent::GetStimulus(const ooovio::Uuid7& 
     return opt.has_value() ? &(*opt) : nullptr;
 }
 
-const FVioStimulus* UVioAIPerceptionComponent::GetStimulus(const ooovio::Uuid7& SourceActorId) const {
+const FVioStimulus* UVioAIPerceptionComponent::GetStimulus(const ooo::Uuid7& SourceActorId) const {
     auto it = Stimuli_.find(SourceActorId);
     if (it == Stimuli_.end()) return nullptr;
 
@@ -375,7 +375,7 @@ void FVioAIPerceptionSystem::UnregisterStimulusSource(AActor* SourceActor) {
 void FVioAIPerceptionSystem::ReportNoiseEvent(const FVector& Pos,
                                               float Loudness,
                                               float MaxRangeCm,
-                                              const ooovio::Uuid7& InstigatorId) {
+                                              const ooo::Uuid7& InstigatorId) {
     if (!InstigatorId.IsValid() || Loudness <= 0.0f) return;
 
     for (auto& kv : Listeners_) {
@@ -403,8 +403,8 @@ void FVioAIPerceptionSystem::ReportNoiseEvent(const FVector& Pos,
     }
 }
 
-void FVioAIPerceptionSystem::ReportDamageEvent(const ooovio::Uuid7& VictimId,
-                                               const ooovio::Uuid7& InstigatorId,
+void FVioAIPerceptionSystem::ReportDamageEvent(const ooo::Uuid7& VictimId,
+                                               const ooo::Uuid7& InstigatorId,
                                                float Amount,
                                                const FVector& HitPos) {
     if (!VictimId.IsValid() || !InstigatorId.IsValid()) return;
@@ -445,7 +445,7 @@ void FVioAIPerceptionSystem::Tick(UWorld* World, float Dt) {
                     continue;
                 }
 
-                const ooovio::Uuid7 src_id = source->GetObjectId();
+                const ooo::Uuid7 src_id = source->GetObjectId();
                 const FVioStimulus* existing = listener->GetStimulus(src_id, EVioSenseType::Sight);
                 const bool was_sensed = (existing != nullptr && existing->bSuccessfullySensed);
 
@@ -501,7 +501,7 @@ void FVioAIPerceptionSystem::Tick(UWorld* World, float Dt) {
 // 3. Hierarchical StateTree (UVioStateTree)
 // ============================================================================
 
-bool FVioStateTreeContext::GetBool(const ooovio::Uuid7& KeyId, bool DefaultVal) const {
+bool FVioStateTreeContext::GetBool(const ooo::Uuid7& KeyId, bool DefaultVal) const {
     auto it = Blackboard.find(KeyId);
     if (it != Blackboard.end()) {
         if (const auto* p = std::get_if<bool>(&it->second)) return *p;
@@ -509,7 +509,7 @@ bool FVioStateTreeContext::GetBool(const ooovio::Uuid7& KeyId, bool DefaultVal) 
     return DefaultVal;
 }
 
-int32 FVioStateTreeContext::GetInt(const ooovio::Uuid7& KeyId, int32 DefaultVal) const {
+int32 FVioStateTreeContext::GetInt(const ooo::Uuid7& KeyId, int32 DefaultVal) const {
     auto it = Blackboard.find(KeyId);
     if (it != Blackboard.end()) {
         if (const auto* p = std::get_if<int32>(&it->second)) return *p;
@@ -517,7 +517,7 @@ int32 FVioStateTreeContext::GetInt(const ooovio::Uuid7& KeyId, int32 DefaultVal)
     return DefaultVal;
 }
 
-float FVioStateTreeContext::GetFloat(const ooovio::Uuid7& KeyId, float DefaultVal) const {
+float FVioStateTreeContext::GetFloat(const ooo::Uuid7& KeyId, float DefaultVal) const {
     auto it = Blackboard.find(KeyId);
     if (it != Blackboard.end()) {
         if (const auto* p = std::get_if<float>(&it->second)) return *p;
@@ -525,7 +525,7 @@ float FVioStateTreeContext::GetFloat(const ooovio::Uuid7& KeyId, float DefaultVa
     return DefaultVal;
 }
 
-FVector FVioStateTreeContext::GetVector(const ooovio::Uuid7& KeyId, const FVector& DefaultVal) const {
+FVector FVioStateTreeContext::GetVector(const ooo::Uuid7& KeyId, const FVector& DefaultVal) const {
     auto it = Blackboard.find(KeyId);
     if (it != Blackboard.end()) {
         if (const auto* p = std::get_if<FVector>(&it->second)) return *p;
@@ -533,35 +533,35 @@ FVector FVioStateTreeContext::GetVector(const ooovio::Uuid7& KeyId, const FVecto
     return DefaultVal;
 }
 
-ooovio::Uuid7 FVioStateTreeContext::GetId(const ooovio::Uuid7& KeyId, const ooovio::Uuid7& DefaultVal) const {
+ooo::Uuid7 FVioStateTreeContext::GetId(const ooo::Uuid7& KeyId, const ooo::Uuid7& DefaultVal) const {
     auto it = Blackboard.find(KeyId);
     if (it != Blackboard.end()) {
-        if (const auto* p = std::get_if<ooovio::Uuid7>(&it->second)) return *p;
+        if (const auto* p = std::get_if<ooo::Uuid7>(&it->second)) return *p;
     }
     return DefaultVal;
 }
 
-ooovio::Uuid7 UVioStateTree::AddState(const FVioStateTreeState& State) {
+ooo::Uuid7 UVioStateTree::AddState(const FVioStateTreeState& State) {
     FVioStateTreeState copy = State;
     if (!copy.StateId.IsValid()) {
-        copy.StateId = ooovio::Uuid7::New();
+        copy.StateId = ooo::Uuid7::New();
     }
     for (auto& tr : copy.Transitions) {
         if (!tr.TransitionId.IsValid()) {
-            tr.TransitionId = ooovio::Uuid7::New();
+            tr.TransitionId = ooo::Uuid7::New();
         }
     }
-    const ooovio::Uuid7 id = copy.StateId;
+    const ooo::Uuid7 id = copy.StateId;
     States_[id] = std::move(copy);
     return id;
 }
 
-ooovio::Uuid7 UVioStateTree::AddEvaluator(const FVioStateTreeEvaluator& Evaluator) {
+ooo::Uuid7 UVioStateTree::AddEvaluator(const FVioStateTreeEvaluator& Evaluator) {
     FVioStateTreeEvaluator copy = Evaluator;
     if (!copy.EvaluatorId.IsValid()) {
-        copy.EvaluatorId = ooovio::Uuid7::New();
+        copy.EvaluatorId = ooo::Uuid7::New();
     }
-    const ooovio::Uuid7 id = copy.EvaluatorId;
+    const ooo::Uuid7 id = copy.EvaluatorId;
     if (Evaluators_.find(id) == Evaluators_.end()) {
         EvaluatorOrder_.push_back(id);
     }
@@ -569,13 +569,13 @@ ooovio::Uuid7 UVioStateTree::AddEvaluator(const FVioStateTreeEvaluator& Evaluato
     return id;
 }
 
-bool UVioStateTree::BuildPathFromRoot(const ooovio::Uuid7& TargetStateId,
-                                      std::vector<ooovio::Uuid7>& OutPath) const {
+bool UVioStateTree::BuildPathFromRoot(const ooo::Uuid7& TargetStateId,
+                                      std::vector<ooo::Uuid7>& OutPath) const {
     OutPath.clear();
     if (!TargetStateId.IsValid()) return false;
 
-    std::unordered_set<ooovio::Uuid7> visited;
-    ooovio::Uuid7 cur = TargetStateId;
+    std::unordered_set<ooo::Uuid7> visited;
+    ooo::Uuid7 cur = TargetStateId;
     while (cur.IsValid()) {
         auto it = States_.find(cur);
         if (it == States_.end()) {
@@ -594,8 +594,8 @@ bool UVioStateTree::BuildPathFromRoot(const ooovio::Uuid7& TargetStateId,
     return !OutPath.empty();
 }
 
-bool UVioStateTree::TransitionTo(FVioStateTreeContext& Context, const ooovio::Uuid7& TargetStateId) {
-    std::vector<ooovio::Uuid7> target_path;
+bool UVioStateTree::TransitionTo(FVioStateTreeContext& Context, const ooo::Uuid7& TargetStateId) {
+    std::vector<ooo::Uuid7> target_path;
     if (!BuildPathFromRoot(TargetStateId, target_path)) {
         return false;
     }
@@ -641,7 +641,7 @@ bool UVioStateTree::TransitionTo(FVioStateTreeContext& Context, const ooovio::Uu
     return true;
 }
 
-bool UVioStateTree::Start(FVioStateTreeContext& Context, const ooovio::Uuid7& RootStateId) {
+bool UVioStateTree::Start(FVioStateTreeContext& Context, const ooo::Uuid7& RootStateId) {
     Stop(Context);
     return TransitionTo(Context, RootStateId);
 }
@@ -656,7 +656,7 @@ void UVioStateTree::Stop(FVioStateTreeContext& Context) {
     ActiveStack_.clear();
 }
 
-void UVioStateTree::SendEvent(FVioStateTreeContext& Context, const ooovio::Uuid7& EventTagId) {
+void UVioStateTree::SendEvent(FVioStateTreeContext& Context, const ooo::Uuid7& EventTagId) {
     if (EventTagId.IsValid()) {
         Context.PendingEventTagIds.push_back(EventTagId);
     }
@@ -747,11 +747,11 @@ EVioStateTreeStatus UVioStateTree::Tick(FVioStateTreeContext& Context, float Dt)
     return level_status.empty() ? EVioStateTreeStatus::Failed : level_status.back();
 }
 
-ooovio::Uuid7 UVioStateTree::GetActiveLeafStateId() const {
-    return ActiveStack_.empty() ? ooovio::Uuid7::Nil() : ActiveStack_.back();
+ooo::Uuid7 UVioStateTree::GetActiveLeafStateId() const {
+    return ActiveStack_.empty() ? ooo::Uuid7::Nil() : ActiveStack_.back();
 }
 
-bool UVioStateTree::IsStateActive(const ooovio::Uuid7& StateId) const {
+bool UVioStateTree::IsStateActive(const ooo::Uuid7& StateId) const {
     for (const auto& id : ActiveStack_) {
         if (id == StateId) return true;
     }
@@ -762,21 +762,21 @@ bool UVioStateTree::IsStateActive(const ooovio::Uuid7& StateId) const {
 // 4. Smart Objects (UVioSmartObjectSubsystem)
 // ============================================================================
 
-ooovio::Uuid7 UVioSmartObjectSubsystem::RegisterSmartObject(const FTransform& WorldXf,
+ooo::Uuid7 UVioSmartObjectSubsystem::RegisterSmartObject(const FTransform& WorldXf,
                                                             const TArray<FTransform>& LocalSlotOffsets,
                                                             const FGameplayTagContainer& Tags) {
-    const ooovio::Uuid7 object_id = ooovio::Uuid7::New();
-    std::vector<ooovio::Uuid7> slot_ids;
+    const ooo::Uuid7 object_id = ooo::Uuid7::New();
+    std::vector<ooo::Uuid7> slot_ids;
     slot_ids.reserve(static_cast<size_t>(LocalSlotOffsets.Num()));
 
     for (int32 i = 0; i < LocalSlotOffsets.Num(); ++i) {
         FVioSmartObjectSlot slot;
-        slot.SlotId = ooovio::Uuid7::New();
+        slot.SlotId = ooo::Uuid7::New();
         slot.ObjectId = object_id;
         slot.WorldTransform = LocalSlotOffsets[i] * WorldXf;
         slot.ActivityTags = Tags;
         slot.bClaimed = false;
-        slot.ClaimantId = ooovio::Uuid7::Nil();
+        slot.ClaimantId = ooo::Uuid7::Nil();
         slot.bInUse = false;
 
         slot_ids.push_back(slot.SlotId);
@@ -787,7 +787,7 @@ ooovio::Uuid7 UVioSmartObjectSubsystem::RegisterSmartObject(const FTransform& Wo
     return object_id;
 }
 
-bool UVioSmartObjectSubsystem::UnregisterSmartObject(const ooovio::Uuid7& ObjectId) {
+bool UVioSmartObjectSubsystem::UnregisterSmartObject(const ooo::Uuid7& ObjectId) {
     auto it = ObjectSlots_.find(ObjectId);
     if (it == ObjectSlots_.end()) return false;
     for (const auto& sid : it->second) {
@@ -828,8 +828,8 @@ void UVioSmartObjectSubsystem::FindSlots(const FVector& QueryPos,
     });
 }
 
-FVioSmartObjectClaimHandle UVioSmartObjectSubsystem::ClaimSlot(const ooovio::Uuid7& SlotId,
-                                                               const ooovio::Uuid7& ClaimantId) {
+FVioSmartObjectClaimHandle UVioSmartObjectSubsystem::ClaimSlot(const ooo::Uuid7& SlotId,
+                                                               const ooo::Uuid7& ClaimantId) {
     FVioSmartObjectClaimHandle handle;
     if (!SlotId.IsValid() || !ClaimantId.IsValid()) {
         return handle;
@@ -843,7 +843,7 @@ FVioSmartObjectClaimHandle UVioSmartObjectSubsystem::ClaimSlot(const ooovio::Uui
     it->second.ClaimantId = ClaimantId;
     it->second.bInUse = false;
 
-    handle.HandleId = ooovio::Uuid7::New();
+    handle.HandleId = ooo::Uuid7::New();
     handle.SlotId = SlotId;
     handle.ClaimantId = ClaimantId;
     SlotActiveHandle_[SlotId] = handle.HandleId;
@@ -872,12 +872,12 @@ bool UVioSmartObjectSubsystem::ReleaseSlot(const FVioSmartObjectClaimHandle& Han
     }
     it->second.bClaimed = false;
     it->second.bInUse = false;
-    it->second.ClaimantId = ooovio::Uuid7::Nil();
+    it->second.ClaimantId = ooo::Uuid7::Nil();
     SlotActiveHandle_.erase(hit);
     return true;
 }
 
-const FVioSmartObjectSlot* UVioSmartObjectSubsystem::GetSlot(const ooovio::Uuid7& SlotId) const {
+const FVioSmartObjectSlot* UVioSmartObjectSubsystem::GetSlot(const ooo::Uuid7& SlotId) const {
     auto it = Slots_.find(SlotId);
     return (it != Slots_.end()) ? &it->second : nullptr;
 }
@@ -1056,12 +1056,12 @@ void LinearProgram3(const std::vector<OrcaLine>& lines,
 
 } // namespace
 
-ooovio::Uuid7 FVioCrowdManager::AddAgent(const FVioCrowdAgent& Agent) {
+ooo::Uuid7 FVioCrowdManager::AddAgent(const FVioCrowdAgent& Agent) {
     FVioCrowdAgent copy = Agent;
     if (!copy.AgentId.IsValid()) {
-        copy.AgentId = ooovio::Uuid7::New();
+        copy.AgentId = ooo::Uuid7::New();
     }
-    const ooovio::Uuid7 id = copy.AgentId;
+    const ooo::Uuid7 id = copy.AgentId;
     if (Agents_.find(id) == Agents_.end()) {
         AgentOrder_.push_back(id);
     }
@@ -1069,25 +1069,25 @@ ooovio::Uuid7 FVioCrowdManager::AddAgent(const FVioCrowdAgent& Agent) {
     return id;
 }
 
-bool FVioCrowdManager::RemoveAgent(const ooovio::Uuid7& AgentId) {
+bool FVioCrowdManager::RemoveAgent(const ooo::Uuid7& AgentId) {
     if (Agents_.erase(AgentId) == 0) return false;
     AgentOrder_.erase(std::remove(AgentOrder_.begin(), AgentOrder_.end(), AgentId), AgentOrder_.end());
     return true;
 }
 
-bool FVioCrowdManager::SetPreferredVelocity(const ooovio::Uuid7& AgentId, const FVector& PrefVel) {
+bool FVioCrowdManager::SetPreferredVelocity(const ooo::Uuid7& AgentId, const FVector& PrefVel) {
     auto it = Agents_.find(AgentId);
     if (it == Agents_.end()) return false;
     it->second.PreferredVelocity = PrefVel;
     return true;
 }
 
-FVioCrowdAgent* FVioCrowdManager::GetAgent(const ooovio::Uuid7& AgentId) {
+FVioCrowdAgent* FVioCrowdManager::GetAgent(const ooo::Uuid7& AgentId) {
     auto it = Agents_.find(AgentId);
     return (it != Agents_.end()) ? &it->second : nullptr;
 }
 
-const FVioCrowdAgent* FVioCrowdManager::GetAgent(const ooovio::Uuid7& AgentId) const {
+const FVioCrowdAgent* FVioCrowdManager::GetAgent(const ooo::Uuid7& AgentId) const {
     auto it = Agents_.find(AgentId);
     return (it != Agents_.end()) ? &it->second : nullptr;
 }
@@ -1251,17 +1251,17 @@ void FVioCrowdManager::Step(float Dt) {
     }
 }
 
-ooovio::Uuid7 FVioCrowdManager::AddNavLink(const FNavLinkProxy& Link) {
+ooo::Uuid7 FVioCrowdManager::AddNavLink(const FNavLinkProxy& Link) {
     FNavLinkProxy copy = Link;
     if (!copy.LinkId.IsValid()) {
-        copy.LinkId = ooovio::Uuid7::New();
+        copy.LinkId = ooo::Uuid7::New();
     }
-    const ooovio::Uuid7 id = copy.LinkId;
+    const ooo::Uuid7 id = copy.LinkId;
     NavLinks_[id] = copy;
     return id;
 }
 
-bool FVioCrowdManager::RemoveNavLink(const ooovio::Uuid7& LinkId) {
+bool FVioCrowdManager::RemoveNavLink(const ooo::Uuid7& LinkId) {
     return NavLinks_.erase(LinkId) > 0;
 }
 
@@ -1279,17 +1279,17 @@ void FVioCrowdManager::FindNavLinksNear(const FVector& Pos,
     }
 }
 
-ooovio::Uuid7 FVioCrowdManager::AddNavRegion(const FNavRegion& Region) {
+ooo::Uuid7 FVioCrowdManager::AddNavRegion(const FNavRegion& Region) {
     FNavRegion copy = Region;
     if (!copy.RegionId.IsValid()) {
-        copy.RegionId = ooovio::Uuid7::New();
+        copy.RegionId = ooo::Uuid7::New();
     }
-    const ooovio::Uuid7 id = copy.RegionId;
+    const ooo::Uuid7 id = copy.RegionId;
     NavRegions_[id] = copy;
     return id;
 }
 
-bool FVioCrowdManager::RemoveNavRegion(const ooovio::Uuid7& RegionId) {
+bool FVioCrowdManager::RemoveNavRegion(const ooo::Uuid7& RegionId) {
     return NavRegions_.erase(RegionId) > 0;
 }
 

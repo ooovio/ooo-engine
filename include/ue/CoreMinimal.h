@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ooovio/uuid7.h"
-#include "ooovio/telemetry.h"
+#include "ooo/uuid7.h"
+#include "ooo/telemetry.h"
 
 #include <algorithm>
 #include <array>
@@ -161,11 +161,11 @@ constexpr typename std::remove_reference<T>::type&& MoveTemp(T&& Obj) noexcept {
 #define UINTERFACE(...)
 
 #ifndef GENERATED_BODY
-#define OOOVIO_CAT_IMPL(a, b) a##b
-#define OOOVIO_CAT(a, b) OOOVIO_CAT_IMPL(a, b)
-#define OOOVIO_CAT3_IMPL(a, b, c) a##b##c
-#define OOOVIO_CAT3(a, b, c) OOOVIO_CAT3_IMPL(a, b, c)
-#define GENERATED_BODY(...) OOOVIO_CAT3(CURRENT_FILE_ID, _, OOOVIO_CAT(__LINE__, _GENERATED_BODY))
+#define OOO_CAT_IMPL(a, b) a##b
+#define OOO_CAT(a, b) OOO_CAT_IMPL(a, b)
+#define OOO_CAT3_IMPL(a, b, c) a##b##c
+#define OOO_CAT3(a, b, c) OOO_CAT3_IMPL(a, b, c)
+#define GENERATED_BODY(...) OOO_CAT3(CURRENT_FILE_ID, _, OOO_CAT(__LINE__, _GENERATED_BODY))
 #endif
 
 #ifndef GENERATED_USTRUCT_BODY
@@ -181,12 +181,12 @@ constexpr typename std::remove_reference<T>::type&& MoveTemp(T&& Obj) noexcept {
 #define GENERATED_IINTERFACE_BODY(...) GENERATED_BODY(__VA_ARGS__)
 #endif
 
-#ifndef OOOVIO_STR_IMPL
-#define OOOVIO_STR_IMPL(x) #x
-#define OOOVIO_STR(x) OOOVIO_STR_IMPL(x)
+#ifndef OOO_STR_IMPL
+#define OOO_STR_IMPL(x) #x
+#define OOO_STR(x) OOO_STR_IMPL(x)
 #endif
 #ifndef UE_INLINE_GENERATED_CPP_BY_NAME
-#define UE_INLINE_GENERATED_CPP_BY_NAME(Name) OOOVIO_STR(Name.gen.cpp)
+#define UE_INLINE_GENERATED_CPP_BY_NAME(Name) OOO_STR(Name.gen.cpp)
 #endif
 
 // Network, lifecycle, collision, and async loading enums
@@ -225,8 +225,8 @@ enum Type : uint8 {
 } // namespace EAsyncLoadingResult
 
 enum ECollisionChannel : uint8;
-#ifndef OOOVIO_ECC_GAME_CHANNELS_DEFINED
-#define OOOVIO_ECC_GAME_CHANNELS_DEFINED 1
+#ifndef OOO_ECC_GAME_CHANNELS_DEFINED
+#define OOO_ECC_GAME_CHANNELS_DEFINED 1
 inline constexpr ECollisionChannel ECC_GameTraceChannel1 = static_cast<ECollisionChannel>(14);
 inline constexpr ECollisionChannel ECC_GameTraceChannel2 = static_cast<ECollisionChannel>(15);
 inline constexpr ECollisionChannel ECC_GameTraceChannel3 = static_cast<ECollisionChannel>(16);
@@ -1110,7 +1110,7 @@ inline uint32 GetTypeHash(float Val) { return static_cast<uint32>(std::hash<floa
 inline uint32 GetTypeHash(double Val) { return static_cast<uint32>(std::hash<double>{}(Val)); }
 inline uint32 GetTypeHash(const void* Ptr) { return static_cast<uint32>(std::hash<const void*>{}(Ptr)); }
 
-namespace ooovio_detail {
+namespace ooo_detail {
 template <typename T, typename = void>
 struct HasGetTypeHash : std::false_type {};
 
@@ -1127,7 +1127,7 @@ struct TMapKeyHasher {
         }
     }
 };
-} // namespace ooovio_detail
+} // namespace ooo_detail
 
 // Forward decl for TObjectPtr so TArray converting ctor can reference it
 template <typename T> class TObjectPtr;
@@ -1584,7 +1584,7 @@ template <typename K, typename V>
 class TMap {
 public:
     using PairType = TPair<K, V>;
-    using MapType = std::unordered_map<K, PairType, ooovio_detail::TMapKeyHasher<K>>;
+    using MapType = std::unordered_map<K, PairType, ooo_detail::TMapKeyHasher<K>>;
 
     struct iterator {
         typename MapType::iterator It;
@@ -1780,7 +1780,7 @@ public:
     auto end() const { return Data.end(); }
 
 private:
-    std::unordered_set<T, ooovio_detail::TMapKeyHasher<T>> Data;
+    std::unordered_set<T, ooo_detail::TMapKeyHasher<T>> Data;
 };
 
 // Smart pointers
@@ -2236,7 +2236,7 @@ struct FGuid {
     void Invalidate() { A = B = C = D = 0u; }
 
     static FGuid NewGuid() {
-        ooovio::Uuid7 u = ooovio::Uuid7::New();
+        ooo::Uuid7 u = ooo::Uuid7::New();
         const uint8* b = u.raw.bytes;
         auto rd32 = [](const uint8* p) -> uint32 {
             return (static_cast<uint32>(p[0]) << 24) | (static_cast<uint32>(p[1]) << 16) |
@@ -2283,7 +2283,7 @@ public:
     bool IsNone() const { return Index == 0; }
     bool IsValid() const { return Index != 0; }
     int32 GetComparisonIndex() const { return Index; }
-    ooovio::Uuid7 GetEntryId() const;
+    ooo::Uuid7 GetEntryId() const;
     FString ToString() const;
     FString GetPlainNameString() const { return ToString(); }
 
@@ -2593,15 +2593,15 @@ inline struct FLogCategoryLogNet : public FLogCategoryBase {
     constexpr FLogCategoryLogNet() : FLogCategoryBase("LogNet") {}
 } LogNet;
 
-namespace ooovio_log {
-inline ooovio::LogSeverity MapSeverity(const char* v) {
-    if (!v) return ooovio::LogSeverity::Log;
-    if (std::strcmp(v, "Verbose") == 0 || std::strcmp(v, "VeryVerbose") == 0) return ooovio::LogSeverity::Verbose;
-    if (std::strcmp(v, "Display") == 0) return ooovio::LogSeverity::Display;
-    if (std::strcmp(v, "Warning") == 0) return ooovio::LogSeverity::Warning;
-    if (std::strcmp(v, "Error") == 0) return ooovio::LogSeverity::Error;
-    if (std::strcmp(v, "Fatal") == 0) return ooovio::LogSeverity::Fatal;
-    return ooovio::LogSeverity::Log;
+namespace ooo_log {
+inline ooo::LogSeverity MapSeverity(const char* v) {
+    if (!v) return ooo::LogSeverity::Log;
+    if (std::strcmp(v, "Verbose") == 0 || std::strcmp(v, "VeryVerbose") == 0) return ooo::LogSeverity::Verbose;
+    if (std::strcmp(v, "Display") == 0) return ooo::LogSeverity::Display;
+    if (std::strcmp(v, "Warning") == 0) return ooo::LogSeverity::Warning;
+    if (std::strcmp(v, "Error") == 0) return ooo::LogSeverity::Error;
+    if (std::strcmp(v, "Fatal") == 0) return ooo::LogSeverity::Fatal;
+    return ooo::LogSeverity::Log;
 }
 inline void Emit(const FLogCategoryBase& Cat, const char* Verbosity, const TCHAR* Fmt, ...) {
     va_list ap;
@@ -2616,20 +2616,20 @@ inline void Emit(const FLogCategoryBase& Cat, const char* Verbosity, const TCHAR
         std::vsnprintf(msg.data(), static_cast<size_t>(needed) + 1, Fmt, ap2);
     }
     va_end(ap2);
-    ooovio::Telemetry::Get().EmitLog(Cat.CategoryName, MapSeverity(Verbosity), msg);
+    ooo::Telemetry::Get().EmitLog(Cat.CategoryName, MapSeverity(Verbosity), msg);
 }
-} // namespace ooovio_log
+} // namespace ooo_log
 
 #define UE_LOG(CategoryName, Verbosity, Format, ...) \
-    { ::ooovio_log::Emit(CategoryName, #Verbosity, Format, ##__VA_ARGS__); }
+    { ::ooo_log::Emit(CategoryName, #Verbosity, Format, ##__VA_ARGS__); }
 
 #define UE_CLOG(Conditional, CategoryName, Verbosity, Format, ...) \
-    do { if (Conditional) { ::ooovio_log::Emit(CategoryName, #Verbosity, Format, ##__VA_ARGS__); } } while (0)
+    do { if (Conditional) { ::ooo_log::Emit(CategoryName, #Verbosity, Format, ##__VA_ARGS__); } } while (0)
 
 // Platform & App helpers
 struct FApp {
-    static const TCHAR* GetProjectName() { return TEXT("ooovio"); }
-    static FString GetName() { return FString(TEXT("ooovio")); }
+    static const TCHAR* GetProjectName() { return TEXT("ooo"); }
+    static FString GetName() { return FString(TEXT("ooo")); }
 };
 
 inline FString GEditorPerProjectIni = TEXT("EditorPerProjectUserSettings.ini");
@@ -2722,7 +2722,7 @@ struct FAnimNotifyEventReference;
 struct FActorTickFunction;
 struct FActorComponentTickFunction;
 
-#if defined(_WIN32) && defined(ooovio_EXPORTS)
+#if defined(_WIN32) && defined(ooo_EXPORTS)
 extern __declspec(dllexport) UEngine* GEngine;
 #elif defined(_WIN32)
 extern __declspec(dllimport) UEngine* GEngine;
@@ -2730,8 +2730,8 @@ extern __declspec(dllimport) UEngine* GEngine;
 extern UEngine* GEngine;
 #endif
 
-#ifndef OOOVIO_ECVF_DEFINED
-#define OOOVIO_ECVF_DEFINED 1
+#ifndef OOO_ECVF_DEFINED
+#define OOO_ECVF_DEFINED 1
 enum EConsoleVariableFlags : uint32 {
     ECVF_Default              = 0x00000000u,
     ECVF_Cheat                = 0x00000004u,
@@ -3006,7 +3006,7 @@ enum class EPropertyType : uint8 {
     ObjectPtr, ClassPtr, Struct, Array, Map
 };
 
-namespace ooovio {
+namespace ooo {
 
 enum class EReflectedValueKind : uint8 {
     None = 0,
@@ -3068,7 +3068,7 @@ UClass* ResolveAssetClass(const std::string& path);
 bool ApplyReflectedProperties(UObject* obj, const std::unordered_map<std::string, FReflectedPropValue>& props);
 bool ReadReplicatedProperties(const UObject* obj, std::unordered_map<std::string, FReflectedPropValue>& out_props);
 
-} // namespace ooovio
+} // namespace ooo
 
 class FReferenceCollector {
 public:
@@ -3077,15 +3077,15 @@ public:
 };
 
 struct FProperty {
-    ooovio::Uuid7 PropertyId;
+    ooo::Uuid7 PropertyId;
     FName Name;
     EPropertyType Type = EPropertyType::Unknown;
     size_t Offset = 0;
     size_t ElementSize = 0;
     FString TypeName;
     bool bReplicated = false;
-    std::function<bool(UObject*, const ooovio::FReflectedPropValue&)> Setter;
-    std::function<bool(const UObject*, ooovio::FReflectedPropValue&)> Getter;
+    std::function<bool(UObject*, const ooo::FReflectedPropValue&)> Setter;
+    std::function<bool(const UObject*, ooo::FReflectedPropValue&)> Getter;
     std::function<void*(void*)> ValuePtrFn;
 
     FString GetName() const { return Name.ToString(); }
@@ -3120,7 +3120,7 @@ struct FStructProperty : public FProperty {
 };
 
 struct UFunction {
-    ooovio::Uuid7 FunctionId;
+    ooo::Uuid7 FunctionId;
     FName Name;
     uint32 FunctionFlags = 0;
     TArray<uint8> Script; // VioScript bytecode
@@ -3128,7 +3128,7 @@ struct UFunction {
 };
 
 struct UStruct {
-    ooovio::Uuid7 StructId;
+    ooo::Uuid7 StructId;
     FString StructName;
     size_t StructSize = 0;
     UStruct* SuperStruct = nullptr;
@@ -3155,7 +3155,7 @@ struct UStruct {
 struct UScriptStruct : public UStruct {
 };
 
-namespace ooovio {
+namespace ooo {
 using UObjectFactoryFn = UObject* (*)();
 
 class ClassRegistry {
@@ -3181,15 +3181,15 @@ public:
     size_t Count() const;
     void DestroyAll();
 };
-} // namespace ooovio
+} // namespace ooo
 
 class UClass {
 public:
-    ooovio::Uuid7 ClassId;
+    ooo::Uuid7 ClassId;
     FString ScriptPath;
     FString ClassName;
     UClass* SuperClass = nullptr;
-    ooovio::UObjectFactoryFn Factory = nullptr;
+    ooo::UObjectFactoryFn Factory = nullptr;
     TArray<FProperty> Properties;
     TArray<UFunction> Functions;
     TArray<UClass*> Interfaces;
@@ -3217,7 +3217,7 @@ public:
 
     FProperty& AddProperty(FName PropName, EPropertyType Type, size_t Offset, size_t ElemSize, const char* TypeStr = "") {
         FProperty p;
-        p.PropertyId = ooovio::Uuid7::New();
+        p.PropertyId = ooo::Uuid7::New();
         p.Name = PropName;
         p.Type = Type;
         p.Offset = Offset;
@@ -3229,7 +3229,7 @@ public:
 
     UFunction& AddFunction(FName FuncName, std::function<void(UObject*, void*)> Native = nullptr) {
         UFunction fn;
-        fn.FunctionId = ooovio::Uuid7::New();
+        fn.FunctionId = ooo::Uuid7::New();
         fn.Name = FuncName;
         fn.NativeFunc = std::move(Native);
         int32 idx = Functions.Add(std::move(fn));
@@ -3380,7 +3380,7 @@ public:
 
 class UObject {
 public:
-    ooovio::Uuid7 ObjectId;
+    ooo::Uuid7 ObjectId;
     UClass* ObjectClass = nullptr;
     UObject* OuterPrivate = nullptr;
     FName NamePrivate;
@@ -3391,7 +3391,7 @@ public:
 
     static UClass* StaticClass();
     virtual UClass* GetClass() const { return ObjectClass ? ObjectClass : StaticClass(); }
-    ooovio::Uuid7 GetObjectId() const { return ObjectId; }
+    ooo::Uuid7 GetObjectId() const { return ObjectId; }
     UObject* GetOuter() const { return OuterPrivate; }
     UWorld* GetWorld() const { return GetWorldInternal(); }
     virtual UWorld* GetWorldInternal() const { return OuterPrivate ? OuterPrivate->GetWorldInternal() : nullptr; }
@@ -3591,7 +3591,7 @@ T* StaticCast(UObject* Src) {
     return static_cast<T*>(Src);
 }
 
-namespace ooovio {
+namespace ooo {
 
 template <typename T> struct IsTObjectPtrTrait : std::false_type {};
 template <typename T> struct IsTObjectPtrTrait<TObjectPtr<T>> : std::true_type { using Elem = T; };
@@ -3748,10 +3748,10 @@ inline bool AssignReflectedField(MemberT& Field, const FReflectedPropValue& v) {
             return false;
         }
     } else if constexpr (requires(Decayed& d, const std::unordered_map<std::string, FReflectedPropValue>& m) {
-                             Decayed::_ooovio_apply_struct_props(d, m);
+                             Decayed::_ooo_apply_struct_props(d, m);
                          }) {
         if (v.kind == EReflectedValueKind::Map) {
-            Decayed::_ooovio_apply_struct_props(Field, v.map_val);
+            Decayed::_ooo_apply_struct_props(Field, v.map_val);
             return true;
         }
         return false;
@@ -4029,7 +4029,7 @@ inline void RegisterReflectedProperty(UClass* C, const char* PropName, MemberT C
                 return false;
             };
         } else if constexpr (requires(Elem& d, const std::unordered_map<std::string, FReflectedPropValue>& m) {
-                                 Elem::_ooovio_apply_struct_props(d, m);
+                                 Elem::_ooo_apply_struct_props(d, m);
                              }) {
             setter = [MemberPtr](UObject* obj, const FReflectedPropValue& v) -> bool {
                 if (auto* self = dynamic_cast<Cls*>(obj)) {
@@ -4038,7 +4038,7 @@ inline void RegisterReflectedProperty(UClass* C, const char* PropName, MemberT C
                     for (const auto& item : v.array_val) {
                         if (item.kind == EReflectedValueKind::Map) {
                             Elem elem{};
-                            Elem::_ooovio_apply_struct_props(elem, item.map_val);
+                            Elem::_ooo_apply_struct_props(elem, item.map_val);
                             arr.Add(std::move(elem));
                         }
                     }
@@ -4097,12 +4097,12 @@ inline void RegisterReflectedProperty(UClass* C, const char* PropName, MemberT C
     } else if constexpr (std::is_class_v<MemberT>) {
         ptype = EPropertyType::Struct;
         if constexpr (requires(MemberT& d, const std::unordered_map<std::string, FReflectedPropValue>& m) {
-                          MemberT::_ooovio_apply_struct_props(d, m);
+                          MemberT::_ooo_apply_struct_props(d, m);
                       }) {
             setter = [MemberPtr](UObject* obj, const FReflectedPropValue& v) -> bool {
                 if (v.kind != EReflectedValueKind::Map) return false;
                 if (auto* self = dynamic_cast<Cls*>(obj)) {
-                    MemberT::_ooovio_apply_struct_props(self->*MemberPtr, v.map_val);
+                    MemberT::_ooo_apply_struct_props(self->*MemberPtr, v.map_val);
                     return true;
                 }
                 return false;
@@ -4143,7 +4143,7 @@ inline void RegisterReflectedProperty(UClass* C, const char* PropName, MemberT C
     };
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 inline UObject* UClass::GetDefaultObject(bool bCreateIfNeeded) const {
     if (!ClassDefaultObject && bCreateIfNeeded) {
@@ -4235,18 +4235,18 @@ T* UObject::CreateDefaultSubobject(FName SubobjectName, bool bTransient) {
 }
 
 // Asset loader hook (implemented in src/assets/asset_registry.cpp)
-namespace ooovio {
+namespace ooo {
 UObject* LoadAssetObject(UClass* ExpectedClass, UObject* Outer, const TCHAR* Name);
-} // namespace ooovio
+} // namespace ooo
 
 template <typename T>
 T* LoadObject(UObject* Outer, const TCHAR* Name) {
-    UObject* Obj = ooovio::LoadAssetObject(T::StaticClass(), Outer, Name);
+    UObject* Obj = ooo::LoadAssetObject(T::StaticClass(), Outer, Name);
     return Cast<T>(Obj);
 }
 
-#ifndef OOOVIO_TSOFTOBJECTPTR_DEFINED
-#define OOOVIO_TSOFTOBJECTPTR_DEFINED 1
+#ifndef OOO_TSOFTOBJECTPTR_DEFINED
+#define OOO_TSOFTOBJECTPTR_DEFINED 1
 template <typename T>
 class TSoftObjectPtr {
 public:
@@ -4319,9 +4319,9 @@ public:
     UClass* LoadSynchronous() const {
         if (CachedClass) return CachedClass;
         if (ObjectPath.IsNull()) return nullptr;
-        CachedClass = ooovio::ClassRegistry::Get().FindClassByPath(ObjectPath.ToString().Std());
+        CachedClass = ooo::ClassRegistry::Get().FindClassByPath(ObjectPath.ToString().Std());
         if (!CachedClass) {
-            CachedClass = ooovio::ClassRegistry::Get().FindClassByName(ObjectPath.GetAssetName().Std());
+            CachedClass = ooo::ClassRegistry::Get().FindClassByName(ObjectPath.GetAssetName().Std());
         }
         return CachedClass;
     }
@@ -4343,12 +4343,12 @@ private:
     mutable UClass* CachedClass = nullptr;
 };
 
-#define OOOVIO_DECLARE_CLASS(ClassName, SuperClassName, ModuleName) \
+#define OOO_DECLARE_CLASS(ClassName, SuperClassName, ModuleName) \
     public: \
         using Super = SuperClassName; \
         using ThisClass = ClassName; \
         static UClass* StaticClass() { \
-            static UClass* Cls = ::ooovio::ClassRegistry::Get().RegisterClass( \
+            static UClass* Cls = ::ooo::ClassRegistry::Get().RegisterClass( \
                 "/Script/" #ModuleName "." #ClassName, #ClassName, SuperClassName::StaticClass(), \
                 []() -> UObject* { return new ClassName(); }); \
             return Cls; \

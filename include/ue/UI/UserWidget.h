@@ -2,8 +2,8 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/PlayerController.h"
-#include "ooovio/vio_ui.h"
-#include "ooovio/rhi.h"
+#include "ooo/vio_ui.h"
+#include "ooo/rhi.h"
 
 #include <string>
 #include <unordered_map>
@@ -12,7 +12,7 @@
 struct FGeometry;
 class UPanelSlot;
 class UPanelWidget;
-namespace ooovio { struct FVioBlueprintAsset; }
+namespace ooo { struct FVioBlueprintAsset; }
 
 struct FVioWidgetBinding {
     enum class EKind : uint8 {
@@ -20,7 +20,7 @@ struct FVioWidgetBinding {
         TextBlockText = 1,
         Visibility = 2
     };
-    ooovio::Uuid7 BindingId;
+    ooo::Uuid7 BindingId;
     EKind Kind = EKind::ProgressBarPercent;
     std::string TargetWidgetName;
     std::function<float()> EvalFloat;
@@ -29,20 +29,20 @@ struct FVioWidgetBinding {
 };
 
 struct FVioBlueprintWidgetDelegateBinding {
-    ooovio::Uuid7 BindingId;
-    ooovio::Uuid7 TargetWidgetId;
+    ooo::Uuid7 BindingId;
+    ooo::Uuid7 TargetWidgetId;
     std::string PropertyName; // "Percent", "Text", "Visibility", "ColorAndOpacity"
     std::string FunctionName; // Blueprint VM function (e.g., "GetPercent_0", "GetText_0")
 };
 
 class UUserWidget : public UObject {
-    OOOVIO_DECLARE_CLASS(UUserWidget, UObject, VioUI)
+    OOO_DECLARE_CLASS(UUserWidget, UObject, VioUI)
 public:
-    ooovio::Uuid7 ViewportEntryId;
+    ooo::Uuid7 ViewportEntryId;
     std::shared_ptr<FVioWidget> RootWidget;
-    std::unordered_map<ooovio::Uuid7, std::shared_ptr<FVioWidget>> WidgetsById;
-    std::unordered_map<std::string, ooovio::Uuid7> WidgetNameToId;
-    std::shared_ptr<ooovio::FVioBlueprintAsset> BlueprintAsset;
+    std::unordered_map<ooo::Uuid7, std::shared_ptr<FVioWidget>> WidgetsById;
+    std::unordered_map<std::string, ooo::Uuid7> WidgetNameToId;
+    std::shared_ptr<ooo::FVioBlueprintAsset> BlueprintAsset;
     std::unordered_map<std::string, std::string> WidgetEventBindings;
     std::vector<FVioWidgetBinding> ReactiveBindings;
     std::vector<FVioBlueprintWidgetDelegateBinding> BlueprintDelegateBindings;
@@ -61,16 +61,16 @@ public:
 
     void SetRootWidget(std::shared_ptr<FVioWidget> InRoot) { RootWidget = std::move(InRoot); }
     std::shared_ptr<FVioWidget> GetRootWidget() const { return RootWidget; }
-    ooovio::Uuid7 RegisterNamedWidget(const std::string& Name, std::shared_ptr<FVioWidget> Widget) {
-        if (!Widget) return ooovio::Uuid7::Nil();
-        if (Widget->WidgetId.IsNil()) Widget->WidgetId = ooovio::Uuid7::New();
+    ooo::Uuid7 RegisterNamedWidget(const std::string& Name, std::shared_ptr<FVioWidget> Widget) {
+        if (!Widget) return ooo::Uuid7::Nil();
+        if (Widget->WidgetId.IsNil()) Widget->WidgetId = ooo::Uuid7::New();
         if (!Name.empty()) Widget->WidgetName = Name;
-        const ooovio::Uuid7 id = Widget->WidgetId;
+        const ooo::Uuid7 id = Widget->WidgetId;
         WidgetsById[id] = std::move(Widget);
         if (!Name.empty()) WidgetNameToId[Name] = id;
         return id;
     }
-    std::shared_ptr<FVioWidget> FindWidgetById(const ooovio::Uuid7& Id) const {
+    std::shared_ptr<FVioWidget> FindWidgetById(const ooo::Uuid7& Id) const {
         auto it = WidgetsById.find(Id);
         return it != WidgetsById.end() ? it->second : nullptr;
     }
@@ -81,22 +81,22 @@ public:
     }
 
     // Reactive data bindings (evaluated automatically on NativeTick / AddToViewport)
-    ooovio::Uuid7 BindProgressBar(const std::string& WidgetName, std::function<float()> EvalPercent);
-    ooovio::Uuid7 BindTextBlock(const std::string& WidgetName, std::function<FString()> EvalText);
-    ooovio::Uuid7 BindVisibility(const std::string& WidgetName, std::function<EWidgetVisibility()> EvalVis);
-    bool UnbindWidgetBinding(const ooovio::Uuid7& BindingId);
+    ooo::Uuid7 BindProgressBar(const std::string& WidgetName, std::function<float()> EvalPercent);
+    ooo::Uuid7 BindTextBlock(const std::string& WidgetName, std::function<FString()> EvalText);
+    ooo::Uuid7 BindVisibility(const std::string& WidgetName, std::function<EWidgetVisibility()> EvalVis);
+    bool UnbindWidgetBinding(const ooo::Uuid7& BindingId);
     void EvaluateBindings();
     void AutoBindGameplayAttributes();
     void RegisterBlueprintDelegateBindings();
-    ooovio::Uuid7 BindBlueprintDelegate(const ooovio::Uuid7& TargetWidgetId,
+    ooo::Uuid7 BindBlueprintDelegate(const ooo::Uuid7& TargetWidgetId,
                                         const std::string& PropertyName,
                                         const std::string& FunctionName);
 
-    ooovio::Uuid7 PlayAnimation(std::shared_ptr<FVioWidgetAnimation> Animation,
+    ooo::Uuid7 PlayAnimation(std::shared_ptr<FVioWidgetAnimation> Animation,
                                 float StartAtTime = 0.0f,
                                 int32 NumLoopsToPlay = 1,
                                 float PlaybackSpeed = 1.0f);
-    void StopAnimation(const ooovio::Uuid7& PlayerId);
+    void StopAnimation(const ooo::Uuid7& PlayerId);
     void TickAnimations(float DeltaSeconds);
 
     APlayerController* GetOwningPlayer() const { return OwningPlayer; }
@@ -142,7 +142,7 @@ T* CreateWidget(UWorld* World) {
     return Widget;
 }
 
-namespace ooovio {
+namespace ooo {
 
 // Pre-upload any UTexture2D assets referenced by active viewport FVioImage widgets
 void PrepareUIViewportTextures(const std::function<Uuid7(class UTexture2D*)>& upload_fn);
@@ -186,4 +186,4 @@ struct FViewportWidgetSummary {
 // Enumerate all active viewport widgets, progress bar percents, and text blocks
 std::vector<FViewportWidgetSummary> GetUIViewportWidgetsSummary();
 
-} // namespace ooovio
+} // namespace ooo

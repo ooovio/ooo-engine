@@ -23,7 +23,7 @@ struct FGameplayModifierInfo {
 };
 
 class UGameplayEffect : public UObject {
-    OOOVIO_DECLARE_CLASS(UGameplayEffect, UObject, GameplayAbilities)
+    OOO_DECLARE_CLASS(UGameplayEffect, UObject, GameplayAbilities)
 public:
     EGameplayEffectDurationType DurationPolicy = EGameplayEffectDurationType::Instant;
     float DurationMagnitude = 0.0f;
@@ -33,7 +33,7 @@ public:
 };
 
 struct FGameplayEffectSpec {
-    ooovio::Uuid7 SpecId = ooovio::Uuid7::New();
+    ooo::Uuid7 SpecId = ooo::Uuid7::New();
     const UGameplayEffect* Def = nullptr;
     float Level = 1.0f;
     float Duration = 0.0f;

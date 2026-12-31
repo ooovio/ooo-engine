@@ -1,19 +1,19 @@
 #include "test_framework.h"
-#include "ooovio/builder.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/uasset_physics.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_framework_ext.h"
-#include "ooovio/vio_joints.h"
-#include "ooovio/vio_net.h"
-#include "ooovio/vio_particles.h"
-#include "ooovio/vio_ui.h"
-#include "ooovio/zen_package.h"
+#include "ooo/builder.h"
+#include "ooo/engine_host.h"
+#include "ooo/engine_paths.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/uasset_physics.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_framework_ext.h"
+#include "ooo/vio_joints.h"
+#include "ooo/vio_net.h"
+#include "ooo/vio_particles.h"
+#include "ooo/vio_ui.h"
+#include "ooo/zen_package.h"
 #include "ue/AI/NavigationSystem.h"
 #include "ue/Camera/CameraActor.h"
 #include "ue/Components/DirectionalLightComponent.h"
@@ -79,18 +79,18 @@ USkeletalMesh* MakeTestArticulatedSkelMesh(UObject* outer) {
     addBone("thigh_l", 0, FVector(0.0, -14.0, -10.0));
     addBone("calf_l", 6, FVector(0.0, 0.0, -40.0));
 
-    auto pa = std::make_shared<ooovio::FVioPhysicsAssetData>();
+    auto pa = std::make_shared<ooo::FVioPhysicsAssetData>();
     pa->asset_name = "TestPA";
     for (int32 i = 0; i < ref.GetNum(); ++i) {
-        ooovio::FVioBodySetupData bd;
+        ooo::FVioBodySetupData bd;
         bd.bone_name = ref.RefBoneInfo[i].Name.ToString().Std();
-        ooovio::FVioBodySphylElem cap;
+        ooo::FVioBodySphylElem cap;
         cap.radius = 10.0;
         cap.length = 18.0;
         bd.capsules.push_back(cap);
         pa->bodies.push_back(std::move(bd));
         if (ref.RefBoneInfo[i].ParentIndex != INDEX_NONE) {
-            ooovio::FVioPhysicsConstraintData c;
+            ooo::FVioPhysicsConstraintData c;
             c.joint_name = "J_" + ref.RefBoneInfo[i].Name.ToString().Std();
             c.bone1 = ref.RefBoneInfo[ref.RefBoneInfo[i].ParentIndex].Name.ToString().Std();
             c.bone2 = ref.RefBoneInfo[i].Name.ToString().Std();
@@ -153,12 +153,12 @@ struct FParityZenDataAsset : public UObject {
 
     static UClass* StaticClass() {
         static UClass* Cls = []() {
-            UClass* c = ooovio::ClassRegistry::Get().RegisterClass(
+            UClass* c = ooo::ClassRegistry::Get().RegisterClass(
                 "/Script/ParityTest.ZenDataAsset", "ZenDataAsset", UObject::StaticClass(),
                 []() -> UObject* { return new FParityZenDataAsset(); });
             auto addProp = [&](const char* nm, EPropertyType pt,
-                               std::function<bool(const UObject*, ooovio::FReflectedPropValue&)> g,
-                               std::function<bool(UObject*, const ooovio::FReflectedPropValue&)> s) {
+                               std::function<bool(const UObject*, ooo::FReflectedPropValue&)> g,
+                               std::function<bool(UObject*, const ooo::FReflectedPropValue&)> s) {
                 FProperty p{};
                 p.Name = FName(nm);
                 p.Type = pt;
@@ -167,47 +167,47 @@ struct FParityZenDataAsset : public UObject {
                 c->Properties.Add(p);
             };
             addProp("PowerLevel", EPropertyType::Int32,
-                [](const UObject* o, ooovio::FReflectedPropValue& out) {
-                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooovio::FReflectedPropValue::MakeInt(z->PowerLevel); return true; }
+                [](const UObject* o, ooo::FReflectedPropValue& out) {
+                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooo::FReflectedPropValue::MakeInt(z->PowerLevel); return true; }
                     return false;
                 },
-                [](UObject* o, const ooovio::FReflectedPropValue& in) {
+                [](UObject* o, const ooo::FReflectedPropValue& in) {
                     if (auto* z = dynamic_cast<FParityZenDataAsset*>(o)) { z->PowerLevel = static_cast<int32>(in.int_val); return true; }
                     return false;
                 });
             addProp("DamageScale", EPropertyType::Float,
-                [](const UObject* o, ooovio::FReflectedPropValue& out) {
-                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooovio::FReflectedPropValue::MakeFloat(z->DamageScale); return true; }
+                [](const UObject* o, ooo::FReflectedPropValue& out) {
+                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooo::FReflectedPropValue::MakeFloat(z->DamageScale); return true; }
                     return false;
                 },
-                [](UObject* o, const ooovio::FReflectedPropValue& in) {
+                [](UObject* o, const ooo::FReflectedPropValue& in) {
                     if (auto* z = dynamic_cast<FParityZenDataAsset*>(o)) { z->DamageScale = static_cast<float>(in.double_val); return true; }
                     return false;
                 });
             addProp("bEnabled", EPropertyType::Bool,
-                [](const UObject* o, ooovio::FReflectedPropValue& out) {
-                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooovio::FReflectedPropValue::MakeBool(z->bEnabled); return true; }
+                [](const UObject* o, ooo::FReflectedPropValue& out) {
+                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooo::FReflectedPropValue::MakeBool(z->bEnabled); return true; }
                     return false;
                 },
-                [](UObject* o, const ooovio::FReflectedPropValue& in) {
+                [](UObject* o, const ooo::FReflectedPropValue& in) {
                     if (auto* z = dynamic_cast<FParityZenDataAsset*>(o)) { z->bEnabled = in.bool_val; return true; }
                     return false;
                 });
             addProp("DisplayTag", EPropertyType::FString,
-                [](const UObject* o, ooovio::FReflectedPropValue& out) {
-                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooovio::FReflectedPropValue::MakeString(z->DisplayTag.Std()); return true; }
+                [](const UObject* o, ooo::FReflectedPropValue& out) {
+                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooo::FReflectedPropValue::MakeString(z->DisplayTag.Std()); return true; }
                     return false;
                 },
-                [](UObject* o, const ooovio::FReflectedPropValue& in) {
+                [](UObject* o, const ooo::FReflectedPropValue& in) {
                     if (auto* z = dynamic_cast<FParityZenDataAsset*>(o)) { z->DisplayTag = FString(in.str_val.c_str()); return true; }
                     return false;
                 });
             addProp("AnchorPos", EPropertyType::FVector,
-                [](const UObject* o, ooovio::FReflectedPropValue& out) {
-                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooovio::FReflectedPropValue::MakeVector(z->AnchorPos); return true; }
+                [](const UObject* o, ooo::FReflectedPropValue& out) {
+                    if (auto* z = dynamic_cast<const FParityZenDataAsset*>(o)) { out = ooo::FReflectedPropValue::MakeVector(z->AnchorPos); return true; }
                     return false;
                 },
-                [](UObject* o, const ooovio::FReflectedPropValue& in) {
+                [](UObject* o, const ooo::FReflectedPropValue& in) {
                     if (auto* z = dynamic_cast<FParityZenDataAsset*>(o)) { z->AnchorPos = in.vec_val; return true; }
                     return false;
                 });
@@ -224,18 +224,18 @@ struct FDynamicRepActor : public AActor {
 
     static UClass* StaticClass() {
         static UClass* Cls = []() {
-            UClass* c = ooovio::ClassRegistry::Get().RegisterClass(
+            UClass* c = ooo::ClassRegistry::Get().RegisterClass(
                 "/Script/ParityTest.DynamicRepActor", "DynamicRepActor", AActor::StaticClass(),
                 []() -> UObject* { return new FDynamicRepActor(); });
             FProperty p1{};
             p1.Name = TEXT("RepScore");
             p1.Type = EPropertyType::Int32;
             p1.bReplicated = true;
-            p1.Getter = [](const UObject* o, ooovio::FReflectedPropValue& out) {
-                if (auto* a = dynamic_cast<const FDynamicRepActor*>(o)) { out = ooovio::FReflectedPropValue::MakeInt(a->RepScore); return true; }
+            p1.Getter = [](const UObject* o, ooo::FReflectedPropValue& out) {
+                if (auto* a = dynamic_cast<const FDynamicRepActor*>(o)) { out = ooo::FReflectedPropValue::MakeInt(a->RepScore); return true; }
                 return false;
             };
-            p1.Setter = [](UObject* o, const ooovio::FReflectedPropValue& in) {
+            p1.Setter = [](UObject* o, const ooo::FReflectedPropValue& in) {
                 if (auto* a = dynamic_cast<FDynamicRepActor*>(o)) { a->RepScore = static_cast<int32>(in.int_val); return true; }
                 return false;
             };
@@ -245,11 +245,11 @@ struct FDynamicRepActor : public AActor {
             p2.Name = TEXT("RepTarget");
             p2.Type = EPropertyType::ObjectPtr;
             p2.bReplicated = true;
-            p2.Getter = [](const UObject* o, ooovio::FReflectedPropValue& out) {
-                if (auto* a = dynamic_cast<const FDynamicRepActor*>(o)) { out = ooovio::FReflectedPropValue::MakeObjectPtr(a->RepTarget); return true; }
+            p2.Getter = [](const UObject* o, ooo::FReflectedPropValue& out) {
+                if (auto* a = dynamic_cast<const FDynamicRepActor*>(o)) { out = ooo::FReflectedPropValue::MakeObjectPtr(a->RepTarget); return true; }
                 return false;
             };
-            p2.Setter = [](UObject* o, const ooovio::FReflectedPropValue& in) {
+            p2.Setter = [](UObject* o, const ooo::FReflectedPropValue& in) {
                 if (auto* a = dynamic_cast<FDynamicRepActor*>(o)) { a->RepTarget = in.obj_val; return true; }
                 return false;
             };
@@ -263,8 +263,8 @@ struct FDynamicRepActor : public AActor {
 
 } // namespace
 
-OOOVIO_TEST(Parity1_SkeletalRagdollPartialBodySubtreeBlendAndBodyInstance) {
-    using namespace ooovio;
+OOO_TEST(Parity1_SkeletalRagdollPartialBodySubtreeBlendAndBodyInstance) {
+    using namespace ooo;
     auto world = std::make_unique<UWorld>();
     SpawnBoxFloorOrWall(world.get(), FVector(0.0, 0.0, -25.0), 1000.0, 1000.0, 25.0);
 
@@ -320,8 +320,8 @@ OOOVIO_TEST(Parity1_SkeletalRagdollPartialBodySubtreeBlendAndBodyInstance) {
     CHECK_EQ(world->GetArticulatedPhysics().BodyCount(), static_cast<size_t>(0));
 }
 
-OOOVIO_TEST(Parity2_LiveUmgAutoMountBindWidgetAndReactiveAttributes) {
-    using namespace ooovio;
+OOO_TEST(Parity2_LiveUmgAutoMountBindWidgetAndReactiveAttributes) {
+    using namespace ooo;
     ClearUIViewport();
 
     auto world = std::make_unique<UWorld>();
@@ -375,7 +375,7 @@ OOOVIO_TEST(Parity2_LiveUmgAutoMountBindWidgetAndReactiveAttributes) {
     CHECK(summary[0].progress_bars.size() >= 2u);
 
     // 2. Verify ActionRoguelike WidgetBlueprintGeneratedClass parent resolution (Main_HUD)
-    const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
+    const std::string ar_root = ooo_test::ActionRoguelikeRoot();
     std::error_code ec;
     if (fs::is_regular_file(ar_root + "/Content/ActionRoguelike/UI/Main_HUD.uasset", ec)) {
         FPaths::SetProjectDir(FString(ar_root));
@@ -388,8 +388,8 @@ OOOVIO_TEST(Parity2_LiveUmgAutoMountBindWidgetAndReactiveAttributes) {
     ClearUIViewport();
 }
 
-OOOVIO_TEST(Parity3_DynamicMultiplayerActorSpawnDestroyAndSubobjectNetGuid) {
-    using namespace ooovio;
+OOO_TEST(Parity3_DynamicMultiplayerActorSpawnDestroyAndSubobjectNetGuid) {
+    using namespace ooo;
 
     auto srv_world = std::make_unique<UWorld>();
     auto cli_world = std::make_unique<UWorld>();
@@ -467,8 +467,8 @@ OOOVIO_TEST(Parity3_DynamicMultiplayerActorSpawnDestroyAndSubobjectNetGuid) {
     cli_net->CloseUdp();
 }
 
-OOOVIO_TEST(Parity4_GpuNativeNiagaraComputeSoftParticlesAndCustomMaterial) {
-    using namespace ooovio;
+OOO_TEST(Parity4_GpuNativeNiagaraComputeSoftParticlesAndCustomMaterial) {
+    using namespace ooo;
 
     auto world = std::make_unique<UWorld>();
     SpawnBoxFloorOrWall(world.get(), FVector(0.0, 0.0, -20.0), 800.0, 800.0, 20.0);
@@ -527,10 +527,10 @@ OOOVIO_TEST(Parity4_GpuNativeNiagaraComputeSoftParticlesAndCustomMaterial) {
     }
 
     // Verify real ActionRoguelike Niagara asset decodes material binding when present
-    const std::string ns_path = ooovio_test::ActionRoguelikeRoot() + "/Content/ActionRoguelike/Effects/NS_Projectile_WorldSpace.uasset";
+    const std::string ns_path = ooo_test::ActionRoguelikeRoot() + "/Content/ActionRoguelike/Effects/NS_Projectile_WorldSpace.uasset";
     std::error_code ec;
     if (fs::is_regular_file(ns_path, ec)) {
-        FPaths::SetProjectDir(FString(ooovio_test::ActionRoguelikeRoot()));
+        FPaths::SetProjectDir(FString(ooo_test::ActionRoguelikeRoot()));
         UVioParticleSystem* ar_sys = nullptr;
         FVioVfxDecodeReport rep;
         CHECK(ExtractUAssetVfxSystem(ns_path, ar_sys, nullptr, &rep));
@@ -538,8 +538,8 @@ OOOVIO_TEST(Parity4_GpuNativeNiagaraComputeSoftParticlesAndCustomMaterial) {
     }
 }
 
-OOOVIO_TEST(Parity5_MultiLevelLayeredPolygonNavMeshDynamicObstaclesAndNavLinkProxy) {
-    using namespace ooovio;
+OOO_TEST(Parity5_MultiLevelLayeredPolygonNavMeshDynamicObstaclesAndNavLinkProxy) {
+    using namespace ooo;
 
     auto world = std::make_unique<UWorld>();
     // Lower ground floor at Z = 0
@@ -613,8 +613,8 @@ OOOVIO_TEST(Parity5_MultiLevelLayeredPolygonNavMeshDynamicObstaclesAndNavLinkPro
     link_proxy->EndPlay(EEndPlayReason::Destroyed);
 }
 
-OOOVIO_TEST(Parity6_ZenPackageUnversionedIoStoreRoundTripAndVulkanRhiParity) {
-    using namespace ooovio;
+OOO_TEST(Parity6_ZenPackageUnversionedIoStoreRoundTripAndVulkanRhiParity) {
+    using namespace ooo;
 
     // 1. Encode/Decode FUnversionedHeader properties + zero-mask skipping
     auto* src = NewObject<FParityZenDataAsset>(nullptr, TEXT("HeroConfig"));
@@ -640,7 +640,7 @@ OOOVIO_TEST(Parity6_ZenPackageUnversionedIoStoreRoundTripAndVulkanRhiParity) {
     std::vector<uint8_t> zen_pkg_bytes;
     CHECK(WriteZenPackage(z_in, zen_pkg_bytes));
 
-    const fs::path tmp_dir = fs::temp_directory_path() / ("ooovio_zen_" + Uuid7::New().ToString());
+    const fs::path tmp_dir = fs::temp_directory_path() / ("ooo_zen_" + Uuid7::New().ToString());
     fs::create_directories(tmp_dir);
     const fs::path utoc_path = tmp_dir / "CookedZen.utoc";
     CHECK(PakVFS::WriteIoStoreArchive(utoc_path.string(),
@@ -690,13 +690,13 @@ OOOVIO_TEST(Parity6_ZenPackageUnversionedIoStoreRoundTripAndVulkanRhiParity) {
     vk_dev->Shutdown();
 }
 
-OOOVIO_TEST(Parity7_VioArena4thProjectGameFeatureGasCookedZenShowcase) {
-    using namespace ooovio;
+OOO_TEST(Parity7_VioArena4thProjectGameFeatureGasCookedZenShowcase) {
+    using namespace ooo;
     ClearUIViewport();
 
-    // 1. Build a real 4th UE5-architecture C++ GameFeature Arena module out-of-tree via ooovio_uht + ooovio_build!
-    const fs::path src_dir = fs::temp_directory_path() / ("ooovio_vioarena_src_" + Uuid7::New().ToString());
-    const fs::path out_dir = fs::temp_directory_path() / ("ooovio_vioarena_out_" + Uuid7::New().ToString());
+    // 1. Build a real 4th UE5-architecture C++ GameFeature Arena module out-of-tree via ooo_uht + ooo_build!
+    const fs::path src_dir = fs::temp_directory_path() / ("ooo_vioarena_src_" + Uuid7::New().ToString());
+    const fs::path out_dir = fs::temp_directory_path() / ("ooo_vioarena_out_" + Uuid7::New().ToString());
     fs::create_directories(src_dir / "Source" / "VioArena");
     const fs::path uproj = src_dir / "VioArena.uproject";
     {
@@ -733,7 +733,7 @@ OOOVIO_TEST(Parity7_VioArena4thProjectGameFeatureGasCookedZenShowcase) {
 
     BuildOptions bo;
     bo.uproject_path = uproj.string();
-    bo.engine_root = ooovio::ResolveEngineRootPath().string();
+    bo.engine_root = ooo::ResolveEngineRootPath().string();
     bo.output_dir = out_dir.string();
     BuildResult br = BuildProject(bo);
     CHECK(br.ok);
@@ -851,7 +851,7 @@ OOOVIO_TEST(Parity7_VioArena4thProjectGameFeatureGasCookedZenShowcase) {
         for (int i = 0; i < 3; ++i) {
             CHECK(renderer.RenderWorld(world.get(), nullptr, nullptr, fm));
         }
-        const std::string out_png = ooovio_test::ArtifactDir() + "/vio_arena_4th_project_showcase.png";
+        const std::string out_png = ooo_test::ArtifactDir() + "/vio_arena_4th_project_showcase.png";
         CHECK(renderer.SaveScreenshotPNG(out_png));
         std::printf("  [VioArena 4th Project] dylib=%s nav_layers=%d nav_polys=%d gpu_particles=%d render=%.2fms\n",
                     br.output_dylib.c_str(), nav->GetLayerCountAt(FVector(0.0, 0.0, 0.0)),

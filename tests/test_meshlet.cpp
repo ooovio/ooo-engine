@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/rhi.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/rhi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -64,7 +64,7 @@ void BuildUvSphere(uint32_t rings,
     }
 }
 
-void ExtractClipFrustumPlanes(const ooovio::GpuMat4& vp, float out_planes[6][4]) {
+void ExtractClipFrustumPlanes(const ooo::GpuMat4& vp, float out_planes[6][4]) {
     auto row = [&](int r, float& x, float& y, float& z, float& w) {
         x = vp.m[0 * 4 + r];
         y = vp.m[1 * 4 + r];
@@ -102,16 +102,16 @@ void MakeCameraFrustum(const FVector& eye,
                        float near_z,
                        float far_z,
                        float out_planes[6][4]) {
-    const ooovio::GpuMat4 view = ooovio::MakeViewMatrixZUp(eye, rot);
-    const ooovio::GpuMat4 proj = ooovio::MakePerspectiveMatrixZUp(hfov_deg, aspect, near_z, far_z);
-    const ooovio::GpuMat4 vp   = ooovio::MultiplyMat4(proj, view);
+    const ooo::GpuMat4 view = ooo::MakeViewMatrixZUp(eye, rot);
+    const ooo::GpuMat4 proj = ooo::MakePerspectiveMatrixZUp(hfov_deg, aspect, near_z, far_z);
+    const ooo::GpuMat4 vp   = ooo::MultiplyMat4(proj, view);
     ExtractClipFrustumPlanes(vp, out_planes);
 }
 
 } // namespace
 
-OOOVIO_TEST(viomeshlet_cluster_build_lod_hierarchy_and_culling) {
-    using namespace ooovio;
+OOO_TEST(viomeshlet_cluster_build_lod_hierarchy_and_culling) {
+    using namespace ooo;
 
     // 1. Exact 64-byte POD layout guarantee
     static_assert(sizeof(FVioMeshlet) == 64, "FVioMeshlet must be 64 bytes");

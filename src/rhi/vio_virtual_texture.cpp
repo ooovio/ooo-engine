@@ -1,10 +1,10 @@
-#include "ooovio/vio_virtual_texture.h"
+#include "ooo/vio_virtual_texture.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -436,4 +436,4 @@ void FVioVirtualTexturePool::Clear() {
     rvt_bake_count_ = 0;
 }
 
-} // namespace ooovio
+} // namespace ooo

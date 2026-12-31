@@ -1,6 +1,6 @@
-#include "ooovio/vio_framework_ext.h"
-#include "ooovio/job_system.h"
-#include "ooovio/vio_lz.h"
+#include "ooo/vio_framework_ext.h"
+#include "ooo/job_system.h"
+#include "ooo/vio_lz.h"
 #include "ue/Hash/Blake3.h"
 
 #include <zlib.h>
@@ -31,12 +31,12 @@
 // 1. Streaming Data Layers & HLOD Runtime
 // ============================================================================
 
-ooovio::Uuid7 FVioDataLayerManager::CreateDataLayer(const FString& Label) {
+ooo::Uuid7 FVioDataLayerManager::CreateDataLayer(const FString& Label) {
     FVioDataLayer layer;
-    layer.LayerId = ooovio::Uuid7::New();
+    layer.LayerId = ooo::Uuid7::New();
     layer.Label = Label;
     layer.State = EVioDataLayerState::Unloaded;
-    const ooovio::Uuid7 id = layer.LayerId;
+    const ooo::Uuid7 id = layer.LayerId;
     Layers_.emplace(id, std::move(layer));
     return id;
 }
@@ -48,7 +48,7 @@ void FVioDataLayerManager::SetActorActiveState(AActor* Actor, bool bActive) {
         Actor->RootComponent->SetVisibility(bActive, true);
     }
 
-    std::unordered_set<ooovio::Uuid7> visitedPrims;
+    std::unordered_set<ooo::Uuid7> visitedPrims;
     auto togglePrim = [&](UPrimitiveComponent* prim) {
         if (!prim) return;
         if (!visitedPrims.insert(prim->ObjectId).second) return;
@@ -75,7 +75,7 @@ void FVioDataLayerManager::SetActorActiveState(AActor* Actor, bool bActive) {
     }
 }
 
-bool FVioDataLayerManager::AddActorToLayer(const ooovio::Uuid7& LayerId, AActor* Actor) {
+bool FVioDataLayerManager::AddActorToLayer(const ooo::Uuid7& LayerId, AActor* Actor) {
     if (!Actor) return false;
     auto it = Layers_.find(LayerId);
     if (it == Layers_.end()) return false;
@@ -87,7 +87,7 @@ bool FVioDataLayerManager::AddActorToLayer(const ooovio::Uuid7& LayerId, AActor*
     return true;
 }
 
-bool FVioDataLayerManager::RemoveActorFromLayer(const ooovio::Uuid7& LayerId, AActor* Actor) {
+bool FVioDataLayerManager::RemoveActorFromLayer(const ooo::Uuid7& LayerId, AActor* Actor) {
     if (!Actor) return false;
     auto it = Layers_.find(LayerId);
     if (it == Layers_.end()) return false;
@@ -99,7 +99,7 @@ bool FVioDataLayerManager::RemoveActorFromLayer(const ooovio::Uuid7& LayerId, AA
     return true;
 }
 
-bool FVioDataLayerManager::SetDataLayerState(const ooovio::Uuid7& LayerId, EVioDataLayerState NewState) {
+bool FVioDataLayerManager::SetDataLayerState(const ooo::Uuid7& LayerId, EVioDataLayerState NewState) {
     auto it = Layers_.find(LayerId);
     if (it == Layers_.end()) return false;
     FVioDataLayer& layer = it->second;
@@ -111,35 +111,35 @@ bool FVioDataLayerManager::SetDataLayerState(const ooovio::Uuid7& LayerId, EVioD
     return true;
 }
 
-EVioDataLayerState FVioDataLayerManager::GetDataLayerState(const ooovio::Uuid7& LayerId) const {
+EVioDataLayerState FVioDataLayerManager::GetDataLayerState(const ooo::Uuid7& LayerId) const {
     auto it = Layers_.find(LayerId);
     return it != Layers_.end() ? it->second.State : EVioDataLayerState::Unloaded;
 }
 
-bool FVioDataLayerManager::HasDataLayer(const ooovio::Uuid7& LayerId) const {
+bool FVioDataLayerManager::HasDataLayer(const ooo::Uuid7& LayerId) const {
     return Layers_.find(LayerId) != Layers_.end();
 }
 
-size_t FVioDataLayerManager::GetLayerActorCount(const ooovio::Uuid7& LayerId) const {
+size_t FVioDataLayerManager::GetLayerActorCount(const ooo::Uuid7& LayerId) const {
     auto it = Layers_.find(LayerId);
     return it != Layers_.end() ? it->second.Actors.size() : 0u;
 }
 
-ooovio::Uuid7 FVioDataLayerManager::RegisterHLODProxy(const FVioHLODProxy& Proxy) {
+ooo::Uuid7 FVioDataLayerManager::RegisterHLODProxy(const FVioHLODProxy& Proxy) {
     FVioHLODProxy copy = Proxy;
     if (copy.ProxyId.IsNil()) {
-        copy.ProxyId = ooovio::Uuid7::New();
+        copy.ProxyId = ooo::Uuid7::New();
     }
-    const ooovio::Uuid7 id = copy.ProxyId;
+    const ooo::Uuid7 id = copy.ProxyId;
     HLODProxies_[id] = std::move(copy);
     return id;
 }
 
-bool FVioDataLayerManager::UnregisterHLODProxy(const ooovio::Uuid7& ProxyId) {
+bool FVioDataLayerManager::UnregisterHLODProxy(const ooo::Uuid7& ProxyId) {
     return HLODProxies_.erase(ProxyId) > 0;
 }
 
-const FVioHLODProxy* FVioDataLayerManager::FindHLODProxy(const ooovio::Uuid7& ProxyId) const {
+const FVioHLODProxy* FVioDataLayerManager::FindHLODProxy(const ooo::Uuid7& ProxyId) const {
     auto it = HLODProxies_.find(ProxyId);
     return it != HLODProxies_.end() ? &it->second : nullptr;
 }
@@ -203,7 +203,7 @@ void UVioAssetManager::WorkerLoop() {
         if (req.Handle) {
             const auto& ids = req.Handle->AssetIds;
             struct PendingLoad {
-                ooovio::Uuid7 AssetId;
+                ooo::Uuid7 AssetId;
                 std::function<UObject*()> LoaderFn;
                 UObject* Result = nullptr;
             };
@@ -223,7 +223,7 @@ void UVioAssetManager::WorkerLoop() {
             }
 
             if (!toLoad.empty()) {
-                ooovio::JobSystem::Get().ParallelFor(toLoad.size(), 1u, [&](size_t begin, size_t end) {
+                ooo::JobSystem::Get().ParallelFor(toLoad.size(), 1u, [&](size_t begin, size_t end) {
                     for (size_t i = begin; i < end; ++i) {
                         toLoad[i].Result = toLoad[i].LoaderFn();
                     }
@@ -254,13 +254,13 @@ void UVioAssetManager::WorkerLoop() {
     }
 }
 
-ooovio::Uuid7 UVioAssetManager::RegisterAsset(const FVioPrimaryAssetId& PrimaryId,
+ooo::Uuid7 UVioAssetManager::RegisterAsset(const FVioPrimaryAssetId& PrimaryId,
                                               std::function<UObject*()> LoaderFn) {
     FVioPrimaryAssetId copy = PrimaryId;
     if (copy.AssetId.IsNil()) {
-        copy.AssetId = ooovio::Uuid7::New();
+        copy.AssetId = ooo::Uuid7::New();
     }
-    const ooovio::Uuid7 id = copy.AssetId;
+    const ooo::Uuid7 id = copy.AssetId;
     std::lock_guard<std::mutex> lk(Mutex_);
     FAssetRecord& rec = Assets_[id];
     rec.PrimaryId = copy;
@@ -268,7 +268,7 @@ ooovio::Uuid7 UVioAssetManager::RegisterAsset(const FVioPrimaryAssetId& PrimaryI
     return id;
 }
 
-UObject* UVioAssetManager::LoadAssetSync(const ooovio::Uuid7& AssetId) {
+UObject* UVioAssetManager::LoadAssetSync(const ooo::Uuid7& AssetId) {
     std::function<UObject*()> loader;
     {
         std::lock_guard<std::mutex> lk(Mutex_);
@@ -295,29 +295,29 @@ UObject* UVioAssetManager::LoadAssetSync(const ooovio::Uuid7& AssetId) {
     return loaded;
 }
 
-UObject* UVioAssetManager::GetLoadedAsset(const ooovio::Uuid7& AssetId) const {
+UObject* UVioAssetManager::GetLoadedAsset(const ooo::Uuid7& AssetId) const {
     std::lock_guard<std::mutex> lk(Mutex_);
     auto it = Assets_.find(AssetId);
     return it != Assets_.end() ? it->second.LoadedObject : nullptr;
 }
 
-int32 UVioAssetManager::GetAssetRefCount(const ooovio::Uuid7& AssetId) const {
+int32 UVioAssetManager::GetAssetRefCount(const ooo::Uuid7& AssetId) const {
     std::lock_guard<std::mutex> lk(Mutex_);
     auto it = Assets_.find(AssetId);
     return it != Assets_.end() ? it->second.RefCount : 0;
 }
 
-bool UVioAssetManager::IsAssetLoaded(const ooovio::Uuid7& AssetId) const {
+bool UVioAssetManager::IsAssetLoaded(const ooo::Uuid7& AssetId) const {
     std::lock_guard<std::mutex> lk(Mutex_);
     auto it = Assets_.find(AssetId);
     return it != Assets_.end() && it->second.LoadedObject != nullptr;
 }
 
 std::shared_ptr<FVioStreamableHandle> UVioAssetManager::LoadBundleAsync(
-    const std::vector<ooovio::Uuid7>& AssetIds,
+    const std::vector<ooo::Uuid7>& AssetIds,
     std::function<void(std::shared_ptr<FVioStreamableHandle>)> OnComplete) {
     auto handle = std::make_shared<FVioStreamableHandle>();
-    handle->HandleId = ooovio::Uuid7::New();
+    handle->HandleId = ooo::Uuid7::New();
     handle->bLoaded.store(false, std::memory_order_relaxed);
     handle->RefCount = 1;
     handle->AssetIds = AssetIds;
@@ -375,17 +375,17 @@ void UVioAssetManager::WaitForAllAsyncLoads() {
 // 3. Modular Game Feature Plugins
 // ============================================================================
 
-ooovio::Uuid7 UVioGameFeatureSubsystem::RegisterFeature(const FVioGameFeatureSpec& Spec) {
+ooo::Uuid7 UVioGameFeatureSubsystem::RegisterFeature(const FVioGameFeatureSpec& Spec) {
     FVioGameFeatureSpec copy = Spec;
     if (copy.FeatureId.IsNil()) {
-        copy.FeatureId = ooovio::Uuid7::New();
+        copy.FeatureId = ooo::Uuid7::New();
     }
-    const ooovio::Uuid7 id = copy.FeatureId;
+    const ooo::Uuid7 id = copy.FeatureId;
     Features_[id] = {std::move(copy), EVioGameFeatureState::Registered};
     return id;
 }
 
-bool UVioGameFeatureSubsystem::LoadFeature(const ooovio::Uuid7& FeatureId) {
+bool UVioGameFeatureSubsystem::LoadFeature(const ooo::Uuid7& FeatureId) {
     auto it = Features_.find(FeatureId);
     if (it == Features_.end()) return false;
     if (it->second.State == EVioGameFeatureState::Registered) {
@@ -394,7 +394,7 @@ bool UVioGameFeatureSubsystem::LoadFeature(const ooovio::Uuid7& FeatureId) {
     return true;
 }
 
-bool UVioGameFeatureSubsystem::ActivateFeature(const ooovio::Uuid7& FeatureId, UWorld* World) {
+bool UVioGameFeatureSubsystem::ActivateFeature(const ooo::Uuid7& FeatureId, UWorld* World) {
     auto it = Features_.find(FeatureId);
     if (it == Features_.end()) return false;
     FFeatureEntry& entry = it->second;
@@ -412,7 +412,7 @@ bool UVioGameFeatureSubsystem::ActivateFeature(const ooovio::Uuid7& FeatureId, U
     return true;
 }
 
-bool UVioGameFeatureSubsystem::DeactivateFeature(const ooovio::Uuid7& FeatureId, UWorld* World) {
+bool UVioGameFeatureSubsystem::DeactivateFeature(const ooo::Uuid7& FeatureId, UWorld* World) {
     auto it = Features_.find(FeatureId);
     if (it == Features_.end()) return false;
     FFeatureEntry& entry = it->second;
@@ -427,12 +427,12 @@ bool UVioGameFeatureSubsystem::DeactivateFeature(const ooovio::Uuid7& FeatureId,
     return true;
 }
 
-EVioGameFeatureState UVioGameFeatureSubsystem::GetFeatureState(const ooovio::Uuid7& FeatureId) const {
+EVioGameFeatureState UVioGameFeatureSubsystem::GetFeatureState(const ooo::Uuid7& FeatureId) const {
     auto it = Features_.find(FeatureId);
     return it != Features_.end() ? it->second.State : EVioGameFeatureState::Registered;
 }
 
-bool UVioGameFeatureSubsystem::HasFeature(const ooovio::Uuid7& FeatureId) const {
+bool UVioGameFeatureSubsystem::HasFeature(const ooo::Uuid7& FeatureId) const {
     return Features_.find(FeatureId) != Features_.end();
 }
 
@@ -459,21 +459,21 @@ std::string UVioLocalizationManager::NormalizeCulture(const FString& CultureCode
     return s;
 }
 
-ooovio::Uuid7 UVioLocalizationManager::RegisterStringTable(const FString& CultureCode) {
+ooo::Uuid7 UVioLocalizationManager::RegisterStringTable(const FString& CultureCode) {
     FStringTable table;
-    table.TableId = ooovio::Uuid7::New();
+    table.TableId = ooo::Uuid7::New();
     const std::string norm = NormalizeCulture(CultureCode);
     if (!norm.empty()) {
         table.EntriesByCulture[norm];
     }
-    const ooovio::Uuid7 id = table.TableId;
+    const ooo::Uuid7 id = table.TableId;
     Tables_.emplace(id, std::move(table));
     return id;
 }
 
-bool UVioLocalizationManager::AddEntry(const ooovio::Uuid7& TableId,
+bool UVioLocalizationManager::AddEntry(const ooo::Uuid7& TableId,
                                        const FString& CultureCode,
-                                       const ooovio::Uuid7& KeyId,
+                                       const ooo::Uuid7& KeyId,
                                        const FString& LocalizedText) {
     if (KeyId.IsNil()) return false;
     auto it = Tables_.find(TableId);
@@ -1027,7 +1027,7 @@ bool UVioSaveGameSystem::SaveGameToSlot(const UVioSaveGame* SaveObj,
     // 4. Write to sibling temporary file, flush/sync, close, validate, and atomically commit
     const EVioSaveFailureStage inject =
         static_cast<EVioSaveFailureStage>(g_save_failure_stage.load(std::memory_order_acquire));
-    const std::string tmpPath = filePath + ".tmp." + ooovio::Uuid7::New().ToString();
+    const std::string tmpPath = filePath + ".tmp." + ooo::Uuid7::New().ToString();
     auto cleanupTmp = [&]() {
         std::error_code rm_ec;
         std::filesystem::remove(std::filesystem::path(tmpPath), rm_ec);
@@ -1185,7 +1185,7 @@ UVioSaveGame* UVioSaveGameSystem::LoadGameFromSlot(const std::string& Directory,
             return nullptr;
         }
     } else if (codec == kSaveCodecVioLz) {
-        const int64_t decoded = ooovio::VioLzDecompress(compData, static_cast<size_t>(compSize),
+        const int64_t decoded = ooo::VioLzDecompress(compData, static_cast<size_t>(compSize),
                                                         raw.data(), static_cast<size_t>(rawSize));
         if (decoded != static_cast<int64_t>(rawSize)) return nullptr;
     } else {
@@ -1203,7 +1203,7 @@ UVioSaveGame* UVioSaveGameSystem::LoadGameFromSlot(const std::string& Directory,
 
     UClass* targetClass = ExpectedClass;
     if (!targetClass && !classPath.empty()) {
-        UClass* found = ooovio::ClassRegistry::Get().FindClassByPath(classPath);
+        UClass* found = ooo::ClassRegistry::Get().FindClassByPath(classPath);
         if (found && found->IsChildOf(UVioSaveGame::StaticClass())) {
             targetClass = found;
         }
@@ -1332,20 +1332,20 @@ float UVioCameraModifierStack::ComputeShakeEnvelope(const FActiveShake& Active) 
     return FMath::Clamp(env, 0.f, 1.f);
 }
 
-ooovio::Uuid7 UVioCameraModifierStack::StartCameraShake(UCameraShakeBase* Shake, float Scale) {
-    if (!Shake || Scale <= 0.f) return ooovio::Uuid7::Nil();
+ooo::Uuid7 UVioCameraModifierStack::StartCameraShake(UCameraShakeBase* Shake, float Scale) {
+    if (!Shake || Scale <= 0.f) return ooo::Uuid7::Nil();
     FActiveShake inst;
-    inst.InstanceId = ooovio::Uuid7::New();
+    inst.InstanceId = ooo::Uuid7::New();
     inst.Shake = Shake;
     inst.InstanceScale = Scale;
     inst.Elapsed = 0.f;
     inst.Seed = static_cast<uint32_t>(inst.InstanceId.Hash() & 0xFFFFFFFFull);
-    const ooovio::Uuid7 id = inst.InstanceId;
+    const ooo::Uuid7 id = inst.InstanceId;
     ActiveShakes_.push_back(inst);
     return id;
 }
 
-bool UVioCameraModifierStack::StopCameraShake(const ooovio::Uuid7& ShakeInstanceId, bool bImmediate) {
+bool UVioCameraModifierStack::StopCameraShake(const ooo::Uuid7& ShakeInstanceId, bool bImmediate) {
     for (auto it = ActiveShakes_.begin(); it != ActiveShakes_.end(); ++it) {
         if (it->InstanceId == ShakeInstanceId) {
             if (bImmediate || !it->Shake || it->Shake->BlendOutTime <= 0.f) {

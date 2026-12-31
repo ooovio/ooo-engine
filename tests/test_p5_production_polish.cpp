@@ -1,13 +1,13 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/vio_audio_codec.h"
-#include "ooovio/vio_vsm.h"
-#include "ooovio/vio_particles.h"
-#include "ooovio/vio_net.h"
-#include "ooovio/vio_net_advanced.h"
-#include "ooovio/vio_net_replay.h"
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/renderer.h"
+#include "ooo/vio_audio_codec.h"
+#include "ooo/vio_vsm.h"
+#include "ooo/vio_particles.h"
+#include "ooo/vio_net.h"
+#include "ooo/vio_net_advanced.h"
+#include "ooo/vio_net_replay.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/renderer.h"
 #include "ue/Camera/CameraActor.h"
 #include "ue/Components/DirectionalLightComponent.h"
 #include "ue/Components/StaticMeshComponent.h"
@@ -39,8 +39,8 @@ static double ComputeSnrDb(const std::vector<float>& ref, const std::vector<floa
 
 } // namespace
 
-OOOVIO_TEST(P5_FullOggVorbisAndOpusRoundTripAndCrcValidation) {
-    using namespace ooovio;
+OOO_TEST(P5_FullOggVorbisAndOpusRoundTripAndCrcValidation) {
+    using namespace ooo;
 
     // 1. Vorbis I Stereo 48kHz multi-tone chord round-trip
     const int sr_v = 48000;
@@ -95,8 +95,8 @@ OOOVIO_TEST(P5_FullOggVorbisAndOpusRoundTripAndCrcValidation) {
     CHECK(snr_o > 30.0);
 }
 
-OOOVIO_TEST(P5_Metal3SvgfMultiBounceRtgiAnd16kVsmAndBinaryVfx) {
-    using namespace ooovio;
+OOO_TEST(P5_Metal3SvgfMultiBounceRtgiAnd16kVsmAndBinaryVfx) {
+    using namespace ooo;
 
     // 1. Virtual Shadow Map CPU page table manager verification
     FVioVirtualShadowMap vsm;
@@ -121,7 +121,7 @@ OOOVIO_TEST(P5_Metal3SvgfMultiBounceRtgiAnd16kVsmAndBinaryVfx) {
     CHECK(!dirty3.empty());
 
     // 2. Real ActionRoguelike VFX binary .uasset decoding
-    const std::string vfx_path = ooovio_test::ActionRoguelikeRoot() + "/Content/ActionRoguelike/Effects/NS_Impact_Decal.uasset";
+    const std::string vfx_path = ooo_test::ActionRoguelikeRoot() + "/Content/ActionRoguelike/Effects/NS_Impact_Decal.uasset";
     std::error_code ec;
     if (fs::is_regular_file(vfx_path, ec)) {
         UVioParticleSystem* psys = nullptr;
@@ -169,7 +169,7 @@ OOOVIO_TEST(P5_Metal3SvgfMultiBounceRtgiAnd16kVsmAndBinaryVfx) {
     world->FirstPlayerController = pc;
 
     Renderer renderer;
-    if (renderer.Initialize(256, 144, true, nullptr, ooovio_test::PlatformTestBackendPref())) {
+    if (renderer.Initialize(256, 144, true, nullptr, ooo_test::PlatformTestBackendPref())) {
         IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual"))->Set(1);
         IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing"))->Set(1);
         IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.MultiBounce"))->Set(1);
@@ -195,8 +195,8 @@ OOOVIO_TEST(P5_Metal3SvgfMultiBounceRtgiAnd16kVsmAndBinaryVfx) {
     }
 }
 
-OOOVIO_TEST(P5_MultiClientLivePosixUdpSocketStressTest) {
-    using namespace ooovio;
+OOO_TEST(P5_MultiClientLivePosixUdpSocketStressTest) {
+    using namespace ooo;
 
     constexpr int kNumClients = 4;
     const uint8_t shared_key[32] = {

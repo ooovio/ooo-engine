@@ -9,10 +9,10 @@
 DECLARE_DELEGATE(FTimerDelegate);
 
 struct FTimerHandle {
-    ooovio::Uuid7 TimerId;
+    ooo::Uuid7 TimerId;
 
     bool IsValid() const { return TimerId.IsValid(); }
-    void Invalidate() { TimerId = ooovio::Uuid7::Nil(); }
+    void Invalidate() { TimerId = ooo::Uuid7::Nil(); }
     bool operator==(const FTimerHandle& O) const { return TimerId == O.TimerId; }
     bool operator!=(const FTimerHandle& O) const { return TimerId != O.TimerId; }
 };
@@ -30,9 +30,9 @@ public:
     template <typename ObjType>
     void SetTimer(FTimerHandle& OutHandle, ObjType* Obj, void (ObjType::*Method)(),
                   float InRate, bool bInLoop = false, float InFirstDelay = -1.f) {
-        ooovio::Uuid7 oid = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
+        ooo::Uuid7 oid = Obj ? Obj->GetObjectId() : ooo::Uuid7::Nil();
         SetTimer(OutHandle, [Obj, Method, oid]() {
-            if (oid.IsValid() && !IsValid(ooovio::ObjectRegistry::Get().FindObjectById(oid))) return;
+            if (oid.IsValid() && !IsValid(ooo::ObjectRegistry::Get().FindObjectById(oid))) return;
             (Obj->*Method)();
         }, InRate, bInLoop, InFirstDelay);
     }
@@ -43,9 +43,9 @@ public:
     }
     template <typename ObjType>
     FTimerHandle SetTimerForNextTick(ObjType* Obj, void (ObjType::*Method)()) {
-        ooovio::Uuid7 oid = Obj ? Obj->GetObjectId() : ooovio::Uuid7::Nil();
+        ooo::Uuid7 oid = Obj ? Obj->GetObjectId() : ooo::Uuid7::Nil();
         return SetTimerForNextTick([Obj, Method, oid]() {
-            if (oid.IsValid() && !IsValid(ooovio::ObjectRegistry::Get().FindObjectById(oid))) return;
+            if (oid.IsValid() && !IsValid(ooo::ObjectRegistry::Get().FindObjectById(oid))) return;
             (Obj->*Method)();
         });
     }
@@ -64,7 +64,7 @@ public:
 
 private:
     struct TimerEntry {
-        ooovio::Uuid7 Id;
+        ooo::Uuid7 Id;
         std::function<void()> Callback;
         float Rate = 0.f;
         float Remaining = 0.f;
@@ -73,5 +73,5 @@ private:
         bool bNextTickOnly = false;
     };
 
-    std::unordered_map<ooovio::Uuid7, TimerEntry> Timers;
+    std::unordered_map<ooo::Uuid7, TimerEntry> Timers;
 };

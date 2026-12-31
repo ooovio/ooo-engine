@@ -3,7 +3,7 @@
 #include "BehaviorTree/BehaviorTreeTypes.h"
 
 class UBTTaskNode : public UBTNode {
-    OOOVIO_DECLARE_CLASS(UBTTaskNode, UBTNode, AIModule)
+    OOO_DECLARE_CLASS(UBTTaskNode, UBTNode, AIModule)
 public:
     uint8 bNotifyTick : 1;
     uint8 bNotifyTaskFinished : 1;

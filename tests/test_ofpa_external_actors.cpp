@@ -1,7 +1,7 @@
 #include "test_framework.h"
-#include "ooovio/umap_loader.h"
-#include "ooovio/vio_streaming.h"
-#include "ooovio/uuid7.h"
+#include "ooo/umap_loader.h"
+#include "ooo/vio_streaming.h"
+#include "ooo/uuid7.h"
 #include "ue/Engine/World.h"
 #include "ue/Components/PointLightComponent.h"
 #include "ue/Components/SpotLightComponent.h"
@@ -232,11 +232,11 @@ static bool WriteLightActorPackage(const fs::path& path,
 
 } // namespace
 
-OOOVIO_TEST(OFPA_ExternalActorsDiscoveryLoadAndStreamingGrid) {
-    using namespace ooovio;
+OOO_TEST(OFPA_ExternalActorsDiscoveryLoadAndStreamingGrid) {
+    using namespace ooo;
 
     const FString prev_proj_dir = FPaths::ProjectDir();
-    fs::path tmp_proj = fs::temp_directory_path() / ("ooovio_ofpa_test_" + Uuid7::New().ToString());
+    fs::path tmp_proj = fs::temp_directory_path() / ("ooo_ofpa_test_" + Uuid7::New().ToString());
     fs::path content_dir = tmp_proj / "Content";
     fs::path umap_path = content_dir / "Maps" / "TestOpenWorld.umap";
     fs::path ext_a = content_dir / "__ExternalActors__" / "Maps" / "TestOpenWorld" / "0" / "AA" / "ExtActorA.uasset";
@@ -371,21 +371,21 @@ static bool WriteStaticMeshActorPackage(const fs::path& path,
 
 } // namespace
 
-OOOVIO_TEST(OFPA_LargeScale16Cell128ActorsStreamingHysteresis) {
-    using namespace ooovio;
+OOO_TEST(OFPA_LargeScale16Cell128ActorsStreamingHysteresis) {
+    using namespace ooo;
 
     const FString prev_proj_dir = FPaths::ProjectDir();
-    fs::path tmp_proj = fs::temp_directory_path() / ("ooovio_ofpa_16cell_" + Uuid7::New().ToString());
+    fs::path tmp_proj = fs::temp_directory_path() / ("ooo_ofpa_16cell_" + Uuid7::New().ToString());
     fs::path content_dir = tmp_proj / "Content";
     fs::path umap_path = content_dir / "Maps" / "OpenWorld16.umap";
 
     // Use real Cropout StaticMeshes when present on host, otherwise self-contained binary light actors
-    const bool has_cropout = fs::is_directory(ooovio_test::CropoutRoot() + "/Content/Environment");
+    const bool has_cropout = fs::is_directory(ooo_test::CropoutRoot() + "/Content/Environment");
     bool use_cropout_meshes = false;
     if (has_cropout) {
         std::error_code ec;
         fs::create_directories(content_dir, ec);
-        fs::create_directory_symlink(ooovio_test::CropoutRoot() + "/Content/Environment",
+        fs::create_directory_symlink(ooo_test::CropoutRoot() + "/Content/Environment",
                                      content_dir / "Environment", ec);
         if (!ec) {
             use_cropout_meshes = true;

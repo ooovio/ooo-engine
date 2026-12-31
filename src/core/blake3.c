@@ -122,7 +122,7 @@ static void output_root_bytes(const Blake3Output* o, uint8_t* out, size_t out_le
     }
 }
 
-static void chunk_state_init(OoovioBlake3ChunkState* cs, const uint32_t key[8], uint64_t chunk_counter, uint32_t flags) {
+static void chunk_state_init(OooBlake3ChunkState* cs, const uint32_t key[8], uint64_t chunk_counter, uint32_t flags) {
     memcpy(cs->cv, key, 32);
     cs->chunk_counter = chunk_counter;
     memset(cs->buf, 0, sizeof(cs->buf));
@@ -131,26 +131,26 @@ static void chunk_state_init(OoovioBlake3ChunkState* cs, const uint32_t key[8], 
     cs->flags = flags;
 }
 
-static size_t chunk_state_len(const OoovioBlake3ChunkState* cs) {
-    return (size_t)OOOVIO_BLAKE3_BLOCK_LEN * cs->blocks_compressed + cs->buf_len;
+static size_t chunk_state_len(const OooBlake3ChunkState* cs) {
+    return (size_t)OOO_BLAKE3_BLOCK_LEN * cs->blocks_compressed + cs->buf_len;
 }
 
-static uint32_t chunk_state_start_flag(const OoovioBlake3ChunkState* cs) {
+static uint32_t chunk_state_start_flag(const OooBlake3ChunkState* cs) {
     return cs->blocks_compressed == 0 ? CHUNK_START : 0u;
 }
 
-static void chunk_state_update(OoovioBlake3ChunkState* cs, const uint8_t* input, size_t input_len) {
+static void chunk_state_update(OooBlake3ChunkState* cs, const uint8_t* input, size_t input_len) {
     while (input_len > 0) {
-        if (cs->buf_len == OOOVIO_BLAKE3_BLOCK_LEN) {
+        if (cs->buf_len == OOO_BLAKE3_BLOCK_LEN) {
             uint32_t out_words[16];
-            compress(cs->cv, cs->buf, OOOVIO_BLAKE3_BLOCK_LEN, cs->chunk_counter,
+            compress(cs->cv, cs->buf, OOO_BLAKE3_BLOCK_LEN, cs->chunk_counter,
                      cs->flags | chunk_state_start_flag(cs), out_words);
             memcpy(cs->cv, out_words, 32);
             cs->blocks_compressed++;
             cs->buf_len = 0;
             memset(cs->buf, 0, sizeof(cs->buf));
         }
-        size_t want = OOOVIO_BLAKE3_BLOCK_LEN - cs->buf_len;
+        size_t want = OOO_BLAKE3_BLOCK_LEN - cs->buf_len;
         size_t take = input_len < want ? input_len : want;
         memcpy(cs->buf + cs->buf_len, input, take);
         cs->buf_len = (uint8_t)(cs->buf_len + take);
@@ -159,7 +159,7 @@ static void chunk_state_update(OoovioBlake3ChunkState* cs, const uint8_t* input,
     }
 }
 
-static Blake3Output chunk_state_output(const OoovioBlake3ChunkState* cs) {
+static Blake3Output chunk_state_output(const OooBlake3ChunkState* cs) {
     Blake3Output o;
     memcpy(o.input_cv, cs->cv, 32);
     memcpy(o.block, cs->buf, 64);
@@ -181,17 +181,17 @@ static Blake3Output parent_output(const uint8_t left_cv[32], const uint8_t right
     return o;
 }
 
-static void hasher_push_cv(OoovioBlake3Hasher* self, const uint8_t cv[32]) {
+static void hasher_push_cv(OooBlake3Hasher* self, const uint8_t cv[32]) {
     memcpy(&self->cv_stack[self->cv_stack_len * 32], cv, 32);
     self->cv_stack_len++;
 }
 
-static void hasher_pop_cv(OoovioBlake3Hasher* self, uint8_t cv[32]) {
+static void hasher_pop_cv(OooBlake3Hasher* self, uint8_t cv[32]) {
     self->cv_stack_len--;
     memcpy(cv, &self->cv_stack[self->cv_stack_len * 32], 32);
 }
 
-static void hasher_add_chunk_cv(OoovioBlake3Hasher* self, uint8_t new_cv[32], uint64_t total_chunks) {
+static void hasher_add_chunk_cv(OooBlake3Hasher* self, uint8_t new_cv[32], uint64_t total_chunks) {
     while ((total_chunks & 1ULL) == 0) {
         uint8_t left[32];
         hasher_pop_cv(self, left);
@@ -202,16 +202,16 @@ static void hasher_add_chunk_cv(OoovioBlake3Hasher* self, uint8_t new_cv[32], ui
     hasher_push_cv(self, new_cv);
 }
 
-void ooovio_blake3_init(OoovioBlake3Hasher* self) {
+void ooo_blake3_init(OooBlake3Hasher* self) {
     memcpy(self->key, BLAKE3_IV, sizeof(BLAKE3_IV));
     chunk_state_init(&self->chunk, self->key, 0, 0);
     self->cv_stack_len = 0;
 }
 
-void ooovio_blake3_update(OoovioBlake3Hasher* self, const void* input_ptr, size_t input_len) {
+void ooo_blake3_update(OooBlake3Hasher* self, const void* input_ptr, size_t input_len) {
     const uint8_t* input = (const uint8_t*)input_ptr;
     while (input_len > 0) {
-        if (chunk_state_len(&self->chunk) == OOOVIO_BLAKE3_CHUNK_LEN) {
+        if (chunk_state_len(&self->chunk) == OOO_BLAKE3_CHUNK_LEN) {
             Blake3Output out = chunk_state_output(&self->chunk);
             uint8_t chunk_cv[32];
             output_chaining_value(&out, chunk_cv);
@@ -219,7 +219,7 @@ void ooovio_blake3_update(OoovioBlake3Hasher* self, const void* input_ptr, size_
             hasher_add_chunk_cv(self, chunk_cv, total_chunks);
             chunk_state_init(&self->chunk, self->key, total_chunks, self->chunk.flags);
         }
-        size_t want = OOOVIO_BLAKE3_CHUNK_LEN - chunk_state_len(&self->chunk);
+        size_t want = OOO_BLAKE3_CHUNK_LEN - chunk_state_len(&self->chunk);
         size_t take = input_len < want ? input_len : want;
         chunk_state_update(&self->chunk, input, take);
         input += take;
@@ -227,7 +227,7 @@ void ooovio_blake3_update(OoovioBlake3Hasher* self, const void* input_ptr, size_
     }
 }
 
-void ooovio_blake3_finalize(const OoovioBlake3Hasher* self, uint8_t* out, size_t out_len) {
+void ooo_blake3_finalize(const OooBlake3Hasher* self, uint8_t* out, size_t out_len) {
     Blake3Output current = chunk_state_output(&self->chunk);
     size_t parent_nodes_remaining = self->cv_stack_len;
     while (parent_nodes_remaining > 0) {
@@ -240,9 +240,9 @@ void ooovio_blake3_finalize(const OoovioBlake3Hasher* self, uint8_t* out, size_t
     output_root_bytes(&current, out, out_len);
 }
 
-void ooovio_blake3_hash(const void* input, size_t input_len, uint8_t out[32]) {
-    OoovioBlake3Hasher h;
-    ooovio_blake3_init(&h);
-    if (input && input_len > 0) ooovio_blake3_update(&h, input, input_len);
-    ooovio_blake3_finalize(&h, out, 32);
+void ooo_blake3_hash(const void* input, size_t input_len, uint8_t out[32]) {
+    OooBlake3Hasher h;
+    ooo_blake3_init(&h);
+    if (input && input_len > 0) ooo_blake3_update(&h, input, input_len);
+    ooo_blake3_finalize(&h, out, 32);
 }

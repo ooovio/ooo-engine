@@ -1,6 +1,6 @@
 # Linux Multi-Arch CUDA Validation & Profiling Playbook
 
-This guide documents building, auditing, sanitizing, and profiling `ooo-engine`'s NVIDIA CUDA compute backend (`OOOVIO_ENABLE_CUDA=ON`) across Ampere (`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`) architectures on Linux.
+This guide documents building, auditing, sanitizing, and profiling `ooo-engine`'s NVIDIA CUDA compute backend (`OOO_ENABLE_CUDA=ON`) across Ampere (`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`) architectures on Linux.
 
 ---
 

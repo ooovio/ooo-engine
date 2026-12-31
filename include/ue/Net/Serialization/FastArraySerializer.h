@@ -7,8 +7,8 @@
 #define GENERATED_USTRUCT_BODY(...) GENERATED_BODY(__VA_ARGS__)
 #endif
 
-#ifndef OOOVIO_NET_DELTA_SERIALIZE_INFO_DEFINED
-#define OOOVIO_NET_DELTA_SERIALIZE_INFO_DEFINED
+#ifndef OOO_NET_DELTA_SERIALIZE_INFO_DEFINED
+#define OOO_NET_DELTA_SERIALIZE_INFO_DEFINED
 struct FNetDeltaSerializeInfo {
     FArchive* Reader = nullptr;
     FArchive* Writer = nullptr;

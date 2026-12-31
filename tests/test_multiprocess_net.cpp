@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/vio_net.h"
-#include "ooovio/vio_net_advanced.h"
+#include "ooo/vio_net.h"
+#include "ooo/vio_net_advanced.h"
 #include "ue/Engine/World.h"
 
 #include <chrono>
@@ -11,7 +11,7 @@
 namespace {
 
 class AReplicatedTestHero : public AActor {
-    OOOVIO_DECLARE_CLASS(AReplicatedTestHero, AActor, Engine)
+    OOO_DECLARE_CLASS(AReplicatedTestHero, AActor, Engine)
 public:
     float Health = 100.0f;
     int32 Score = 0;
@@ -32,19 +32,19 @@ public:
         if (s_done) return;
         s_done = true;
         UClass* C = StaticClass();
-        ooovio::RegisterReflectedProperty<AReplicatedTestHero>(C, "Health", &AReplicatedTestHero::Health, true);
-        ooovio::RegisterReflectedProperty<AReplicatedTestHero>(C, "Score", &AReplicatedTestHero::Score, true);
-        ooovio::RegisterReflectedProperty<AReplicatedTestHero>(C, "bShieldActive", &AReplicatedTestHero::bShieldActive, true);
-        ooovio::RegisterReflectedProperty<AReplicatedTestHero>(C, "Callsign", &AReplicatedTestHero::Callsign, true);
-        ooovio::RegisterReflectedProperty<AReplicatedTestHero>(C, "AimTarget", &AReplicatedTestHero::AimTarget, true);
-        ooovio::RegisterReflectedProperty<AReplicatedTestHero>(C, "LocalOnlyCameraShake", &AReplicatedTestHero::LocalOnlyCameraShake, false);
+        ooo::RegisterReflectedProperty<AReplicatedTestHero>(C, "Health", &AReplicatedTestHero::Health, true);
+        ooo::RegisterReflectedProperty<AReplicatedTestHero>(C, "Score", &AReplicatedTestHero::Score, true);
+        ooo::RegisterReflectedProperty<AReplicatedTestHero>(C, "bShieldActive", &AReplicatedTestHero::bShieldActive, true);
+        ooo::RegisterReflectedProperty<AReplicatedTestHero>(C, "Callsign", &AReplicatedTestHero::Callsign, true);
+        ooo::RegisterReflectedProperty<AReplicatedTestHero>(C, "AimTarget", &AReplicatedTestHero::AimTarget, true);
+        ooo::RegisterReflectedProperty<AReplicatedTestHero>(C, "LocalOnlyCameraShake", &AReplicatedTestHero::LocalOnlyCameraShake, false);
     }
 };
 
 } // namespace
 
-OOOVIO_TEST(MultiProc_UPropertyReplicatedEncryptedUdpSync) {
-    using namespace ooovio;
+OOO_TEST(MultiProc_UPropertyReplicatedEncryptedUdpSync) {
+    using namespace ooo;
     AReplicatedTestHero::EnsurePropsRegistered();
 
     UWorld* server_world = NewObject<UWorld>(nullptr, TEXT("NetServerWorld"));
@@ -127,8 +127,8 @@ OOOVIO_TEST(MultiProc_UPropertyReplicatedEncryptedUdpSync) {
     server_drv->CloseUdp();
 }
 
-OOOVIO_TEST(MultiProc_AutoProxySpawnAndPredictionConvergence) {
-    using namespace ooovio;
+OOO_TEST(MultiProc_AutoProxySpawnAndPredictionConvergence) {
+    using namespace ooo;
 
     UWorld* server_world = NewObject<UWorld>(nullptr, TEXT("AutoProxySrvWorld"));
     UWorld* client_world = NewObject<UWorld>(nullptr, TEXT("AutoProxyCliWorld"));

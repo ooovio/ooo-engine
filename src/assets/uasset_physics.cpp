@@ -1,6 +1,6 @@
-#include "ooovio/uasset_physics.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/uasset_reader.h"
+#include "ooo/uasset_physics.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/uasset_reader.h"
 
 #include <algorithm>
 #include <cctype>
@@ -9,7 +9,7 @@
 #include <fstream>
 #include <unordered_map>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -590,4 +590,4 @@ FVioRagdollHandle SpawnRagdollFromPhysicsAsset(VioArticulatedWorld& world,
     return handle;
 }
 
-} // namespace ooovio
+} // namespace ooo

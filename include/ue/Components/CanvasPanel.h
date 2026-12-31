@@ -3,7 +3,7 @@
 #include "Components/CanvasPanelSlot.h"
 
 class UCanvasPanel : public UPanelWidget {
-    OOOVIO_DECLARE_CLASS(UCanvasPanel, UPanelWidget, UMG)
+    OOO_DECLARE_CLASS(UCanvasPanel, UPanelWidget, UMG)
 public:
     std::shared_ptr<FVioCanvasPanel> VioCanvas;
 
@@ -28,7 +28,7 @@ protected:
     virtual UPanelSlot* CreateSlotForContent(UObject* ContentObj) override {
         UCanvasPanelSlot* CanvasSlot = NewObject<UCanvasPanelSlot>(this);
         if (VioCanvas) {
-            std::shared_ptr<FVioWidget> ChildVio = ::ooovio::ui_detail::ExtractVioWidget(ContentObj);
+            std::shared_ptr<FVioWidget> ChildVio = ::ooo::ui_detail::ExtractVioWidget(ContentObj);
             VioCanvas->AddSlot(std::move(ChildVio),
                                CanvasSlot->LayoutData.Anchors.ToVioAnchors(),
                                CanvasSlot->LayoutData.Offsets,

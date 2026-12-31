@@ -1,6 +1,6 @@
 #include "test_framework.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uht.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uht.h"
 #include "ue/Components/SphereComponent.h"
 #include "ue/Components/SkeletalMeshComponent.h"
 #include "ue/Curves/CurveFloat.h"
@@ -8,7 +8,7 @@
 #include "ue/SkeletalMeshComponentBudgeted.h"
 #include "ue/AI/BehaviorTree.h"
 #include "ue/BrainComponent.h"
-#include "ooovio/vio_anim_ext.h"
+#include "ooo/vio_anim_ext.h"
 #include "ue/Engine/AssetManager.h"
 #include "ue/Engine/DataTable.h"
 #include "ue/Engine/World.h"
@@ -28,7 +28,7 @@ namespace {
 
 struct FTestAttr { float Base = 0.0f; };
 class UTestAttrHolder : public UObject {
-    OOOVIO_DECLARE_CLASS(UTestAttrHolder, UObject, Test)
+    OOO_DECLARE_CLASS(UTestAttrHolder, UObject, Test)
 public:
     FTestAttr Health{100.0f};
     FTestAttr Rage{25.0f};
@@ -40,19 +40,19 @@ struct FTestMonsterRow : public FTableRowBase {
     float SpawnCost = 5.0f;
     float KillReward = 20.0f;
 
-    static void _ooovio_apply_struct_props(
+    static void _ooo_apply_struct_props(
         FTestMonsterRow& Dst,
-        const std::unordered_map<std::string, ooovio::FReflectedPropValue>& Props) {
-        if (auto it = Props.find("MonsterId"); it != Props.end()) ooovio::AssignReflectedField(Dst.MonsterId, it->second);
-        if (auto it = Props.find("Weight"); it != Props.end()) ooovio::AssignReflectedField(Dst.Weight, it->second);
-        if (auto it = Props.find("SpawnCost"); it != Props.end()) ooovio::AssignReflectedField(Dst.SpawnCost, it->second);
-        if (auto it = Props.find("KillReward"); it != Props.end()) ooovio::AssignReflectedField(Dst.KillReward, it->second);
+        const std::unordered_map<std::string, ooo::FReflectedPropValue>& Props) {
+        if (auto it = Props.find("MonsterId"); it != Props.end()) ooo::AssignReflectedField(Dst.MonsterId, it->second);
+        if (auto it = Props.find("Weight"); it != Props.end()) ooo::AssignReflectedField(Dst.Weight, it->second);
+        if (auto it = Props.find("SpawnCost"); it != Props.end()) ooo::AssignReflectedField(Dst.SpawnCost, it->second);
+        if (auto it = Props.find("KillReward"); it != Props.end()) ooo::AssignReflectedField(Dst.KillReward, it->second);
     }
 };
 
 } // namespace
 
-OOOVIO_TEST(ARCombat_ProjectileTickFlyOverlapAndVfx) {
+OOO_TEST(ARCombat_ProjectileTickFlyOverlapAndVfx) {
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("ARCombatProjWorld"));
 
     // Spawn a solid target wall at X=200
@@ -97,10 +97,10 @@ OOOVIO_TEST(ARCombat_ProjectileTickFlyOverlapAndVfx) {
     CHECK(vfx->GetActiveParticleCount() > 0);
 }
 
-OOOVIO_TEST(ARCombat_TypedDataTableUhtStructAndEqsRing) {
-    // 1. Verify UHT emits _ooovio_apply_struct_props for USTRUCT()
-    fs::path tmp_hdr = fs::temp_directory_path() / "ooovio_test_ustruct_row.h";
-    fs::path tmp_gen = fs::temp_directory_path() / "ooovio_test_ustruct_row.generated.h";
+OOO_TEST(ARCombat_TypedDataTableUhtStructAndEqsRing) {
+    // 1. Verify UHT emits _ooo_apply_struct_props for USTRUCT()
+    fs::path tmp_hdr = fs::temp_directory_path() / "ooo_test_ustruct_row.h";
+    fs::path tmp_gen = fs::temp_directory_path() / "ooo_test_ustruct_row.generated.h";
     {
         std::ofstream ofs(tmp_hdr);
         ofs << "#pragma once\n#include \"Engine/DataTable.h\"\n"
@@ -113,14 +113,14 @@ OOOVIO_TEST(ARCombat_TypedDataTableUhtStructAndEqsRing) {
             << "#endif\n"
             << "};\n";
     }
-    auto ur = ooovio::RunUhtOnHeader(tmp_hdr.string(), tmp_gen.string(), "TestMod");
+    auto ur = ooo::RunUhtOnHeader(tmp_hdr.string(), tmp_gen.string(), "TestMod");
     CHECK(ur.ok && ur.generated);
     CHECK_EQ(ur.structs.size(), size_t(1));
     CHECK_EQ(ur.structs[0].properties.size(), size_t(2));
     {
         std::ifstream ifs(tmp_gen);
         std::string gen_txt((std::istreambuf_iterator<char>(ifs)), {});
-        CHECK(gen_txt.find("_ooovio_apply_struct_props") != std::string::npos);
+        CHECK(gen_txt.find("_ooo_apply_struct_props") != std::string::npos);
         CHECK(gen_txt.find("AssignReflectedField(_Dst.MonsterId") != std::string::npos);
         CHECK(gen_txt.find("EditorDisplayName") == std::string::npos);
     }
@@ -157,8 +157,8 @@ OOOVIO_TEST(ARCombat_TypedDataTableUhtStructAndEqsRing) {
 
     // 4. Verify TFieldIterator<FStructProperty> + ContainerPtrToValuePtr on UCLASS reflected struct members
     UClass* holder_cls = UTestAttrHolder::StaticClass();
-    ooovio::RegisterReflectedProperty(holder_cls, "Health", &UTestAttrHolder::Health, true);
-    ooovio::RegisterReflectedProperty(holder_cls, "Rage", &UTestAttrHolder::Rage, false);
+    ooo::RegisterReflectedProperty(holder_cls, "Health", &UTestAttrHolder::Health, true);
+    ooo::RegisterReflectedProperty(holder_cls, "Rage", &UTestAttrHolder::Rage, false);
     auto* holder = NewObject<UTestAttrHolder>(world, TEXT("TestAttrHolder"));
     int struct_props_found = 0;
     FTestAttr* ptr_health = nullptr;
@@ -184,10 +184,10 @@ OOOVIO_TEST(ARCombat_TypedDataTableUhtStructAndEqsRing) {
     CHECK(muzzle_loc.Z > 90.0);
 }
 
-OOOVIO_TEST(ARCombat_RealActionRoguelikeMannyAndDataTableAssets) {
-    const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
+OOO_TEST(ARCombat_RealActionRoguelikeMannyAndDataTableAssets) {
+    const std::string ar_root = ooo_test::ActionRoguelikeRoot();
     std::error_code ec;
-    if (!fs::is_directory(ar_root + "/Content", ec)) OOOVIO_SKIP_TEST("optional sample project not present");
+    if (!fs::is_directory(ar_root + "/Content", ec)) OOO_SKIP_TEST("optional sample project not present");
 
     FPaths::SetProjectDir(FString(ar_root.c_str()));
 
@@ -229,23 +229,23 @@ struct FTestDirectorStruct {
     FRuntimeFloatCurve CreditsGainCurve;
     TObjectPtr<UDataTable> MonsterTable;
 
-    static void _ooovio_apply_struct_props(FTestDirectorStruct& Dst,
-                                           const std::unordered_map<std::string, ooovio::FReflectedPropValue>& Props) {
-        if (auto it = Props.find("StartingCredits"); it != Props.end()) ooovio::AssignReflectedField(Dst.StartingCredits, it->second);
-        if (auto it = Props.find("TickInterval"); it != Props.end()) ooovio::AssignReflectedField(Dst.TickInterval, it->second);
-        if (auto it = Props.find("CreditsGainCurve"); it != Props.end()) ooovio::AssignReflectedField(Dst.CreditsGainCurve, it->second);
-        if (auto it = Props.find("MonsterTable"); it != Props.end()) ooovio::AssignReflectedField(Dst.MonsterTable, it->second);
+    static void _ooo_apply_struct_props(FTestDirectorStruct& Dst,
+                                           const std::unordered_map<std::string, ooo::FReflectedPropValue>& Props) {
+        if (auto it = Props.find("StartingCredits"); it != Props.end()) ooo::AssignReflectedField(Dst.StartingCredits, it->second);
+        if (auto it = Props.find("TickInterval"); it != Props.end()) ooo::AssignReflectedField(Dst.TickInterval, it->second);
+        if (auto it = Props.find("CreditsGainCurve"); it != Props.end()) ooo::AssignReflectedField(Dst.CreditsGainCurve, it->second);
+        if (auto it = Props.find("MonsterTable"); it != Props.end()) ooo::AssignReflectedField(Dst.MonsterTable, it->second);
     }
 };
 
 class ATestDirectorHostActor : public AActor {
-    OOOVIO_DECLARE_CLASS(ATestDirectorHostActor, AActor, TestARCombat)
+    OOO_DECLARE_CLASS(ATestDirectorHostActor, AActor, TestARCombat)
 public:
     TArray<FTestDirectorStruct> Directors;
 };
 
 class ATestAutoBotController : public AAIController {
-    OOOVIO_DECLARE_CLASS(ATestAutoBotController, AAIController, TestARCombat)
+    OOO_DECLARE_CLASS(ATestAutoBotController, AAIController, TestARCombat)
 public:
     bool bCustomBeginPlayRan = false;
     void BeginPlay() override {
@@ -255,7 +255,7 @@ public:
 };
 
 class ATestBudgetBotCharacter : public ACharacter {
-    OOOVIO_DECLARE_CLASS(ATestBudgetBotCharacter, ACharacter, TestARCombat)
+    OOO_DECLARE_CLASS(ATestBudgetBotCharacter, ACharacter, TestARCombat)
 public:
     ATestBudgetBotCharacter()
         : ACharacter(FObjectInitializer::Get().SetDefaultSubobjectClass<USkeletalMeshComponentBudgeted>(ACharacter::MeshComponentName)) {
@@ -266,43 +266,43 @@ public:
 
 } // namespace
 
-OOOVIO_TEST(ARCombat_TArrayStructReflectionAndMontageAndBotAutoPossess) {
+OOO_TEST(ARCombat_TArrayStructReflectionAndMontageAndBotAutoPossess) {
     // 1. Verify TArray<USTRUCT> + nested FRuntimeFloatCurve reflection
     UClass* host_cls = ATestDirectorHostActor::StaticClass();
-    ooovio::RegisterReflectedProperty(host_cls, "Directors", &ATestDirectorHostActor::Directors);
+    ooo::RegisterReflectedProperty(host_cls, "Directors", &ATestDirectorHostActor::Directors);
 
     auto* host = NewObject<ATestDirectorHostActor>(nullptr, TEXT("DirectorHost"));
-    ooovio::FReflectedPropValue k0;
-    k0.kind = ooovio::EReflectedValueKind::Map;
-    k0.map_val["Time"] = ooovio::FReflectedPropValue::MakeFloat(0.0f);
-    k0.map_val["Value"] = ooovio::FReflectedPropValue::MakeFloat(4.0f);
-    ooovio::FReflectedPropValue k1;
-    k1.kind = ooovio::EReflectedValueKind::Map;
-    k1.map_val["Time"] = ooovio::FReflectedPropValue::MakeFloat(10.0f);
-    k1.map_val["Value"] = ooovio::FReflectedPropValue::MakeFloat(14.0f);
-    ooovio::FReflectedPropValue keys_arr;
-    keys_arr.kind = ooovio::EReflectedValueKind::Array;
+    ooo::FReflectedPropValue k0;
+    k0.kind = ooo::EReflectedValueKind::Map;
+    k0.map_val["Time"] = ooo::FReflectedPropValue::MakeFloat(0.0f);
+    k0.map_val["Value"] = ooo::FReflectedPropValue::MakeFloat(4.0f);
+    ooo::FReflectedPropValue k1;
+    k1.kind = ooo::EReflectedValueKind::Map;
+    k1.map_val["Time"] = ooo::FReflectedPropValue::MakeFloat(10.0f);
+    k1.map_val["Value"] = ooo::FReflectedPropValue::MakeFloat(14.0f);
+    ooo::FReflectedPropValue keys_arr;
+    keys_arr.kind = ooo::EReflectedValueKind::Array;
     keys_arr.array_val = {k0, k1};
-    ooovio::FReflectedPropValue editor_curve;
-    editor_curve.kind = ooovio::EReflectedValueKind::Map;
+    ooo::FReflectedPropValue editor_curve;
+    editor_curve.kind = ooo::EReflectedValueKind::Map;
     editor_curve.map_val["Keys"] = keys_arr;
-    ooovio::FReflectedPropValue runtime_curve;
-    runtime_curve.kind = ooovio::EReflectedValueKind::Map;
+    ooo::FReflectedPropValue runtime_curve;
+    runtime_curve.kind = ooo::EReflectedValueKind::Map;
     runtime_curve.map_val["EditorCurveData"] = editor_curve;
 
-    ooovio::FReflectedPropValue dir_elem;
-    dir_elem.kind = ooovio::EReflectedValueKind::Map;
-    dir_elem.map_val["StartingCredits"] = ooovio::FReflectedPropValue::MakeFloat(15.0f);
-    dir_elem.map_val["TickInterval"] = ooovio::FReflectedPropValue::MakeFloat(0.5f);
+    ooo::FReflectedPropValue dir_elem;
+    dir_elem.kind = ooo::EReflectedValueKind::Map;
+    dir_elem.map_val["StartingCredits"] = ooo::FReflectedPropValue::MakeFloat(15.0f);
+    dir_elem.map_val["TickInterval"] = ooo::FReflectedPropValue::MakeFloat(0.5f);
     dir_elem.map_val["CreditsGainCurve"] = runtime_curve;
 
-    ooovio::FReflectedPropValue dirs_arr;
-    dirs_arr.kind = ooovio::EReflectedValueKind::Array;
+    ooo::FReflectedPropValue dirs_arr;
+    dirs_arr.kind = ooo::EReflectedValueKind::Array;
     dirs_arr.array_val.push_back(dir_elem);
 
-    std::unordered_map<std::string, ooovio::FReflectedPropValue> props;
+    std::unordered_map<std::string, ooo::FReflectedPropValue> props;
     props["Directors"] = dirs_arr;
-    CHECK(ooovio::ApplyReflectedProperties(host, props) >= 1);
+    CHECK(ooo::ApplyReflectedProperties(host, props) >= 1);
     CHECK_EQ(host->Directors.Num(), 1);
     CHECK_NEAR(host->Directors[0].StartingCredits, 15.0f, 1e-4f);
     CHECK_NEAR(host->Directors[0].TickInterval, 0.5f, 1e-4f);
@@ -343,7 +343,7 @@ OOOVIO_TEST(ARCombat_TArrayStructReflectionAndMontageAndBotAutoPossess) {
     montage->AddSection(0.0f, 0.60f);
 
     bool notify_fired = false;
-    montage->Notifies.Add(FAnimNotifyEvent(0.20f, [&](USkeletalMeshComponent*, const ooovio::Uuid7&) {
+    montage->Notifies.Add(FAnimNotifyEvent(0.20f, [&](USkeletalMeshComponent*, const ooo::Uuid7&) {
         notify_fired = true;
     }));
 

@@ -1,10 +1,10 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/vio_vsm.h"
+#include "ooo/engine_paths.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/vio_vsm.h"
 
 #include <cmath>
 #include <filesystem>
@@ -12,8 +12,8 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(P4_Dx12AndCudaStructuralAndKernelParityValidation) {
-    using namespace ooovio;
+OOO_TEST(P4_Dx12AndCudaStructuralAndKernelParityValidation) {
+    using namespace ooo;
 
     std::string dx12_report;
     CHECK(ValidateDX12ShaderParity(&dx12_report));
@@ -37,15 +37,15 @@ OOOVIO_TEST(P4_Dx12AndCudaStructuralAndKernelParityValidation) {
     CHECK(cuda_report.find("foreign_leak=NONE") != std::string::npos);
 
     // Verify cross-platform CI build scripts exist
-    const fs::path root = ooovio::ResolveEngineRootPath();
+    const fs::path root = ooo::ResolveEngineRootPath();
     CHECK(fs::is_regular_file(root / "scripts" / "build_dx12_win64.ps1"));
     CHECK(fs::is_regular_file(root / "scripts" / "build_cuda_linux.sh"));
     CHECK(fs::file_size(root / "scripts" / "build_dx12_win64.ps1") > 200u);
     CHECK(fs::file_size(root / "scripts" / "build_cuda_linux.sh") > 200u);
 }
 
-OOOVIO_TEST(P4_CudaCpuReferenceParityForVsmSvgfAndParticleSim) {
-    using namespace ooovio;
+OOO_TEST(P4_CudaCpuReferenceParityForVsmSvgfAndParticleSim) {
+    using namespace ooo;
 
     // 1. VSM Page Marking CPU Reference Parity
     GpuFrameConstants frame{};
@@ -137,7 +137,7 @@ OOOVIO_TEST(P4_CudaCpuReferenceParityForVsmSvgfAndParticleSim) {
     CpuReferenceParticleSim(sp, cpu_p);
     CHECK_NEAR(cpu_p[0].vel_life[3], 0.0f, 1e-6f); // expired!
 
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     if (rhi && rhi->Initialize(128, 128, true, nullptr)) {
         CHECK(rhi->SimulateGpuParticles(sp, gpu_p));
         for (uint32_t i = 0; i < sp.count; ++i) {

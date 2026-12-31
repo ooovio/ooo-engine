@@ -4,7 +4,7 @@
 #include "Camera/CameraComponent.h"
 
 class ACameraActor : public AActor {
-    OOOVIO_DECLARE_CLASS(ACameraActor, AActor, Engine)
+    OOO_DECLARE_CLASS(ACameraActor, AActor, Engine)
 public:
     UCameraComponent* CameraComponent = nullptr;
 

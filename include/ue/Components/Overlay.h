@@ -3,7 +3,7 @@
 #include "Blueprint/UserWidget.h"
 
 class UOverlaySlot : public UPanelSlot {
-    OOOVIO_DECLARE_CLASS(UOverlaySlot, UPanelSlot, UMG)
+    OOO_DECLARE_CLASS(UOverlaySlot, UPanelSlot, UMG)
 public:
     FMargin Padding;
     EHorizontalAlignment HorizontalAlignment = HAlign_Left;
@@ -49,7 +49,7 @@ public:
 };
 
 class UOverlay : public UPanelWidget {
-    OOOVIO_DECLARE_CLASS(UOverlay, UPanelWidget, UMG)
+    OOO_DECLARE_CLASS(UOverlay, UPanelWidget, UMG)
 public:
     std::shared_ptr<FVioOverlay> VioOverlay;
 
@@ -74,7 +74,7 @@ protected:
     virtual UPanelSlot* CreateSlotForContent(UObject* ContentObj) override {
         UOverlaySlot* OverlaySlot = NewObject<UOverlaySlot>(this);
         if (VioOverlay) {
-            std::shared_ptr<FVioWidget> ChildVio = ::ooovio::ui_detail::ExtractVioWidget(ContentObj);
+            std::shared_ptr<FVioWidget> ChildVio = ::ooo::ui_detail::ExtractVioWidget(ContentObj);
             VioOverlay->AddSlot(std::move(ChildVio),
                                 OverlaySlot->Padding,
                                 OverlaySlot->HorizontalAlignment,

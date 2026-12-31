@@ -1,19 +1,19 @@
 #include "test_framework.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/vio_particles.h"
-#include "ooovio/vio_cloth_fracture.h"
-#include "ooovio/vio_streaming.h"
-#include "ooovio/vio_framework_ext.h"
-#include "ooovio/vio_net.h"
-#include "ooovio/audio.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/mcp_server.h"
-#include "ooovio/vio_ui.h"
+#include "ooo/telemetry.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/material_compiler.h"
+#include "ooo/vio_particles.h"
+#include "ooo/vio_cloth_fracture.h"
+#include "ooo/vio_streaming.h"
+#include "ooo/vio_framework_ext.h"
+#include "ooo/vio_net.h"
+#include "ooo/audio.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/mcp_server.h"
+#include "ooo/vio_ui.h"
 #include "ue/Engine/World.h"
 #include "ue/Engine/StaticMesh.h"
 #include "ue/Components/StaticMeshComponent.h"
@@ -37,10 +37,10 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(Front1_NestedUmgMainHudAndTexturedHudQuad) {
-    using namespace ooovio;
+OOO_TEST(Front1_NestedUmgMainHudAndTexturedHudQuad) {
+    using namespace ooo;
     const FString prev_proj = FPaths::ProjectDir();
-    const fs::path ar_root = ooovio_test::ActionRoguelikeRoot();
+    const fs::path ar_root = ooo_test::ActionRoguelikeRoot();
     if (fs::is_directory(ar_root / "Content")) {
         FPaths::SetProjectDir(FString(ar_root.string()));
         const fs::path hud_path = ar_root / "Content/ActionRoguelike/UI/Main_HUD.uasset";
@@ -93,10 +93,10 @@ OOOVIO_TEST(Front1_NestedUmgMainHudAndTexturedHudQuad) {
     FPaths::SetProjectDir(prev_proj);
 }
 
-OOOVIO_TEST(Front2_NiagaraRibbonMeshCurvesAndStaticSwitchPermutations) {
-    using namespace ooovio;
+OOO_TEST(Front2_NiagaraRibbonMeshCurvesAndStaticSwitchPermutations) {
+    using namespace ooo;
     const FString prev_proj = FPaths::ProjectDir();
-    const fs::path ar_root = ooovio_test::ActionRoguelikeRoot();
+    const fs::path ar_root = ooo_test::ActionRoguelikeRoot();
     if (fs::is_directory(ar_root / "Content")) {
         FPaths::SetProjectDir(FString(ar_root.string()));
 
@@ -174,8 +174,8 @@ OOOVIO_TEST(Front2_NiagaraRibbonMeshCurvesAndStaticSwitchPermutations) {
     FPaths::SetProjectDir(prev_proj);
 }
 
-OOOVIO_TEST(Front3_OpenWorldVehicleOfpaHlodLandscapeVolCloudsAndGas) {
-    using namespace ooovio;
+OOO_TEST(Front3_OpenWorldVehicleOfpaHlodLandscapeVolCloudsAndGas) {
+    using namespace ooo;
     auto world = std::make_unique<UWorld>();
 
     // 1. Multi-LOD rolling valley ULandscapeComponent (65x65 over 6400x6400 cm)
@@ -389,7 +389,7 @@ OOOVIO_TEST(Front3_OpenWorldVehicleOfpaHlodLandscapeVolCloudsAndGas) {
             CHECK(renderer.RenderWorld(world.get(), nullptr, nullptr, fm));
         }
         CHECK(fm.render_ms < 80.0);
-        const std::string out_png = ooovio_test::ArtifactDir() + "/openworld_vehicle_gas_showcase.png";
+        const std::string out_png = ooo_test::ArtifactDir() + "/openworld_vehicle_gas_showcase.png";
         CHECK(renderer.SaveScreenshotPNG(out_png));
         std::vector<uint8_t> rgba;
         int rw = 0, rh = 0;
@@ -410,8 +410,8 @@ OOOVIO_TEST(Front3_OpenWorldVehicleOfpaHlodLandscapeVolCloudsAndGas) {
     ClearUIViewport();
 }
 
-OOOVIO_TEST(Front4_MultiProcessUdpReplicationAndDx12CudaParity) {
-    using namespace ooovio;
+OOO_TEST(Front4_MultiProcessUdpReplicationAndDx12CudaParity) {
+    using namespace ooo;
 
     // 1. Verify encrypted UDP Remote-to-Local actor UUIDv7 alias replication + TX/RX counters
     auto server_world = std::make_unique<UWorld>();
@@ -545,8 +545,8 @@ OOOVIO_TEST(Front4_MultiProcessUdpReplicationAndDx12CudaParity) {
     CHECK(cuda_report.find("12/12 kernels") != std::string::npos);
 }
 
-OOOVIO_TEST(Front5_McpAutonomousAgentTools) {
-    using namespace ooovio;
+OOO_TEST(Front5_McpAutonomousAgentTools) {
+    using namespace ooo;
     McpServer server;
     McpServerConfig cfg{};
     cfg.headless = true;
@@ -582,13 +582,13 @@ OOOVIO_TEST(Front5_McpAutonomousAgentTools) {
         R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"camera_set_view","arguments":{"location":[-320,0,120],"look_at":[0,0,80]}}})");
     CHECK(cam_resp.find("\\\"ok\\\":true") != std::string::npos);
 
-    const std::string before_png = ooovio_test::TempFilePath("ooovio_t_mat_before.png");
-    const std::string after_png = ooovio_test::TempFilePath("ooovio_t_mat_after.png");
-    const std::string pt_png = ooovio_test::TempFilePath("ooovio_t_pt.png");
+    const std::string before_png = ooo_test::TempFilePath("ooo_t_mat_before.png");
+    const std::string after_png = ooo_test::TempFilePath("ooo_t_mat_after.png");
+    const std::string pt_png = ooo_test::TempFilePath("ooo_t_pt.png");
     if (server.GetRenderer() && server.GetRenderer()->Device()) {
         const std::string mat_call = std::string(R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"material_live_update_and_diff","arguments":{"actor_id":")") +
-            aid + R"(","vectors":{"BaseColor":[0.95,0.15,0.10,1.0]},"before_path":")" + ooovio::Telemetry::EscapeJson(before_png) +
-            R"(","after_path":")" + ooovio::Telemetry::EscapeJson(after_png) + R"("}}})";
+            aid + R"(","vectors":{"BaseColor":[0.95,0.15,0.10,1.0]},"before_path":")" + ooo::Telemetry::EscapeJson(before_png) +
+            R"(","after_path":")" + ooo::Telemetry::EscapeJson(after_png) + R"("}}})";
         const std::string mat_resp = server.HandleJsonRpcMessage(mat_call);
         CHECK(mat_resp.find("\\\"ok\\\":true") != std::string::npos);
         CHECK(mat_resp.find("ssim") != std::string::npos);
@@ -597,7 +597,7 @@ OOOVIO_TEST(Front5_McpAutonomousAgentTools) {
     // 4. playtest_run deterministic sequence with world_tick + capture + assert_actor + assert_perf!
     const std::string pt_call = std::string(R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"playtest_run","arguments":{"steps":[)") +
         R"({"op":"world_tick","dt":0.016,"steps":4},)" +
-        R"({"op":"capture","output_path":")" + ooovio::Telemetry::EscapeJson(pt_png) + R"("},)" +
+        R"({"op":"capture","output_path":")" + ooo::Telemetry::EscapeJson(pt_png) + R"("},)" +
         R"({"op":"assert_actor","actor_id":")" + aid + R"(","exists":true,"near":[0,0,80],"max_dist_cm":10.0},)" +
         R"({"op":"assert_perf","max_frame_ms":200.0}]}}})";
     const std::string pt_resp = server.HandleJsonRpcMessage(pt_call);

@@ -5,8 +5,8 @@
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "NiagaraComponent.h"
 
-#ifndef OOOVIO_EATTACHLOCATION_DEFINED
-#define OOOVIO_EATTACHLOCATION_DEFINED
+#ifndef OOO_EATTACHLOCATION_DEFINED
+#define OOO_EATTACHLOCATION_DEFINED
 namespace EAttachLocation {
 enum Type : uint8 {
     KeepRelativeOffset = 0,
@@ -18,7 +18,7 @@ enum Type : uint8 {
 #endif
 
 class UNiagaraFunctionLibrary : public UBlueprintFunctionLibrary {
-    OOOVIO_DECLARE_CLASS(UNiagaraFunctionLibrary, UBlueprintFunctionLibrary, Niagara)
+    OOO_DECLARE_CLASS(UNiagaraFunctionLibrary, UBlueprintFunctionLibrary, Niagara)
 public:
     static UNiagaraComponent* SpawnSystemAtLocation(const UObject* WorldContextObject,
                                                     UNiagaraSystem* SystemTemplate,

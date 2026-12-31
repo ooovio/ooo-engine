@@ -1,15 +1,15 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/vio_dynamic_mesh.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_sdf_gi.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/material_compiler.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/vio_dynamic_mesh.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_sdf_gi.h"
 
 #include "ue/Dom/JsonObject.h"
 #include "ue/Engine/World.h"
@@ -37,9 +37,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave8ArtifactDirA = ooovio_test::ArtifactDir();
+static const std::string kWave8ArtifactDirA = ooo_test::ArtifactDir();
 
 GpuMat4 MulMat4W8A(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -191,7 +191,7 @@ void BuildCheckerTexW8A(int size, uint8_t r0, uint8_t g0, uint8_t b0,
 
 bool RunMcpSubprocessW8(const std::vector<std::string>& requests, std::vector<std::string>& out_lines,
                         int width = 1280, int height = 720) {
-    return ooovio_test::RunMcpSubprocess(requests, out_lines, width, height);
+    return ooo_test::RunMcpSubprocess(requests, out_lines, width, height);
 }
 
 
@@ -216,9 +216,9 @@ TSharedPtr<FJsonObject> ParseToolPayloadW8(const std::string& rpc_line) {
 // ============================================================================
 // 1. Wave 8 Track 1a: Cropout AAA Welded Island, Turquoise Ocean & Live UMG
 // ============================================================================
-OOOVIO_TEST(Wave8_Track1_CropoutAAAIslandAndOcean) {
-    const std::string uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
-    if (!fs::exists(uproj)) OOOVIO_SKIP_TEST("optional sample project not present");
+OOO_TEST(Wave8_Track1_CropoutAAAIslandAndOcean) {
+    const std::string uproj = ooo_test::CropoutRoot() + "/CropoutSampleProject.uproject";
+    if (!fs::exists(uproj)) OOO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave8ArtifactDirA) + "/wave8_track1_cropout_aaa_island_ocean.png";
     std::vector<std::string> reqs = {
@@ -241,7 +241,7 @@ OOOVIO_TEST(Wave8_Track1_CropoutAAAIslandAndOcean) {
 // ============================================================================
 // 2. Wave 8 Track 1b: DynamicMesh Watertight Island Welding Unit Test
 // ============================================================================
-OOOVIO_TEST(Wave8_Track1_DynamicMeshIslandWeldingUnit) {
+OOO_TEST(Wave8_Track1_DynamicMeshIslandWeldingUnit) {
     UVioDynamicMeshComponent* dmc = NewObject<UVioDynamicMeshComponent>();
     dmc->bAutoCommitOnEdit = false;
 
@@ -283,7 +283,7 @@ OOOVIO_TEST(Wave8_Track1_DynamicMeshIslandWeldingUnit) {
 // ============================================================================
 // 3. Wave 8 Track 2: Smooth Spatial-Hashed Sparse Brick SDF GI + Bilateral Denoiser
 // ============================================================================
-OOOVIO_TEST(Wave8_Track2_SmoothSpatialHashedSparseSdfGi) {
+OOO_TEST(Wave8_Track2_SmoothSpatialHashedSparseSdfGi) {
     std::vector<SdfPrimitiveInput> prims;
     SdfPrimitiveInput floor_p;
     floor_p.type = ESdfPrimitiveType::Box;
@@ -329,8 +329,8 @@ OOOVIO_TEST(Wave8_Track2_SmoothSpatialHashedSparseSdfGi) {
     }
     CHECK(cache.ProbeCount() >= 40u);
 
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track2_SmoothSpatialHashedSparseSdfGi");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track2_SmoothSpatialHashedSparseSdfGi");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     CHECK(dev->UploadSparseSdfAndRadianceCache(sdf, cache));
 
@@ -382,9 +382,9 @@ OOOVIO_TEST(Wave8_Track2_SmoothSpatialHashedSparseSdfGi) {
 // ============================================================================
 // 4. Wave 8 Track 3a: Metal 3 Uber-Material VisBuf (Textures + CSM + Tile Classify + Depth Resolve)
 // ============================================================================
-OOOVIO_TEST(Wave8_Track3_MetalUberVisBufTexturesShadowsDepth) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track3_MetalUberVisBufTexturesShadowsDepth");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+OOO_TEST(Wave8_Track3_MetalUberVisBufTexturesShadowsDepth) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave8_Track3_MetalUberVisBufTexturesShadowsDepth");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     CHECK(dev->SupportsVisibilityBuffer());
     dev->SetVisibilityBufferEnabled(true);
@@ -516,8 +516,8 @@ OOOVIO_TEST(Wave8_Track3_MetalUberVisBufTexturesShadowsDepth) {
 // ============================================================================
 // 5. Wave 8 Track 3b: Vulkan 1.3 Visibility Buffer Parity (SW Raster + Tile Classify + Shade)
 // ============================================================================
-OOOVIO_TEST(Wave8_Track3_Vulkan13VisBufParity) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track3_Vulkan13VisBufParity");
+OOO_TEST(Wave8_Track3_Vulkan13VisBufParity) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track3_Vulkan13VisBufParity");
     auto dev = CreateVulkanRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     const auto vk_stats = GetVulkanRuntimeStats(dev.get());
@@ -602,8 +602,8 @@ OOOVIO_TEST(Wave8_Track3_Vulkan13VisBufParity) {
 // ============================================================================
 // 6. Wave 8 Track 4a: Vulkan 1.3 3D Fluid Plume (CLAMP_TO_EDGE + Curl Turbulence, ZERO Top Ring!)
 // ============================================================================
-OOOVIO_TEST(Wave8_Track4_Vulkan13FluidCleanNoTopRing) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track4_Vulkan13FluidCleanNoTopRing");
+OOO_TEST(Wave8_Track4_Vulkan13FluidCleanNoTopRing) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track4_Vulkan13FluidCleanNoTopRing");
     auto dev = CreateVulkanRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     const auto vk_stats = GetVulkanRuntimeStats(dev.get());
@@ -670,8 +670,8 @@ OOOVIO_TEST(Wave8_Track4_Vulkan13FluidCleanNoTopRing) {
 // ============================================================================
 // 7. Wave 8 Track 4b: Vulkan 1.3 Live 1,024 Clustered Lights + Omnidirectional Point Shadows
 // ============================================================================
-OOOVIO_TEST(Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows");
+OOO_TEST(Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows");
     auto dev = CreateVulkanRHIDevice();
     CHECK(dev && dev->Initialize(1280, 720, true, nullptr));
     const auto vk_stats = GetVulkanRuntimeStats(dev.get());
@@ -810,10 +810,10 @@ OOOVIO_TEST(Wave8_Track4_Vulkan13ClusteredLightsAndPointShadows) {
 // ============================================================================
 // 8. Wave 8 Track 4c: ActionRoguelike Live Polish & Composition Check
 // ============================================================================
-OOOVIO_TEST(Wave8_Track4_ActionRoguelikeVisualCheck) {
-    const std::string ar_proj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
+OOO_TEST(Wave8_Track4_ActionRoguelikeVisualCheck) {
+    const std::string ar_proj = ooo_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
     const std::string uproj = fs::exists(ar_proj) ? ar_proj : "";
-    if (uproj.empty()) OOOVIO_SKIP_TEST("optional sample project not present");
+    if (uproj.empty()) OOO_SKIP_TEST("optional sample project not present");
 
     const std::string png_out = std::string(kWave8ArtifactDirA) + "/wave8_track4_ar_polish.png";
     std::vector<std::string> reqs = {

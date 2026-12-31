@@ -2,10 +2,10 @@
 
 #include "CoreMinimal.h"
 #include "Engine/World.h"
-#include "ooovio/vio_ai_ext.h"
+#include "ooo/vio_ai_ext.h"
 
 class UAIPerceptionStimuliSourceComponent : public UActorComponent {
-    OOOVIO_DECLARE_CLASS(UAIPerceptionStimuliSourceComponent, UActorComponent, AIModule)
+    OOO_DECLARE_CLASS(UAIPerceptionStimuliSourceComponent, UActorComponent, AIModule)
 public:
     bool bAutoRegisterAsSource = true;
     bool bIsRegisteredAsSource = false;

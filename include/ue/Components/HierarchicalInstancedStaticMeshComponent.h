@@ -3,7 +3,7 @@
 #include "Components/InstancedStaticMeshComponent.h"
 
 class UHierarchicalInstancedStaticMeshComponent : public UInstancedStaticMeshComponent {
-    OOOVIO_DECLARE_CLASS(UHierarchicalInstancedStaticMeshComponent, UInstancedStaticMeshComponent, Engine)
+    OOO_DECLARE_CLASS(UHierarchicalInstancedStaticMeshComponent, UInstancedStaticMeshComponent, Engine)
 public:
     int32 DesiredInstancesPerLeaf = 16;
     bool bAutoRebuildTreeOnInstanceChanges = true;

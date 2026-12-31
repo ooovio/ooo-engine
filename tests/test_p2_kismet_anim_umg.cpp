@@ -1,12 +1,12 @@
 #include "test_framework.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/uasset_data_decoders.h"
-#include "ooovio/uasset_media_decoders.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/blueprint_runtime.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/uasset_data_decoders.h"
+#include "ooo/uasset_media_decoders.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/material_compiler.h"
+#include "ooo/engine_host.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/blueprint_runtime.h"
 #include "ue/Components/InstancedStaticMeshComponent.h"
 #include "ue/GameFramework/Character.h"
 #include "ue/Misc/Paths.h"
@@ -22,7 +22,7 @@ namespace {
 class KismetWriter {
 public:
     std::vector<uint8_t> buf;
-    void Op(ooovio::EVioBinaryOp op) { buf.push_back(static_cast<uint8_t>(op)); }
+    void Op(ooo::EVioBinaryOp op) { buf.push_back(static_cast<uint8_t>(op)); }
     template <typename T>
     void Write(const T& v) {
         size_t o = buf.size();
@@ -35,8 +35,8 @@ public:
 
 } // namespace
 
-OOOVIO_TEST(P2_KismetOpcodesExecFlowSwitchContextCastArrayStructDispatcher) {
-    using namespace ooovio;
+OOO_TEST(P2_KismetOpcodesExecFlowSwitchContextCastArrayStructDispatcher) {
+    using namespace ooo;
 
     // 1. Test EX_PushExecutionFlow + EX_PopExecutionFlow + EX_SwitchValue + EX_Self + EX_DynamicCast
     std::vector<std::string> names = {
@@ -169,8 +169,8 @@ OOOVIO_TEST(P2_KismetOpcodesExecFlowSwitchContextCastArrayStructDispatcher) {
     }
 }
 
-OOOVIO_TEST(P2_StandardK2NativesCountAndExecution) {
-    using namespace ooovio;
+OOO_TEST(P2_StandardK2NativesCountAndExecution) {
+    using namespace ooo;
 
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("P2K2World"));
     auto& vm = VioScriptVM::Get();
@@ -190,8 +190,8 @@ OOOVIO_TEST(P2_StandardK2NativesCountAndExecution) {
     CHECK_NEAR(rv.AsDouble(), PI * 0.25, 1e-4);
 
     // String
-    CHECK(vm.CallNativeDirect("K2_StringToUpper", nullptr, {FVioScriptValue::MakeString("ooovio")}, &rv));
-    CHECK_EQ(rv.AsString().Std(), std::string("OOOVIO"));
+    CHECK(vm.CallNativeDirect("K2_StringToUpper", nullptr, {FVioScriptValue::MakeString("ooo")}, &rv));
+    CHECK_EQ(rv.AsString().Std(), std::string("OOO"));
 
     CHECK(vm.CallNativeDirect("K2_StringReplace", nullptr,
         {FVioScriptValue::MakeString("hello world"), FVioScriptValue::MakeString("world"), FVioScriptValue::MakeString("engine")}, &rv));
@@ -211,11 +211,11 @@ OOOVIO_TEST(P2_StandardK2NativesCountAndExecution) {
     CHECK_NEAR(rv.AsDouble(), 0.5, 1e-4);
 }
 
-OOOVIO_TEST(P2_RealActionRoguelikeUmgWidgetBlueprintsAndAnimBP) {
-    using namespace ooovio;
-    const std::string ar_root = ooovio_test::ActionRoguelikeRoot();
+OOO_TEST(P2_RealActionRoguelikeUmgWidgetBlueprintsAndAnimBP) {
+    using namespace ooo;
+    const std::string ar_root = ooo_test::ActionRoguelikeRoot();
     std::error_code ec;
-    if (!fs::is_directory(ar_root + "/Content/ActionRoguelike/UI", ec)) OOOVIO_SKIP_TEST("optional sample project not present");
+    if (!fs::is_directory(ar_root + "/Content/ActionRoguelike/UI", ec)) OOO_SKIP_TEST("optional sample project not present");
 
     FPaths::SetProjectDir(FString(ar_root));
 
@@ -260,8 +260,8 @@ OOOVIO_TEST(P2_RealActionRoguelikeUmgWidgetBlueprintsAndAnimBP) {
     }
 }
 
-OOOVIO_TEST(P2_LiveBlueprintGameplayNativesDataTableAndCropoutRuntime) {
-    using namespace ooovio;
+OOO_TEST(P2_LiveBlueprintGameplayNativesDataTableAndCropoutRuntime) {
+    using namespace ooo;
 
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("P2LiveBpWorld"));
     auto* pc = world->SpawnActor<APlayerController>();
@@ -356,7 +356,7 @@ OOOVIO_TEST(P2_LiveBlueprintGameplayNativesDataTableAndCropoutRuntime) {
     CHECK(world->Actors.Num() > actors_before);
 
     // 6. Guarded real Cropout UE 5.3 DataTable & Village.umap Level Blueprint runtime execution
-    const std::string cropout_root = ooovio_test::CropoutRoot();
+    const std::string cropout_root = ooo_test::CropoutRoot();
     std::error_code ec;
     if (fs::exists(cropout_root + "/CropoutSampleProject.uproject", ec)) {
         FPaths::SetProjectDir(FString(cropout_root));
@@ -387,7 +387,7 @@ OOOVIO_TEST(P2_LiveBlueprintGameplayNativesDataTableAndCropoutRuntime) {
     }
 }
 
-OOOVIO_TEST(P2_PossessedPawnInputPumpAndChaseCamera) {
+OOO_TEST(P2_PossessedPawnInputPumpAndChaseCamera) {
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("P2PawnInputWorld"));
     auto* pc = world->SpawnActor<APlayerController>();
     world->FirstPlayerController = pc;
@@ -397,8 +397,8 @@ OOOVIO_TEST(P2_PossessedPawnInputPumpAndChaseCamera) {
     auto* floor_mesh = NewObject<UStaticMeshComponent>(floor_actor, TEXT("FloorComp"));
     floor_actor->SetRootComponent(floor_mesh);
     floor_mesh->RegisterComponent();
-    auto floor_bvh = std::make_shared<ooovio::BVHMesh>();
-    std::vector<ooovio::BVHTriangle> floor_tris(2);
+    auto floor_bvh = std::make_shared<ooo::BVHMesh>();
+    std::vector<ooo::BVHTriangle> floor_tris(2);
     floor_tris[0] = {{-5000.0f, -5000.0f, 0.0f}, { 5000.0f, -5000.0f, 0.0f}, { 5000.0f,  5000.0f, 0.0f}, 0};
     floor_tris[1] = {{-5000.0f, -5000.0f, 0.0f}, { 5000.0f,  5000.0f, 0.0f}, {-5000.0f,  5000.0f, 0.0f}, 0};
     floor_bvh->Build(std::move(floor_tris));

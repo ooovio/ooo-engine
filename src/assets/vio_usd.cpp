@@ -1,4 +1,4 @@
-#include "ooovio/vio_usd.h"
+#include "ooo/vio_usd.h"
 
 #include "ue/Camera/CameraActor.h"
 #include "ue/Camera/CameraComponent.h"
@@ -26,7 +26,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 constexpr char kCrateMagic[8] = {'P', 'X', 'R', '-', 'U', 'S', 'D', 'C'};
@@ -3800,4 +3800,4 @@ FUsdSkelImportResult ImportUsdSkelFile(const std::string& usd_path, UObject* out
     return res;
 }
 
-} // namespace ooovio
+} // namespace ooo

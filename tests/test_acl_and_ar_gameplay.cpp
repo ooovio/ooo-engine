@@ -1,9 +1,9 @@
 #include "test_framework.h"
-#include "ooovio/acl_decoder.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/uuid7.h"
+#include "ooo/acl_decoder.h"
+#include "ooo/material_compiler.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/uuid7.h"
 #include "ue/Animation/AnimSequence.h"
 #include "ue/Engine/SkeletalMesh.h"
 #include "ue/Engine/World.h"
@@ -22,8 +22,8 @@
 
 namespace fs = std::filesystem;
 
-OOOVIO_TEST(ACL_BitExactMultiSegmentDropWConstantDefaultRoundTrip) {
-    using namespace ooovio;
+OOO_TEST(ACL_BitExactMultiSegmentDropWConstantDefaultRoundTrip) {
+    using namespace ooo;
 
     // Build a 12-bone, 45-sample animation mixing default, constant, and multi-segment animated tracks
     auto* src = NewObject<UAnimSequence>(nullptr, TEXT("TestAclSrc"));
@@ -117,11 +117,11 @@ OOOVIO_TEST(ACL_BitExactMultiSegmentDropWConstantDefaultRoundTrip) {
     verifyFormat(EAclRotationFormat::QuatFullVariable,  14u, 0.9999, 0.01); // 16-bit full quat
 }
 
-OOOVIO_TEST(ACL_RealActionRoguelikeAndCropoutAnimSequenceExtraction) {
-    using namespace ooovio;
+OOO_TEST(ACL_RealActionRoguelikeAndCropoutAnimSequenceExtraction) {
+    using namespace ooo;
     const FString prev_proj = FPaths::ProjectDir();
 
-    const fs::path ar_root = ooovio_test::ActionRoguelikeRoot();
+    const fs::path ar_root = ooo_test::ActionRoguelikeRoot();
     if (fs::is_directory(ar_root / "Content")) {
         FPaths::SetProjectDir(FString(ar_root.string()));
 
@@ -177,7 +177,7 @@ OOOVIO_TEST(ACL_RealActionRoguelikeAndCropoutAnimSequenceExtraction) {
         }
     }
 
-    const fs::path cropout_root = ooovio_test::CropoutRoot();
+    const fs::path cropout_root = ooo_test::CropoutRoot();
     if (fs::is_directory(cropout_root / "Content")) {
         FPaths::SetProjectDir(FString(cropout_root.string()));
         const fs::path bld_path = cropout_root / "Content/Characters/Animations/A_Building.uasset";
@@ -191,8 +191,8 @@ OOOVIO_TEST(ACL_RealActionRoguelikeAndCropoutAnimSequenceExtraction) {
     FPaths::SetProjectDir(prev_proj);
 }
 
-OOOVIO_TEST(ARGameplay_BehaviorTreeCapsuleCollisionDamageAndKillCorpse) {
-    using namespace ooovio;
+OOO_TEST(ARGameplay_BehaviorTreeCapsuleCollisionDamageAndKillCorpse) {
+    using namespace ooo;
 
     auto world = std::make_unique<UWorld>();
 
@@ -278,7 +278,7 @@ OOOVIO_TEST(ARGameplay_BehaviorTreeCapsuleCollisionDamageAndKillCorpse) {
     // 5. Verify real ActionRoguelike MinionRangedBT.uasset loads as a live executable UBehaviorTree
     //    and MinionRangedBP.uasset extracts Minion_Lane_Ranged_Dawn from SkeletalMeshComponentBudgeted
     const FString prev_proj = FPaths::ProjectDir();
-    const fs::path ar_root = ooovio_test::ActionRoguelikeRoot();
+    const fs::path ar_root = ooo_test::ActionRoguelikeRoot();
     if (fs::is_directory(ar_root / "Content")) {
         FPaths::SetProjectDir(FString(ar_root.string()));
         auto* bt = LoadObject<UBehaviorTree>(nullptr, TEXT("/Game/ActionRoguelike/AI/MinionRangedBT.MinionRangedBT"));

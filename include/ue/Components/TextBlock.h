@@ -3,7 +3,7 @@
 #include "Blueprint/UserWidget.h"
 
 class UTextBlock : public UWidget {
-    OOOVIO_DECLARE_CLASS(UTextBlock, UWidget, UMG)
+    OOO_DECLARE_CLASS(UTextBlock, UWidget, UMG)
 public:
     std::shared_ptr<FVioTextBlock> VioText;
     FString TextString;

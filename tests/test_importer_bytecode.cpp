@@ -1,8 +1,8 @@
 #include "test_framework.h"
-#include "ooovio/asset_importer.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/uasset_bytecode.h"
-#include "ooovio/vio_script_vm.h"
+#include "ooo/asset_importer.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/uasset_bytecode.h"
+#include "ooo/vio_script_vm.h"
 #include "ue/Engine/World.h"
 
 #include <algorithm>
@@ -21,7 +21,7 @@ namespace {
 struct ScopedTempDir {
     fs::path dir;
     explicit ScopedTempDir(const std::string& prefix) {
-        dir = fs::temp_directory_path() / (prefix + "_" + ooovio::Uuid7::New().ToString());
+        dir = fs::temp_directory_path() / (prefix + "_" + ooo::Uuid7::New().ToString());
         fs::create_directories(dir);
     }
     ~ScopedTempDir() {
@@ -378,7 +378,7 @@ std::vector<uint8_t> BuildMinimalUAsset(const std::string& package_name,
 }
 
 class ABytecodeTestActor : public AActor {
-    OOOVIO_DECLARE_CLASS(ABytecodeTestActor, AActor, Test)
+    OOO_DECLARE_CLASS(ABytecodeTestActor, AActor, Test)
 public:
     int32 Score = 0;
     FString Tag;
@@ -400,21 +400,21 @@ public:
         cls->AddProperty(FName(TEXT("bDone")), EPropertyType::Bool, offset_of(&sample->bDone), sizeof(bool), "bool");
 
         cls->AddFunction(FName(TEXT("BonusScale")), [](UObject*, void* raw_params) {
-            auto* params = static_cast<ooovio::FVioScriptNativeParams*>(raw_params);
+            auto* params = static_cast<ooo::FVioScriptNativeParams*>(raw_params);
             if (!params) return;
             const int64_t a = params->Args.size() > 0 ? params->Args[0].AsInt() : 0;
             const int64_t b = params->Args.size() > 1 ? params->Args[1].AsInt() : 1;
-            params->ReturnValue = ooovio::FVioScriptValue::MakeInt(a * b);
+            params->ReturnValue = ooo::FVioScriptValue::MakeInt(a * b);
         });
     }
 };
 
 } // namespace
 
-OOOVIO_TEST(asset_importer_glb_obj_and_pak_v11_cooker) {
-    using namespace ooovio;
+OOO_TEST(asset_importer_glb_obj_and_pak_v11_cooker) {
+    using namespace ooo;
 
-    ScopedTempDir tmp("ooovio_imp_test");
+    ScopedTempDir tmp("ooo_imp_test");
 
     // 1. Write & import binary .glb with positions, normals, UVs, indices, PBR materials, 2-bone skin, & animation
     const fs::path glb_path = tmp.dir / "skinned_prism.glb";
@@ -628,8 +628,8 @@ OOOVIO_TEST(asset_importer_glb_obj_and_pak_v11_cooker) {
     PakVFS::Get().UnmountAll();
 }
 
-OOOVIO_TEST(uasset_binary_bytecode_to_vioscript_vm) {
-    using namespace ooovio;
+OOO_TEST(uasset_binary_bytecode_to_vioscript_vm) {
+    using namespace ooo;
 
     UWorld* world = NewObject<UWorld>();
     auto* actor = world->SpawnActor<ABytecodeTestActor>();
@@ -774,7 +774,7 @@ OOOVIO_TEST(uasset_binary_bytecode_to_vioscript_vm) {
     CHECK_EQ(actor->bDone, true);
 
     // Also verify ExtractUAssetAnimSequence and ExtractUAssetSoundWave
-    ScopedTempDir tmp("ooovio_uasset_ext");
+    ScopedTempDir tmp("ooo_uasset_ext");
 
     // SoundWave .uasset with embedded WAV payload
     {

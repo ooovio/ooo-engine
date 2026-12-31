@@ -1,15 +1,15 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/audio.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/bvh.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/vio_audio_acoustics.h"
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/vio_volumetrics_fluid.h"
+#include "ooo/audio.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/bvh.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/vio_audio_acoustics.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/vio_volumetrics_fluid.h"
 
 #include "ue/Dom/JsonObject.h"
 #include "ue/Engine/World.h"
@@ -38,9 +38,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave5ArtifactDir = ooovio_test::ArtifactDir();
+static const std::string kWave5ArtifactDir = ooo_test::ArtifactDir();
 
 GpuMat4 MulMat4W5(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -331,7 +331,7 @@ struct ChildMcpProcW5 {
 // ============================================================================
 // Wave 5 Track 1a: Generic .umap Blueprint Property Deserialization & Real Kismet Ops
 // ============================================================================
-OOOVIO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
+OOO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
     // 1. Verify zero-noop real Kismet bindings (SetShowMouseCursor + K2_PauseTimerHandle/UnPause)
     RegisterBlueprintRuntimeNatives();
     UWorld* w = NewObject<UWorld>(nullptr, FName(TEXT("W5T1aWorld")));
@@ -359,8 +359,8 @@ OOOVIO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
 
 #ifndef _WIN32
     // 2. Live Cropout /Game/Village probe verifying BP_Spawner decoded SpawnTypes & SpawnInstances
-    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
-    const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
+    const std::string bin_path = ooo_test::EngineCliBinaryPath();
+    const std::string crop_uproj = ooo_test::CropoutRoot() + "/CropoutSampleProject.uproject";
     std::error_code ec;
     if (fs::is_regular_file(bin_path, ec) && fs::is_regular_file(crop_uproj, ec)) {
         ChildMcpProcW5 mcp;
@@ -400,12 +400,12 @@ OOOVIO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
         CHECK(spawner_dyn->TryGetStringField(TEXT("SpawnInstances"), si_str) && si_str.Std().find("Array[4]") != std::string::npos);
 
         mcp.CallTool("world_tick", "{\"dt\":0.016667,\"steps\":12}");
-        if (ooovio_test::HasLivePlatformGpu()) {
+        if (ooo_test::HasLivePlatformGpu()) {
             const std::string out_png = std::string(kWave5ArtifactDir) + "/wave5_track1_cropout_populated_village.png";
             auto cap = mcp.CallTool("render_frame_and_capture", "{\"output_path\":\"" + out_png + "\"}");
             CHECK(cap.IsValid() && cap->GetBoolField(TEXT("ok")));
             CHECK(fs::is_regular_file(out_png, ec) && fs::file_size(out_png, ec) > 10000u);
-        } else if (ooovio_test::RequireLiveGpu()) {
+        } else if (ooo_test::RequireLiveGpu()) {
             CHECK(false);
         }
     }
@@ -415,10 +415,10 @@ OOOVIO_TEST(Wave5_Track1a_CropoutPopulatedVillageUmapPropsAndSpawner) {
 // ============================================================================
 // Wave 5 Track 1b: ActionRoguelike TestLevel Live AI Combat Loop
 // ============================================================================
-OOOVIO_TEST(Wave5_Track1b_ActionRoguelikeLiveAiCombatAndRagdollLoop) {
+OOO_TEST(Wave5_Track1b_ActionRoguelikeLiveAiCombatAndRagdollLoop) {
 #ifndef _WIN32
-    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
-    const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
+    const std::string bin_path = ooo_test::EngineCliBinaryPath();
+    const std::string ar_uproj = ooo_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
     std::error_code ec;
     if (fs::is_regular_file(bin_path, ec) && fs::is_regular_file(ar_uproj, ec)) {
         ChildMcpProcW5 mcp;
@@ -430,12 +430,12 @@ OOOVIO_TEST(Wave5_Track1b_ActionRoguelikeLiveAiCombatAndRagdollLoop) {
         mcp.CallTool("input_inject", "{\"key_down\":\"W\",\"steps\":12,\"dt\":0.016667}");
         mcp.CallTool("input_inject", "{\"key_tap\":\"LeftMouseButton\",\"steps\":10,\"dt\":0.016667}");
         mcp.CallTool("input_inject", "{\"key_up\":\"W\",\"steps\":10,\"dt\":0.016667}");
-        if (ooovio_test::HasLivePlatformGpu()) {
+        if (ooo_test::HasLivePlatformGpu()) {
             const std::string out_png = std::string(kWave5ArtifactDir) + "/wave5_track1_ar_live_combat_ragdoll.png";
             auto cap = mcp.CallTool("render_frame_and_capture", "{\"output_path\":\"" + out_png + "\"}");
             CHECK(cap.IsValid() && cap->GetBoolField(TEXT("ok")));
             CHECK(fs::is_regular_file(out_png, ec) && fs::file_size(out_png, ec) > 10000u);
-        } else if (ooovio_test::RequireLiveGpu()) {
+        } else if (ooo_test::RequireLiveGpu()) {
             CHECK(false);
         }
     }
@@ -445,7 +445,7 @@ OOOVIO_TEST(Wave5_Track1b_ActionRoguelikeLiveAiCombatAndRagdollLoop) {
 // ============================================================================
 // Wave 5 Track 2a: GPU 3D Eulerian Navier-Stokes Smoke & Fire Volumetric Ray-March
 // ============================================================================
-OOOVIO_TEST(Wave5_Track2a_GpuFluid3dNavierStokesFireAndSmoke) {
+OOO_TEST(Wave5_Track2a_GpuFluid3dNavierStokesFireAndSmoke) {
     FVioFluidSim3DConfig fcfg;
     fcfg.nx = 32; fcfg.ny = 32; fcfg.nz = 48;
     fcfg.world_min = FVector(-140.0, -140.0, 0.0);
@@ -466,8 +466,8 @@ OOOVIO_TEST(Wave5_Track2a_GpuFluid3dNavierStokesFireAndSmoke) {
     sim.PackVolumeRGBA32F(vol_rgba);
     CHECK(vol_rgba.size() == static_cast<size_t>(fcfg.nx * fcfg.ny * fcfg.nz * 4));
 
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track2a_GpuFluid3dNavierStokesFireAndSmoke");
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track2a_GpuFluid3dNavierStokesFireAndSmoke");
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(rhi && rhi->Initialize(960, 540, true, nullptr));
 
     std::vector<GpuVertex> floor_v, box_v;
@@ -519,7 +519,7 @@ OOOVIO_TEST(Wave5_Track2a_GpuFluid3dNavierStokesFireAndSmoke) {
 // ============================================================================
 // Wave 5 Track 2b: Tessendorf Phillips-Spectrum 2D FFT Ocean + Buoyancy
 // ============================================================================
-OOOVIO_TEST(Wave5_Track2b_TessendorfGpuFftOceanAndFloatingBuoyancy) {
+OOO_TEST(Wave5_Track2b_TessendorfGpuFftOceanAndFloatingBuoyancy) {
     FVioOceanFftConfig ocfg;
     ocfg.grid_size = 64;
     ocfg.patch_size_cm = 3600.f;
@@ -529,8 +529,8 @@ OOOVIO_TEST(Wave5_Track2b_TessendorfGpuFftOceanAndFloatingBuoyancy) {
     ocean.Step(4.25f);
     CHECK(ocean.MaxWaveHeightCm() > 15.0f);
 
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track2b_TessendorfGpuFftOceanAndFloatingBuoyancy");
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track2b_TessendorfGpuFftOceanAndFloatingBuoyancy");
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(rhi && rhi->Initialize(960, 540, true, nullptr));
 
     // Verify live Metal 3 GPU compute ocean wave synthesis
@@ -589,7 +589,7 @@ OOOVIO_TEST(Wave5_Track2b_TessendorfGpuFftOceanAndFloatingBuoyancy) {
 // ============================================================================
 // Wave 5 Track 2c: Ray-Marched 3D Perlin-Worley Volumetric Clouds & Shadows
 // ============================================================================
-OOOVIO_TEST(Wave5_Track2c_RayMarched3dVolumetricCloudsAndShadows) {
+OOO_TEST(Wave5_Track2c_RayMarched3dVolumetricCloudsAndShadows) {
     FVioVolumetricCloudConfig ccfg;
     ccfg.base_altitude_cm = 90000.f;
     ccfg.top_altitude_cm = 260000.f;
@@ -608,8 +608,8 @@ OOOVIO_TEST(Wave5_Track2c_RayMarched3dVolumetricCloudsAndShadows) {
     }
     CHECK(sh_min >= 0.1f && sh_max <= 1.0f && (sh_max - sh_min) > 0.05f);
 
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track2c_RayMarched3dVolumetricCloudsAndShadows");
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track2c_RayMarched3dVolumetricCloudsAndShadows");
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(rhi && rhi->Initialize(960, 540, true, nullptr));
     CHECK(rhi->ConfigureVolumetricClouds(clouds.MakeGpuUniforms(true)));
 
@@ -652,9 +652,9 @@ OOOVIO_TEST(Wave5_Track2c_RayMarched3dVolumetricCloudsAndShadows) {
 // ============================================================================
 // Wave 5 Track 3a: Per-Object Motion Vectors (RG16F) & Live MetalFX Upscaling
 // ============================================================================
-OOOVIO_TEST(Wave5_Track3a_PerObjectMotionVectorsAndMetalFXUpscale) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track3a_PerObjectMotionVectorsAndMetalFXUpscale");
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+OOO_TEST(Wave5_Track3a_PerObjectMotionVectorsAndMetalFXUpscale) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track3a_PerObjectMotionVectorsAndMetalFXUpscale");
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(rhi && rhi->Initialize(960, 540, true, nullptr));
 
     std::vector<GpuVertex> floor_v, box_v, sph_v;
@@ -736,9 +736,9 @@ OOOVIO_TEST(Wave5_Track3a_PerObjectMotionVectorsAndMetalFXUpscale) {
 // ============================================================================
 // Wave 5 Track 3b: Hardware RT Glossy Reflections & Solar-Disc Area Soft Shadows
 // ============================================================================
-OOOVIO_TEST(Wave5_Track3b_HardwareRtGlossyReflectionsAndAreaSoftShadows) {
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track3b_HardwareRtGlossyReflectionsAndAreaSoftShadows");
-    auto rhi = ooovio_test::CreatePlatformTestRHIDevice();
+OOO_TEST(Wave5_Track3b_HardwareRtGlossyReflectionsAndAreaSoftShadows) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track3b_HardwareRtGlossyReflectionsAndAreaSoftShadows");
+    auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(rhi && rhi->Initialize(640, 360, true, nullptr));
     CHECK(rhi->SupportsHardwareRayTracing());
 
@@ -782,7 +782,7 @@ OOOVIO_TEST(Wave5_Track3b_HardwareRtGlossyReflectionsAndAreaSoftShadows) {
 // ============================================================================
 // Wave 5 Track 4: BVH Acoustic Ray-Tracing, HRTF Spatializer & FFT Convolution Reverb
 // ============================================================================
-OOOVIO_TEST(Wave5_Track4_BvhAcousticRayTracingHrtfAndFftConvReverb) {
+OOO_TEST(Wave5_Track4_BvhAcousticRayTracingHrtfAndFftConvReverb) {
     // 1. Build closed BVH room (800x800x400 cm) + central occluding partition wall at X = 0
     CollisionWorld bvh;
     auto addWallBox = [&](const FVector& center, const FVector& half_ext) {

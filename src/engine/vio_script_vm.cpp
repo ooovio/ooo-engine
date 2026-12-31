@@ -1,6 +1,6 @@
-#include "ooovio/vio_script_vm.h"
-#include "ooovio/vio_script_jit.h"
-#include "ooovio/vio_script_arm64_jit.h"
+#include "ooo/vio_script_vm.h"
+#include "ooo/vio_script_jit.h"
+#include "ooo/vio_script_arm64_jit.h"
 #include "ue/Engine/VioScript.h"
 #include "ue/Engine/World.h"
 
@@ -10,7 +10,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace ooovio {
+namespace ooo {
 
 // ============================================================================
 // FVioScriptValue
@@ -2119,7 +2119,7 @@ bool VioScriptVM::ExecuteFrame(FFrame& Frame, FVioScriptValue* OutReturn) {
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 // ============================================================================
 // UVioScriptClass & UVioScriptAsset
@@ -2158,11 +2158,11 @@ UObject* UVioScriptClass::Instantiate(UObject* Outer) {
 
 bool UVioScriptClass::ExecuteEvent(UObject* Instance,
                                             FName EventName,
-                                            ooovio::FVioScriptValue* OutReturn,
-                                            const std::vector<ooovio::FVioScriptValue>& Args) const {
+                                            ooo::FVioScriptValue* OutReturn,
+                                            const std::vector<ooo::FVioScriptValue>& Args) const {
     const UFunction* Fn = FindFunctionByName(EventName);
     if (!Fn) return false;
-    return ooovio::VioScriptVM::Get().ExecuteFunction(Instance, Fn, OutReturn, Args);
+    return ooo::VioScriptVM::Get().ExecuteFunction(Instance, Fn, OutReturn, Args);
 }
 
 UVioScriptClass* UVioScriptAsset::Compile(const char* GeneratedClassName) {

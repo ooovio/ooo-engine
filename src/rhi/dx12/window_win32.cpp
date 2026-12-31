@@ -1,6 +1,6 @@
 #ifdef _WIN32
 
-#include "ooovio/window.h"
+#include "ooo/window.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -29,7 +29,7 @@
 #define RIDEV_DEVNOTIFY 0x00002000
 #endif
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -339,7 +339,7 @@ intptr_t PlatformWindow::DispatchWin32Message(void* hwnd_ptr, uint32_t msg, uint
     }
 }
 
-static LRESULT CALLBACK OoovioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+static LRESULT CALLBACK OooWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return static_cast<LRESULT>(PlatformWindow::DispatchWin32Message(
         hwnd, static_cast<uint32_t>(msg), static_cast<uintptr_t>(wParam), static_cast<intptr_t>(lParam)));
 }
@@ -364,11 +364,11 @@ bool PlatformWindow::Create(const std::string& title, int width, int height, boo
     impl_->LoadXInputAndWgi();
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
-    static const wchar_t* kClassName = L"OoovioWindowClass";
+    static const wchar_t* kClassName = L"OooWindowClass";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = OoovioWndProc;
+    wc.lpfnWndProc = OooWndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.lpszClassName = kClassName;
@@ -482,6 +482,6 @@ PlatformInputDiagnostics PlatformWindow::GetInputDiagnostics() const {
     return d;
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 #endif

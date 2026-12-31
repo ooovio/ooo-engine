@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ooovio/uuid7.h"
+#include "ooo/uuid7.h"
 #include "ue/CoreMinimal.h"
 #include "ue/Engine/StaticMesh.h"
 #include "ue/Engine/World.h"
@@ -13,7 +13,7 @@
 // ============================================================================
 
 struct FSplinePoint {
-    ooovio::Uuid7 PointId;
+    ooo::Uuid7 PointId;
     float InputKey = 0.0f;
     FVector Position = FVector::ZeroVector;
     FVector ArriveTangent = FVector::ZeroVector;
@@ -21,14 +21,14 @@ struct FSplinePoint {
     FRotator Rotation = FRotator::ZeroRotator;
     FVector Scale = FVector::OneVector;
 
-    FSplinePoint() : PointId(ooovio::Uuid7::New()) {}
+    FSplinePoint() : PointId(ooo::Uuid7::New()) {}
     FSplinePoint(float InKey,
                  const FVector& InPos,
                  const FVector& InArriveTangent = FVector::ZeroVector,
                  const FVector& InLeaveTangent = FVector::ZeroVector,
                  const FRotator& InRot = FRotator::ZeroRotator,
                  const FVector& InScale = FVector::OneVector)
-        : PointId(ooovio::Uuid7::New()),
+        : PointId(ooo::Uuid7::New()),
           InputKey(InKey),
           Position(InPos),
           ArriveTangent(InArriveTangent),
@@ -38,17 +38,17 @@ struct FSplinePoint {
 };
 
 class USplineComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(USplineComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(USplineComponent, USceneComponent, Engine)
 public:
-    ooovio::Uuid7 SplineId;
+    ooo::Uuid7 SplineId;
     TArray<FSplinePoint> SplinePoints;
     bool bClosedLoop = false;
     FVector DefaultUpVector = FVector::UpVector;
     int32 ReparamStepsPerSegment = 16;
 
-    USplineComponent() : SplineId(ooovio::Uuid7::New()) {}
+    USplineComponent() : SplineId(ooo::Uuid7::New()) {}
 
-    ooovio::Uuid7 AddSplinePoint(const FVector& Pos, bool bWorldSpace = false);
+    ooo::Uuid7 AddSplinePoint(const FVector& Pos, bool bWorldSpace = false);
     void SetSplinePoints(const TArray<FVector>& Points, bool bWorldSpace = false);
     void ClearSplinePoints(bool bUpdateSpline = true);
     void SetClosedLoop(bool bInClosedLoop, bool bUpdateSpline = true);
@@ -59,8 +59,8 @@ public:
     float GetSplineLength() const { return TotalLength_; }
     int32 GetNumberOfSplinePoints() const { return SplinePoints.Num(); }
 
-    FSplinePoint* FindPointById(const ooovio::Uuid7& PointId);
-    const FSplinePoint* FindPointById(const ooovio::Uuid7& PointId) const;
+    FSplinePoint* FindPointById(const ooo::Uuid7& PointId);
+    const FSplinePoint* FindPointById(const ooo::Uuid7& PointId) const;
 
     float GetInputKeyAtDistanceAlongSpline(float Distance) const;
     FVector GetLocationAtSplineInputKey(float Key, bool bWorldSpace = true) const;
@@ -94,9 +94,9 @@ private:
 // ============================================================================
 
 class USplineMeshComponent : public UProceduralMeshComponent {
-    OOOVIO_DECLARE_CLASS(USplineMeshComponent, UProceduralMeshComponent, Engine)
+    OOO_DECLARE_CLASS(USplineMeshComponent, UProceduralMeshComponent, Engine)
 public:
-    ooovio::Uuid7 SplineMeshId;
+    ooo::Uuid7 SplineMeshId;
     FVector StartPos = FVector::ZeroVector;
     FVector StartTangent = FVector(100.0, 0.0, 0.0);
     FVector EndPos = FVector(100.0, 0.0, 0.0);
@@ -108,7 +108,7 @@ public:
     FVector SplineUpDir = FVector::UpVector;
     UStaticMesh* SourceMesh = nullptr;
 
-    USplineMeshComponent() : SplineMeshId(ooovio::Uuid7::New()) {}
+    USplineMeshComponent() : SplineMeshId(ooo::Uuid7::New()) {}
 
     void SetStaticMesh(UStaticMesh* Mesh);
     void SetStartAndEnd(const FVector& SPos,

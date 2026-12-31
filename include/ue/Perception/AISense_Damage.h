@@ -2,12 +2,12 @@
 
 #include "CoreMinimal.h"
 #include "Engine/World.h"
-#include "ooovio/vio_ai_ext.h"
+#include "ooo/vio_ai_ext.h"
 
-#ifndef OOOVIO_UAISENSE_DEFINED
-#define OOOVIO_UAISENSE_DEFINED
+#ifndef OOO_UAISENSE_DEFINED
+#define OOO_UAISENSE_DEFINED
 class UAISense : public UObject {
-    OOOVIO_DECLARE_CLASS(UAISense, UObject, AIModule)
+    OOO_DECLARE_CLASS(UAISense, UObject, AIModule)
 public:
     bool bAutoRegisterAllPawnsAsSources = false;
 };
@@ -34,7 +34,7 @@ struct FAIDamageEvent {
 };
 
 class UAISense_Damage : public UAISense {
-    OOOVIO_DECLARE_CLASS(UAISense_Damage, UAISense, AIModule)
+    OOO_DECLARE_CLASS(UAISense_Damage, UAISense, AIModule)
 public:
     static void ReportDamageEvent(UObject* WorldContextObject,
                                   AActor* DamagedActor,
@@ -61,8 +61,8 @@ public:
         if (!World) {
             return;
         }
-        const ooovio::Uuid7 VictimId = DamagedActor ? DamagedActor->GetObjectId() : ooovio::Uuid7::Nil();
-        const ooovio::Uuid7 InstigatorId = Instigator ? Instigator->GetObjectId() : ooovio::Uuid7::Nil();
+        const ooo::Uuid7 VictimId = DamagedActor ? DamagedActor->GetObjectId() : ooo::Uuid7::Nil();
+        const ooo::Uuid7 InstigatorId = Instigator ? Instigator->GetObjectId() : ooo::Uuid7::Nil();
         World->GetAIPerception().ReportDamageEvent(VictimId, InstigatorId, DamageAmount, HitLocation);
     }
 };

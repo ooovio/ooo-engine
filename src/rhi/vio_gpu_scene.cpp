@@ -1,6 +1,6 @@
-#include "ooovio/vio_gpu_scene.h"
-#include "ooovio/rhi.h"
-#include "ooovio/vio_mass_ecs.h"
+#include "ooo/vio_gpu_scene.h"
+#include "ooo/rhi.h"
+#include "ooo/vio_mass_ecs.h"
 
 #include "ue/Components/StaticMeshComponent.h"
 #include "ue/Engine/World.h"
@@ -13,7 +13,7 @@
 #include <cstring>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -846,4 +846,4 @@ FVioGpuSceneStats FVioGpuSceneBuffer::GetStats() const {
     return s;
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -2,7 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
-#include "ooovio/vio_control_rig.h"
+#include "ooo/vio_control_rig.h"
 
 enum class ERigElementType : uint8 {
     None = 0,
@@ -28,7 +28,7 @@ struct FRigElementKey {
 using UControlRig = UVioControlRig;
 
 class UControlRigComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(UControlRigComponent, USceneComponent, ControlRig)
+    OOO_DECLARE_CLASS(UControlRigComponent, USceneComponent, ControlRig)
 public:
     UControlRig* ControlRig = nullptr;
 

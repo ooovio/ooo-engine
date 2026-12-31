@@ -1,4 +1,4 @@
-#include "ooovio/engine_paths.h"
+#include "ooo/engine_paths.h"
 
 #include <cstdlib>
 #include <vector>
@@ -17,7 +17,7 @@
 #include <unistd.h>
 #endif
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 bool LooksLikeEngineRoot(const fs::path& dir) {
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) return false;
-    const bool has_headers = fs::is_directory(dir / "include" / "ooovio", ec);
+    const bool has_headers = fs::is_directory(dir / "include" / "ooo", ec);
     const bool has_rhi = fs::is_directory(dir / "src" / "rhi", ec);
     if (has_headers && has_rhi) return true;
     const bool has_shaders = fs::is_directory(dir / "Shaders", ec);
@@ -76,7 +76,7 @@ fs::path WalkUpForEngineRoot(fs::path start) {
 
 fs::path ResolveEngineRootPath() {
     std::error_code ec;
-    if (const char* env_root = std::getenv("OOOVIO_ENGINE_ROOT"); env_root && env_root[0] != '\0') {
+    if (const char* env_root = std::getenv("OOO_ENGINE_ROOT"); env_root && env_root[0] != '\0') {
         fs::path p = fs::absolute(fs::path(env_root), ec).lexically_normal();
         if (fs::is_directory(p, ec)) {
             return p;
@@ -134,4 +134,4 @@ std::string ResolveEngineCliBinaryPath() {
     return (root / "build" / kBinName).lexically_normal().string();
 }
 
-} // namespace ooovio
+} // namespace ooo

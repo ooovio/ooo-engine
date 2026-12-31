@@ -1,11 +1,11 @@
 #include "test_framework.h"
-#include "ooovio/hot_reload.h"
-#include "ooovio/mcp_server.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/vio_audio_ext.h"
-#include "ooovio/vio_net_replay.h"
-#include "ooovio/zen_package.h"
+#include "ooo/hot_reload.h"
+#include "ooo/mcp_server.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/telemetry.h"
+#include "ooo/vio_audio_ext.h"
+#include "ooo/vio_net_replay.h"
+#include "ooo/zen_package.h"
 #include "ue/Dom/JsonObject.h"
 #include "ue/Serialization/JsonSerializer.h"
 
@@ -34,7 +34,7 @@ static TSharedPtr<FJsonObject> ParseJsonObj(const std::string& s) {
     return o;
 }
 
-static TSharedPtr<FJsonObject> CallMcpTool(ooovio::McpServer& srv, int id,
+static TSharedPtr<FJsonObject> CallMcpTool(ooo::McpServer& srv, int id,
                                            const std::string& name, const std::string& args_json) {
     std::string req = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
                       ",\"method\":\"tools/call\",\"params\":{\"name\":\"" + name +
@@ -55,8 +55,8 @@ static TSharedPtr<FJsonObject> CallMcpTool(ooovio::McpServer& srv, int id,
 
 } // namespace
 
-OOOVIO_TEST(Track10_HotReloadStatePreserveReplayVisualAssertAndUnixSocketMcp) {
-    using namespace ooovio;
+OOO_TEST(Track10_HotReloadStatePreserveReplayVisualAssertAndUnixSocketMcp) {
+    using namespace ooo;
 
     // 1. FVioModuleHotReloader UProperty & transform state snapshot/restore by UUIDv7
     auto world = std::make_unique<UWorld>();
@@ -88,9 +88,9 @@ OOOVIO_TEST(Track10_HotReloadStatePreserveReplayVisualAssertAndUnixSocketMcp) {
     auto fail_budget = EvaluateReplayVisualAssertion(img.data(), img.data(), 64, 64, 0.98, 5.0, 12.5, 2048.0, 120.0);
     CHECK(!fail_budget.passed);
 
-    // 3. Live Unix-domain socket MCP loop (`ooovio play --mcp --mcp-socket`)
+    // 3. Live Unix-domain socket MCP loop (`ooo play --mcp --mcp-socket`)
 #ifndef _WIN32
-    std::string sock_path = "/tmp/ooovio_mcp_sock_" + Uuid7::New().ToString().substr(0, 8) + ".sock";
+    std::string sock_path = "/tmp/ooo_mcp_sock_" + Uuid7::New().ToString().substr(0, 8) + ".sock";
     McpServer srv;
     McpServerConfig cfg{};
     cfg.headless = true;
@@ -151,8 +151,8 @@ OOOVIO_TEST(Track10_HotReloadStatePreserveReplayVisualAssertAndUnixSocketMcp) {
 #endif
 }
 
-OOOVIO_TEST(Track10_VioShowcase5thProjectCookedIoStoreFullPipeline) {
-    using namespace ooovio;
+OOO_TEST(Track10_VioShowcase5thProjectCookedIoStoreFullPipeline) {
+    using namespace ooo;
 
     // Build clean 5th project "VioShowcase" cooked into VioLZ IoStore (.utoc/.ucas)
     fs::path root = fs::temp_directory_path() / ("VioShowcase_test_" + Uuid7::New().ToString().substr(0, 8));

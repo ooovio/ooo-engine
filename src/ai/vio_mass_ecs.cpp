@@ -1,4 +1,4 @@
-#include "ooovio/vio_mass_ecs.h"
+#include "ooo/vio_mass_ecs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +8,7 @@
 // ============================================================================
 
 FMassChunk::FMassChunk(uint32_t InArchetypeMask)
-    : ChunkId(ooovio::Uuid7::New()), ArchetypeMask(InArchetypeMask), Count(0) {
+    : ChunkId(ooo::Uuid7::New()), ArchetypeMask(InArchetypeMask), Count(0) {
     EntityIds.reserve(kCapacity);
     PosX.reserve(kCapacity);
     PosY.reserve(kCapacity);
@@ -28,7 +28,7 @@ FMassChunk::FMassChunk(uint32_t InArchetypeMask)
     CustomValue.reserve(kCapacity);
 }
 
-uint32_t FMassChunk::PushDefault(const ooovio::Uuid7& EntityId) {
+uint32_t FMassChunk::PushDefault(const ooo::Uuid7& EntityId) {
     const uint32_t row = Count;
     EntityIds.push_back(EntityId);
     PosX.push_back(0.0f);
@@ -51,12 +51,12 @@ uint32_t FMassChunk::PushDefault(const ooovio::Uuid7& EntityId) {
     return row;
 }
 
-ooovio::Uuid7 FMassChunk::SwapRemoveRow(uint32_t RowIndex) {
+ooo::Uuid7 FMassChunk::SwapRemoveRow(uint32_t RowIndex) {
     if (Count == 0 || RowIndex >= Count) {
-        return ooovio::Uuid7::Nil();
+        return ooo::Uuid7::Nil();
     }
     const uint32_t last = Count - 1;
-    ooovio::Uuid7 moved_id = ooovio::Uuid7::Nil();
+    ooo::Uuid7 moved_id = ooo::Uuid7::Nil();
 
     if (RowIndex != last) {
         moved_id = EntityIds[last];
@@ -122,7 +122,7 @@ uint32_t FVioMassEntityManager::GetOrCreateArchetype(uint32_t ArchetypeMask) {
 
 void FVioMassEntityManager::SpawnEntities(size_t Count,
                                           uint32_t ArchetypeMask,
-                                          std::vector<ooovio::Uuid7>* OutIds) {
+                                          std::vector<ooo::Uuid7>* OutIds) {
     if (Count == 0) return;
 
     const uint32_t arch_idx = GetOrCreateArchetype(ArchetypeMask);
@@ -150,7 +150,7 @@ void FVioMassEntityManager::SpawnEntities(size_t Count,
         const size_t batch = std::min(remaining, free_slots);
 
         for (size_t i = 0; i < batch; ++i) {
-            const ooovio::Uuid7 id = ooovio::Uuid7::New();
+            const ooo::Uuid7 id = ooo::Uuid7::New();
             const uint32_t row = chunk.PushDefault(id);
 
             FMassEntityHandle handle;
@@ -169,7 +169,7 @@ void FVioMassEntityManager::SpawnEntities(size_t Count,
     }
 }
 
-bool FVioMassEntityManager::DestroyEntity(const ooovio::Uuid7& EntityId) {
+bool FVioMassEntityManager::DestroyEntity(const ooo::Uuid7& EntityId) {
     auto it = EntityLookup_.find(EntityId);
     if (it == EntityLookup_.end()) {
         return false;
@@ -177,7 +177,7 @@ bool FVioMassEntityManager::DestroyEntity(const ooovio::Uuid7& EntityId) {
 
     const FMassEntityHandle handle = it->second;
     FMassChunk& chunk = Archetypes_[handle.ArchetypeIndex].Chunks[handle.ChunkIndex];
-    const ooovio::Uuid7 moved_id = chunk.SwapRemoveRow(handle.RowIndex);
+    const ooo::Uuid7 moved_id = chunk.SwapRemoveRow(handle.RowIndex);
 
     EntityLookup_.erase(it);
     if (moved_id.IsValid()) {
@@ -189,18 +189,18 @@ bool FVioMassEntityManager::DestroyEntity(const ooovio::Uuid7& EntityId) {
     return true;
 }
 
-bool FVioMassEntityManager::GetEntityHandle(const ooovio::Uuid7& EntityId, FMassEntityHandle& OutHandle) const {
+bool FVioMassEntityManager::GetEntityHandle(const ooo::Uuid7& EntityId, FMassEntityHandle& OutHandle) const {
     auto it = EntityLookup_.find(EntityId);
     if (it == EntityLookup_.end()) return false;
     OutHandle = it->second;
     return true;
 }
 
-bool FVioMassEntityManager::HasEntity(const ooovio::Uuid7& EntityId) const {
+bool FVioMassEntityManager::HasEntity(const ooo::Uuid7& EntityId) const {
     return EntityLookup_.find(EntityId) != EntityLookup_.end();
 }
 
-bool FVioMassEntityManager::SetEntityTransform(const ooovio::Uuid7& EntityId,
+bool FVioMassEntityManager::SetEntityTransform(const ooo::Uuid7& EntityId,
                                                const FVector& Pos,
                                                float Yaw,
                                                float Scale) {
@@ -216,7 +216,7 @@ bool FVioMassEntityManager::SetEntityTransform(const ooovio::Uuid7& EntityId,
     return true;
 }
 
-bool FVioMassEntityManager::GetEntityTransform(const ooovio::Uuid7& EntityId,
+bool FVioMassEntityManager::GetEntityTransform(const ooo::Uuid7& EntityId,
                                                FVector& OutPos,
                                                float* OutYaw,
                                                float* OutScale) const {
@@ -230,7 +230,7 @@ bool FVioMassEntityManager::GetEntityTransform(const ooovio::Uuid7& EntityId,
     return true;
 }
 
-bool FVioMassEntityManager::SetEntityVelocity(const ooovio::Uuid7& EntityId, const FVector& Vel) {
+bool FVioMassEntityManager::SetEntityVelocity(const ooo::Uuid7& EntityId, const FVector& Vel) {
     auto it = EntityLookup_.find(EntityId);
     if (it == EntityLookup_.end()) return false;
     const auto& h = it->second;
@@ -241,7 +241,7 @@ bool FVioMassEntityManager::SetEntityVelocity(const ooovio::Uuid7& EntityId, con
     return true;
 }
 
-bool FVioMassEntityManager::GetEntityVelocity(const ooovio::Uuid7& EntityId, FVector& OutVel) const {
+bool FVioMassEntityManager::GetEntityVelocity(const ooo::Uuid7& EntityId, FVector& OutVel) const {
     auto it = EntityLookup_.find(EntityId);
     if (it == EntityLookup_.end()) return false;
     const auto& h = it->second;
@@ -250,7 +250,7 @@ bool FVioMassEntityManager::GetEntityVelocity(const ooovio::Uuid7& EntityId, FVe
     return true;
 }
 
-bool FVioMassEntityManager::SetEntityGoal(const ooovio::Uuid7& EntityId, const FVector& Goal) {
+bool FVioMassEntityManager::SetEntityGoal(const ooo::Uuid7& EntityId, const FVector& Goal) {
     auto it = EntityLookup_.find(EntityId);
     if (it == EntityLookup_.end()) return false;
     const auto& h = it->second;
@@ -261,7 +261,7 @@ bool FVioMassEntityManager::SetEntityGoal(const ooovio::Uuid7& EntityId, const F
     return true;
 }
 
-bool FVioMassEntityManager::SetEntityAvoidance(const ooovio::Uuid7& EntityId,
+bool FVioMassEntityManager::SetEntityAvoidance(const ooo::Uuid7& EntityId,
                                                float RadiusCm,
                                                float MaxSpeedCmS) {
     auto it = EntityLookup_.find(EntityId);
@@ -273,7 +273,7 @@ bool FVioMassEntityManager::SetEntityAvoidance(const ooovio::Uuid7& EntityId,
     return true;
 }
 
-bool FVioMassEntityManager::SetEntityTagMask(const ooovio::Uuid7& EntityId, uint32_t TagMask) {
+bool FVioMassEntityManager::SetEntityTagMask(const ooo::Uuid7& EntityId, uint32_t TagMask) {
     auto it = EntityLookup_.find(EntityId);
     if (it == EntityLookup_.end()) return false;
     const auto& h = it->second;
@@ -307,7 +307,7 @@ void FVioMassEntityManager::RebuildSpatialHash(float CellSizeCm) {
 
 void FVioMassEntityManager::QueryRadius(const FVector& Center,
                                         float RadiusCm,
-                                        std::vector<ooovio::Uuid7>& OutIds) const {
+                                        std::vector<ooo::Uuid7>& OutIds) const {
     OutIds.clear();
     if (RadiusCm < 0.0f || SpatialGrid_.empty()) {
         return;
@@ -340,17 +340,17 @@ void FVioMassEntityManager::QueryRadius(const FVector& Center,
     }
 }
 
-void FVioMassEntityManager::AddProcessor(const ooovio::Uuid7& ProcessorId,
+void FVioMassEntityManager::AddProcessor(const ooo::Uuid7& ProcessorId,
                                          uint32_t RequiredMask,
                                          std::function<void(FMassChunk&, float Dt)> Fn) {
     FProcessorEntry entry;
-    entry.ProcessorId = ProcessorId.IsValid() ? ProcessorId : ooovio::Uuid7::New();
+    entry.ProcessorId = ProcessorId.IsValid() ? ProcessorId : ooo::Uuid7::New();
     entry.RequiredMask = RequiredMask;
     entry.Fn = std::move(Fn);
     Processors_.push_back(std::move(entry));
 }
 
-bool FVioMassEntityManager::RemoveProcessor(const ooovio::Uuid7& ProcessorId) {
+bool FVioMassEntityManager::RemoveProcessor(const ooo::Uuid7& ProcessorId) {
     auto it = std::remove_if(Processors_.begin(), Processors_.end(), [&](const FProcessorEntry& p) {
         return p.ProcessorId == ProcessorId;
     });
@@ -385,7 +385,7 @@ void FVioMassEntityManager::Tick(float Dt) {
             continue;
         }
 
-        ooovio::JobSystem::Get().ParallelFor(
+        ooo::JobSystem::Get().ParallelFor(
             matching_chunks.size(),
             1,
             [&](size_t begin, size_t end) {
@@ -396,8 +396,8 @@ void FVioMassEntityManager::Tick(float Dt) {
     }
 }
 
-ooovio::Uuid7 FVioMassEntityManager::AddDefaultMovementProcessor() {
-    const ooovio::Uuid7 proc_id = ooovio::Uuid7::New();
+ooo::Uuid7 FVioMassEntityManager::AddDefaultMovementProcessor() {
+    const ooo::Uuid7 proc_id = ooo::Uuid7::New();
     AddProcessor(
         proc_id,
         FMassArchetypeMask::Transform | FMassArchetypeMask::Velocity,
@@ -451,8 +451,8 @@ ooovio::Uuid7 FVioMassEntityManager::AddDefaultMovementProcessor() {
     return proc_id;
 }
 
-ooovio::Uuid7 FVioMassEntityManager::AddDefaultAvoidanceProcessor(float CellSizeCm) {
-    const ooovio::Uuid7 proc_id = ooovio::Uuid7::New();
+ooo::Uuid7 FVioMassEntityManager::AddDefaultAvoidanceProcessor(float CellSizeCm) {
+    const ooo::Uuid7 proc_id = ooo::Uuid7::New();
     const float cell_size = std::max(10.0f, CellSizeCm);
 
     FProcessorEntry entry;
@@ -464,7 +464,7 @@ ooovio::Uuid7 FVioMassEntityManager::AddDefaultAvoidanceProcessor(float CellSize
     entry.Fn = [this](FMassChunk& chunk, float dt) {
         const float inv_cell = 1.0f / std::max(1.0f, SpatialCellSizeCm_);
         for (uint32_t i = 0; i < chunk.Count; ++i) {
-            const ooovio::Uuid7 self_id = chunk.EntityIds[i];
+            const ooo::Uuid7 self_id = chunk.EntityIds[i];
             const float px = chunk.PosX[i];
             const float py = chunk.PosY[i];
             const float r_i = std::max(1.0f, chunk.Radius[i]);

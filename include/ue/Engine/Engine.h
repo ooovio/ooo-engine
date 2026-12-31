@@ -3,8 +3,8 @@
 #include "CoreMinimal.h"
 #include "Engine/Font.h"
 
-#ifndef OOOVIO_ECVF_DEFINED
-#define OOOVIO_ECVF_DEFINED 1
+#ifndef OOO_ECVF_DEFINED
+#define OOO_ECVF_DEFINED 1
 enum EConsoleVariableFlags : uint32 {
     ECVF_Default              = 0x00000000u,
     ECVF_Cheat                = 0x00000004u,
@@ -40,7 +40,7 @@ struct FOnScreenDebugMessage {
 };
 
 class UEngine : public UObject {
-    OOOVIO_DECLARE_CLASS(UEngine, UObject, Engine)
+    OOO_DECLARE_CLASS(UEngine, UObject, Engine)
 public:
     UFont* LargeFont = nullptr;
     TArray<FOnScreenDebugMessage> OnScreenMessages;
@@ -54,7 +54,7 @@ public:
     void ResumeGarbageCollection() {}
 };
 
-#if defined(_WIN32) && defined(ooovio_EXPORTS)
+#if defined(_WIN32) && defined(ooo_EXPORTS)
 extern __declspec(dllexport) UEngine* GEngine;
 #elif defined(_WIN32)
 extern __declspec(dllimport) UEngine* GEngine;

@@ -1,4 +1,4 @@
-#include "ooovio/vio_control_rig.h"
+#include "ooo/vio_control_rig.h"
 
 #include <algorithm>
 #include <cmath>
@@ -393,7 +393,7 @@ bool SolveSymmetricPositiveDefiniteCholesky(const std::vector<double>& A,
 
 } // namespace
 
-namespace ooovio {
+namespace ooo {
 
 FVioFbikResult FVioFullBodyIKSolver::Solve(const FReferenceSkeleton& ref_skel,
                                            TArray<FTransform>& in_out_cs_pose,
@@ -716,17 +716,17 @@ FVioFbikResult FVioFullBodyIKSolver::Solve(const FReferenceSkeleton& ref_skel,
     return result;
 }
 
-} // namespace ooovio
+} // namespace ooo
 
-ooovio::Uuid7 UVioControlRig::AddNode(const FVioRigNode& Node) {
+ooo::Uuid7 UVioControlRig::AddNode(const FVioRigNode& Node) {
     FVioRigNode copy = Node;
-    if (!copy.NodeId.IsValid()) copy.NodeId = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id = copy.NodeId;
+    if (!copy.NodeId.IsValid()) copy.NodeId = ooo::Uuid7::New();
+    const ooo::Uuid7 id = copy.NodeId;
     Nodes.Add(std::move(copy));
     return id;
 }
 
-ooovio::Uuid7 UVioControlRig::AddModifyTransformNode(int32 BoneIndex,
+ooo::Uuid7 UVioControlRig::AddModifyTransformNode(int32 BoneIndex,
                                                      const FTransform& Transform,
                                                      EVioRigTransformMode Mode,
                                                      float Weight,
@@ -741,7 +741,7 @@ ooovio::Uuid7 UVioControlRig::AddModifyTransformNode(int32 BoneIndex,
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddTwoBoneIKNode(int32 RootBoneIndex,
+ooo::Uuid7 UVioControlRig::AddTwoBoneIKNode(int32 RootBoneIndex,
                                                int32 MidBoneIndex,
                                                int32 EffectorBoneIndex,
                                                const FVector& EffectorTarget,
@@ -760,7 +760,7 @@ ooovio::Uuid7 UVioControlRig::AddTwoBoneIKNode(int32 RootBoneIndex,
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddAimConstraintNode(int32 BoneIndex,
+ooo::Uuid7 UVioControlRig::AddAimConstraintNode(int32 BoneIndex,
                                                    const FVector& AimAxis,
                                                    const FVector& TargetLocation,
                                                    float Weight,
@@ -777,7 +777,7 @@ ooovio::Uuid7 UVioControlRig::AddAimConstraintNode(int32 BoneIndex,
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddFabrikNode(const TArray<int32>& ChainBoneIndices,
+ooo::Uuid7 UVioControlRig::AddFabrikNode(const TArray<int32>& ChainBoneIndices,
                                             const FVector& EffectorTarget,
                                             int32 MaxIterations,
                                             double PrecisionCm,
@@ -794,7 +794,7 @@ ooovio::Uuid7 UVioControlRig::AddFabrikNode(const TArray<int32>& ChainBoneIndice
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddSpringInterpolateNode(int32 BoneIndex,
+ooo::Uuid7 UVioControlRig::AddSpringInterpolateNode(int32 BoneIndex,
                                                        float Stiffness,
                                                        float Damping,
                                                        float Mass,
@@ -813,7 +813,7 @@ ooovio::Uuid7 UVioControlRig::AddSpringInterpolateNode(int32 BoneIndex,
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddSlopePelvisAlignNode(int32 PelvisBoneIndex,
+ooo::Uuid7 UVioControlRig::AddSlopePelvisAlignNode(int32 PelvisBoneIndex,
                                                       double TraceDistanceCm,
                                                       double MaxTiltDeg,
                                                       float Weight) {
@@ -826,7 +826,7 @@ ooovio::Uuid7 UVioControlRig::AddSlopePelvisAlignNode(int32 PelvisBoneIndex,
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddTransformLerpNode(int32 TargetBoneIndex,
+ooo::Uuid7 UVioControlRig::AddTransformLerpNode(int32 TargetBoneIndex,
                                                    int32 SourceBoneIndexA,
                                                    int32 SourceBoneIndexB,
                                                    float LerpAlpha,
@@ -841,7 +841,7 @@ ooovio::Uuid7 UVioControlRig::AddTransformLerpNode(int32 TargetBoneIndex,
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddOrientationWarpNode(const ooovio::FVioOrientationWarpingNode& Node,
+ooo::Uuid7 UVioControlRig::AddOrientationWarpNode(const ooo::FVioOrientationWarpingNode& Node,
                                                      float Weight) {
     FVioRigNode n;
     n.Type = EVioRigNodeType::OrientationWarp;
@@ -850,7 +850,7 @@ ooovio::Uuid7 UVioControlRig::AddOrientationWarpNode(const ooovio::FVioOrientati
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddStrideWarpNode(const ooovio::FVioStrideWarpingNode& Node,
+ooo::Uuid7 UVioControlRig::AddStrideWarpNode(const ooo::FVioStrideWarpingNode& Node,
                                                 float Weight) {
     FVioRigNode n;
     n.Type = EVioRigNodeType::StrideWarp;
@@ -859,7 +859,7 @@ ooovio::Uuid7 UVioControlRig::AddStrideWarpNode(const ooovio::FVioStrideWarpingN
     return AddNode(n);
 }
 
-ooovio::Uuid7 UVioControlRig::AddFullBodyIKNode(const std::vector<ooovio::FVioFbikEffector>& Effectors,
+ooo::Uuid7 UVioControlRig::AddFullBodyIKNode(const std::vector<ooo::FVioFbikEffector>& Effectors,
                                                 int32 PelvisBone,
                                                 int32 MaxIterations,
                                                 double Damping,
@@ -876,7 +876,7 @@ ooovio::Uuid7 UVioControlRig::AddFullBodyIKNode(const std::vector<ooovio::FVioFb
     return AddNode(n);
 }
 
-bool UVioControlRig::AddDependency(const ooovio::Uuid7& NodeId, const ooovio::Uuid7& DependsOnNodeId) {
+bool UVioControlRig::AddDependency(const ooo::Uuid7& NodeId, const ooo::Uuid7& DependsOnNodeId) {
     if (!NodeId.IsValid() || !DependsOnNodeId.IsValid() || NodeId == DependsOnNodeId) return false;
     FVioRigNode* target = FindNode(NodeId);
     if (!target || !FindNode(DependsOnNodeId)) return false;
@@ -887,7 +887,7 @@ bool UVioControlRig::AddDependency(const ooovio::Uuid7& NodeId, const ooovio::Uu
     return true;
 }
 
-FVioRigNode* UVioControlRig::FindNode(const ooovio::Uuid7& NodeId) {
+FVioRigNode* UVioControlRig::FindNode(const ooo::Uuid7& NodeId) {
     if (!NodeId.IsValid()) return nullptr;
     for (FVioRigNode& n : Nodes) {
         if (n.NodeId == NodeId) return &n;
@@ -895,7 +895,7 @@ FVioRigNode* UVioControlRig::FindNode(const ooovio::Uuid7& NodeId) {
     return nullptr;
 }
 
-const FVioRigNode* UVioControlRig::FindNode(const ooovio::Uuid7& NodeId) const {
+const FVioRigNode* UVioControlRig::FindNode(const ooo::Uuid7& NodeId) const {
     if (!NodeId.IsValid()) return nullptr;
     for (const FVioRigNode& n : Nodes) {
         if (n.NodeId == NodeId) return &n;
@@ -903,7 +903,7 @@ const FVioRigNode* UVioControlRig::FindNode(const ooovio::Uuid7& NodeId) const {
     return nullptr;
 }
 
-bool UVioControlRig::RemoveNode(const ooovio::Uuid7& NodeId) {
+bool UVioControlRig::RemoveNode(const ooo::Uuid7& NodeId) {
     if (!NodeId.IsValid()) return false;
     bool removed = false;
     for (int32 i = Nodes.Num() - 1; i >= 0; --i) {
@@ -923,12 +923,12 @@ bool UVioControlRig::RemoveNode(const ooovio::Uuid7& NodeId) {
     return removed;
 }
 
-bool UVioControlRig::BuildExecutionOrder(std::vector<ooovio::Uuid7>& OutOrder) const {
+bool UVioControlRig::BuildExecutionOrder(std::vector<ooo::Uuid7>& OutOrder) const {
     OutOrder.clear();
     const int32 count = Nodes.Num();
     if (count <= 0) return true;
 
-    std::unordered_map<ooovio::Uuid7, int32> id_to_idx;
+    std::unordered_map<ooo::Uuid7, int32> id_to_idx;
     id_to_idx.reserve(static_cast<size_t>(count));
     for (int32 i = 0; i < count; ++i) {
         id_to_idx[Nodes[i].NodeId] = i;
@@ -938,7 +938,7 @@ bool UVioControlRig::BuildExecutionOrder(std::vector<ooovio::Uuid7>& OutOrder) c
     std::vector<std::vector<int32>> adj(static_cast<size_t>(count));
 
     for (int32 i = 0; i < count; ++i) {
-        for (const ooovio::Uuid7& dep_id : Nodes[i].DependencyNodeIds) {
+        for (const ooo::Uuid7& dep_id : Nodes[i].DependencyNodeIds) {
             auto it = id_to_idx.find(dep_id);
             if (it == id_to_idx.end()) continue;
             adj[static_cast<size_t>(it->second)].push_back(i);
@@ -1095,10 +1095,10 @@ void UVioControlRig::EvaluatePose(TArray<FTransform>& io_component_space,
 
     // 4. Control Rig VM DAG Node Execution
     if (!Nodes.IsEmpty()) {
-        std::vector<ooovio::Uuid7> order;
+        std::vector<ooo::Uuid7> order;
         BuildExecutionOrder(order);
 
-        for (const ooovio::Uuid7& node_id : order) {
+        for (const ooo::Uuid7& node_id : order) {
             FVioRigNode* node = FindNode(node_id);
             if (!node || !node->bEnabled) continue;
             const double w = static_cast<double>(FMath::Clamp(node->Weight, 0.0f, 1.0f));

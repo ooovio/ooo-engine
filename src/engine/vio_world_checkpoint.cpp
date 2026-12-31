@@ -1,7 +1,7 @@
-#include "ooovio/vio_world_checkpoint.h"
+#include "ooo/vio_world_checkpoint.h"
 
 #include "Hash/Blake3.h"
-#include "ooovio/job_system.h"
+#include "ooo/job_system.h"
 #include "ue/AbilitySystemComponent.h"
 #include "ue/GameFramework/Character.h"
 
@@ -12,7 +12,7 @@
 #include <fstream>
 #include <mutex>
 
-namespace ooovio {
+namespace ooo {
 
 FVioWorldCheckpoint FVioWorldCheckpointManager::CaptureSnapshot(const UWorld* world,
                                                                 const VioArticulatedWorld* physics,
@@ -1165,4 +1165,4 @@ bool FVioDeterministicReplayRecord::LoadFromFile(const std::string& path,
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo

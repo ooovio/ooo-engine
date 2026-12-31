@@ -10,13 +10,13 @@ Standard GitHub-hosted `macos-15` runners execute inside Apple Virtualization Fr
 
 ### Runtime Guard & Feature-Gated Capability Reporting
 
-- `ooovio::ProbeMetalDeviceCapabilities()` (`include/ooovio/rhi.h`, `src/rhi/metal/rhi_metal.mm`) inspects the system default `MTLDevice` without allocating Metal 3-only resources and reports `device_name`, `backend_name`, `available`, `is_paravirtual`, `supports_metal3`, and hardware feature flags.
-- `MetalRHIDevice::Initialize()` skips hardware initialization cleanly when a paravirtual VM GPU is detected unless `OOOVIO_ALLOW_PARAVIRTUAL_METAL=1` is explicitly exported.
-- When `OOOVIO_ALLOW_PARAVIRTUAL_METAL=1` is forced or a non-Metal-3 device is encountered, Metal 3-only capability queries (`SupportsHardwareRayTracing()`, `SupportsIndirectDraw()`, `SupportsMeshShaders()`, `SupportsTemporalUpscaler()`) cleanly report `false` and `GetCapabilitySummary().backend_name` reports `"Metal 2 (Feature-Gated)"`.
+- `ooo::ProbeMetalDeviceCapabilities()` (`include/ooo/rhi.h`, `src/rhi/metal/rhi_metal.mm`) inspects the system default `MTLDevice` without allocating Metal 3-only resources and reports `device_name`, `backend_name`, `available`, `is_paravirtual`, `supports_metal3`, and hardware feature flags.
+- `MetalRHIDevice::Initialize()` skips hardware initialization cleanly when a paravirtual VM GPU is detected unless `OOO_ALLOW_PARAVIRTUAL_METAL=1` is explicitly exported.
+- When `OOO_ALLOW_PARAVIRTUAL_METAL=1` is forced or a non-Metal-3 device is encountered, Metal 3-only capability queries (`SupportsHardwareRayTracing()`, `SupportsIndirectDraw()`, `SupportsMeshShaders()`, `SupportsTemporalUpscaler()`) cleanly report `false` and `GetCapabilitySummary().backend_name` reports `"Metal 2 (Feature-Gated)"`.
 
 ### Explicit `SKIP` Reporting Policy
 
-- Tests that require bare-metal Metal 3 hardware call `OOOVIO_SKIP_TEST("<reason>")`, which records `"outcome": "SKIP"` and a non-empty `"skip_reason"` in `ooo-tests --json-out <file>` (never silently reporting `"PASS"`).
+- Tests that require bare-metal Metal 3 hardware call `OOO_SKIP_TEST("<reason>")`, which records `"outcome": "SKIP"` and a non-empty `"skip_reason"` in `ooo-tests --json-out <file>` (never silently reporting `"PASS"`).
 - `scripts/verify_macos_metal3_lane.py` validates test JSON reports under two strict modes:
   - `--require-baremetal-metal3`: Fails (`exit 1`) if any required Metal 3 GPU test is missing, `SKIP`, or `FAIL`.
   - `--allow-paravirtual-skip`: Allows `SKIP` outcomes on virtualized runners only when `failed == 0` and every skipped test includes a non-empty `skip_reason`.

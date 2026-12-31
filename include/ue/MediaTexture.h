@@ -2,6 +2,6 @@
 
 #include "CoreMinimal.h"
 #include "MediaPlayer.h"
-#include "ooovio/vio_media.h"
+#include "ooo/vio_media.h"
 
 using UMediaTexture = UVioMediaTexture;

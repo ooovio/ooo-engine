@@ -3,7 +3,7 @@
 #include "Components/PointLightComponent.h"
 
 class USpotLightComponent : public UPointLightComponent {
-    OOOVIO_DECLARE_CLASS(USpotLightComponent, UPointLightComponent, Engine)
+    OOO_DECLARE_CLASS(USpotLightComponent, UPointLightComponent, Engine)
 public:
     float InnerConeAngle = 22.f;
     float OuterConeAngle = 44.f;

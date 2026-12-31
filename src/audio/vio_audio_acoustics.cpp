@@ -1,11 +1,11 @@
-#include "ooovio/vio_audio_acoustics.h"
+#include "ooo/vio_audio_acoustics.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 constexpr double kSoundSpeedCmPerSec = 34300.0;
@@ -509,4 +509,4 @@ void FVioConvolutionReverb::ProcessStereoBlock(float* io_stereo_interleaved, int
     }
 }
 
-} // namespace ooovio
+} // namespace ooo

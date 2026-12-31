@@ -1,9 +1,9 @@
 #include "test_framework.h"
-#include "ooovio/builder.h"
-#include "ooovio/uuid7.h"
-#include "ooovio/job_system.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/uht.h"
+#include "ooo/builder.h"
+#include "ooo/uuid7.h"
+#include "ooo/job_system.h"
+#include "ooo/telemetry.h"
+#include "ooo/uht.h"
 #include "ue/CoreMinimal.h"
 #include "ue/Hash/Blake3.h"
 #include "ue/Misc/Crc.h"
@@ -26,20 +26,20 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(_WIN32) && defined(OOOVIO_D3D12_AGILITY_SDK_VERSION)
+#if defined(_WIN32) && defined(OOO_D3D12_AGILITY_SDK_VERSION)
 extern "C" {
-__declspec(dllexport) extern const unsigned int D3D12SDKVersion = OOOVIO_D3D12_AGILITY_SDK_VERSION;
+__declspec(dllexport) extern const unsigned int D3D12SDKVersion = OOO_D3D12_AGILITY_SDK_VERSION;
 __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
 }
 #endif
 
-OOOVIO_TEST(uuid7_rfc9562_and_monotonic) {
-    auto nil_id = ooovio::Uuid7::Nil();
+OOO_TEST(uuid7_rfc9562_and_monotonic) {
+    auto nil_id = ooo::Uuid7::Nil();
     CHECK(nil_id.IsNil());
     CHECK(!nil_id.IsValid());
 
-    std::unordered_set<ooovio::Uuid7> seen;
-    ooovio::Uuid7 prev = ooovio::Uuid7::New();
+    std::unordered_set<ooo::Uuid7> seen;
+    ooo::Uuid7 prev = ooo::Uuid7::New();
     CHECK(prev.IsValid());
     // RFC 9562 version = 7 (high nibble of byte 6), variant = 0b10 (top 2 bits of byte 8)
     CHECK_EQ((prev.raw.bytes[6] >> 4), 7);
@@ -48,7 +48,7 @@ OOOVIO_TEST(uuid7_rfc9562_and_monotonic) {
     seen.insert(prev);
 
     for (int i = 0; i < 5000; ++i) {
-        ooovio::Uuid7 cur = ooovio::Uuid7::New();
+        ooo::Uuid7 cur = ooo::Uuid7::New();
         CHECK(cur.IsValid());
         CHECK_EQ((cur.raw.bytes[6] >> 4), 7);
         CHECK_EQ((cur.raw.bytes[8] >> 6), 2);
@@ -63,12 +63,12 @@ OOOVIO_TEST(uuid7_rfc9562_and_monotonic) {
     CHECK_EQ(s[8], '-');
     CHECK_EQ(s[13], '-');
     CHECK_EQ(s[14], '7');
-    ooovio::Uuid7 parsed;
-    CHECK(ooovio::Uuid7::FromString(s, parsed));
+    ooo::Uuid7 parsed;
+    CHECK(ooo::Uuid7::FromString(s, parsed));
     CHECK(parsed == prev);
 }
 
-OOOVIO_TEST(blake3_official_vectors) {
+OOO_TEST(blake3_official_vectors) {
     // Official BLAKE3 test vector for empty input ""
     FBlake3Hash empty_h = FBlake3::HashBuffer("", 0);
     CHECK_EQ(empty_h.ToHexStd(), std::string("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"));
@@ -91,13 +91,13 @@ OOOVIO_TEST(blake3_official_vectors) {
     CHECK(stream.Finalize() == h2048);
 }
 
-OOOVIO_TEST(crc32_standard) {
+OOO_TEST(crc32_standard) {
     const char* s = "123456789";
     CHECK_EQ(FCrc::MemCrc32(s, 9), 0xCBF43926u);
     CHECK(FCrc::StrCrc32("OooEngine") != 0u);
 }
 
-OOOVIO_TEST(ue_math_rotator_quat_transform) {
+OOO_TEST(ue_math_rotator_quat_transform) {
     // UE LH Z-up: Yaw=+90 rotates Forward(1,0,0) -> Right(0,1,0)
     FRotator yaw90(0.0, 90.0, 0.0);
     FVector v = yaw90.RotateVector(FVector::ForwardVector);
@@ -160,7 +160,7 @@ OOOVIO_TEST(ue_math_rotator_quat_transform) {
     CHECK_NEAR(bsb.SphereRadius, std::sqrt(100.0 + 400.0 + 900.0), 1e-6);
 }
 
-OOOVIO_TEST(ue_containers_fstring_fname_cmdline) {
+OOO_TEST(ue_containers_fstring_fname_cmdline) {
     FString p = FString("/tmp/root") / TEXT("Park") / TEXT("path.vz");
     CHECK_EQ(p.Std(), std::string("/tmp/root/Park/path.vz"));
     FString f = FString::Printf(TEXT("OooEngine_%d_%s"), 42, *FString("Acorn"));
@@ -215,7 +215,7 @@ OOOVIO_TEST(ue_containers_fstring_fname_cmdline) {
     CHECK_EQ(BytesToHex(hexIn, 2).Std(), std::string("AB05"));
 }
 
-OOOVIO_TEST(ue_json_and_sqlite_and_uobject_uuid7) {
+OOO_TEST(ue_json_and_sqlite_and_uobject_uuid7) {
     // JSON parsing
     FString json = TEXT("{\"resident\":\"019b-id\",\"tick\":39,\"afloat\":true,\"need\":[1.5,2.5],\"meta\":{\"nested\":\"ok\"}}");
     TSharedPtr<FJsonObject> obj;
@@ -260,15 +260,15 @@ OOOVIO_TEST(ue_json_and_sqlite_and_uobject_uuid7) {
     UObject* u = NewObject<UObject>();
     CHECK(u != nullptr);
     CHECK(u->GetObjectId().IsValid());
-    CHECK(ooovio::ObjectRegistry::Get().FindObjectById(u->GetObjectId()) == u);
-    ooovio::Uuid7 uid = u->GetObjectId();
+    CHECK(ooo::ObjectRegistry::Get().FindObjectById(u->GetObjectId()) == u);
+    ooo::Uuid7 uid = u->GetObjectId();
     delete u;
-    CHECK(ooovio::ObjectRegistry::Get().FindObjectById(uid) == nullptr);
+    CHECK(ooo::ObjectRegistry::Get().FindObjectById(uid) == nullptr);
 }
 
-OOOVIO_TEST(ooovio_uht_generates_uclass_reflection) {
-    const std::string hdr = ooovio_test::TempFilePath("ooovio_uht_sample.h");
-    const std::string gen = ooovio_test::TempFilePath("ooovio_uht_sample.generated.h");
+OOO_TEST(ooo_uht_generates_uclass_reflection) {
+    const std::string hdr = ooo_test::TempFilePath("ooo_uht_sample.h");
+    const std::string gen = ooo_test::TempFilePath("ooo_uht_sample.generated.h");
     FString sample = TEXT(
         "#pragma once\n"
         "#include \"GameFramework/GameModeBase.h\"\n"
@@ -279,7 +279,7 @@ OOOVIO_TEST(ooovio_uht_generates_uclass_reflection) {
         "};\n"
     );
     CHECK(FFileHelper::SaveStringToFile(sample, hdr.c_str()));
-    auto r = ooovio::RunUhtOnHeader(hdr, gen, "Sample");
+    auto r = ooo::RunUhtOnHeader(hdr, gen, "Sample");
     CHECK(r.ok);
     CHECK(r.generated);
     CHECK_EQ(r.classes.size(), 1u);
@@ -288,15 +288,15 @@ OOOVIO_TEST(ooovio_uht_generates_uclass_reflection) {
     CHECK_EQ(r.classes[0].generated_body_line, 6);
     FString gen_text;
     CHECK(FFileHelper::LoadFileToString(gen_text, gen.c_str()));
-    CHECK(gen_text.Contains(TEXT("FID_ooovio_uht_sample_6_GENERATED_BODY")));
+    CHECK(gen_text.Contains(TEXT("FID_ooo_uht_sample_6_GENERATED_BODY")));
     CHECK(gen_text.Contains(TEXT("/Script/Sample.ASampleMode")));
 }
 
-OOOVIO_TEST(job_system_parallel_for_exception_safety) {
+OOO_TEST(job_system_parallel_for_exception_safety) {
     // 1. Exact #5 reproducer: throwing serial ParallelFor must not poison nesting depth
     bool caught_serial = false;
     try {
-        ooovio::JobSystem::Get().ParallelFor(1, 1, [](size_t, size_t) {
+        ooo::JobSystem::Get().ParallelFor(1, 1, [](size_t, size_t) {
             throw std::runtime_error("serial boom");
         });
     } catch (const std::runtime_error&) {
@@ -305,7 +305,7 @@ OOOVIO_TEST(job_system_parallel_for_exception_safety) {
     CHECK(caught_serial);
 
     std::atomic<int> chunks_after_serial{0};
-    ooovio::JobSystem::Get().ParallelFor(20, 1, [&](size_t b, size_t e) {
+    ooo::JobSystem::Get().ParallelFor(20, 1, [&](size_t b, size_t e) {
         chunks_after_serial.fetch_add(static_cast<int>(e - b), std::memory_order_relaxed);
     });
     CHECK_EQ(chunks_after_serial.load(), 20);
@@ -315,7 +315,7 @@ OOOVIO_TEST(job_system_parallel_for_exception_safety) {
     std::atomic<int> saw_workers{0};
     bool caught_worker = false;
     try {
-        ooovio::JobSystem::Get().ParallelFor(64, 1, [&](size_t b, size_t) {
+        ooo::JobSystem::Get().ParallelFor(64, 1, [&](size_t b, size_t) {
             in_flight.fetch_add(1, std::memory_order_acq_rel);
             struct FlightGuard {
                 std::atomic<int>& c;
@@ -336,7 +336,7 @@ OOOVIO_TEST(job_system_parallel_for_exception_safety) {
 
     // 3. Worker pool remains alive and executes all chunks after worker exception
     std::atomic<int> post_worker_total{0};
-    ooovio::JobSystem::Get().ParallelFor(64, 1, [&](size_t b, size_t e) {
+    ooo::JobSystem::Get().ParallelFor(64, 1, [&](size_t b, size_t e) {
         post_worker_total.fetch_add(static_cast<int>(e - b), std::memory_order_relaxed);
     });
     CHECK_EQ(post_worker_total.load(), 64);
@@ -344,9 +344,9 @@ OOOVIO_TEST(job_system_parallel_for_exception_safety) {
     // 4. Nested ParallelFor throwing & caught inside parallel callback preserves outer & subsequent runs
     std::atomic<int> nested_caught{0};
     std::atomic<int> outer_total{0};
-    ooovio::JobSystem::Get().ParallelFor(8, 1, [&](size_t b, size_t e) {
+    ooo::JobSystem::Get().ParallelFor(8, 1, [&](size_t b, size_t e) {
         try {
-            ooovio::JobSystem::Get().ParallelFor(4, 1, [](size_t, size_t) {
+            ooo::JobSystem::Get().ParallelFor(4, 1, [](size_t, size_t) {
                 throw std::runtime_error("nested boom");
             });
         } catch (const std::runtime_error&) {
@@ -358,16 +358,16 @@ OOOVIO_TEST(job_system_parallel_for_exception_safety) {
     CHECK_EQ(outer_total.load(), 8);
 
     std::atomic<int> final_total{0};
-    ooovio::JobSystem::Get().ParallelFor(32, 1, [&](size_t b, size_t e) {
+    ooo::JobSystem::Get().ParallelFor(32, 1, [&](size_t b, size_t e) {
         final_total.fetch_add(static_cast<int>(e - b), std::memory_order_relaxed);
     });
     CHECK_EQ(final_total.load(), 32);
 }
 
-OOOVIO_TEST(uuid7_from_string_strict_validation) {
-    ooovio::Uuid7 gen = ooovio::Uuid7::New();
+OOO_TEST(uuid7_from_string_strict_validation) {
+    ooo::Uuid7 gen = ooo::Uuid7::New();
     CHECK(gen.IsRfc9562V7());
-    CHECK(!ooovio::Uuid7::Nil().IsRfc9562V7());
+    CHECK(!ooo::Uuid7::Nil().IsRfc9562V7());
 
     const char* kCanonLower = "01890abc-def0-7123-8123-456789abcdef";
     const char* kCanonUpper = "01890ABC-DEF0-7123-8123-456789ABCDEF";
@@ -376,23 +376,23 @@ OOOVIO_TEST(uuid7_from_string_strict_validation) {
     const char* kNilCompact = "00000000000000000000000000000000";
     const char* kV4Canon    = "01890abc-def0-4123-8123-456789abcdef";
 
-    ooovio::Uuid7 u1, u2, u3, un1, un2, uv4;
-    CHECK(ooovio_uuid7_from_string(kCanonLower, &u1.raw));
-    CHECK(ooovio_uuid7_from_string(kCanonUpper, &u2.raw));
-    CHECK(ooovio_uuid7_from_string(kCompact, &u3.raw));
+    ooo::Uuid7 u1, u2, u3, un1, un2, uv4;
+    CHECK(ooo_uuid7_from_string(kCanonLower, &u1.raw));
+    CHECK(ooo_uuid7_from_string(kCanonUpper, &u2.raw));
+    CHECK(ooo_uuid7_from_string(kCompact, &u3.raw));
     CHECK(u1 == u2);
     CHECK(u1 == u3);
     CHECK(u1.IsRfc9562V7());
 
-    CHECK(ooovio_uuid7_from_string(kNilCanon, &un1.raw));
-    CHECK(ooovio_uuid7_from_string(kNilCompact, &un2.raw));
+    CHECK(ooo_uuid7_from_string(kNilCanon, &un1.raw));
+    CHECK(ooo_uuid7_from_string(kNilCompact, &un2.raw));
     CHECK(un1.IsNil() && un2.IsNil());
     CHECK(!un1.IsRfc9562V7());
 
-    CHECK(ooovio_uuid7_from_string(kV4Canon, &uv4.raw));
+    CHECK(ooo_uuid7_from_string(kV4Canon, &uv4.raw));
     CHECK(!uv4.IsRfc9562V7());
 
-    const ooovio::Uuid7 sentinel = u1;
+    const ooo::Uuid7 sentinel = u1;
     const char* kInvalid[] = {
         "01890abc-def0-7123-8123-456789abcdef-extra",
         "01890abc-def0-7123-8123-456789abcdef0",
@@ -409,15 +409,15 @@ OOOVIO_TEST(uuid7_from_string_strict_validation) {
         "01890abc-def0-7123-8123-456789abcdeZ",
     };
     for (const char* bad : kInvalid) {
-        ooovio::Uuid7 out = sentinel;
-        CHECK(!ooovio_uuid7_from_string(bad, &out.raw));
+        ooo::Uuid7 out = sentinel;
+        CHECK(!ooo_uuid7_from_string(bad, &out.raw));
         CHECK(out == sentinel);
     }
-    CHECK(!ooovio_uuid7_from_string(nullptr, &u1.raw));
-    CHECK(!ooovio_uuid7_from_string(kCanonLower, nullptr));
+    CHECK(!ooo_uuid7_from_string(nullptr, &u1.raw));
+    CHECK(!ooo_uuid7_from_string(kCanonLower, nullptr));
 }
 
-OOOVIO_TEST(json_rfc8259_unicode_numbers_and_depth) {
+OOO_TEST(json_rfc8259_unicode_numbers_and_depth) {
     auto Parse = [](const std::string& s, TSharedPtr<FJsonValue>& out) -> bool {
         return FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FString(s)), out);
     };
@@ -503,22 +503,22 @@ OOOVIO_TEST(json_rfc8259_unicode_numbers_and_depth) {
     }
 }
 
-OOOVIO_TEST(test_harness_skip_and_unmatched_filter_semantics) {
-    std::vector<ooovio_test::TestCase> synth = {
+OOO_TEST(test_harness_skip_and_unmatched_filter_semantics) {
+    std::vector<ooo_test::TestCase> synth = {
         {"alpha_pass", "unit", []() { CHECK(true); }},
-        {"beta_skip", "hardware", []() { OOOVIO_SKIP_TEST("no gpu"); }},
+        {"beta_skip", "hardware", []() { OOO_SKIP_TEST("no gpu"); }},
         {"gamma_fail_beats_skip", "integration", []() {
-            ooovio_test::CurrentTestFails()++;
-            OOOVIO_SKIP_TEST("should not hide fail");
+            ooo_test::CurrentTestFails()++;
+            OOO_SKIP_TEST("should not hide fail");
         }},
     };
 
     // Full run across all suites
     {
-        ooovio_test::TestRunOptions opts;
+        ooo_test::TestRunOptions opts;
         opts.quiet = true;
-        ooovio_test::TestRunSummary sum;
-        const int rc = ooovio_test::RunRegisteredTests(synth, opts, &sum);
+        ooo_test::TestRunSummary sum;
+        const int rc = ooo_test::RunRegisteredTests(synth, opts, &sum);
         CHECK_EQ(rc, 1);
         CHECK_EQ(sum.matched, 3);
         CHECK_EQ(sum.passed, 1);
@@ -526,10 +526,10 @@ OOOVIO_TEST(test_harness_skip_and_unmatched_filter_semantics) {
         CHECK_EQ(sum.failed, 1);
         CHECK(!sum.unmatched_filter);
         CHECK_EQ(sum.results[1].skip_reason, std::string("no gpu"));
-        CHECK(sum.results[2].outcome == ooovio_test::TestOutcome::Fail);
+        CHECK(sum.results[2].outcome == ooo_test::TestOutcome::Fail);
 
         // Machine-readable JSON output must parse cleanly with strict FJsonSerializer
-        const std::string json = ooovio_test::FormatTestRunJson(sum);
+        const std::string json = ooo_test::FormatTestRunJson(sum);
         TSharedPtr<FJsonObject> obj;
         CHECK(FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FString(json)), obj));
         CHECK_EQ(obj->GetIntegerField(TEXT("passed")), 1);
@@ -539,11 +539,11 @@ OOOVIO_TEST(test_harness_skip_and_unmatched_filter_semantics) {
 
     // Suite filtering
     {
-        ooovio_test::TestRunOptions opts;
+        ooo_test::TestRunOptions opts;
         opts.quiet = true;
         opts.suite_filter = "hardware";
-        ooovio_test::TestRunSummary sum;
-        const int rc = ooovio_test::RunRegisteredTests(synth, opts, &sum);
+        ooo_test::TestRunSummary sum;
+        const int rc = ooo_test::RunRegisteredTests(synth, opts, &sum);
         CHECK_EQ(rc, 0);
         CHECK_EQ(sum.matched, 1);
         CHECK_EQ(sum.skipped, 1);
@@ -553,11 +553,11 @@ OOOVIO_TEST(test_harness_skip_and_unmatched_filter_semantics) {
 
     // Nonempty unmatched filter MUST exit nonzero
     {
-        ooovio_test::TestRunOptions opts;
+        ooo_test::TestRunOptions opts;
         opts.quiet = true;
         opts.filter = "does_not_exist_anywhere";
-        ooovio_test::TestRunSummary sum;
-        const int rc = ooovio_test::RunRegisteredTests(synth, opts, &sum);
+        ooo_test::TestRunSummary sum;
+        const int rc = ooo_test::RunRegisteredTests(synth, opts, &sum);
         CHECK_EQ(rc, 1);
         CHECK(sum.unmatched_filter);
         CHECK_EQ(sum.matched, 0);
@@ -565,7 +565,7 @@ OOOVIO_TEST(test_harness_skip_and_unmatched_filter_semantics) {
 }
 
 int main(int argc, char** argv) {
-    ooovio_test::TestRunOptions opts;
+    ooo_test::TestRunOptions opts;
     bool list_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -580,7 +580,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--internal-resolve-modules" && i + 1 < argc) {
             std::string err;
             bool rebuilt = false;
-            std::string bins = ooovio::ResolveOrBuildProjectModules(argv[i + 1], "", &err, &rebuilt);
+            std::string bins = ooo::ResolveOrBuildProjectModules(argv[i + 1], "", &err, &rebuilt);
             std::printf("%s|%s|%s\n", rebuilt ? "1" : "0", bins.c_str(), err.c_str());
             std::fflush(stdout);
             return bins.empty() ? 2 : 0;
@@ -593,12 +593,12 @@ int main(int argc, char** argv) {
     }
     if (list_only) {
         const bool use_suite = !opts.suite_filter.empty() && opts.suite_filter != "all";
-        for (const auto& tc : ooovio_test::Registry()) {
+        for (const auto& tc : ooo_test::Registry()) {
             if (use_suite && tc.suite != opts.suite_filter) continue;
             if (!opts.filter.empty() && tc.name.find(opts.filter) == std::string::npos) continue;
             std::printf("[%s] %s\n", tc.suite.c_str(), tc.name.c_str());
         }
         return 0;
     }
-    return ooovio_test::RunRegisteredTests(ooovio_test::Registry(), opts);
+    return ooo_test::RunRegisteredTests(ooo_test::Registry(), opts);
 }

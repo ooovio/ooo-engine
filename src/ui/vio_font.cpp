@@ -1,4 +1,4 @@
-#include "ooovio/vio_font.h"
+#include "ooo/vio_font.h"
 
 #include <algorithm>
 #include <cmath>
@@ -7,7 +7,7 @@
 #include <limits>
 #include <mutex>
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 inline uint16_t ReadBE16(const uint8_t* p) {
@@ -809,4 +809,4 @@ float FVioFontAtlas::MeasureTextWidth(const std::string& text, float glyph_heigh
     return total;
 }
 
-} // namespace ooovio
+} // namespace ooo

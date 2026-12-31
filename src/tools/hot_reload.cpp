@@ -1,10 +1,10 @@
-#include "ooovio/hot_reload.h"
+#include "ooo/hot_reload.h"
 #include "ue/Hash/Blake3.h"
-#include "ooovio/rhi.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/builder.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/zen_package.h"
+#include "ooo/rhi.h"
+#include "ooo/telemetry.h"
+#include "ooo/builder.h"
+#include "ooo/engine_host.h"
+#include "ooo/zen_package.h"
 #include "ue/Engine/World.h"
 
 #include <algorithm>
@@ -33,7 +33,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -46,16 +46,16 @@ static std::string LowerExt(const std::string& path) {
 static std::string HashFileBlake3Hex(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return {};
-    OoovioBlake3Hasher hasher;
-    ooovio_blake3_init(&hasher);
+    OooBlake3Hasher hasher;
+    ooo_blake3_init(&hasher);
     char buf[16384];
     while (f) {
         f.read(buf, sizeof(buf));
         std::streamsize n = f.gcount();
-        if (n > 0) ooovio_blake3_update(&hasher, buf, static_cast<size_t>(n));
+        if (n > 0) ooo_blake3_update(&hasher, buf, static_cast<size_t>(n));
     }
     uint8_t digest[32];
-    ooovio_blake3_finalize(&hasher, digest, 32);
+    ooo_blake3_finalize(&hasher, digest, 32);
     static const char kHex[] = "0123456789abcdef";
     std::string out(64, '0');
     for (int i = 0; i < 32; ++i) {
@@ -369,7 +369,7 @@ FVioHotReloadPollResult FVioHotReloader::Poll(IRHIDevice* device) {
     }
     if (shader_changed && device) {
         res.shaders_reloaded = device->ReloadShaders();
-        Telemetry::Get().EmitLog("LogOoovioHotReload", LogSeverity::Display,
+        Telemetry::Get().EmitLog("LogOooHotReload", LogSeverity::Display,
             std::string("Hot-reloaded shaders: ") + (res.shaders_reloaded ? "OK" : "FAILED"));
     }
 
@@ -473,4 +473,4 @@ FVioModuleHotReloadReport FVioModuleHotReloader::ReloadProjectModule(const std::
     return rep;
 }
 
-} // namespace ooovio
+} // namespace ooo

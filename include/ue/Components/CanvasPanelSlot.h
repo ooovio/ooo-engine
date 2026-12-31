@@ -9,7 +9,7 @@ struct FAnchorData {
 };
 
 class UCanvasPanelSlot : public UPanelSlot {
-    OOOVIO_DECLARE_CLASS(UCanvasPanelSlot, UPanelSlot, UMG)
+    OOO_DECLARE_CLASS(UCanvasPanelSlot, UPanelSlot, UMG)
 public:
     FAnchorData LayoutData;
     bool bAutoSize = false;

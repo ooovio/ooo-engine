@@ -2,12 +2,12 @@
 
 #include "Engine/World.h"
 #include "Subsystems/Subsystem.h"
-#include "ooovio/uuid7.h"
+#include "ooo/uuid7.h"
 
 #include <vector>
 
-#ifndef OOOVIO_FNAVLOCATION_DEFINED
-#define OOOVIO_FNAVLOCATION_DEFINED 1
+#ifndef OOO_FNAVLOCATION_DEFINED
+#define OOO_FNAVLOCATION_DEFINED 1
 struct FNavLocation {
     FVector Location = FVector::ZeroVector;
     uint64 NodeRef = 0;
@@ -56,14 +56,14 @@ struct FNavPolygon {
 };
 
 struct FNavDynamicObstacle {
-    ooovio::Uuid7 ObstacleId;
+    ooo::Uuid7 ObstacleId;
     FBox Bounds;
     bool bBlocksPath = true;
     float CostMultiplier = 1.0f;
 };
 
 struct FNavOffMeshLink {
-    ooovio::Uuid7 LinkId;
+    ooo::Uuid7 LinkId;
     FVector Start = FVector::ZeroVector;
     FVector End = FVector::ZeroVector;
     bool bBidirectional = true;
@@ -71,23 +71,23 @@ struct FNavOffMeshLink {
 };
 
 class UNavigationSystemV1 : public UWorldSubsystem {
-    OOOVIO_DECLARE_CLASS(UNavigationSystemV1, UWorldSubsystem, NavigationSystem)
+    OOO_DECLARE_CLASS(UNavigationSystemV1, UWorldSubsystem, NavigationSystem)
 public:
-    ooovio::Uuid7 NavMeshId;
+    ooo::Uuid7 NavMeshId;
     FNavMeshConfig Config;
 
-    UNavigationSystemV1() : NavMeshId(ooovio::Uuid7::New()) {}
+    UNavigationSystemV1() : NavMeshId(ooo::Uuid7::New()) {}
 
     void BuildNavMesh(UWorld* World, const FNavMeshConfig& InConfig = FNavMeshConfig());
     void RebuildNavMeshRegion(UWorld* World, const FBox& DirtyBounds);
-    ooovio::Uuid7 AddNavLink(const FVector& Start, const FVector& End,
+    ooo::Uuid7 AddNavLink(const FVector& Start, const FVector& End,
                              bool bBidirectional = true, double TraversalCost = 100.0);
-    bool RemoveNavLink(const ooovio::Uuid7& LinkId);
+    bool RemoveNavLink(const ooo::Uuid7& LinkId);
     const std::vector<FNavOffMeshLink>& GetNavLinks() const { return OffMeshLinks_; }
 
-    ooovio::Uuid7 AddDynamicObstacle(const FBox& Bounds, bool bBlocksPath = true, float CostMultiplier = 1.0f);
-    bool UpdateDynamicObstacle(const ooovio::Uuid7& ObstacleId, const FBox& NewBounds);
-    bool RemoveDynamicObstacle(const ooovio::Uuid7& ObstacleId);
+    ooo::Uuid7 AddDynamicObstacle(const FBox& Bounds, bool bBlocksPath = true, float CostMultiplier = 1.0f);
+    bool UpdateDynamicObstacle(const ooo::Uuid7& ObstacleId, const FBox& NewBounds);
+    bool RemoveDynamicObstacle(const ooo::Uuid7& ObstacleId);
     size_t GetDynamicObstacleCount() const { return DynamicObstacles_.size(); }
 
     bool IsBuilt() const { return bBuilt_ && GridWidth_ > 0 && GridHeight_ > 0; }
@@ -174,14 +174,14 @@ private:
 };
 
 class ANavLinkProxy : public AActor {
-    OOOVIO_DECLARE_CLASS(ANavLinkProxy, AActor, NavigationSystem)
+    OOO_DECLARE_CLASS(ANavLinkProxy, AActor, NavigationSystem)
 public:
     FVector PointLinkStart = FVector::ZeroVector;
     FVector PointLinkEnd = FVector(200.0, 0.0, 0.0);
     bool bSmartLinkIsRelevant = true;
     bool bBidirectional = true;
     double TraversalCost = 100.0;
-    ooovio::Uuid7 RegisteredLinkId;
+    ooo::Uuid7 RegisteredLinkId;
 
     virtual void BeginPlay() override {
         Super::BeginPlay();
@@ -199,7 +199,7 @@ public:
             if (auto* nav = UNavigationSystemV1::GetCurrent(GetWorld())) {
                 nav->RemoveNavLink(RegisteredLinkId);
             }
-            RegisteredLinkId = ooovio::Uuid7::Nil();
+            RegisteredLinkId = ooo::Uuid7::Nil();
         }
         Super::EndPlay(EndPlayReason);
     }

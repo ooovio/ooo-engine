@@ -3,7 +3,7 @@
 #include "BehaviorTree/BehaviorTreeTypes.h"
 
 class UBTService : public UBTAuxiliaryNode {
-    OOOVIO_DECLARE_CLASS(UBTService, UBTAuxiliaryNode, AIModule)
+    OOO_DECLARE_CLASS(UBTService, UBTAuxiliaryNode, AIModule)
 public:
     float Interval = 0.5f;
     float RandomDeviation = 0.1f;

@@ -12,7 +12,7 @@ enum ERadialImpulseFalloff : uint8 {
 };
 
 class URadialForceComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(URadialForceComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(URadialForceComponent, USceneComponent, Engine)
 public:
     float Radius = 200.0f;
     ERadialImpulseFalloff Falloff = RIF_Constant;
@@ -87,7 +87,7 @@ private:
         const double RadiusD = static_cast<double>(Radius);
         const double RadiusSq = RadiusD * RadiusD;
 
-        std::unordered_set<ooovio::Uuid7> ProcessedBodies;
+        std::unordered_set<ooo::Uuid7> ProcessedBodies;
         AActor* OwnerActor = GetOwner();
 
         for (UPrimitiveComponent* Prim : World->PrimitiveComponents) {
@@ -96,8 +96,8 @@ private:
 
             if (Prim->CollisionBodyId.IsValid() &&
                 ProcessedBodies.find(Prim->CollisionBodyId) == ProcessedBodies.end()) {
-                ooovio::VioRigidBody* Body = World->PhysicsSim.FindBody(Prim->CollisionBodyId);
-                if (Body && Body->type == ooovio::VioBodyType::Dynamic) {
+                ooo::VioRigidBody* Body = World->PhysicsSim.FindBody(Prim->CollisionBodyId);
+                if (Body && Body->type == ooo::VioBodyType::Dynamic) {
                     const FVector Delta = Body->position - Origin;
                     const double DistSq = Delta.SizeSquared();
                     if (DistSq <= RadiusSq) {

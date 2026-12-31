@@ -15,7 +15,7 @@ struct FMorphTargetLODModel {
 };
 
 class UMorphTarget : public UObject {
-    OOOVIO_DECLARE_CLASS(UMorphTarget, UObject, Engine)
+    OOO_DECLARE_CLASS(UMorphTarget, UObject, Engine)
 public:
     TArray<FMorphTargetLODModel> MorphLODModels;
 

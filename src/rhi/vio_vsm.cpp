@@ -1,11 +1,11 @@
-#include "ooovio/vio_vsm.h"
+#include "ooo/vio_vsm.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -418,4 +418,4 @@ FVioVsmStats FVioVirtualShadowMap::GetStats() const {
     return s;
 }
 
-} // namespace ooovio
+} // namespace ooo

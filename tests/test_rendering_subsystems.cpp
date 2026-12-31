@@ -1,7 +1,7 @@
 #include "test_framework.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/rdg.h"
-#include "ooovio/material_compiler.h"
+#include "ooo/texture_decode.h"
+#include "ooo/rdg.h"
+#include "ooo/material_compiler.h"
 #include "ue/Components/InstancedStaticMeshComponent.h"
 #include "ue/Components/HierarchicalInstancedStaticMeshComponent.h"
 
@@ -37,8 +37,8 @@ struct BitWriter128 {
 
 } // namespace
 
-OOOVIO_TEST(texture_decode_bcn_astc_and_mipmaps) {
-    using namespace ooovio;
+OOO_TEST(texture_decode_bcn_astc_and_mipmaps) {
+    using namespace ooo;
 
     // 1. BC1 opaque 4-color mode: c0 = pure red (0xF800), c1 = pure blue (0x001F), c0 > c1
     {
@@ -203,8 +203,8 @@ OOOVIO_TEST(texture_decode_bcn_astc_and_mipmaps) {
     }
 }
 
-OOOVIO_TEST(rdg_pass_graph_ordering_and_timing) {
-    using namespace ooovio;
+OOO_TEST(rdg_pass_graph_ordering_and_timing) {
+    using namespace ooo;
 
     FRDGBuilder rdg;
     auto shadow_map  = rdg.RegisterResource("ShadowMap", ERDGResourceKind::DepthStencil, 2048, 2048, 0);
@@ -254,8 +254,8 @@ OOOVIO_TEST(rdg_pass_graph_ordering_and_timing) {
     CHECK(!cyclic.GetLastError().empty());
 }
 
-OOOVIO_TEST(material_graph_compiler_msl_and_hlsl) {
-    using namespace ooovio;
+OOO_TEST(material_graph_compiler_msl_and_hlsl) {
+    using namespace ooo;
 
     UMaterialGraph graph;
     graph.name = "M_WetSurfacePBR";
@@ -366,7 +366,7 @@ OOOVIO_TEST(material_graph_compiler_msl_and_hlsl) {
     CHECK(!bad_res.error.empty());
 }
 
-OOOVIO_TEST(instanced_static_mesh_bounds_and_transforms) {
+OOO_TEST(instanced_static_mesh_bounds_and_transforms) {
     UWorld* W = NewObject<UWorld>();
     AActor* Owner = W->SpawnActor<AActor>();
 

@@ -1,6 +1,6 @@
 #if !defined(_WIN32) && !defined(__APPLE__)
 
-#include "ooovio/window.h"
+#include "ooo/window.h"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -661,6 +661,6 @@ void* CreateOffscreenMetalLayer(int /*width*/, int /*height*/) {
 
 void DestroyOffscreenMetalLayer(void* /*layer*/) {}
 
-} // namespace ooovio
+} // namespace ooo
 
 #endif

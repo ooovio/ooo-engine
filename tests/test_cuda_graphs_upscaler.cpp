@@ -1,6 +1,6 @@
 #include "test_framework.h"
 
-#include "ooovio/rhi_cuda.h"
+#include "ooo/rhi_cuda.h"
 
 #include <chrono>
 #include <cmath>
@@ -12,17 +12,17 @@
 
 namespace {
 
-class MockTemporalUpscaler final : public ooovio::IVioTemporalUpscalerProvider {
+class MockTemporalUpscaler final : public ooo::IVioTemporalUpscalerProvider {
 public:
-    MockTemporalUpscaler(ooovio::EVioTemporalUpscalerKind kind, std::string name)
-        : id_(ooovio::Uuid7::New()), kind_(kind), name_(std::move(name)) {}
+    MockTemporalUpscaler(ooo::EVioTemporalUpscalerKind kind, std::string name)
+        : id_(ooo::Uuid7::New()), kind_(kind), name_(std::move(name)) {}
 
-    ooovio::Uuid7 ProviderId() const override { return id_; }
-    ooovio::EVioTemporalUpscalerKind Kind() const override { return kind_; }
+    ooo::Uuid7 ProviderId() const override { return id_; }
+    ooo::EVioTemporalUpscalerKind Kind() const override { return kind_; }
     std::string Name() const override { return name_; }
     bool IsAvailable() const override { return true; }
 
-    bool ExecuteUpscale(const ooovio::FVioTemporalUpscalerDispatchDesc& desc) override {
+    bool ExecuteUpscale(const ooo::FVioTemporalUpscalerDispatchDesc& desc) override {
         if (!desc.input_rgba8 || !desc.output_rgba8 ||
             desc.input_width <= 0 || desc.input_height <= 0 ||
             desc.output_width <= 0 || desc.output_height <= 0) {
@@ -47,8 +47,8 @@ public:
     uint32_t dispatch_count = 0;
 
 private:
-    ooovio::Uuid7 id_;
-    ooovio::EVioTemporalUpscalerKind kind_;
+    ooo::Uuid7 id_;
+    ooo::EVioTemporalUpscalerKind kind_;
     std::string name_;
 };
 
@@ -58,9 +58,9 @@ private:
 // Issue #16: Per-Frame CUDA Graph Simulation Chain & Temporal Upscaler Hook
 // ============================================================================
 
-OOOVIO_TEST(Issue16_CudaSimGraphChainCaptureReplayAndParity) {
+OOO_TEST(Issue16_CudaSimGraphChainCaptureReplayAndParity) {
     // 1. Build a 4-vertex quad mesh with 2 bones, 1 morph delta, 6 indices
-    std::vector<ooovio::GpuSkinVertex> in_verts(4);
+    std::vector<ooo::GpuSkinVertex> in_verts(4);
     const float coords[4][3] = {
         {0.0f, 0.0f, 0.0f},
         {100.0f, 0.0f, 0.0f},
@@ -72,17 +72,17 @@ OOOVIO_TEST(Issue16_CudaSimGraphChainCaptureReplayAndParity) {
         in_verts[i].pos[1] = coords[i][1];
         in_verts[i].pos[2] = coords[i][2];
         in_verts[i].source_vertex_id = i;
-        in_verts[i].normal[2] = ooovio::PackSNorm16(1.0f);
+        in_verts[i].normal[2] = ooo::PackSNorm16(1.0f);
         in_verts[i].bone_indices[0] = 0;
-        in_verts[i].bone_weights[0] = ooovio::PackUNorm8(1.0f);
+        in_verts[i].bone_weights[0] = ooo::PackUNorm8(1.0f);
     }
-    std::vector<ooovio::GpuMat4> bones(2);
-    bones[0] = ooovio::MakeModelMatrix(FTransform(FRotator(0.0, 0.0, 0.0), FVector(10.0, 20.0, 30.0)));
-    bones[1] = ooovio::MakeModelMatrix(FTransform::Identity);
-    std::vector<ooovio::GpuMorphDelta> deltas(1);
+    std::vector<ooo::GpuMat4> bones(2);
+    bones[0] = ooo::MakeModelMatrix(FTransform(FRotator(0.0, 0.0, 0.0), FVector(10.0, 20.0, 30.0)));
+    bones[1] = ooo::MakeModelMatrix(FTransform::Identity);
+    std::vector<ooo::GpuMorphDelta> deltas(1);
     deltas[0] = {{0.0f, 0.0f, 5.0f}, 1u, {0.0f, 0.0f, 0.0f}, 1.0f};
     const std::vector<uint32_t> indices = {0, 1, 2, 0, 2, 3};
-    std::vector<ooovio::GpuVertex> out_verts(4);
+    std::vector<ooo::GpuVertex> out_verts(4);
 
     // 2. 8-particle cloth patch (top row pinned inv_mass=0, bottom row dynamic inv_mass=1)
     std::vector<float> cloth_pos(8u * 4u, 0.0f);
@@ -93,25 +93,25 @@ OOOVIO_TEST(Issue16_CudaSimGraphChainCaptureReplayAndParity) {
         cloth_pos[i * 4u + 2u] = 200.0f;
         cloth_pos[i * 4u + 3u] = (i < 4u) ? 0.0f : 1.0f;
     }
-    std::vector<ooovio::FVioCudaClothConstraint> constraints;
+    std::vector<ooo::FVioCudaClothConstraint> constraints;
     for (uint32_t x = 0; x < 4u; ++x) {
         constraints.push_back({x, x + 4u, 25.0f, 0.001f});
     }
 
     // 3. Minimal 4x4x4 SDF GI volume
-    ooovio::CollisionWorld cw;
-    ooovio::FVioGlobalSDF sdf;
+    ooo::CollisionWorld cw;
+    ooo::FVioGlobalSDF sdf;
     sdf.BuildFromCollisionWorld(cw, FVector(-200.0, -200.0, -200.0), FVector(200.0, 200.0, 200.0), 4, 4, 4);
-    ooovio::GpuFrameConstants frame{};
+    ooo::GpuFrameConstants frame{};
     frame.sun_dir[0] = 0.0f; frame.sun_dir[1] = 0.0f; frame.sun_dir[2] = 1.0f; frame.sun_dir[3] = 3.0f;
     frame.sun_color[0] = 1.0f; frame.sun_color[1] = 0.95f; frame.sun_color[2] = 0.9f; frame.sun_color[3] = 1.0f;
     frame.sky_color[0] = 0.4f; frame.sky_color[1] = 0.6f; frame.sky_color[2] = 0.9f; frame.sky_color[3] = 1.0f;
-    std::vector<ooovio::FVioSHIrradiance> gi_probes;
+    std::vector<ooo::FVioSHIrradiance> gi_probes;
 
-    ooovio::FVioCudaSimGraphChain chain;
+    ooo::FVioCudaSimGraphChain chain;
     CHECK(chain.ChainId().IsValid());
 
-    ooovio::FVioCudaSimChainDesc desc{};
+    ooo::FVioCudaSimChainDesc desc{};
     desc.in_verts = in_verts.data();
     desc.vertex_count = 4u;
     desc.bones = bones.data();
@@ -136,18 +136,18 @@ OOOVIO_TEST(Issue16_CudaSimGraphChainCaptureReplayAndParity) {
         CHECK(chain.ExecuteFrame(desc));
     }
 
-    const ooovio::FVioCudaSimGraphStats st = chain.GetStats();
+    const ooo::FVioCudaSimGraphStats st = chain.GetStats();
     CHECK_EQ(st.chain_id, chain.ChainId());
     CHECK_EQ(st.capture_count, 1u);
     CHECK_EQ(st.replay_count, 3u);
-    CHECK((st.active_stage_mask & ooovio::VioCudaSimStage_Skinning) != 0u);
-    CHECK((st.active_stage_mask & ooovio::VioCudaSimStage_Normals) != 0u);
-    CHECK((st.active_stage_mask & ooovio::VioCudaSimStage_XpbdCloth) != 0u);
-    CHECK((st.active_stage_mask & ooovio::VioCudaSimStage_GiProbeUpdate) != 0u);
+    CHECK((st.active_stage_mask & ooo::VioCudaSimStage_Skinning) != 0u);
+    CHECK((st.active_stage_mask & ooo::VioCudaSimStage_Normals) != 0u);
+    CHECK((st.active_stage_mask & ooo::VioCudaSimStage_XpbdCloth) != 0u);
+    CHECK((st.active_stage_mask & ooo::VioCudaSimStage_GiProbeUpdate) != 0u);
 
     // Verify skinning parity against CPU reference & gravity motion on dynamic cloth particle
-    std::vector<ooovio::GpuVertex> ref_verts(4);
-    ooovio::CpuReferenceSkinAndMorph(in_verts.data(), 4u, bones.data(), 2u, deltas.data(), 1u, ref_verts.data());
+    std::vector<ooo::GpuVertex> ref_verts(4);
+    ooo::CpuReferenceSkinAndMorph(in_verts.data(), 4u, bones.data(), 2u, deltas.data(), 1u, ref_verts.data());
     for (uint32_t i = 0; i < 4u; ++i) {
         CHECK_NEAR(out_verts[i].pos[0], ref_verts[i].pos[0], 1e-3);
         CHECK_NEAR(out_verts[i].pos[1], ref_verts[i].pos[1], 1e-3);
@@ -166,33 +166,33 @@ OOOVIO_TEST(Issue16_CudaSimGraphChainCaptureReplayAndParity) {
     CHECK_EQ(chain.GetStats().capture_count, 2u);
 }
 
-OOOVIO_TEST(Issue16_TemporalUpscalerHookAndProviderRegistry) {
-    CHECK(ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::UltraQuality) >
-          ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::Quality));
-    CHECK(ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::Quality) >
-          ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::Balanced));
-    CHECK(ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::Balanced) >
-          ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::Performance));
-    CHECK(ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::Performance) >
-          ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::UltraPerformance));
+OOO_TEST(Issue16_TemporalUpscalerHookAndProviderRegistry) {
+    CHECK(ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::UltraQuality) >
+          ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::Quality));
+    CHECK(ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::Quality) >
+          ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::Balanced));
+    CHECK(ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::Balanced) >
+          ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::Performance));
+    CHECK(ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::Performance) >
+          ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::UltraPerformance));
 
-    auto& reg = ooovio::FVioTemporalUpscalerRegistry::Get();
+    auto& reg = ooo::FVioTemporalUpscalerRegistry::Get();
     const auto base_providers = reg.QueryAvailableProviders();
     bool has_builtin_taa = false;
     for (const auto& info : base_providers) {
-        if (info.kind == ooovio::EVioTemporalUpscalerKind::BuiltInVioTaa && info.available) {
+        if (info.kind == ooo::EVioTemporalUpscalerKind::BuiltInVioTaa && info.available) {
             has_builtin_taa = true;
         }
     }
     CHECK(has_builtin_taa);
 
     auto mock_dlss = std::make_shared<MockTemporalUpscaler>(
-        ooovio::EVioTemporalUpscalerKind::NvidiaDlssStreamline, "Mock DLSS Streamline");
+        ooo::EVioTemporalUpscalerKind::NvidiaDlssStreamline, "Mock DLSS Streamline");
     auto mock_fsr3 = std::make_shared<MockTemporalUpscaler>(
-        ooovio::EVioTemporalUpscalerKind::AmdFsr3, "Mock AMD FSR 3");
+        ooo::EVioTemporalUpscalerKind::AmdFsr3, "Mock AMD FSR 3");
 
-    const ooovio::Uuid7 dlss_id = reg.RegisterProvider(mock_dlss);
-    const ooovio::Uuid7 fsr3_id = reg.RegisterProvider(mock_fsr3);
+    const ooo::Uuid7 dlss_id = reg.RegisterProvider(mock_dlss);
+    const ooo::Uuid7 fsr3_id = reg.RegisterProvider(mock_fsr3);
     CHECK(dlss_id.IsValid());
     CHECK(fsr3_id.IsValid());
     CHECK(dlss_id != fsr3_id);
@@ -204,7 +204,7 @@ OOOVIO_TEST(Issue16_TemporalUpscalerHookAndProviderRegistry) {
 
     std::vector<uint8_t> in_img(8u * 8u * 4u, 180u);
     std::vector<uint8_t> out_img(16u * 16u * 4u, 0u);
-    ooovio::FVioTemporalUpscalerDispatchDesc d{};
+    ooo::FVioTemporalUpscalerDispatchDesc d{};
     d.input_width = 8; d.input_height = 8;
     d.output_width = 16; d.output_height = 16;
     d.input_rgba8 = in_img.data();
@@ -224,28 +224,28 @@ OOOVIO_TEST(Issue16_TemporalUpscalerHookAndProviderRegistry) {
     CHECK(reg.FindProviderById(fsr3_id) == nullptr);
 }
 
-OOOVIO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
-    const auto cuda_info = ooovio::QueryCudaDeviceInfo();
+OOO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
+    const auto cuda_info = ooo::QueryCudaDeviceInfo();
     if (!cuda_info.available) {
-        OOOVIO_SKIP_TEST("Live CUDA GPU unavailable on this host");
+        OOO_SKIP_TEST("Live CUDA GPU unavailable on this host");
     }
 
     // 1. Build all 5 active simulation stages
     constexpr uint32_t kVerts = 256u;
-    std::vector<ooovio::GpuSkinVertex> in_verts(kVerts);
+    std::vector<ooo::GpuSkinVertex> in_verts(kVerts);
     for (uint32_t i = 0; i < kVerts; ++i) {
         in_verts[i].pos[0] = static_cast<float>(i % 16u) * 20.0f;
         in_verts[i].pos[1] = static_cast<float>(i / 16u) * 20.0f;
         in_verts[i].pos[2] = 0.0f;
         in_verts[i].source_vertex_id = i;
-        in_verts[i].normal[2] = ooovio::PackSNorm16(1.0f);
+        in_verts[i].normal[2] = ooo::PackSNorm16(1.0f);
         in_verts[i].bone_indices[0] = 0;
-        in_verts[i].bone_weights[0] = ooovio::PackUNorm8(1.0f);
+        in_verts[i].bone_weights[0] = ooo::PackUNorm8(1.0f);
     }
-    std::vector<ooovio::GpuMat4> bones(2);
-    bones[0] = ooovio::MakeModelMatrix(FTransform(FRotator(0.0, 0.0, 0.0), FVector(5.0, -3.0, 12.0)));
-    bones[1] = ooovio::MakeModelMatrix(FTransform::Identity);
-    std::vector<ooovio::GpuMorphDelta> deltas(1);
+    std::vector<ooo::GpuMat4> bones(2);
+    bones[0] = ooo::MakeModelMatrix(FTransform(FRotator(0.0, 0.0, 0.0), FVector(5.0, -3.0, 12.0)));
+    bones[1] = ooo::MakeModelMatrix(FTransform::Identity);
+    std::vector<ooo::GpuMorphDelta> deltas(1);
     deltas[0] = {{0.0f, 0.0f, 2.5f}, 1u, {0.0f, 0.0f, 0.0f}, 1.0f};
     std::vector<uint32_t> indices;
     for (uint32_t y = 0; y < 15u; ++y) {
@@ -255,19 +255,19 @@ OOOVIO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
             indices.push_back(a + 1u); indices.push_back(a + 17u); indices.push_back(a + 16u);
         }
     }
-    std::vector<ooovio::GpuVertex> out_verts(kVerts);
+    std::vector<ooo::GpuVertex> out_verts(kVerts);
 
     // Stage 3: 2-leaf BVH (root + 2 leaves)
-    std::vector<ooovio::BVHTriangle> bvh_tris(2);
-    bvh_tris[0] = ooovio::BVHTriangle{{-10.0f, -10.0f, 0.0f}, {20.0f, -10.0f, 0.0f}, {0.0f, 30.0f, 15.0f}, 0u};
-    bvh_tris[1] = ooovio::BVHTriangle{{50.0f, 0.0f, -5.0f}, {90.0f, 10.0f, 5.0f}, {60.0f, 40.0f, 25.0f}, 0u};
+    std::vector<ooo::BVHTriangle> bvh_tris(2);
+    bvh_tris[0] = ooo::BVHTriangle{{-10.0f, -10.0f, 0.0f}, {20.0f, -10.0f, 0.0f}, {0.0f, 30.0f, 15.0f}, 0u};
+    bvh_tris[1] = ooo::BVHTriangle{{50.0f, 0.0f, -5.0f}, {90.0f, 10.0f, 5.0f}, {60.0f, 40.0f, 25.0f}, 0u};
     std::vector<uint32_t> bvh_tidx = {0u, 1u};
-    std::vector<ooovio::BVHNode> bvh_nodes_gpu(3);
+    std::vector<ooo::BVHNode> bvh_nodes_gpu(3);
     bvh_nodes_gpu[0].left_or_first = 1u; bvh_nodes_gpu[0].count = 0u;
     bvh_nodes_gpu[1].left_or_first = 0u; bvh_nodes_gpu[1].count = 1u;
     bvh_nodes_gpu[2].left_or_first = 1u; bvh_nodes_gpu[2].count = 1u;
     auto bvh_nodes_ref = bvh_nodes_gpu;
-    ooovio::CpuReferenceRefitBvh(bvh_nodes_ref, bvh_tris, bvh_tidx);
+    ooo::CpuReferenceRefitBvh(bvh_nodes_ref, bvh_tris, bvh_tidx);
 
     // Stage 4: 16-particle XPBD cloth
     std::vector<float> cloth_pos_gpu(16u * 4u, 0.0f);
@@ -278,7 +278,7 @@ OOOVIO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
         cloth_pos_gpu[i * 4u + 2u] = 200.0f;
         cloth_pos_gpu[i * 4u + 3u] = (i < 4u) ? 0.0f : 1.0f;
     }
-    std::vector<ooovio::FVioCudaClothConstraint> constraints;
+    std::vector<ooo::FVioCudaClothConstraint> constraints;
     for (uint32_t x = 0; x < 4u; ++x) {
         for (uint32_t y = 0; y < 3u; ++y) {
             constraints.push_back({y * 4u + x, (y + 1u) * 4u + x, 25.0f, 0.001f});
@@ -288,19 +288,19 @@ OOOVIO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
     auto cloth_vel_ref = cloth_vel_gpu;
 
     // Stage 5: 4x4x4 SDF GI volume
-    ooovio::CollisionWorld cw;
-    ooovio::FVioGlobalSDF sdf;
+    ooo::CollisionWorld cw;
+    ooo::FVioGlobalSDF sdf;
     sdf.BuildFromCollisionWorld(cw, FVector(-200.0, -200.0, -200.0), FVector(200.0, 200.0, 200.0), 4, 4, 4);
-    ooovio::GpuFrameConstants frame{};
+    ooo::GpuFrameConstants frame{};
     frame.sun_dir[0] = 0.3f; frame.sun_dir[1] = 0.2f; frame.sun_dir[2] = 0.93f; frame.sun_dir[3] = 3.0f;
     frame.sun_color[0] = 1.0f; frame.sun_color[1] = 0.95f; frame.sun_color[2] = 0.88f; frame.sun_color[3] = 1.0f;
     frame.sky_color[0] = 0.35f; frame.sky_color[1] = 0.55f; frame.sky_color[2] = 0.9f; frame.sky_color[3] = 1.0f;
-    std::vector<ooovio::FVioSHIrradiance> gi_probes_gpu;
-    std::vector<ooovio::FVioSHIrradiance> gi_probes_ref;
-    ooovio::CpuReferenceTraceSdfGIProbes(sdf, frame, sdf.BoundsMin(), sdf.BoundsMax(), 2, 2, 2, gi_probes_ref);
+    std::vector<ooo::FVioSHIrradiance> gi_probes_gpu;
+    std::vector<ooo::FVioSHIrradiance> gi_probes_ref;
+    ooo::CpuReferenceTraceSdfGIProbes(sdf, frame, sdf.BoundsMin(), sdf.BoundsMax(), 2, 2, 2, gi_probes_ref);
 
-    ooovio::FVioCudaSimGraphChain chain;
-    ooovio::FVioCudaSimChainDesc desc{};
+    ooo::FVioCudaSimGraphChain chain;
+    ooo::FVioCudaSimChainDesc desc{};
     desc.in_verts = in_verts.data();
     desc.vertex_count = kVerts;
     desc.bones = bones.data();
@@ -328,20 +328,20 @@ OOOVIO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
     for (int f = 0; f < 16; ++f) {
         CHECK(chain.ExecuteFrame(desc));
         if (f > 0) replay_ms_sum += chain.GetStats().last_exec_ms;
-        ooovio::CpuReferenceStepXpbdCloth(cloth_pos_ref, cloth_vel_ref, constraints,
+        ooo::CpuReferenceStepXpbdCloth(cloth_pos_ref, cloth_vel_ref, constraints,
                                           desc.cloth_gravity, desc.cloth_wind,
                                           desc.cloth_dt, desc.cloth_solver_iterations);
     }
 
-    const ooovio::FVioCudaSimGraphStats st = chain.GetStats();
+    const ooo::FVioCudaSimGraphStats st = chain.GetStats();
     CHECK(st.used_cuda_graph_exec);
     CHECK_EQ(st.capture_count, 1u);
     CHECK_EQ(st.replay_count, 15u);
     CHECK_EQ(st.active_stage_mask, 0x1Fu);
 
     // Parity checks (< 1e-4) against CPU references
-    std::vector<ooovio::GpuVertex> ref_verts(kVerts);
-    ooovio::CpuReferenceSkinAndMorph(in_verts.data(), kVerts, bones.data(), 2u, deltas.data(), 1u, ref_verts.data());
+    std::vector<ooo::GpuVertex> ref_verts(kVerts);
+    ooo::CpuReferenceSkinAndMorph(in_verts.data(), kVerts, bones.data(), 2u, deltas.data(), 1u, ref_verts.data());
     double max_skin_err = 0.0;
     for (uint32_t i = 0; i < kVerts; ++i) {
         for (int a = 0; a < 3; ++a) {
@@ -386,21 +386,21 @@ OOOVIO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
 
     // 2. Live 1920x1080 and 3840x2160 10-frame profile on CudaRHIDevice
     auto profileRes = [&](int w, int h) -> double {
-        auto rhi = ooovio::CreateCudaRHIDevice();
+        auto rhi = ooo::CreateCudaRHIDevice();
         CHECK(rhi != nullptr);
         CHECK(rhi->Initialize(w, h, true, nullptr));
 
-        std::vector<ooovio::GpuVertex> qv(4);
+        std::vector<ooo::GpuVertex> qv(4);
         const float qp[4][3] = {{-200,-200,0},{200,-200,0},{200,200,0},{-200,200,0}};
         for (int i = 0; i < 4; ++i) {
             qv[i].pos[0] = qp[i][0]; qv[i].pos[1] = qp[i][1]; qv[i].pos[2] = qp[i][2];
-            qv[i].normal[2] = ooovio::PackSNorm16(1.0f);
+            qv[i].normal[2] = ooo::PackSNorm16(1.0f);
             qv[i].color[0] = 180; qv[i].color[1] = 200; qv[i].color[2] = 140; qv[i].color[3] = 255;
         }
         const std::vector<uint32_t> qi = {0, 1, 2, 0, 2, 3};
-        ooovio::RenderDrawItem item{};
-        item.mesh_id = ooovio::Uuid7::New();
-        item.uniforms.model = ooovio::MakeModelMatrix(FTransform::Identity);
+        ooo::RenderDrawItem item{};
+        item.mesh_id = ooo::Uuid7::New();
+        item.uniforms.model = ooo::MakeModelMatrix(FTransform::Identity);
         item.uniforms.base_color[0] = 0.7f; item.uniforms.base_color[1] = 0.8f;
         item.uniforms.base_color[2] = 0.55f; item.uniforms.base_color[3] = 1.0f;
         item.uniforms.material_params[0] = 0.5f; item.uniforms.material_params[1] = 0.0f;
@@ -409,8 +409,8 @@ OOOVIO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
         item.indices = qi.data(); item.index_count = 6u;
         item.cast_shadow = true; item.in_shadow_range = true;
 
-        ooovio::GpuFrameConstants fc{};
-        fc.view_proj = ooovio::MakeModelMatrix(FTransform::Identity);
+        ooo::GpuFrameConstants fc{};
+        fc.view_proj = ooo::MakeModelMatrix(FTransform::Identity);
         fc.camera_pos[2] = 300.0f;
         fc.sun_dir[0] = 0.4f; fc.sun_dir[1] = 0.3f; fc.sun_dir[2] = 0.86f; fc.sun_dir[3] = 3.0f;
         fc.sun_color[0] = 1.0f; fc.sun_color[1] = 0.96f; fc.sun_color[2] = 0.90f; fc.sun_color[3] = 1.0f;
@@ -434,6 +434,6 @@ OOOVIO_TEST(Issue16_LiveCudaGraph5StageReplayAnd1080p4kProfile) {
     CHECK(ms_1080p > 0.0 && ms_4k > 0.0);
 
     // 3. Verify temporal upscaler presets are ordered & positive
-    CHECK(ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::UltraPerformance) > 0.0f);
-    CHECK(ooovio::RecommendedUpscalerRenderScale(ooovio::EVioUpscalerQualityPreset::UltraQuality) < 1.0f);
+    CHECK(ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::UltraPerformance) > 0.0f);
+    CHECK(ooo::RecommendedUpscalerRenderScale(ooo::EVioUpscalerQualityPreset::UltraQuality) < 1.0f);
 }

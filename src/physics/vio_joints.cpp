@@ -1,5 +1,5 @@
-#include "ooovio/vio_joints.h"
-#include "ooovio/job_system.h"
+#include "ooo/vio_joints.h"
+#include "ooo/job_system.h"
 
 #include <algorithm>
 #include <atomic>
@@ -7,7 +7,7 @@
 #include <numeric>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 
 // ============================================================================
 // FVioArticulatedBody helpers
@@ -1419,4 +1419,4 @@ FVioRagdollHandle CreateRagdollFromSkeleton(VioArticulatedWorld& world,
     return handle;
 }
 
-} // namespace ooovio
+} // namespace ooo

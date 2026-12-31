@@ -3,22 +3,22 @@
 #include "CoreMinimal.h"
 #include "Animation/AnimSequence.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "ooovio/vio_anim_ext.h"
+#include "ooo/vio_anim_ext.h"
 
 using UAnimSequenceBase = UAnimSequence;
 
 struct FAnimNotifyEventReference {
-    ooovio::Uuid7 NotifyId;
+    ooo::Uuid7 NotifyId;
     float CurrentAnimationTime = 0.0f;
     const UObject* NotifySource = nullptr;
 
     FAnimNotifyEventReference() = default;
-    explicit FAnimNotifyEventReference(const ooovio::Uuid7& InId, float InTime = 0.0f, const UObject* InSource = nullptr)
+    explicit FAnimNotifyEventReference(const ooo::Uuid7& InId, float InTime = 0.0f, const UObject* InSource = nullptr)
         : NotifyId(InId), CurrentAnimationTime(InTime), NotifySource(InSource) {}
 };
 
 class UAnimNotifyState : public UObject {
-    OOOVIO_DECLARE_CLASS(UAnimNotifyState, UObject, Engine)
+    OOO_DECLARE_CLASS(UAnimNotifyState, UObject, Engine)
 public:
     virtual void NotifyBegin(USkeletalMeshComponent* MeshComp,
                              UAnimSequenceBase* Animation,
@@ -66,22 +66,22 @@ public:
     }
 
     FAnimNotifyStateEvent ToVioNotifyStateEvent(float TriggerTime, float Duration, UAnimSequenceBase* Animation = nullptr) {
-        ooovio::Uuid7 SelfId = GetObjectId();
+        ooo::Uuid7 SelfId = GetObjectId();
         return FAnimNotifyStateEvent(
             TriggerTime,
             Duration,
-            [this, SelfId, Animation](USkeletalMeshComponent* MeshComp, const ooovio::Uuid7& NotifyId, float TotalDuration) {
-                if (!IsValid(ooovio::ObjectRegistry::Get().FindObjectById(SelfId))) return;
+            [this, SelfId, Animation](USkeletalMeshComponent* MeshComp, const ooo::Uuid7& NotifyId, float TotalDuration) {
+                if (!IsValid(ooo::ObjectRegistry::Get().FindObjectById(SelfId))) return;
                 FAnimNotifyEventReference Ref(NotifyId, 0.0f, this);
                 NotifyBegin(MeshComp, Animation, TotalDuration, Ref);
             },
-            [this, SelfId, Animation](USkeletalMeshComponent* MeshComp, const ooovio::Uuid7& NotifyId, float DeltaTime) {
-                if (!IsValid(ooovio::ObjectRegistry::Get().FindObjectById(SelfId))) return;
+            [this, SelfId, Animation](USkeletalMeshComponent* MeshComp, const ooo::Uuid7& NotifyId, float DeltaTime) {
+                if (!IsValid(ooo::ObjectRegistry::Get().FindObjectById(SelfId))) return;
                 FAnimNotifyEventReference Ref(NotifyId, 0.0f, this);
                 NotifyTick(MeshComp, Animation, DeltaTime, Ref);
             },
-            [this, SelfId, Animation](USkeletalMeshComponent* MeshComp, const ooovio::Uuid7& NotifyId) {
-                if (!IsValid(ooovio::ObjectRegistry::Get().FindObjectById(SelfId))) return;
+            [this, SelfId, Animation](USkeletalMeshComponent* MeshComp, const ooo::Uuid7& NotifyId) {
+                if (!IsValid(ooo::ObjectRegistry::Get().FindObjectById(SelfId))) return;
                 FAnimNotifyEventReference Ref(NotifyId, 0.0f, this);
                 NotifyEnd(MeshComp, Animation, Ref);
             });

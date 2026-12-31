@@ -26,7 +26,7 @@ enum Type : uint8 {
 } // namespace EEasingFunc
 
 class UKismetMathLibrary : public UBlueprintFunctionLibrary {
-    OOOVIO_DECLARE_CLASS(UKismetMathLibrary, UBlueprintFunctionLibrary, Engine)
+    OOO_DECLARE_CLASS(UKismetMathLibrary, UBlueprintFunctionLibrary, Engine)
 public:
     static double Abs(double A) { return FMath::Abs(A); }
     static float Abs(float A) { return FMath::Abs(A); }

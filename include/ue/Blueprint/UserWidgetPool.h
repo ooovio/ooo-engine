@@ -73,7 +73,7 @@ struct FUserWidgetPool {
     void Release(UUserWidget* Widget, bool bReleaseSlate = false) {
         if (!Widget) return;
 
-        const ooovio::Uuid7 TargetId = Widget->GetObjectId();
+        const ooo::Uuid7 TargetId = Widget->GetObjectId();
         int32 FoundIdx = INDEX_NONE;
         for (int32 i = 0; i < ActiveWidgets.Num(); ++i) {
             if (ActiveWidgets[i] && ActiveWidgets[i]->GetObjectId() == TargetId) {

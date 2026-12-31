@@ -3,7 +3,7 @@
 
 Portable Python 3 stdlib-only CLI (zero external dependencies, zero hardcoded local paths).
 Supports:
-  - capture: Run headless MCP (`ooovio mcp --headless`) at 1280x720, execute
+  - capture: Run headless MCP (`ooo mcp --headless`) at 1280x720, execute
     `qa_run_autonomous_playtest_swarm`, `scene_analyze_composition_and_lighting`,
     and `render_frame_and_capture`, saving portable JSON + PNG artifacts.
   - diff: Compare two backend JSON/PNG captures (e.g., Metal 3 vs Vulkan 1.3 vs DX12),
@@ -24,12 +24,12 @@ from pathlib import Path
 from typing import Any
 
 
-def discover_ooovio_binary(explicit: str | None) -> Path:
+def discover_ooo_binary(explicit: str | None) -> Path:
     if explicit:
         p = Path(explicit)
         if p.is_file():
             return p
-        raise FileNotFoundError(f"Specified ooovio binary not found: {explicit}")
+        raise FileNotFoundError(f"Specified ooo binary not found: {explicit}")
 
     repo_root = Path(__file__).resolve().parent.parent
     candidates = [
@@ -43,15 +43,15 @@ def discover_ooovio_binary(explicit: str | None) -> Path:
         repo_root / "build_dx12" / "Release" / "ooo.exe",
         repo_root / "build_dx12_cuda" / "Release" / "ooo.exe",
         repo_root / "build" / "ooo",
-        Path("build_cmake/ooovio"),
-        Path("build_cmake/Release/ooovio.exe"),
-        Path("build/ooovio"),
+        Path("build_cmake/ooo"),
+        Path("build_cmake/Release/ooo.exe"),
+        Path("build/ooo"),
     ]
     for cand in candidates:
         if cand.is_file():
             return cand
     raise FileNotFoundError(
-        "Could not locate ooo CLI binary in build_cmake/ or build/; pass --ooovio <path>"
+        "Could not locate ooo CLI binary in build_cmake/ or build/; pass --ooo <path>"
     )
 
 
@@ -204,7 +204,7 @@ def extract_tool_payload(responses_by_id: dict[int, dict[str, Any]], req_id: int
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
-    ooovio_bin = discover_ooovio_binary(args.ooovio)
+    ooo_bin = discover_ooo_binary(args.ooo)
     out_json = Path(args.out_json)
     out_png = Path(args.out_png)
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -352,7 +352,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     )
 
     cmd = [
-        str(ooovio_bin),
+        str(ooo_bin),
         "mcp",
         "--headless",
         "--width",
@@ -363,7 +363,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     payload_in = "\n".join(json.dumps(r, separators=(",", ":")) for r in reqs) + "\n"
     proc = subprocess.run(cmd, input=payload_in, text=True, capture_output=True)
     if proc.returncode != 0:
-        sys.stderr.write(f"ooovio mcp exited with code {proc.returncode}\n{proc.stderr}\n")
+        sys.stderr.write(f"ooo mcp exited with code {proc.returncode}\n{proc.stderr}\n")
         return 1
 
     responses_by_id: dict[int, dict[str, Any]] = {}
@@ -510,7 +510,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     cap = sub.add_parser("capture", help="Capture headless MCP QA swarm, lighting metrics, and PNG")
-    cap.add_argument("--ooovio", default=None, help="Path to ooovio CLI binary")
+    cap.add_argument("--ooo", default=None, help="Path to ooo CLI binary")
     cap.add_argument("--out-json", required=True, help="Output JSON report path")
     cap.add_argument("--out-png", required=True, help="Output PNG frame path")
     cap.add_argument("--width", type=int, default=1280)

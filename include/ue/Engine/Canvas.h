@@ -16,7 +16,7 @@ struct FCanvasTextItem {
 };
 
 class UCanvas : public UObject {
-    OOOVIO_DECLARE_CLASS(UCanvas, UObject, Engine)
+    OOO_DECLARE_CLASS(UCanvas, UObject, Engine)
 public:
     int32 SizeX = 1280;
     int32 SizeY = 720;

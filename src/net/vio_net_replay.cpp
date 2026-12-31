@@ -1,5 +1,5 @@
-#include "ooovio/vio_net_replay.h"
-#include "ooovio/rhi_cuda.h"
+#include "ooo/vio_net_replay.h"
+#include "ooo/rhi_cuda.h"
 #include "../third_party/monocypher/monocypher.h"
 
 #include <algorithm>
@@ -337,7 +337,7 @@ bool EncodeVioLzSubchunkMode1(const uint8_t* block_base,
 
 } // namespace
 
-namespace ooovio {
+namespace ooo {
 
 bool VioLZCompress(const uint8_t* Src, size_t SrcLen, std::vector<uint8_t>& OutCompressed) {
     OutCompressed.clear();
@@ -424,12 +424,12 @@ bool VioLZDecompress(const uint8_t* Src, size_t SrcLen, size_t ExpectedRawLen, s
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 // ============================================================================
 // 1. FVioPacketFragmenter
 // ============================================================================
-bool FVioPacketFragmenter::Fragment(const ooovio::Uuid7& MessageId,
+bool FVioPacketFragmenter::Fragment(const ooo::Uuid7& MessageId,
                                     const std::vector<uint8_t>& Payload,
                                     size_t MtuBytes,
                                     std::vector<std::vector<uint8_t>>& OutFragments) const {
@@ -463,7 +463,7 @@ bool FVioPacketFragmenter::Fragment(const ooovio::Uuid7& MessageId,
 
 bool FVioPacketFragmenter::ReceiveFragment(const std::vector<uint8_t>& Fragment,
                                            double NowSeconds,
-                                           ooovio::Uuid7& OutMessageId,
+                                           ooo::Uuid7& OutMessageId,
                                            std::vector<uint8_t>& OutCompletePayload) {
     if (Fragment.size() < kFragmentHeaderBytes) return false;
 
@@ -471,7 +471,7 @@ bool FVioPacketFragmenter::ReceiveFragment(const std::vector<uint8_t>& Fragment,
     const uint32_t magic = ReadLE32(p);
     if (magic != kFragmentMagic) return false;
 
-    ooovio::Uuid7 msgId;
+    ooo::Uuid7 msgId;
     std::memcpy(msgId.raw.bytes, p + 4, 16);
     if (!msgId.IsValid()) return false;
 
@@ -664,14 +664,14 @@ void FVioCongestionController::OnPacketLost(uint32_t Seq, double NowSeconds) {
 // 3. UVioNetSession
 // ============================================================================
 UVioNetSession::UVioNetSession()
-    : SessionId(ooovio::Uuid7::New()) {}
+    : SessionId(ooo::Uuid7::New()) {}
 
 UVioNetSession::~UVioNetSession() {
     Disconnect();
 }
 
 void UVioNetSession::DeriveHandshakeKey(const uint8_t SharedKey[VioNetCrypto::kKeyBytes],
-                                        const ooovio::Uuid7& ClientId,
+                                        const ooo::Uuid7& ClientId,
                                         const uint8_t ConnectSalt[16],
                                         bool bServerToClient,
                                         uint8_t OutKey[VioNetCrypto::kKeyBytes]) {
@@ -679,14 +679,14 @@ void UVioNetSession::DeriveHandshakeKey(const uint8_t SharedKey[VioNetCrypto::kK
     ctx[0] = kSessionProtocolVersion;
     std::memcpy(ctx + 1, ClientId.raw.bytes, 16);
     std::memcpy(ctx + 17, ConnectSalt, 16);
-    const char* domain = bServerToClient ? "ooovio-vionet-hs-s2c-v2" : "ooovio-vionet-hs-c2s-v2";
+    const char* domain = bServerToClient ? "ooo-vionet-hs-s2c-v2" : "ooo-vionet-hs-c2s-v2";
     (void)VioNetCrypto::DeriveSubkey(SharedKey, domain, ctx, sizeof(ctx), OutKey);
 }
 
 void UVioNetSession::DeriveDirectionalSessionKeys(const uint8_t SharedKey[VioNetCrypto::kKeyBytes],
                                                   const uint8_t SharedDh[32],
-                                                  const ooovio::Uuid7& ServerSessionId,
-                                                  const ooovio::Uuid7& ClientId,
+                                                  const ooo::Uuid7& ServerSessionId,
+                                                  const ooo::Uuid7& ClientId,
                                                   const uint8_t ClientEphPublic[32],
                                                   const uint8_t ServerEphPublic[32],
                                                   uint64_t ClientNonce,
@@ -706,16 +706,16 @@ void UVioNetSession::DeriveDirectionalSessionKeys(const uint8_t SharedKey[VioNet
     for (int i = 0; i < 8; ++i) transcript[off++] = static_cast<uint8_t>((ServerNonce >> (i * 8)) & 0xFFu);
 
     uint8_t root_secret[VioNetCrypto::kKeyBytes]{};
-    (void)VioNetCrypto::DeriveSubkey(SharedKey, "ooovio-vionet-session-root-v2", transcript, off, root_secret);
-    (void)VioNetCrypto::DeriveSubkey(root_secret, "ooovio-vionet-traffic-c2s-v2", transcript, off, OutClientToServerKey);
-    (void)VioNetCrypto::DeriveSubkey(root_secret, "ooovio-vionet-traffic-s2c-v2", transcript, off, OutServerToClientKey);
+    (void)VioNetCrypto::DeriveSubkey(SharedKey, "ooo-vionet-session-root-v2", transcript, off, root_secret);
+    (void)VioNetCrypto::DeriveSubkey(root_secret, "ooo-vionet-traffic-c2s-v2", transcript, off, OutClientToServerKey);
+    (void)VioNetCrypto::DeriveSubkey(root_secret, "ooo-vionet-traffic-s2c-v2", transcript, off, OutServerToClientKey);
     VioNetCrypto::WipeMemory(root_secret, sizeof(root_secret));
     VioNetCrypto::WipeMemory(transcript, sizeof(transcript));
 }
 
 void UVioNetSession::ComputeChallengeProof(uint64_t ServerNonce,
-                                           const ooovio::Uuid7& ServerSessionId,
-                                           const ooovio::Uuid7& ClientId,
+                                           const ooo::Uuid7& ServerSessionId,
+                                           const ooo::Uuid7& ClientId,
                                            const uint8_t ClientEphPublic[32],
                                            const uint8_t ServerEphPublic[32],
                                            const uint8_t ClientToServerKey[VioNetCrypto::kKeyBytes],
@@ -728,7 +728,7 @@ void UVioNetSession::ComputeChallengeProof(uint64_t ServerNonce,
     std::memcpy(ctx + off, ClientId.raw.bytes, 16); off += 16;
     std::memcpy(ctx + off, ClientEphPublic, 32); off += 32;
     std::memcpy(ctx + off, ServerEphPublic, 32); off += 32;
-    (void)VioNetCrypto::DeriveSubkey(ClientToServerKey, "ooovio-vionet-challenge-proof-v2", ctx, off, OutProof);
+    (void)VioNetCrypto::DeriveSubkey(ClientToServerKey, "ooo-vionet-challenge-proof-v2", ctx, off, OutProof);
 }
 
 void UVioNetSession::Disconnect() {
@@ -819,10 +819,10 @@ bool UVioNetSession::ConnectLoopbackToServer(UVioNetSession* Server, const uint8
     Role_ = EVioNetSessionRole::Client;
     std::memcpy(SharedKey_.data(), SharedKey, VioNetCrypto::kKeyBytes);
     bHasSharedKey_ = true;
-    LocalClientId_ = ooovio::Uuid7::New();
+    LocalClientId_ = ooo::Uuid7::New();
 
-    if (!ooovio::FillCryptoRandomBytes(ClientConnectSalt_.data(), ClientConnectSalt_.size()) ||
-        !ooovio::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&ClientNonce_), sizeof(ClientNonce_)) ||
+    if (!ooo::FillCryptoRandomBytes(ClientConnectSalt_.data(), ClientConnectSalt_.size()) ||
+        !ooo::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&ClientNonce_), sizeof(ClientNonce_)) ||
         !VioNetCrypto::GenerateX25519Keypair(ClientEphSecret_.data(), ClientEphPublic_.data())) {
         Disconnect();
         return false;
@@ -856,10 +856,10 @@ bool UVioNetSession::ConnectUdp(const std::string& Host, uint16_t ServerPort, co
     Role_ = EVioNetSessionRole::Client;
     std::memcpy(SharedKey_.data(), SharedKey, VioNetCrypto::kKeyBytes);
     bHasSharedKey_ = true;
-    LocalClientId_ = ooovio::Uuid7::New();
+    LocalClientId_ = ooo::Uuid7::New();
 
-    if (!ooovio::FillCryptoRandomBytes(ClientConnectSalt_.data(), ClientConnectSalt_.size()) ||
-        !ooovio::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&ClientNonce_), sizeof(ClientNonce_)) ||
+    if (!ooo::FillCryptoRandomBytes(ClientConnectSalt_.data(), ClientConnectSalt_.size()) ||
+        !ooo::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&ClientNonce_), sizeof(ClientNonce_)) ||
         !VioNetCrypto::GenerateX25519Keypair(ClientEphSecret_.data(), ClientEphPublic_.data())) {
         Disconnect();
         return false;
@@ -889,7 +889,7 @@ bool UVioNetSession::ConnectUdp(const std::string& Host, uint16_t ServerPort, co
     return true;
 }
 
-bool UVioNetSession::RekeyClientSession(const ooovio::Uuid7& ClientId) {
+bool UVioNetSession::RekeyClientSession(const ooo::Uuid7& ClientId) {
     if (Role_ != EVioNetSessionRole::Server) return false;
     auto it = Clients_.find(ClientId);
     if (it == Clients_.end() || it->second.State != EVioHandshakeState::Connected || !it->second.Driver) {
@@ -897,7 +897,7 @@ bool UVioNetSession::RekeyClientSession(const ooovio::Uuid7& ClientId) {
     }
     ServerClientPeer& peer = it->second;
     uint8_t rekey_entropy[16]{};
-    if (!ooovio::FillCryptoRandomBytes(rekey_entropy, sizeof(rekey_entropy))) return false;
+    if (!ooo::FillCryptoRandomBytes(rekey_entropy, sizeof(rekey_entropy))) return false;
     const uint32_t next_epoch = peer.SendCrypto.GetKeyEpoch() + 1u;
 
     std::vector<uint8_t> body;
@@ -913,7 +913,7 @@ bool UVioNetSession::RekeyClientSession(const ooovio::Uuid7& ClientId) {
     return ok_tx && ok_rx;
 }
 
-uint32_t UVioNetSession::GetClientKeyEpoch(const ooovio::Uuid7& ClientId) const {
+uint32_t UVioNetSession::GetClientKeyEpoch(const ooo::Uuid7& ClientId) const {
     auto it = Clients_.find(ClientId);
     return it != Clients_.end() ? it->second.SendCrypto.GetKeyEpoch() : 0u;
 }
@@ -928,14 +928,14 @@ uint16_t UVioNetSession::GetBoundUdpPort() const {
     return 0;
 }
 
-bool UVioNetSession::SetServerClientViewPosition(const ooovio::Uuid7& ClientId, const FVector& Pos) {
+bool UVioNetSession::SetServerClientViewPosition(const ooo::Uuid7& ClientId, const FVector& Pos) {
     auto it = Clients_.find(ClientId);
     if (it == Clients_.end()) return false;
     it->second.ViewPosition = Pos;
     return true;
 }
 
-void UVioNetSession::SetActorRelevancy(const ooovio::Uuid7& ActorId, float RelevancyRadiusCm, float NetPriority) {
+void UVioNetSession::SetActorRelevancy(const ooo::Uuid7& ActorId, float RelevancyRadiusCm, float NetPriority) {
     if (!ActorId.IsValid()) return;
     ActorRelevancyOverrides_[ActorId] = {RelevancyRadiusCm, NetPriority};
     if (const FVioRepNode* existing = ReplicationGraph_.FindNode(ActorId)) {
@@ -946,17 +946,17 @@ void UVioNetSession::SetActorRelevancy(const ooovio::Uuid7& ActorId, float Relev
     }
 }
 
-void UVioNetSession::SetActorDormancy(const ooovio::Uuid7& ActorId, EVioNetDormancy Dormancy) {
+void UVioNetSession::SetActorDormancy(const ooo::Uuid7& ActorId, EVioNetDormancy Dormancy) {
     if (!ActorId.IsValid()) return;
     ActorDormancy_[ActorId] = Dormancy;
 }
 
-EVioNetDormancy UVioNetSession::GetActorDormancy(const ooovio::Uuid7& ActorId) const {
+EVioNetDormancy UVioNetSession::GetActorDormancy(const ooo::Uuid7& ActorId) const {
     auto it = ActorDormancy_.find(ActorId);
     return it != ActorDormancy_.end() ? it->second : EVioNetDormancy::Awake;
 }
 
-void UVioNetSession::FlushNetDormancy(const ooovio::Uuid7& ActorId) {
+void UVioNetSession::FlushNetDormancy(const ooo::Uuid7& ActorId) {
     if (!ActorId.IsValid()) return;
     for (auto& kv : Clients_) {
         kv.second.PendingDormancyFlush.insert(ActorId);
@@ -966,7 +966,7 @@ void UVioNetSession::FlushNetDormancy(const ooovio::Uuid7& ActorId) {
 void UVioNetSession::SendEncryptedFrame(UVioNetDriver* Driver,
                                         VioNetCrypto& Crypto,
                                         ControlMsgType Type,
-                                        const ooovio::Uuid7& ClientId,
+                                        const ooo::Uuid7& ClientId,
                                         const std::vector<uint8_t>& Body,
                                         const uint8_t* HandshakeSalt) {
     if (!Driver) return;
@@ -1010,8 +1010,8 @@ bool UVioNetSession::SendFragmentedEncrypted(UVioNetDriver* Driver,
                                              const FVioPacketFragmenter& Fragmenter,
                                              FVioCongestionController& Congestion,
                                              uint32_t& ioSeq,
-                                             const ooovio::Uuid7& ClientId,
-                                             const ooovio::Uuid7& MessageId,
+                                             const ooo::Uuid7& ClientId,
+                                             const ooo::Uuid7& MessageId,
                                              DataChannelType Channel,
                                              const std::vector<uint8_t>& Payload,
                                              double NowSeconds) {
@@ -1040,13 +1040,13 @@ bool UVioNetSession::SendFragmentedEncrypted(UVioNetDriver* Driver,
     return true;
 }
 
-ooovio::Uuid7 UVioNetSession::SendMessageToClient(const ooovio::Uuid7& ClientId, const std::vector<uint8_t>& Payload) {
-    if (Role_ != EVioNetSessionRole::Server) return ooovio::Uuid7::Nil();
+ooo::Uuid7 UVioNetSession::SendMessageToClient(const ooo::Uuid7& ClientId, const std::vector<uint8_t>& Payload) {
+    if (Role_ != EVioNetSessionRole::Server) return ooo::Uuid7::Nil();
     auto it = Clients_.find(ClientId);
     if (it == Clients_.end() || it->second.State != EVioHandshakeState::Connected) {
-        return ooovio::Uuid7::Nil();
+        return ooo::Uuid7::Nil();
     }
-    const ooovio::Uuid7 msgId = ooovio::Uuid7::New();
+    const ooo::Uuid7 msgId = ooo::Uuid7::New();
     if (!SendFragmentedEncrypted(it->second.Driver,
                                  it->second.SendCrypto,
                                  it->second.Fragmenter,
@@ -1057,16 +1057,16 @@ ooovio::Uuid7 UVioNetSession::SendMessageToClient(const ooovio::Uuid7& ClientId,
                                  DataChannelType::CustomPayload,
                                  Payload,
                                  it->second.LastRecvTime)) {
-        return ooovio::Uuid7::Nil();
+        return ooo::Uuid7::Nil();
     }
     return msgId;
 }
 
-ooovio::Uuid7 UVioNetSession::SendMessageToServer(const std::vector<uint8_t>& Payload) {
+ooo::Uuid7 UVioNetSession::SendMessageToServer(const std::vector<uint8_t>& Payload) {
     if (Role_ != EVioNetSessionRole::Client || ClientHandshakeState_ != EVioHandshakeState::Connected) {
-        return ooovio::Uuid7::Nil();
+        return ooo::Uuid7::Nil();
     }
-    const ooovio::Uuid7 msgId = ooovio::Uuid7::New();
+    const ooo::Uuid7 msgId = ooo::Uuid7::New();
     if (!SendFragmentedEncrypted(ClientDriver_,
                                  ClientSessionSendCrypto_,
                                  ClientFragmenter_,
@@ -1077,7 +1077,7 @@ ooovio::Uuid7 UVioNetSession::SendMessageToServer(const std::vector<uint8_t>& Pa
                                  DataChannelType::CustomPayload,
                                  Payload,
                                  LastServerHeardTime_)) {
-        return ooovio::Uuid7::Nil();
+        return ooo::Uuid7::Nil();
     }
     return msgId;
 }
@@ -1105,7 +1105,7 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
             continue;
         }
 
-        ooovio::Uuid7 clientId;
+        ooo::Uuid7 clientId;
         std::memcpy(clientId.raw.bytes, rpc.payload.data() + 2, 16);
         if (!clientId.IsValid()) {
             ++RejectedFrameCount_;
@@ -1192,7 +1192,7 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
             uint8_t srvEphPub[32]{};
             uint8_t sharedDh[32]{};
             uint64_t srvChallengeNonce = 0;
-            if (!ooovio::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&srvChallengeNonce), sizeof(srvChallengeNonce)) ||
+            if (!ooo::FillCryptoRandomBytes(reinterpret_cast<uint8_t*>(&srvChallengeNonce), sizeof(srvChallengeNonce)) ||
                 !VioNetCrypto::GenerateX25519Keypair(srvEphSec, srvEphPub) ||
                 !VioNetCrypto::ComputeX25519SharedSecret(srvEphSec, clientEphPub.data(), sharedDh)) {
                 VioNetCrypto::WipeMemory(srvEphSec, sizeof(srvEphSec));
@@ -1333,7 +1333,7 @@ void UVioNetSession::ProcessServerIncoming(UVioNetDriver* SourceDriver,
                 WriteLE32(ackBody, pktSeq);
                 SendEncryptedFrame(peer.Driver, peer.SendCrypto, ControlMsgType::HeartbeatAck, clientId, ackBody);
 
-                ooovio::Uuid7 msgId;
+                ooo::Uuid7 msgId;
                 std::vector<uint8_t> complete;
                 if (peer.Fragmenter.ReceiveFragment(fragBytes, NowSeconds, msgId, complete) && !complete.empty()) {
                     const auto ch = static_cast<DataChannelType>(complete[0]);
@@ -1383,11 +1383,11 @@ void UVioNetSession::TickServer(UWorld* World, double NowSeconds) {
     if (!World) return;
 
     // 3. Synchronize world actors into spatial FVioReplicationGraph (keyed by Actor->ObjectId)
-    std::unordered_map<ooovio::Uuid7, AActor*> liveActors;
+    std::unordered_map<ooo::Uuid7, AActor*> liveActors;
     for (int32 i = 0; i < World->Actors.Num(); ++i) {
         AActor* actor = World->Actors[i];
         if (!actor || actor->IsGarbage()) continue;
-        const ooovio::Uuid7 aid = actor->ObjectId;
+        const ooo::Uuid7 aid = actor->ObjectId;
         liveActors.emplace(aid, actor);
 
         if (ReplicationGraph_.FindNode(aid) == nullptr) {
@@ -1409,7 +1409,7 @@ void UVioNetSession::TickServer(UWorld* World, double NowSeconds) {
 
     // 4. For each Connected client, gather spatially relevant actors, respect dormancy,
     //    fragment via FVioPacketFragmenter, encrypt via VioNetCrypto, and send!
-    std::vector<ooovio::Uuid7> relevantIds;
+    std::vector<ooo::Uuid7> relevantIds;
     for (auto& kv : Clients_) {
         ServerClientPeer& peer = kv.second;
         if (peer.State != EVioHandshakeState::Connected || !peer.Driver) continue;
@@ -1421,7 +1421,7 @@ void UVioNetSession::TickServer(UWorld* World, double NowSeconds) {
 
         std::vector<AActor*> toSend;
         toSend.reserve(relevantIds.size());
-        for (const ooovio::Uuid7& aid : relevantIds) {
+        for (const ooo::Uuid7& aid : relevantIds) {
             auto aIt = liveActors.find(aid);
             if (aIt == liveActors.end()) continue;
 
@@ -1462,7 +1462,7 @@ void UVioNetSession::TickServer(UWorld* World, double NowSeconds) {
             ActorReplicationSendCounts_[actor->ObjectId]++;
         }
 
-        const ooovio::Uuid7 snapMsgId = ooovio::Uuid7::New();
+        const ooo::Uuid7 snapMsgId = ooo::Uuid7::New();
         SendFragmentedEncrypted(peer.Driver,
                                 peer.SendCrypto,
                                 peer.Fragmenter,
@@ -1484,7 +1484,7 @@ void UVioNetSession::ApplyClientActorSnapshot(UWorld* World, const std::vector<u
     if (br.HasError() || count > 65536u) return;
 
     for (uint32_t i = 0; i < count; ++i) {
-        const ooovio::Uuid7 serverActorId = br.ReadUuid();
+        const ooo::Uuid7 serverActorId = br.ReadUuid();
         const std::string clsName = br.ReadString();
         const FVector loc = br.ReadVector(0.01);
         const FRotator rot = br.ReadRotator();
@@ -1497,7 +1497,7 @@ void UVioNetSession::ApplyClientActorSnapshot(UWorld* World, const std::vector<u
         if (it != ClientActorsByServerId_.end() && it->second && !it->second->IsGarbage()) {
             proxy = it->second;
         } else {
-            UClass* cls = ooovio::ClassRegistry::Get().FindClassByName(clsName);
+            UClass* cls = ooo::ClassRegistry::Get().FindClassByName(clsName);
             if (!cls || !cls->IsChildOf(AActor::StaticClass())) {
                 cls = AActor::StaticClass();
             }
@@ -1559,7 +1559,7 @@ void UVioNetSession::TickClient(UWorld* World, double NowSeconds) {
             ++RejectedFrameCount_;
             continue;
         }
-        ooovio::Uuid7 packetClientId;
+        ooo::Uuid7 packetClientId;
         std::memcpy(packetClientId.raw.bytes, rpc.payload.data() + 2, 16);
         if (packetClientId != LocalClientId_) {
             ++RejectedFrameCount_;
@@ -1689,7 +1689,7 @@ void UVioNetSession::TickClient(UWorld* World, double NowSeconds) {
                 SendEncryptedFrame(ClientDriver_, ClientSessionSendCrypto_, ControlMsgType::HeartbeatAck,
                                    LocalClientId_, ackBody);
 
-                ooovio::Uuid7 msgId;
+                ooo::Uuid7 msgId;
                 std::vector<uint8_t> complete;
                 if (ClientFragmenter_.ReceiveFragment(fragBytes, NowSeconds, msgId, complete) && !complete.empty()) {
                     const auto ch = static_cast<DataChannelType>(complete[0]);
@@ -1741,27 +1741,27 @@ size_t UVioNetSession::GetConnectedClientCount() const {
     return count;
 }
 
-bool UVioNetSession::IsClientConnectedOnServer(const ooovio::Uuid7& ClientId) const {
+bool UVioNetSession::IsClientConnectedOnServer(const ooo::Uuid7& ClientId) const {
     auto it = Clients_.find(ClientId);
     return it != Clients_.end() && it->second.State == EVioHandshakeState::Connected;
 }
 
-EVioHandshakeState UVioNetSession::GetClientStateOnServer(const ooovio::Uuid7& ClientId) const {
+EVioHandshakeState UVioNetSession::GetClientStateOnServer(const ooo::Uuid7& ClientId) const {
     auto it = Clients_.find(ClientId);
     return it != Clients_.end() ? it->second.State : EVioHandshakeState::Disconnected;
 }
 
-const FVioCongestionController* UVioNetSession::GetClientCongestionOnServer(const ooovio::Uuid7& ClientId) const {
+const FVioCongestionController* UVioNetSession::GetClientCongestionOnServer(const ooo::Uuid7& ClientId) const {
     auto it = Clients_.find(ClientId);
     return it != Clients_.end() ? &it->second.Congestion : nullptr;
 }
 
-AActor* UVioNetSession::FindReplicatedActorOnClient(const ooovio::Uuid7& ServerActorId) const {
+AActor* UVioNetSession::FindReplicatedActorOnClient(const ooo::Uuid7& ServerActorId) const {
     auto it = ClientActorsByServerId_.find(ServerActorId);
     return it != ClientActorsByServerId_.end() ? it->second : nullptr;
 }
 
-uint64_t UVioNetSession::GetServerReplicatedActorSendCount(const ooovio::Uuid7& ActorId) const {
+uint64_t UVioNetSession::GetServerReplicatedActorSendCount(const ooo::Uuid7& ActorId) const {
     auto it = ActorReplicationSendCounts_.find(ActorId);
     return it != ActorReplicationSendCounts_.end() ? it->second : 0;
 }
@@ -1770,10 +1770,10 @@ uint64_t UVioNetSession::GetServerReplicatedActorSendCount(const ooovio::Uuid7& 
 // 4. UVioReplayDriver
 // ============================================================================
 UVioReplayDriver::UVioReplayDriver()
-    : DriverId(ooovio::Uuid7::New()) {}
+    : DriverId(ooo::Uuid7::New()) {}
 
 void UVioReplayDriver::CaptureSnapshot(UWorld* World,
-                                       std::unordered_map<ooovio::Uuid7, FVioReplayActorState>& OutMap) const {
+                                       std::unordered_map<ooo::Uuid7, FVioReplayActorState>& OutMap) const {
     OutMap.clear();
     if (!World) return;
 
@@ -1805,7 +1805,7 @@ bool UVioReplayDriver::ActorStatesDiffer(const FVioReplayActorState& A, const FV
 }
 
 void UVioReplayDriver::StartRecording(UWorld* World, float KeyframeIntervalS) {
-    RecordingId_ = ooovio::Uuid7::New();
+    RecordingId_ = ooo::Uuid7::New();
     KeyframeIntervalSeconds_ = std::max(0.05f, KeyframeIntervalS);
     bIsRecording_ = true;
     bIsPlaying_ = false;
@@ -1826,14 +1826,14 @@ void UVioReplayDriver::RecordFrame(UWorld* World, float Dt) {
 
     RecordTimeSeconds_ += std::max(0.0, static_cast<double>(Dt));
 
-    std::unordered_map<ooovio::Uuid7, FVioReplayActorState> current;
+    std::unordered_map<ooo::Uuid7, FVioReplayActorState> current;
     CaptureSnapshot(World, current);
 
     const bool makeKeyframe = Frames_.empty() ||
                               ((RecordTimeSeconds_ - LastKeyframeTime_) + 1e-6 >= static_cast<double>(KeyframeIntervalSeconds_));
 
     FVioReplayFrame frame;
-    frame.FrameId = ooovio::Uuid7::New();
+    frame.FrameId = ooo::Uuid7::New();
     frame.FrameIndex = static_cast<uint32_t>(Frames_.size());
     frame.TimestampSeconds = RecordTimeSeconds_;
     frame.bIsKeyframe = makeKeyframe;
@@ -1900,7 +1900,7 @@ void UVioReplayDriver::SetPlaybackSpeed(float Rate) {
 }
 
 void UVioReplayDriver::ReconstructStateAtFrame(size_t FrameIdx,
-                                               std::unordered_map<ooovio::Uuid7, FVioReplayActorState>& OutState) const {
+                                               std::unordered_map<ooo::Uuid7, FVioReplayActorState>& OutState) const {
     OutState.clear();
     if (Frames_.empty() || FrameIdx >= Frames_.size()) return;
 
@@ -1927,7 +1927,7 @@ void UVioReplayDriver::ReconstructStateAtFrame(size_t FrameIdx,
                 OutState[st.ActorId] = st;
             }
         } else {
-            for (const ooovio::Uuid7& deadId : f.DestroyedActorIds) {
+            for (const ooo::Uuid7& deadId : f.DestroyedActorIds) {
                 OutState.erase(deadId);
             }
             for (const FVioReplayActorState& st : f.SpawnedOrUpdatedActors) {
@@ -1938,7 +1938,7 @@ void UVioReplayDriver::ReconstructStateAtFrame(size_t FrameIdx,
 }
 
 void UVioReplayDriver::ApplyStateToWorld(UWorld* World,
-                                         const std::unordered_map<ooovio::Uuid7, FVioReplayActorState>& TargetState) {
+                                         const std::unordered_map<ooo::Uuid7, FVioReplayActorState>& TargetState) {
     if (!World) return;
 
     // Remove playback actors that no longer exist at this timestamp
@@ -1961,7 +1961,7 @@ void UVioReplayDriver::ApplyStateToWorld(UWorld* World,
 
     // Spawn or update all actors present in TargetState
     for (const auto& kv : TargetState) {
-        const ooovio::Uuid7& recId = kv.first;
+        const ooo::Uuid7& recId = kv.first;
         const FVioReplayActorState& st = kv.second;
 
         AActor* actor = nullptr;
@@ -1977,7 +1977,7 @@ void UVioReplayDriver::ApplyStateToWorld(UWorld* World,
                 }
             }
             if (!actor) {
-                UClass* cls = ooovio::ClassRegistry::Get().FindClassByName(st.ClassName);
+                UClass* cls = ooo::ClassRegistry::Get().FindClassByName(st.ClassName);
                 if (!cls || !cls->IsChildOf(AActor::StaticClass())) {
                     cls = AActor::StaticClass();
                 }
@@ -2020,7 +2020,7 @@ bool UVioReplayDriver::SeekToTime(UWorld* World, double TargetTimeSeconds) {
     }
     const size_t baseIdx = lo;
 
-    std::unordered_map<ooovio::Uuid7, FVioReplayActorState> state;
+    std::unordered_map<ooo::Uuid7, FVioReplayActorState> state;
     ReconstructStateAtFrame(baseIdx, state);
 
     // Smoothly interpolate between baseIdx and baseIdx + 1 when strictly between frame timestamps
@@ -2030,7 +2030,7 @@ bool UVioReplayDriver::SeekToTime(UWorld* World, double TargetTimeSeconds) {
         const double span = t1 - t0;
         if (span > 1e-9 && clampedTime > t0 + 1e-9 && clampedTime < t1 - 1e-9) {
             const double alpha = FMath::Clamp((clampedTime - t0) / span, 0.0, 1.0);
-            std::unordered_map<ooovio::Uuid7, FVioReplayActorState> nextState = state;
+            std::unordered_map<ooo::Uuid7, FVioReplayActorState> nextState = state;
             const FVioReplayFrame& nf = Frames_[baseIdx + 1];
             if (nf.bIsKeyframe) {
                 nextState.clear();
@@ -2063,7 +2063,7 @@ void UVioReplayDriver::TickPlayback(UWorld* World, float Dt) {
     SeekToTime(World, nextTime);
 }
 
-AActor* UVioReplayDriver::FindPlaybackActor(const ooovio::Uuid7& RecordedActorId) const {
+AActor* UVioReplayDriver::FindPlaybackActor(const ooo::Uuid7& RecordedActorId) const {
     auto it = PlaybackActorsByRecordedId_.find(RecordedActorId);
     return it != PlaybackActorsByRecordedId_.end() ? it->second : nullptr;
 }
@@ -2095,7 +2095,7 @@ bool UVioReplayDriver::SaveToFile(const std::string& Path) {
 
         if (!f.bIsKeyframe) {
             bw.WriteUInt32(static_cast<uint32_t>(f.DestroyedActorIds.size()));
-            for (const ooovio::Uuid7& deadId : f.DestroyedActorIds) {
+            for (const ooo::Uuid7& deadId : f.DestroyedActorIds) {
                 bw.WriteUuid(deadId);
             }
         }
@@ -2103,7 +2103,7 @@ bool UVioReplayDriver::SaveToFile(const std::string& Path) {
 
     const std::vector<uint8_t>& raw = bw.GetBuffer();
     std::vector<uint8_t> compressed;
-    if (!ooovio::VioLZCompress(raw.data(), raw.size(), compressed)) {
+    if (!ooo::VioLZCompress(raw.data(), raw.size(), compressed)) {
         return false;
     }
 
@@ -2168,7 +2168,7 @@ bool UVioReplayDriver::LoadFromFile(const std::string& Path) {
     const uint32_t version = ReadLE32(fileBytes.data() + 4);
     if (version != 1u) return false;
 
-    ooovio::Uuid7 recId;
+    ooo::Uuid7 recId;
     std::memcpy(recId.raw.bytes, fileBytes.data() + 8, 16);
     const uint32_t kfBits = ReadLE32(fileBytes.data() + 24);
     float kfInterval = 2.0f;
@@ -2182,7 +2182,7 @@ bool UVioReplayDriver::LoadFromFile(const std::string& Path) {
     std::memcpy(storedDigest.Bytes, fileBytes.data() + 44, 32);
 
     std::vector<uint8_t> raw;
-    if (!ooovio::VioLZDecompress(fileBytes.data() + 76, static_cast<size_t>(compSize),
+    if (!ooo::VioLZDecompress(fileBytes.data() + 76, static_cast<size_t>(compSize),
                                  static_cast<size_t>(rawSize), raw)) {
         return false;
     }
@@ -2283,7 +2283,7 @@ FVioReplayVisualAssertionResult EvaluateReplayVisualAssertion(const uint8_t* act
         res.summary = "Invalid RGBA buffers or dimensions";
         return res;
     }
-    ooovio::FVioVisualDiffMetrics diff = ooovio::ComputeImageVisualDiff(actual_rgba, ref_rgba, width, height);
+    ooo::FVioVisualDiffMetrics diff = ooo::ComputeImageVisualDiff(actual_rgba, ref_rgba, width, height);
     res.ssim = diff.ssim;
     res.psnr_db = diff.psnr_db;
     res.mae = diff.mae;

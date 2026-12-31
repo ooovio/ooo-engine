@@ -4,7 +4,7 @@
 #include "UObject/Object.h"
 
 class UInterface : public UObject {
-    OOOVIO_DECLARE_CLASS(UInterface, UObject, CoreUObject)
+    OOO_DECLARE_CLASS(UInterface, UObject, CoreUObject)
 };
 
 class IInterface {

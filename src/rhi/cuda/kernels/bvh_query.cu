@@ -1,4 +1,4 @@
-#include "ooovio/bvh.h"
+#include "ooo/bvh.h"
 #include <cuda_runtime.h>
 #include <math.h>
 
@@ -29,7 +29,7 @@ __device__ inline bool intersect_aabb(const float orig[3], const float dir[3], c
 }
 
 __device__ inline bool intersect_tri(const float o[3], const float d[3], float max_t,
-                                     const ooovio::BVHTriangle& tri, float& out_t, float out_n[3]) {
+                                     const ooo::BVHTriangle& tri, float& out_t, float out_n[3]) {
     float e1[3] = {tri.v1[0] - tri.v0[0], tri.v1[1] - tri.v0[1], tri.v1[2] - tri.v0[2]};
     float e2[3] = {tri.v2[0] - tri.v0[0], tri.v2[1] - tri.v0[1], tri.v2[2] - tri.v0[2]};
     float h[3]  = {d[1]*e2[2] - d[2]*e2[1], d[2]*e2[0] - d[0]*e2[2], d[0]*e2[1] - d[1]*e2[0]};
@@ -54,8 +54,8 @@ __device__ inline bool intersect_tri(const float o[3], const float d[3], float m
 }
 
 __global__ void bvh_raycast_batch_kernel(
-    const ooovio::BVHNode* __restrict__ nodes,
-    const ooovio::BVHTriangle* __restrict__ tris,
+    const ooo::BVHNode* __restrict__ nodes,
+    const ooo::BVHTriangle* __restrict__ tris,
     const uint32_t* __restrict__ tri_indices,
     const float* __restrict__ ray_origins,
     const float* __restrict__ ray_dirs,
@@ -86,7 +86,7 @@ __global__ void bvh_raycast_batch_kernel(
         int sp = 0;
         stack[sp++] = 0;
         while (sp > 0) {
-            const ooovio::BVHNode node = nodes[stack[--sp]];
+            const ooo::BVHNode node = nodes[stack[--sp]];
             if (node.count > 0) {
                 for (uint32_t i = 0; i < node.count; ++i) {
                     uint32_t tid = tri_indices[node.left_or_first + i];
@@ -124,8 +124,8 @@ __global__ void bvh_raycast_batch_kernel(
 
 } // namespace
 
-extern "C" int ooovio_cuda_bvh_raycast_batch(
-    const ooovio::BVHNode* d_nodes, const ooovio::BVHTriangle* d_tris,
+extern "C" int ooo_cuda_bvh_raycast_batch(
+    const ooo::BVHNode* d_nodes, const ooo::BVHTriangle* d_tris,
     const uint32_t* d_tri_indices,
     const float* d_ray_origins, const float* d_ray_dirs,
     const float* d_ray_max_t, uint32_t ray_count,

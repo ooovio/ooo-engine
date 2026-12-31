@@ -4,7 +4,7 @@
 #include "Materials/MaterialInterface.h"
 
 class UDecalComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(UDecalComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(UDecalComponent, USceneComponent, Engine)
 public:
     FVector DecalSize = FVector(128.0, 256.0, 256.0);
     UMaterialInterface* DecalMaterial = nullptr;

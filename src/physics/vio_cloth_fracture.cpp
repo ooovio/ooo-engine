@@ -1,4 +1,4 @@
-#include "ooovio/vio_cloth_fracture.h"
+#include "ooo/vio_cloth_fracture.h"
 #include "ue/Components/SkeletalMeshComponent.h"
 
 #include <algorithm>
@@ -7,7 +7,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace ooovio {
+namespace ooo {
 
 // ============================================================================
 // FVioClothSim (XPBD Cloth)
@@ -676,7 +676,7 @@ std::vector<FVioFractureChunk> VioFractureMesh(const std::vector<FVector>& verts
     return FractureConvexPolyhedron(poly, bmin, bmax, num_cells, seed);
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 // ============================================================================
 // UVioVehicleMovementComponent (Raycast Suspension + Pacejka Tire Model)
@@ -694,7 +694,7 @@ static double PacejkaMagic(double x, double B, double C, double D, double E) {
 } // namespace
 
 UVioVehicleMovementComponent::UVioVehicleMovementComponent()
-    : VehicleId(ooovio::Uuid7::New()) {
+    : VehicleId(ooo::Uuid7::New()) {
     Wheels.resize(4);
 
     // Front-Left (steerable)

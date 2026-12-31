@@ -1,6 +1,6 @@
 #ifdef _WIN32
 
-#include "ooovio/vio_media.h"
+#include "ooo/vio_media.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,7 +21,7 @@
 
 using Microsoft::WRL::ComPtr;
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -239,6 +239,6 @@ bool EncodeTestMp4VideoHardware(const std::string& out_mp4_path,
     return SUCCEEDED(writer->Finalize());
 }
 
-} // namespace ooovio
+} // namespace ooo
 
 #endif

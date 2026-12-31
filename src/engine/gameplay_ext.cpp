@@ -20,7 +20,7 @@ void AGameStateBase::AddPlayerState(APlayerState* PlayerState) {
 
 void AGameStateBase::RemovePlayerState(APlayerState* PlayerState) {
     if (!PlayerState) return;
-    const ooovio::Uuid7 target_id = PlayerState->GetPlayerId();
+    const ooo::Uuid7 target_id = PlayerState->GetPlayerId();
     for (int32 i = PlayerArray.Num() - 1; i >= 0; --i) {
         if (PlayerArray[i] && PlayerArray[i]->GetPlayerId() == target_id) {
             PlayerArray.RemoveAt(i);
@@ -29,7 +29,7 @@ void AGameStateBase::RemovePlayerState(APlayerState* PlayerState) {
     }
 }
 
-APlayerState* AGameStateBase::FindPlayerStateById(const ooovio::Uuid7& InPlayerId) const {
+APlayerState* AGameStateBase::FindPlayerStateById(const ooo::Uuid7& InPlayerId) const {
     if (!InPlayerId.IsValid()) return nullptr;
     for (APlayerState* ps : PlayerArray) {
         if (ps && ps->GetPlayerId() == InPlayerId) return ps;
@@ -56,8 +56,8 @@ void AGameStateBase::AddReferencedObjects(FReferenceCollector& Collector) {
 
 namespace {
 
-inline ooovio::BVHTriangle MakeBvhTri(const FVector& a, const FVector& b, const FVector& c) {
-    ooovio::BVHTriangle t{};
+inline ooo::BVHTriangle MakeBvhTri(const FVector& a, const FVector& b, const FVector& c) {
+    ooo::BVHTriangle t{};
     t.v0[0] = static_cast<float>(a.X); t.v0[1] = static_cast<float>(a.Y); t.v0[2] = static_cast<float>(a.Z);
     t.v1[0] = static_cast<float>(b.X); t.v1[1] = static_cast<float>(b.Y); t.v1[2] = static_cast<float>(b.Z);
     t.v2[0] = static_cast<float>(c.X); t.v2[1] = static_cast<float>(c.Y); t.v2[2] = static_cast<float>(c.Z);
@@ -65,7 +65,7 @@ inline ooovio::BVHTriangle MakeBvhTri(const FVector& a, const FVector& b, const 
     return t;
 }
 
-std::shared_ptr<ooovio::BVHMesh> BuildBoxBvhMesh(const FVector& ext) {
+std::shared_ptr<ooo::BVHMesh> BuildBoxBvhMesh(const FVector& ext) {
     const double ex = std::max(0.01, std::fabs(ext.X));
     const double ey = std::max(0.01, std::fabs(ext.Y));
     const double ez = std::max(0.01, std::fabs(ext.Z));
@@ -79,7 +79,7 @@ std::shared_ptr<ooovio::BVHMesh> BuildBoxBvhMesh(const FVector& ext) {
     const FVector v111( ex,  ey,  ez);
     const FVector v011(-ex,  ey,  ez);
 
-    std::vector<ooovio::BVHTriangle> tris;
+    std::vector<ooo::BVHTriangle> tris;
     tris.reserve(12);
     // +Z top face
     tris.push_back(MakeBvhTri(v001, v101, v111));
@@ -100,17 +100,17 @@ std::shared_ptr<ooovio::BVHMesh> BuildBoxBvhMesh(const FVector& ext) {
     tris.push_back(MakeBvhTri(v000, v100, v101));
     tris.push_back(MakeBvhTri(v000, v101, v001));
 
-    auto bvh = std::make_shared<ooovio::BVHMesh>();
+    auto bvh = std::make_shared<ooo::BVHMesh>();
     bvh->Build(std::move(tris));
     return bvh;
 }
 
-std::shared_ptr<ooovio::BVHMesh> BuildSphereBvhMesh(double radius) {
+std::shared_ptr<ooo::BVHMesh> BuildSphereBvhMesh(double radius) {
     const double r = std::max(0.01, radius);
     constexpr int kStacks = 10;
     constexpr int kSlices = 16;
 
-    std::vector<ooovio::BVHTriangle> tris;
+    std::vector<ooo::BVHTriangle> tris;
     tris.reserve(static_cast<size_t>(kSlices * 2 + (kStacks - 2) * kSlices * 2));
 
     auto spherePt = [r](int stack, int slice) -> FVector {
@@ -145,7 +145,7 @@ std::shared_ptr<ooovio::BVHMesh> BuildSphereBvhMesh(double radius) {
         }
     }
 
-    auto bvh = std::make_shared<ooovio::BVHMesh>();
+    auto bvh = std::make_shared<ooo::BVHMesh>();
     bvh->Build(std::move(tris));
     return bvh;
 }
@@ -309,10 +309,10 @@ void UWidgetComponent::AddReferencedObjects(FReferenceCollector& Collector) {
 namespace {
 
 struct GameplayTagEntry {
-    ooovio::Uuid7 tag_id;
-    ooovio::Uuid7 parent_id;
+    ooo::Uuid7 tag_id;
+    ooo::Uuid7 parent_id;
     FString canonical_name;
-    std::vector<ooovio::Uuid7> ancestor_ids; // ordered from root to self (inclusive)
+    std::vector<ooo::Uuid7> ancestor_ids; // ordered from root to self (inclusive)
 };
 
 class GameplayTagRegistry {
@@ -332,8 +332,8 @@ public:
 
         std::lock_guard<std::mutex> lk(mutex_);
 
-        ooovio::Uuid7 parent_id = ooovio::Uuid7::Nil();
-        std::vector<ooovio::Uuid7> chain;
+        ooo::Uuid7 parent_id = ooo::Uuid7::Nil();
+        std::vector<ooo::Uuid7> chain;
         chain.reserve(static_cast<size_t>(segments.Num()));
 
         FString accum_canonical;
@@ -360,7 +360,7 @@ public:
                 result.TagName = entry.canonical_name;
             } else {
                 GameplayTagEntry entry;
-                entry.tag_id = ooovio::Uuid7::New();
+                entry.tag_id = ooo::Uuid7::New();
                 entry.parent_id = parent_id;
                 entry.canonical_name = accum_canonical;
                 entry.ancestor_ids = chain;
@@ -378,7 +378,7 @@ public:
         return result;
     }
 
-    FGameplayTag FindById(const ooovio::Uuid7& id) const {
+    FGameplayTag FindById(const ooo::Uuid7& id) const {
         if (!id.IsValid()) return FGameplayTag();
         std::lock_guard<std::mutex> lk(mutex_);
         auto it = id_to_entry_.find(id);
@@ -389,7 +389,7 @@ public:
         return out;
     }
 
-    bool MatchesAncestor(const ooovio::Uuid7& child_id, const ooovio::Uuid7& parent_id) const {
+    bool MatchesAncestor(const ooo::Uuid7& child_id, const ooo::Uuid7& parent_id) const {
         if (!child_id.IsValid() || !parent_id.IsValid()) return false;
         if (child_id == parent_id) return true;
         std::lock_guard<std::mutex> lk(mutex_);
@@ -402,7 +402,7 @@ public:
         return false;
     }
 
-    FGameplayTag GetParent(const ooovio::Uuid7& id) const {
+    FGameplayTag GetParent(const ooo::Uuid7& id) const {
         if (!id.IsValid()) return FGameplayTag();
         std::lock_guard<std::mutex> lk(mutex_);
         auto it = id_to_entry_.find(id);
@@ -417,8 +417,8 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    std::unordered_map<std::string, ooovio::Uuid7> key_to_id_;
-    std::unordered_map<ooovio::Uuid7, GameplayTagEntry> id_to_entry_;
+    std::unordered_map<std::string, ooo::Uuid7> key_to_id_;
+    std::unordered_map<ooo::Uuid7, GameplayTagEntry> id_to_entry_;
 };
 
 } // namespace
@@ -443,7 +443,7 @@ FGameplayTag FGameplayTag::RequestTag(const TCHAR* TagPath) {
     return TagPath ? GameplayTagRegistry::Get().Intern(FString(TagPath)) : FGameplayTag();
 }
 
-FGameplayTag FGameplayTag::FindTagById(const ooovio::Uuid7& InTagId) {
+FGameplayTag FGameplayTag::FindTagById(const ooo::Uuid7& InTagId) {
     return GameplayTagRegistry::Get().FindById(InTagId);
 }
 
@@ -534,16 +534,16 @@ bool FGameplayTagContainer::HasAnyExact(const FGameplayTagContainer& Other) cons
 // VioGAS â€” UVioAttributeSet, UVioGameplayAbility, UVioAbilitySystemComponent
 // ============================================================================
 
-ooovio::Uuid7 UVioAttributeSet::RegisterAttribute(float InitialValue,
+ooo::Uuid7 UVioAttributeSet::RegisterAttribute(float InitialValue,
                                                   float MinValue,
                                                   float MaxValue,
                                                   const FString& DebugName) {
-    const ooovio::Uuid7 id = ooovio::Uuid7::New();
+    const ooo::Uuid7 id = ooo::Uuid7::New();
     RegisterAttributeWithId(id, InitialValue, MinValue, MaxValue, DebugName);
     return id;
 }
 
-bool UVioAttributeSet::RegisterAttributeWithId(const ooovio::Uuid7& AttributeId,
+bool UVioAttributeSet::RegisterAttributeWithId(const ooo::Uuid7& AttributeId,
                                                float InitialValue,
                                                float MinValue,
                                                float MaxValue,
@@ -554,34 +554,34 @@ bool UVioAttributeSet::RegisterAttributeWithId(const ooovio::Uuid7& AttributeId,
     return true;
 }
 
-FVioAttribute* UVioAttributeSet::FindAttribute(const ooovio::Uuid7& AttributeId) {
+FVioAttribute* UVioAttributeSet::FindAttribute(const ooo::Uuid7& AttributeId) {
     auto it = Attributes_.find(AttributeId);
     return it != Attributes_.end() ? &it->second : nullptr;
 }
 
-const FVioAttribute* UVioAttributeSet::FindAttribute(const ooovio::Uuid7& AttributeId) const {
+const FVioAttribute* UVioAttributeSet::FindAttribute(const ooo::Uuid7& AttributeId) const {
     auto it = Attributes_.find(AttributeId);
     return it != Attributes_.end() ? &it->second : nullptr;
 }
 
-float UVioAttributeSet::GetBaseValue(const ooovio::Uuid7& AttributeId) const {
+float UVioAttributeSet::GetBaseValue(const ooo::Uuid7& AttributeId) const {
     const FVioAttribute* attr = FindAttribute(AttributeId);
     return attr ? attr->BaseValue : 0.0f;
 }
 
-float UVioAttributeSet::GetCurrentValue(const ooovio::Uuid7& AttributeId) const {
+float UVioAttributeSet::GetCurrentValue(const ooo::Uuid7& AttributeId) const {
     const FVioAttribute* attr = FindAttribute(AttributeId);
     return attr ? attr->CurrentValue : 0.0f;
 }
 
-void UVioAttributeSet::SetBaseValue(const ooovio::Uuid7& AttributeId, float NewValue) {
+void UVioAttributeSet::SetBaseValue(const ooo::Uuid7& AttributeId, float NewValue) {
     if (FVioAttribute* attr = FindAttribute(AttributeId)) {
         attr->BaseValue = FMath::Clamp(NewValue, attr->MinValue, attr->MaxValue);
         attr->CurrentValue = FMath::Clamp(attr->CurrentValue, attr->MinValue, attr->MaxValue);
     }
 }
 
-void UVioAttributeSet::SetCurrentValue(const ooovio::Uuid7& AttributeId, float NewValue) {
+void UVioAttributeSet::SetCurrentValue(const ooo::Uuid7& AttributeId, float NewValue) {
     if (FVioAttribute* attr = FindAttribute(AttributeId)) {
         attr->CurrentValue = FMath::Clamp(NewValue, attr->MinValue, attr->MaxValue);
     }
@@ -669,73 +669,73 @@ void UVioAbilitySystemComponent::ApplyModifierListToBase(const TArray<FVioAttrib
     }
 }
 
-ooovio::Uuid7 UVioAbilitySystemComponent::ApplyEffect(const FVioGameplayEffect& Effect) {
+ooo::Uuid7 UVioAbilitySystemComponent::ApplyEffect(const FVioGameplayEffect& Effect) {
     const FGameplayTagContainer owned = GetOwnedTags();
     if (!Effect.ApplicationRequiredTags.IsEmpty() && !owned.HasAll(Effect.ApplicationRequiredTags)) {
-        return ooovio::Uuid7::Nil();
+        return ooo::Uuid7::Nil();
     }
     if (!Effect.ApplicationBlockedTags.IsEmpty() && owned.HasAny(Effect.ApplicationBlockedTags)) {
-        return ooovio::Uuid7::Nil();
+        return ooo::Uuid7::Nil();
     }
 
     if (Effect.DurationPolicy == EVioEffectDuration::Instant) {
         ApplyModifierListToBase(Effect.Modifiers);
         RecalculateAttributes();
-        return ooovio::Uuid7::New();
+        return ooo::Uuid7::New();
     }
 
     FVioActiveGameplayEffect active;
-    active.HandleId = ooovio::Uuid7::New();
+    active.HandleId = ooo::Uuid7::New();
     active.Spec = Effect;
     active.TimeRemaining = (Effect.DurationPolicy == EVioEffectDuration::HasDuration)
         ? FMath::Max(0.0f, Effect.DurationSeconds)
         : std::numeric_limits<float>::infinity();
     active.PeriodTimer = 0.0f;
 
-    const ooovio::Uuid7 handle = active.HandleId;
+    const ooo::Uuid7 handle = active.HandleId;
     ActiveEffects_.emplace(handle, std::move(active));
     RecalculateAttributes();
     return handle;
 }
 
-bool UVioAbilitySystemComponent::RemoveActiveEffect(const ooovio::Uuid7& HandleId) {
+bool UVioAbilitySystemComponent::RemoveActiveEffect(const ooo::Uuid7& HandleId) {
     if (ActiveEffects_.erase(HandleId) == 0) return false;
     RecalculateAttributes();
     return true;
 }
 
-ooovio::Uuid7 UVioAbilitySystemComponent::GrantAbility(UVioGameplayAbility* Ability) {
-    if (!Ability) return ooovio::Uuid7::Nil();
+ooo::Uuid7 UVioAbilitySystemComponent::GrantAbility(UVioGameplayAbility* Ability) {
+    if (!Ability) return ooo::Uuid7::Nil();
     if (!Ability->AbilityId.IsValid()) {
-        Ability->AbilityId = ooovio::Uuid7::New();
+        Ability->AbilityId = ooo::Uuid7::New();
     }
     GrantedAbilities_[Ability->AbilityId] = Ability;
     return Ability->AbilityId;
 }
 
-bool UVioAbilitySystemComponent::RevokeAbility(const ooovio::Uuid7& AbilityId) {
+bool UVioAbilitySystemComponent::RevokeAbility(const ooo::Uuid7& AbilityId) {
     AbilityCooldowns_.erase(AbilityId);
     return GrantedAbilities_.erase(AbilityId) > 0;
 }
 
-UVioGameplayAbility* UVioAbilitySystemComponent::FindAbility(const ooovio::Uuid7& AbilityId) const {
+UVioGameplayAbility* UVioAbilitySystemComponent::FindAbility(const ooo::Uuid7& AbilityId) const {
     auto it = GrantedAbilities_.find(AbilityId);
     return it != GrantedAbilities_.end() ? it->second : nullptr;
 }
 
-float UVioAbilitySystemComponent::GetAbilityCooldownRemaining(const ooovio::Uuid7& AbilityId) const {
+float UVioAbilitySystemComponent::GetAbilityCooldownRemaining(const ooo::Uuid7& AbilityId) const {
     auto it = AbilityCooldowns_.find(AbilityId);
     return it != AbilityCooldowns_.end() ? std::max(0.0f, it->second) : 0.0f;
 }
 
-bool UVioAbilitySystemComponent::CanActivateAbility(const ooovio::Uuid7& AbilityId) const {
+bool UVioAbilitySystemComponent::CanActivateAbility(const ooo::Uuid7& AbilityId) const {
     UVioGameplayAbility* ability = FindAbility(AbilityId);
     if (!ability) return false;
     if (GetAbilityCooldownRemaining(AbilityId) > 0.0f) return false;
     return ability->CanActivate(this);
 }
 
-bool UVioAbilitySystemComponent::TryActivateAbility(const ooovio::Uuid7& AbilityId) {
+bool UVioAbilitySystemComponent::TryActivateAbility(const ooo::Uuid7& AbilityId) {
     if (!CanActivateAbility(AbilityId)) return false;
     UVioGameplayAbility* ability = FindAbility(AbilityId);
     if (!ability) return false;
@@ -772,7 +772,7 @@ void UVioAbilitySystemComponent::Tick(float DeltaSeconds) {
     }
 
     // Advance active effects (periodic ticks + expiration)
-    std::vector<ooovio::Uuid7> expired;
+    std::vector<ooo::Uuid7> expired;
     for (auto& kv : ActiveEffects_) {
         FVioActiveGameplayEffect& eff = kv.second;
         const float step_dt = (eff.Spec.DurationPolicy == EVioEffectDuration::HasDuration)
@@ -805,7 +805,7 @@ void UVioAbilitySystemComponent::Tick(float DeltaSeconds) {
 void UVioAbilitySystemComponent::RecalculateAttributes() {
     UVioAttributeSet* set = GetOrCreateAttributeSet();
     for (auto& kv : set->GetAttributesMutable()) {
-        const ooovio::Uuid7& attr_id = kv.first;
+        const ooo::Uuid7& attr_id = kv.first;
         FVioAttribute& attr = kv.second;
 
         float add_sum = 0.0f;
@@ -871,18 +871,18 @@ UGameplayCueManager& UGameplayCueManager::Get() {
     return *Instance;
 }
 
-ooovio::Uuid7 UGameplayCueManager::RegisterCueHandler(const FGameplayTag& CueTag, CueHandlerFn Handler) {
-    if (!CueTag.IsValid() || !Handler) return ooovio::Uuid7::Nil();
+ooo::Uuid7 UGameplayCueManager::RegisterCueHandler(const FGameplayTag& CueTag, CueHandlerFn Handler) {
+    if (!CueTag.IsValid() || !Handler) return ooo::Uuid7::Nil();
     CueHandlerEntry entry;
-    entry.HandlerId = ooovio::Uuid7::New();
+    entry.HandlerId = ooo::Uuid7::New();
     entry.CueTag = CueTag;
     entry.Callback = std::move(Handler);
-    const ooovio::Uuid7 id = entry.HandlerId;
+    const ooo::Uuid7 id = entry.HandlerId;
     Handlers_.emplace(id, std::move(entry));
     return id;
 }
 
-bool UGameplayCueManager::UnregisterCueHandler(const ooovio::Uuid7& HandlerId) {
+bool UGameplayCueManager::UnregisterCueHandler(const ooo::Uuid7& HandlerId) {
     if (!HandlerId.IsValid()) return false;
     return Handlers_.erase(HandlerId) > 0;
 }
@@ -1106,7 +1106,7 @@ UAbilityTask_PlayMontageAndWait* UAbilityTask_PlayMontageAndWait::CreatePlayMont
     FName TaskInstanceName,
     UAnimMontage* MontageToPlay,
     float Rate,
-    const ooovio::Uuid7& StartSectionId) {
+    const ooo::Uuid7& StartSectionId) {
     auto* task = NewObject<UAbilityTask_PlayMontageAndWait>(OwningAbility);
     task->Ability = OwningAbility;
     task->AbilitySystemComponent = OwningAbility ? OwningAbility->GetAbilitySystemComponentFromActorInfo() : nullptr;
@@ -1236,8 +1236,8 @@ bool UAbilitySystemComponent::HasMatchingGameplayTag(const FGameplayTag& Tag) co
     return GetOwnedGameplayTags().HasTag(Tag);
 }
 
-ooovio::Uuid7 UAbilitySystemComponent::ApplyGameplayEffectToSelf(const UGameplayEffect* Effect, float Level) {
-    if (!Effect) return ooovio::Uuid7::Nil();
+ooo::Uuid7 UAbilitySystemComponent::ApplyGameplayEffectToSelf(const UGameplayEffect* Effect, float Level) {
+    if (!Effect) return ooo::Uuid7::Nil();
     FGameplayEffectSpec spec;
     spec.Def = Effect;
     spec.Level = Level;
@@ -1281,7 +1281,7 @@ ooovio::Uuid7 UAbilitySystemComponent::ApplyGameplayEffectToSelf(const UGameplay
     return spec.SpecId;
 }
 
-bool UAbilitySystemComponent::RemoveActiveGameplayEffect(const ooovio::Uuid7& SpecId) {
+bool UAbilitySystemComponent::RemoveActiveGameplayEffect(const ooo::Uuid7& SpecId) {
     for (int32 i = ActiveEffects.Num() - 1; i >= 0; --i) {
         if (ActiveEffects[i].SpecId == SpecId) {
             const UGameplayEffect* def = ActiveEffects[i].Def;
@@ -1310,7 +1310,7 @@ void UAbilitySystemComponent::TickEffects(float DeltaSeconds) {
         if (eff.Def && eff.Def->DurationPolicy == EGameplayEffectDurationType::HasDuration) {
             eff.RemainingTime -= DeltaSeconds;
             if (eff.RemainingTime <= 0.0f) {
-                const ooovio::Uuid7 expired_id = eff.SpecId;
+                const ooo::Uuid7 expired_id = eff.SpecId;
                 RemoveActiveGameplayEffect(expired_id);
             }
         }
@@ -1320,7 +1320,7 @@ void UAbilitySystemComponent::TickEffects(float DeltaSeconds) {
 FGameplayAbilitySpecHandle UAbilitySystemComponent::GiveAbility(UGameplayAbility* Ability, int32 Level) {
     if (!Ability) return FGameplayAbilitySpecHandle();
     FGameplayAbilitySpec spec;
-    spec.Handle = FGameplayAbilitySpecHandle(ooovio::Uuid7::New());
+    spec.Handle = FGameplayAbilitySpecHandle(ooo::Uuid7::New());
     spec.Ability = Ability;
     spec.Level = FMath::Max(1, Level);
     spec.bActive = false;
@@ -1377,7 +1377,7 @@ FPredictionKey UAbilitySystemComponent::TryActivateAbilitySpeculative(const FGam
     snap.SavedAttributes = Attributes;
     snap.SavedOwnedTags = OwnedTags;
 
-    std::unordered_set<ooovio::Uuid7> prev_effects;
+    std::unordered_set<ooo::Uuid7> prev_effects;
     for (const auto& ef : ActiveEffects) prev_effects.insert(ef.SpecId);
 
     FGameplayAbilityActivationInfo act_info;
@@ -1393,14 +1393,14 @@ FPredictionKey UAbilitySystemComponent::TryActivateAbilitySpeculative(const FGam
     return out_key;
 }
 
-bool UAbilitySystemComponent::ConfirmPredictionKey(const ooovio::Uuid7& KeyId) {
+bool UAbilitySystemComponent::ConfirmPredictionKey(const ooo::Uuid7& KeyId) {
     auto it = PendingPredictions_.find(KeyId);
     if (it == PendingPredictions_.end()) return false;
     PendingPredictions_.erase(it);
     return true;
 }
 
-bool UAbilitySystemComponent::RejectPredictionKey(const ooovio::Uuid7& KeyId) {
+bool UAbilitySystemComponent::RejectPredictionKey(const ooo::Uuid7& KeyId) {
     auto it = PendingPredictions_.find(KeyId);
     if (it == PendingPredictions_.end()) return false;
     FSpeculativeSnapshot snap = std::move(it->second);
@@ -1409,7 +1409,7 @@ bool UAbilitySystemComponent::RejectPredictionKey(const ooovio::Uuid7& KeyId) {
     // Cancel speculative ability if still active
     CancelAbilityHandle(snap.AbilityHandle);
     // Remove any speculative duration/infinite effects added by this prediction
-    for (const ooovio::Uuid7& eid : snap.AddedEffectIds) {
+    for (const ooo::Uuid7& eid : snap.AddedEffectIds) {
         RemoveActiveGameplayEffect(eid);
     }
     // Restore exact pre-prediction attribute values & tags
@@ -1444,12 +1444,12 @@ void UAbilitySystemComponent::RegisterActiveTask(UAbilityTask* Task) {
     ActiveTasks[Task->TaskId] = Task;
 }
 
-void UAbilitySystemComponent::UnregisterActiveTask(const ooovio::Uuid7& TaskId) {
+void UAbilitySystemComponent::UnregisterActiveTask(const ooo::Uuid7& TaskId) {
     if (!TaskId.IsValid()) return;
     ActiveTasks.erase(TaskId);
 }
 
-void UAbilitySystemComponent::EndTasksForAbility(const ooovio::Uuid7& AbilityId, bool bWasCancelled) {
+void UAbilitySystemComponent::EndTasksForAbility(const ooo::Uuid7& AbilityId, bool bWasCancelled) {
     if (!AbilityId.IsValid()) return;
     std::vector<UAbilityTask*> owned;
     for (const auto& kv : ActiveTasks) {
@@ -1464,12 +1464,12 @@ void UAbilitySystemComponent::EndTasksForAbility(const ooovio::Uuid7& AbilityId,
 
 void UAbilitySystemComponent::TickTasks(float DeltaSeconds) {
     if (DeltaSeconds <= 0.0f || ActiveTasks.empty()) return;
-    std::vector<ooovio::Uuid7> task_ids;
+    std::vector<ooo::Uuid7> task_ids;
     task_ids.reserve(ActiveTasks.size());
     for (const auto& kv : ActiveTasks) task_ids.push_back(kv.first);
     std::sort(task_ids.begin(), task_ids.end());
 
-    for (const ooovio::Uuid7& tid : task_ids) {
+    for (const ooo::Uuid7& tid : task_ids) {
         auto it = ActiveTasks.find(tid);
         if (it != ActiveTasks.end() && it->second && it->second->bIsActive && !it->second->bIsFinished) {
             it->second->TickTask(DeltaSeconds);

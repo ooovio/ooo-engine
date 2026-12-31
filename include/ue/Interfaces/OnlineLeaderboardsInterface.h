@@ -2,29 +2,29 @@
 
 #include "CoreMinimal.h"
 #include "Interfaces/OnlineIdentityInterface.h"
-#include "ooovio/vio_online.h"
+#include "ooo/vio_online.h"
 
 struct FOnlineLeaderboardWrite {
-    ooovio::Uuid7 BoardId = ooovio::Uuid7::Nil();
+    ooo::Uuid7 BoardId = ooo::Uuid7::Nil();
     int64 Score = 0;
     bool bKeepHighest = true;
 };
 
 struct FOnlineLeaderboardRead {
-    ooovio::Uuid7 BoardId = ooovio::Uuid7::Nil();
-    TArray<ooovio::FVioLeaderboardEntry> Rows;
+    ooo::Uuid7 BoardId = ooo::Uuid7::Nil();
+    TArray<ooo::FVioLeaderboardEntry> Rows;
 };
 
 class IOnlineLeaderboards {
 public:
-    explicit IOnlineLeaderboards(ooovio::FVioOnlineSubsystem* InBackend = &ooovio::FVioOnlineSubsystem::Get())
+    explicit IOnlineLeaderboards(ooo::FVioOnlineSubsystem* InBackend = &ooo::FVioOnlineSubsystem::Get())
         : Backend_(InBackend) {}
 
-    ooovio::Uuid7 CreateLeaderboard(const FString& Label = FString()) {
-        return Backend_ ? Backend_->CreateLeaderboard(Label.Std()) : ooovio::Uuid7::Nil();
+    ooo::Uuid7 CreateLeaderboard(const FString& Label = FString()) {
+        return Backend_ ? Backend_->CreateLeaderboard(Label.Std()) : ooo::Uuid7::Nil();
     }
 
-    bool WriteLeaderboards(const ooovio::Uuid7& PlayerId, const FOnlineLeaderboardWrite& WriteObject) {
+    bool WriteLeaderboards(const ooo::Uuid7& PlayerId, const FOnlineLeaderboardWrite& WriteObject) {
         return Backend_ && Backend_->WriteLeaderboardScore(
             WriteObject.BoardId, PlayerId, WriteObject.Score, WriteObject.bKeepHighest);
     }
@@ -41,7 +41,7 @@ public:
     }
 
 private:
-    ooovio::FVioOnlineSubsystem* Backend_ = nullptr;
+    ooo::FVioOnlineSubsystem* Backend_ = nullptr;
 };
 
 using IOnlineLeaderboardsPtr = TSharedPtr<IOnlineLeaderboards>;

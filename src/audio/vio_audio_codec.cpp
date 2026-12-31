@@ -1,4 +1,4 @@
-#include "ooovio/vio_audio_codec.h"
+#include "ooo/vio_audio_codec.h"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 #include <limits>
 #include <numeric>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -3083,7 +3083,7 @@ bool EncodeTestOggVorbis(const std::vector<float>& mono_or_stereo_pcm,
         VorbisBitWriter w;
         w.WriteBits(0x03u, 8);
         w.WriteBytes(reinterpret_cast<const uint8_t*>("vorbis"), 6);
-        const std::string vendor = "ooovio-vorbis-encoder";
+        const std::string vendor = "ooo-vorbis-encoder";
         w.WriteBits(static_cast<uint32_t>(vendor.size()), 32);
         w.WriteBytes(reinterpret_cast<const uint8_t*>(vendor.data()), vendor.size());
         w.WriteBits(0u, 32); // 0 user comments
@@ -3434,7 +3434,7 @@ bool EncodeTestOggOpus(const std::vector<float>& pcm_48k,
     // Packet 1: OpusTags (RFC 7845 Section 5.2)
     std::vector<uint8_t> pkt_tags;
     pkt_tags.insert(pkt_tags.end(), {'O', 'p', 'u', 's', 'T', 'a', 'g', 's'});
-    const std::string vendor = "ooovio-opus-encoder";
+    const std::string vendor = "ooo-opus-encoder";
     WriteLE32(pkt_tags, static_cast<uint32_t>(vendor.size()));
     pkt_tags.insert(pkt_tags.end(), vendor.begin(), vendor.end());
     WriteLE32(pkt_tags, 0u); // 0 user comments
@@ -3670,4 +3670,4 @@ bool FindAndDecodeEmbeddedOggAudio(const uint8_t* data,
     return false;
 }
 
-} // namespace ooovio
+} // namespace ooo

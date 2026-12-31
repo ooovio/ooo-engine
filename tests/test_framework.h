@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace ooovio_test {
+namespace ooo_test {
 
 inline std::string NormalizeSlashes(std::string s) {
     for (char& c : s) {
@@ -29,10 +29,10 @@ inline std::string HomeDir() {
 inline std::string ArtifactDir() {
     std::error_code ec;
     std::filesystem::path dir;
-    if (const char* env = std::getenv("OOOVIO_TEST_ARTIFACT_DIR"); env && env[0] != '\0') {
+    if (const char* env = std::getenv("OOO_TEST_ARTIFACT_DIR"); env && env[0] != '\0') {
         dir = env;
     } else {
-        dir = std::filesystem::temp_directory_path(ec) / "ooovio-test-artifacts";
+        dir = std::filesystem::temp_directory_path(ec) / "ooo-test-artifacts";
     }
     std::filesystem::create_directories(dir, ec);
     return NormalizeSlashes(dir.string());
@@ -44,7 +44,7 @@ inline std::string TempFilePath(const std::string& filename) {
 }
 
 inline std::string ActionRoguelikeRoot() {
-    if (const char* env = std::getenv("OOOVIO_ACTIONROGUELIKE_DIR"); env && env[0] != '\0') {
+    if (const char* env = std::getenv("OOO_ACTIONROGUELIKE_DIR"); env && env[0] != '\0') {
         return NormalizeSlashes(env);
     }
     const std::string h = HomeDir();
@@ -52,7 +52,7 @@ inline std::string ActionRoguelikeRoot() {
 }
 
 inline std::string CropoutRoot() {
-    if (const char* env = std::getenv("OOOVIO_CROPOUT_DIR"); env && env[0] != '\0') {
+    if (const char* env = std::getenv("OOO_CROPOUT_DIR"); env && env[0] != '\0') {
         return NormalizeSlashes(env);
     }
     std::error_code ec;
@@ -309,22 +309,22 @@ struct Registrar {
     }
 };
 
-} // namespace ooovio_test
+} // namespace ooo_test
 
-#define OOOVIO_TEST(Name) \
+#define OOO_TEST(Name) \
     static void test_fn_##Name(); \
-    static ::ooovio_test::Registrar test_reg_##Name(#Name, test_fn_##Name, "unit"); \
+    static ::ooo_test::Registrar test_reg_##Name(#Name, test_fn_##Name, "unit"); \
     static void test_fn_##Name()
 
-#define OOOVIO_TEST_SUITE(Name, Suite) \
+#define OOO_TEST_SUITE(Name, Suite) \
     static void test_fn_##Name(); \
-    static ::ooovio_test::Registrar test_reg_##Name(#Name, test_fn_##Name, (Suite)); \
+    static ::ooo_test::Registrar test_reg_##Name(#Name, test_fn_##Name, (Suite)); \
     static void test_fn_##Name()
 
-#define OOOVIO_SKIP_TEST(Reason) \
+#define OOO_SKIP_TEST(Reason) \
     do { \
-        ::ooovio_test::CurrentTestSkipped() = true; \
-        ::ooovio_test::CurrentTestSkipReason() = (Reason); \
+        ::ooo_test::CurrentTestSkipped() = true; \
+        ::ooo_test::CurrentTestSkipReason() = (Reason); \
         return; \
     } while (0)
 
@@ -332,7 +332,7 @@ struct Registrar {
     do { \
         if (!(cond)) { \
             std::fprintf(stderr, "  FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
-            ::ooovio_test::CurrentTestFails()++; \
+            ::ooo_test::CurrentTestFails()++; \
         } \
     } while (0)
 
@@ -341,7 +341,7 @@ struct Registrar {
         auto _a = (a); auto _b = (b); \
         if (!(_a == _b)) { \
             std::fprintf(stderr, "  FAIL [%s:%d]: %s == %s\n", __FILE__, __LINE__, #a, #b); \
-            ::ooovio_test::CurrentTestFails()++; \
+            ::ooo_test::CurrentTestFails()++; \
         } \
     } while (0)
 
@@ -351,6 +351,6 @@ struct Registrar {
         if (!(std::fabs(_da - _db) <= (eps))) { \
             std::fprintf(stderr, "  FAIL [%s:%d]: |%s (%.9f) - %s (%.9f)| > %.9f\n", \
                          __FILE__, __LINE__, #a, _da, #b, _db, static_cast<double>(eps)); \
-            ::ooovio_test::CurrentTestFails()++; \
+            ::ooo_test::CurrentTestFails()++; \
         } \
     } while (0)

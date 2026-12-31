@@ -1,4 +1,4 @@
-#include "ooovio/telemetry.h"
+#include "ooo/telemetry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -17,7 +17,7 @@
 #include <psapi.h>
 #endif
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 std::mutex g_telemetry_mutex;
@@ -137,7 +137,7 @@ void Telemetry::WriteJsonLine(const std::string& line) {
 
 void Telemetry::EmitLog(const char* category, LogSeverity severity, const std::string& message) {
     std::lock_guard<std::mutex> lk(g_telemetry_mutex);
-    const char* cat = category ? category : "LogOoovio";
+    const char* cat = category ? category : "LogOoo";
     const char* sev = SeverityName(severity);
     if (json_log_enabled_) {
         std::ostringstream oss;
@@ -328,4 +328,4 @@ void ClearCpuHotspots() {
     CpuHotspotMap().clear();
 }
 
-} // namespace ooovio
+} // namespace ooo

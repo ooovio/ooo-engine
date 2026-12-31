@@ -10,7 +10,7 @@ class USkeletalMeshComponentBudgeted;
 DECLARE_DELEGATE_TwoParams(FOnReduceWork, USkeletalMeshComponentBudgeted*, bool);
 
 class USkeletalMeshComponentBudgeted : public USkeletalMeshComponent {
-    OOOVIO_DECLARE_CLASS(USkeletalMeshComponentBudgeted, USkeletalMeshComponent, AnimationBudgetAllocator)
+    OOO_DECLARE_CLASS(USkeletalMeshComponentBudgeted, USkeletalMeshComponent, AnimationBudgetAllocator)
 public:
     bool bAutoRegisterWithBudgetAllocator = true;
     bool bAutoCalculateSignificance = false;

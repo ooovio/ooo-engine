@@ -1,4 +1,4 @@
-#include "ooovio/ddc.h"
+#include "ooo/ddc.h"
 #include "ue/Hash/Blake3.h"
 
 #include <algorithm>
@@ -11,7 +11,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 static constexpr uint8_t kDdcMagic[4] = {'V', 'D', 'D', 'C'};
@@ -55,13 +55,13 @@ DerivedDataCache::DerivedDataCache() {
     auto& st = State();
     std::lock_guard<std::mutex> lk(st.mutex);
     if (st.cache_dir.empty()) {
-        const char* env_dir = std::getenv("OOOVIO_DDC_DIR");
+        const char* env_dir = std::getenv("OOO_DDC_DIR");
         if (env_dir && *env_dir) {
             st.cache_dir = env_dir;
         } else {
             std::error_code ec;
             fs::path base = fs::temp_directory_path(ec);
-            st.cache_dir = (ec ? fs::path("/tmp") : base / "ooovio_ddc").string();
+            st.cache_dir = (ec ? fs::path("/tmp") : base / "ooo_ddc").string();
         }
     }
 }
@@ -100,20 +100,20 @@ std::string DerivedDataCache::ComputeKey(const char* domain,
                                          size_t len,
                                          uint64_t salt0,
                                          uint64_t salt1) {
-    OoovioBlake3Hasher h;
-    ooovio_blake3_init(&h);
+    OooBlake3Hasher h;
+    ooo_blake3_init(&h);
     if (domain && *domain) {
-        ooovio_blake3_update(&h, domain, std::strlen(domain));
+        ooo_blake3_update(&h, domain, std::strlen(domain));
     }
     uint8_t sep = 0x1Fu;
-    ooovio_blake3_update(&h, &sep, 1);
-    ooovio_blake3_update(&h, &salt0, sizeof(salt0));
-    ooovio_blake3_update(&h, &salt1, sizeof(salt1));
+    ooo_blake3_update(&h, &sep, 1);
+    ooo_blake3_update(&h, &salt0, sizeof(salt0));
+    ooo_blake3_update(&h, &salt1, sizeof(salt1));
     if (data && len > 0) {
-        ooovio_blake3_update(&h, data, len);
+        ooo_blake3_update(&h, data, len);
     }
     uint8_t digest[32];
-    ooovio_blake3_finalize(&h, digest, 32);
+    ooo_blake3_finalize(&h, digest, 32);
     return FBlake3Hash(digest).ToHexStd();
 }
 
@@ -145,9 +145,9 @@ bool DerivedDataCache::Put(const std::string& key_hex, const void* payload, size
     hdr.version = kDdcVersion;
     hdr.payload_size = static_cast<uint64_t>(payload_bytes);
     if (payload_bytes > 0) {
-        ooovio_blake3_hash(payload, payload_bytes, hdr.blake3);
+        ooo_blake3_hash(payload, payload_bytes, hdr.blake3);
     } else {
-        ooovio_blake3_hash("", 0, hdr.blake3);
+        ooo_blake3_hash("", 0, hdr.blake3);
     }
 
     fs::path tmp_path = final_path + ".tmp." + Uuid7::New().ToString();
@@ -224,8 +224,8 @@ bool DerivedDataCache::Get(const std::string& key_hex, std::vector<uint8_t>& out
     }
 
     uint8_t digest[32];
-    if (!out_payload.empty()) ooovio_blake3_hash(out_payload.data(), out_payload.size(), digest);
-    else ooovio_blake3_hash("", 0, digest);
+    if (!out_payload.empty()) ooo_blake3_hash(out_payload.data(), out_payload.size(), digest);
+    else ooo_blake3_hash("", 0, digest);
     if (std::memcmp(digest, hdr.blake3, 32) != 0) {
         out_payload.clear();
         std::error_code ec;
@@ -323,4 +323,4 @@ void DerivedDataCache::ResetStats() {
     st.stats = DdcStats{};
 }
 
-} // namespace ooovio
+} // namespace ooo

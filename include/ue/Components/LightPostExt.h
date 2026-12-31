@@ -7,7 +7,7 @@
 // URectLightComponent — Area light (LTC / representative-point specular)
 // ============================================================================
 class URectLightComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(URectLightComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(URectLightComponent, USceneComponent, Engine)
 public:
     float Intensity = 5000.0f;
     FLinearColor LightColor = FLinearColor::White;
@@ -28,7 +28,7 @@ public:
 // UExponentialHeightFogComponent — Physically parametrized volumetric height fog
 // ============================================================================
 class UExponentialHeightFogComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(UExponentialHeightFogComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(UExponentialHeightFogComponent, USceneComponent, Engine)
 public:
     float FogDensity = 0.02f;
     float FogHeightFalloff = 0.2f;
@@ -48,7 +48,7 @@ public:
 // USphereReflectionCaptureComponent — Local IBL specular reflection probe
 // ============================================================================
 class USphereReflectionCaptureComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(USphereReflectionCaptureComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(USphereReflectionCaptureComponent, USceneComponent, Engine)
 public:
     float InfluenceRadius = 3000.0f;
     float Brightness = 1.0f;
@@ -101,7 +101,7 @@ struct FExtendedPostProcessSettings {
 };
 
 class APostProcessVolume : public AActor {
-    OOOVIO_DECLARE_CLASS(APostProcessVolume, AActor, Engine)
+    OOO_DECLARE_CLASS(APostProcessVolume, AActor, Engine)
 public:
     float Priority = 0.0f;
     float BlendRadius = 100.0f;

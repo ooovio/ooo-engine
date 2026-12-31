@@ -3,7 +3,7 @@
 #include "Engine/World.h"
 
 class UPointLightComponent : public USceneComponent {
-    OOOVIO_DECLARE_CLASS(UPointLightComponent, USceneComponent, Engine)
+    OOO_DECLARE_CLASS(UPointLightComponent, USceneComponent, Engine)
 public:
     float Intensity = 5000.f;
     uint8_t IntensityUnits = 0; // 0=Unitless, 1=Candelas, 2=Lumens

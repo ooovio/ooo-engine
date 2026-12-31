@@ -11,7 +11,7 @@
 #include <unordered_map>
 
 class USignificanceManager : public UObject {
-    OOOVIO_DECLARE_CLASS(USignificanceManager, UObject, SignificanceManager)
+    OOO_DECLARE_CLASS(USignificanceManager, UObject, SignificanceManager)
 public:
     enum class EPostSignificanceType : uint8 {
         None = 0,
@@ -56,7 +56,7 @@ public:
     static USignificanceManager* Get(const UWorld* World) {
         if (!World) return nullptr;
         auto& Map = GetWorldManagers();
-        const ooovio::Uuid7 WorldId = World->GetObjectId();
+        const ooo::Uuid7 WorldId = World->GetObjectId();
         auto It = Map.find(WorldId);
         if (It != Map.end() && IsValid(It->second)) {
             return It->second;
@@ -78,7 +78,7 @@ public:
                                 EPostSignificanceType InPostSignificanceType = EPostSignificanceType::None,
                                 FManagedObjectPostSignificanceFunction InPostSignificanceFunction = nullptr) {
         if (!Object) return;
-        const ooovio::Uuid7 ObjId = Object->GetObjectId();
+        const ooo::Uuid7 ObjId = Object->GetObjectId();
         if (ObjId.IsValid() && ManagedObjectsById_.find(ObjId) != ManagedObjectsById_.end()) {
             UnregisterObject(Object);
         }
@@ -92,7 +92,7 @@ public:
 
     virtual void UnregisterObject(UObject* Object) {
         if (!Object) return;
-        const ooovio::Uuid7 ObjId = Object->GetObjectId();
+        const ooo::Uuid7 ObjId = Object->GetObjectId();
         auto It = ManagedObjectsById_.find(ObjId);
         if (It == ManagedObjectsById_.end()) return;
 
@@ -184,11 +184,11 @@ public:
     }
 
 private:
-    static std::unordered_map<ooovio::Uuid7, USignificanceManager*>& GetWorldManagers() {
-        static std::unordered_map<ooovio::Uuid7, USignificanceManager*> Managers;
+    static std::unordered_map<ooo::Uuid7, USignificanceManager*>& GetWorldManagers() {
+        static std::unordered_map<ooo::Uuid7, USignificanceManager*> Managers;
         return Managers;
     }
 
-    std::unordered_map<ooovio::Uuid7, std::shared_ptr<FManagedObjectInfo>> ManagedObjectsById_;
+    std::unordered_map<ooo::Uuid7, std::shared_ptr<FManagedObjectInfo>> ManagedObjectsById_;
     std::unordered_map<FName, TArray<FManagedObjectInfo*>> ManagedObjectsByTag_;
 };

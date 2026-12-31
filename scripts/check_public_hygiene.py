@@ -3,7 +3,7 @@
 
 Verifies:
   1. Zero hardcoded local/user paths (/Users/, /home/, C:\\Users, C:/Users, antigravity-cli)
-     or baked compile-time workspace macros (OOOVIO_SOURCE_DIR) across tracked source,
+     or baked compile-time workspace macros (OOO_SOURCE_DIR) across tracked source,
      test, build, script, benchmark, doc, and workflow files.
   2. Zero prohibited third-party trademark terms across native engine files.
   3. Zero baked local host paths embedded inside compiled executables or shared libraries
@@ -28,7 +28,7 @@ HOST_PATH_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("agent-cli-dir", re.compile("antigravity" + "-cli")),
 )
 
-BAKED_MACRO_PATTERN = re.compile(r"\bOOOVIO_" + r"SOURCE_DIR\b")
+BAKED_MACRO_PATTERN = re.compile(r"\b(?:OOO|OOO" + r"VIO)_" + r"SOURCE_DIR\b")
 
 TRADEMARK_PATTERN = re.compile(
     r"\b(?:"
@@ -87,7 +87,7 @@ def scan_text_file(path: Path, rel_posix: str, *, check_trademarks: bool, check_
     findings: List[str] = []
     if rel_posix == "scripts/check_public_hygiene.py":
         return findings
-    # Compile-time guard test intentionally checks `#if defined(OOOVIO_SOURCE_DIR)`
+    # Compile-time guard test intentionally checks `#if defined(OOO_SOURCE_DIR)`
     allow_macro_guard = (rel_posix == "tests/test_engine_paths_and_hygiene.cpp")
 
     try:
@@ -114,7 +114,7 @@ def scan_repo(root: Path) -> List[str]:
         ".github", "Makefile", "CMakeLists.txt", "Dockerfile.linux", "README.md", "CONTRIBUTING.md",
     )
     trademark_roots = (
-        "include/ooovio/", "src/", "tests/", "docs/", "scripts/", "fixtures/",
+        "include/ooo/", "src/", "tests/", "docs/", "scripts/", "fixtures/",
         "README.md", "CONTRIBUTING.md", "CMakeLists.txt", "Dockerfile.linux",
     )
     for fpath in iter_repo_files(root, path_targets):
@@ -140,7 +140,7 @@ def scan_binary(path: Path) -> List[str]:
 
 
 def run_self_test() -> int:
-    with tempfile.TemporaryDirectory(prefix="ooovio_hygiene_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="ooo_hygiene_test_") as td:
         tdir = Path(td)
         clean_f = tdir / "clean.cpp"
         clean_f.write_text("int ok = 42;\n", encoding="utf-8")
@@ -151,7 +151,7 @@ def run_self_test() -> int:
         assert len(scan_text_file(bad_f, "src/bad.cpp", check_trademarks=True, check_baked_macro=True)) == 1
 
         clean_bin = tdir / "clean.bin"
-        clean_bin.write_bytes(b"\x7fELF\x00@executable_path\x00src/rhi/metal/shaders/ooovio_metal.metal\x00")
+        clean_bin.write_bytes(b"\x7fELF\x00@executable_path\x00src/rhi/metal/shaders/ooo_metal.metal\x00")
         assert not scan_binary(clean_bin)
 
         bad_bin = tdir / "bad.bin"

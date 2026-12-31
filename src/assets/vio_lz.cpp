@@ -1,9 +1,9 @@
-// Clean-room C++20 VioLZ decompressor & ooovio FCompressedBuffer decoder.
+// Clean-room C++20 VioLZ decompressor & ooo FCompressedBuffer decoder.
 // Bitstream decoding algorithms ported from MIT-licensed oozextract
 // (https://github.com/lvlvllvlvllvlvl/oozextract, MIT License).
 
-#include "ooovio/vio_lz.h"
-#include "ooovio/job_system.h"
+#include "ooo/vio_lz.h"
+#include "ooo/job_system.h"
 #include "ue/Hash/Blake3.h"
 
 #include <algorithm>
@@ -16,7 +16,7 @@
 #include <intrin.h>
 #endif
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 constexpr size_t kLargeBlock = 0x40000; // 256 KiB
@@ -1792,8 +1792,8 @@ bool DecompressCompressedBuffer(const uint8_t* data, size_t size,
 
     if (verify_hash) {
         uint8_t actual[32];
-        ooovio_blake3_hash(out_raw.data(), out_raw.size(), actual);
-        // ooovio FCompressedBuffer stores FIoHash (first 20 bytes of BLAKE3) or full 32 bytes
+        ooo_blake3_hash(out_raw.data(), out_raw.size(), actual);
+        // ooo FCompressedBuffer stores FIoHash (first 20 bytes of BLAKE3) or full 32 bytes
         if (std::memcmp(actual, info.raw_hash, 20) != 0) {
             if (out_error) *out_error = "BLAKE3 RawHash mismatch after decompression";
             return false;
@@ -1802,11 +1802,11 @@ bool DecompressCompressedBuffer(const uint8_t* data, size_t size,
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo
 
-extern "C" int64_t ooovio_decompress_ue_compressed_buffer_c(const uint8_t* data, size_t size, uint8_t* out, size_t out_cap) {
+extern "C" int64_t ooo_decompress_ue_compressed_buffer_c(const uint8_t* data, size_t size, uint8_t* out, size_t out_cap) {
     std::vector<uint8_t> raw;
-    if (!ooovio::DecompressCompressedBuffer(data, size, raw, nullptr, true, nullptr)) return -1;
+    if (!ooo::DecompressCompressedBuffer(data, size, raw, nullptr, true, nullptr)) return -1;
     if (out && out_cap >= raw.size()) std::memcpy(out, raw.data(), raw.size());
     return static_cast<int64_t>(raw.size());
 }

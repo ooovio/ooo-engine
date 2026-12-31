@@ -1,11 +1,11 @@
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/ddc.h"
-#include "ooovio/texture_decode.h"
-#include "ooovio/vio_font.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_sdf_gi.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/engine_paths.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/ddc.h"
+#include "ooo/texture_decode.h"
+#include "ooo/vio_font.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_sdf_gi.h"
 
 #include <zlib.h>
 
@@ -33,7 +33,7 @@
 #include <unistd.h>
 #endif
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -417,8 +417,8 @@ static bool CompileGlslSourceToSpirv(const char* stage_ext, const std::string& g
     namespace fs = std::filesystem;
     std::error_code ec;
     const std::string compiler = FindGlslangCompiler();
-    const std::string tmp_src = (fs::temp_directory_path(ec) / ("ooovio_vk_src_" + ddc_key.substr(0, 16) + "." + std::string(stage_ext))).string();
-    const std::string tmp_spv = (fs::temp_directory_path(ec) / ("ooovio_vk_src_" + ddc_key.substr(0, 16) + "_" + std::string(stage_ext) + ".spv")).string();
+    const std::string tmp_src = (fs::temp_directory_path(ec) / ("ooo_vk_src_" + ddc_key.substr(0, 16) + "." + std::string(stage_ext))).string();
+    const std::string tmp_spv = (fs::temp_directory_path(ec) / ("ooo_vk_src_" + ddc_key.substr(0, 16) + "_" + std::string(stage_ext) + ".spv")).string();
     {
         std::ofstream f(tmp_src, std::ios::binary);
         if (!f) return false;
@@ -479,7 +479,7 @@ static bool CompileGlslStageToSpirv(const char* stage_ext, const char* define_ma
     std::error_code ec;
     const std::string compiler = FindGlslangCompiler();
 
-    const std::string tmp_spv = (fs::temp_directory_path(ec) / ("ooovio_vk_" + ddc_key.substr(0, 16) + "_" + std::string(stage_ext) + ".spv")).string();
+    const std::string tmp_spv = (fs::temp_directory_path(ec) / ("ooo_vk_" + ddc_key.substr(0, 16) + "_" + std::string(stage_ext) + ".spv")).string();
 #ifdef _WIN32
     const std::string args = std::string("-V --target-env vulkan1.3 -S ") + stage_ext +
                              " -D" + define_macro + " \"" + glsl_path + "\" -o \"" + tmp_spv + "\"";
@@ -556,8 +556,8 @@ const char* GetVulkanShaderSourcePath() {
     namespace fs = std::filesystem;
     static std::string s_path;
     std::error_code ec;
-    if (const char* env_dir = std::getenv("OOOVIO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
-        fs::path cand = fs::path(env_dir) / "ooovio_vulkan.glsl";
+    if (const char* env_dir = std::getenv("OOO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
+        fs::path cand = fs::path(env_dir) / "ooo_vulkan.glsl";
         if (fs::is_regular_file(cand, ec)) {
             s_path = cand.string();
             return s_path.c_str();
@@ -565,16 +565,16 @@ const char* GetVulkanShaderSourcePath() {
     }
     const fs::path exe_dir = GetCurrentExeDirVk();
     if (!exe_dir.empty()) {
-        fs::path c1 = exe_dir.parent_path() / "Shaders" / "ooovio_vulkan.glsl";
+        fs::path c1 = exe_dir.parent_path() / "Shaders" / "ooo_vulkan.glsl";
         if (fs::is_regular_file(c1, ec)) { s_path = c1.string(); return s_path.c_str(); }
-        fs::path c2 = exe_dir / "Shaders" / "ooovio_vulkan.glsl";
+        fs::path c2 = exe_dir / "Shaders" / "ooo_vulkan.glsl";
         if (fs::is_regular_file(c2, ec)) { s_path = c2.string(); return s_path.c_str(); }
     }
     {
-        fs::path c3(ResolveEngineFilePath("src/rhi/vulkan/shaders/ooovio_vulkan.glsl"));
+        fs::path c3(ResolveEngineFilePath("src/rhi/vulkan/shaders/ooo_vulkan.glsl"));
         if (fs::is_regular_file(c3, ec)) { s_path = c3.string(); return s_path.c_str(); }
     }
-    s_path = "src/rhi/vulkan/shaders/ooovio_vulkan.glsl";
+    s_path = "src/rhi/vulkan/shaders/ooo_vulkan.glsl";
     return s_path.c_str();
 }
 
@@ -711,13 +711,13 @@ bool ValidateVulkanShaderParity(std::string* out_report) {
         else if (c == '}') {
             --depth;
             if (depth < 0) {
-                if (out_report) *out_report = "Unbalanced '}' in ooovio_vulkan.glsl";
+                if (out_report) *out_report = "Unbalanced '}' in ooo_vulkan.glsl";
                 return false;
             }
         }
     }
     if (depth != 0) {
-        if (out_report) *out_report = "Unclosed '{' in ooovio_vulkan.glsl";
+        if (out_report) *out_report = "Unclosed '{' in ooo_vulkan.glsl";
         return false;
     }
 
@@ -1486,7 +1486,7 @@ public:
                                 vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointCompute, compute_clustered_light_layout_, 0u, 1u, &cl_set, 0u, nullptr);
                                 vk_.fn.vkCmdPushConstants(cmd_buf_, compute_clustered_light_layout_, kVkStageComputeBit, 0u, sizeof(clp), &clp);
                                 vk_.fn.vkCmdDispatch(cmd_buf_, 4u, 3u, 6u);
-                                // Compute -> Fragment barrier so OOOVIO_STAGE_LIVE_PBR_FS reads fresh cluster grid SSBOs!
+                                // Compute -> Fragment barrier so OOO_STAGE_LIVE_PBR_FS reads fresh cluster grid SSBOs!
                                 if (vk_.fn.vkCmdPipelineBarrier) {
                                     struct VkMemBar { VioVkStructureType sType = 46u; const void* pNext = nullptr; VioVkFlags src = 0x40u; VioVkFlags dst = 0x20u; };
                                     VkMemBar cmb{};
@@ -4108,14 +4108,14 @@ private:
             std::vector<uint32_t> spv_sh_vs, spv_sh_fs, spv_post_vs, spv_post_fs;
             std::vector<uint32_t> spv_skin_cs, spv_cull_cs;
             const bool spv_ok =
-                CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_SKY_VS", spv_sky_vs) &&
-                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_SKY_FS", spv_sky_fs) &&
-                CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_PBR_VS", spv_pbr_vs) &&
-                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_PBR_FS", spv_pbr_fs) &&
-                CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_SHADOW_VS", spv_sh_vs) &&
-                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_SHADOW_FS", spv_sh_fs) &&
-                CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_POST_VS", spv_post_vs) &&
-                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_POST_FS", spv_post_fs);
+                CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_SKY_VS", spv_sky_vs) &&
+                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_SKY_FS", spv_sky_fs) &&
+                CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_PBR_VS", spv_pbr_vs) &&
+                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_PBR_FS", spv_pbr_fs) &&
+                CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_SHADOW_VS", spv_sh_vs) &&
+                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_SHADOW_FS", spv_sh_fs) &&
+                CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_POST_VS", spv_post_vs) &&
+                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_POST_FS", spv_post_fs);
             if (spv_ok) {
                 auto makeMod = [&](const std::vector<uint32_t>& code, VioVkShaderModule& out_m) -> bool {
                     VioVkShaderModuleCreateInfo ci{};
@@ -4326,8 +4326,8 @@ private:
                         // 4b. Live Deferred Decal Box Projection pipeline (alpha-blended into RGBA16F)
                         {
                             std::vector<uint32_t> spv_dec_vs, spv_dec_fs;
-                            if (CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_DECAL_VS", spv_dec_vs) &&
-                                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_DECAL_FS", spv_dec_fs) &&
+                            if (CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_DECAL_VS", spv_dec_vs) &&
+                                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_DECAL_FS", spv_dec_fs) &&
                                 makeMod(spv_dec_vs, decal_vs_module_) && makeMod(spv_dec_fs, decal_fs_module_) &&
                                 CreateBuffer(64u * 160u, kVkBufferUsageUniform,
                                              kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, decal_ubo_)) {
@@ -4389,7 +4389,7 @@ private:
                         // 4c. Live Screen-Space GTAO + 1-Bounce VioGI pipeline (RGBA16F -> RGBA16F)
                         {
                             std::vector<uint32_t> spv_gi_fs;
-                            if (CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_GTAO_GI_FS", spv_gi_fs) &&
+                            if (CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_GTAO_GI_FS", spv_gi_fs) &&
                                 makeMod(spv_gi_fs, gtao_gi_fs_module_)) {
                                 VioVkPipelineRenderingCreateInfo prci_gi{};
                                 prci_gi.colorAttachmentCount = 1u;
@@ -4417,8 +4417,8 @@ private:
                         // 4d. Live Post-TAA 2D HUD & SDF Text Overlay pipeline (alpha-blended -> RGBA8)
                         {
                             std::vector<uint32_t> spv_hud_vs, spv_hud_fs;
-                            if (CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_HUD_VS", spv_hud_vs) &&
-                                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_HUD_FS", spv_hud_fs) &&
+                            if (CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_HUD_VS", spv_hud_vs) &&
+                                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_HUD_FS", spv_hud_fs) &&
                                 makeMod(spv_hud_vs, hud_vs_module_) && makeMod(spv_hud_fs, hud_fs_module_)) {
                                 VioVkPipelineRenderingCreateInfo prci_hud{};
                                 prci_hud.colorAttachmentCount = 1u;
@@ -4469,7 +4469,7 @@ private:
                             cdp.maxSets = 96u; cdp.poolSizeCount = 3u; cdp.pPoolSizes = cpsz;
                             fn.vkCreateDescriptorPool(device_, &cdp, nullptr, &compute_desc_pool_);
 
-                            if (CompileGlslStageToSpirv("comp", "OOOVIO_STAGE_LIVE_SKIN_CS", spv_skin_cs) &&
+                            if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_SKIN_CS", spv_skin_cs) &&
                                 makeMod(spv_skin_cs, live_skin_cs_module_)) {
                                 VioVkDescriptorSetLayoutBinding sb[6]{};
                                 for (uint32_t i = 0; i < 6u; ++i) sb[i] = {i, kVkDescTypeStorageBuffer, 1u, kVkStageComputeBit, nullptr};
@@ -4489,7 +4489,7 @@ private:
                                     }
                                 }
                             }
-                            if (CompileGlslStageToSpirv("comp", "OOOVIO_STAGE_LIVE_INDIRECT_CULL_CS", spv_cull_cs) &&
+                            if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_INDIRECT_CULL_CS", spv_cull_cs) &&
                                 makeMod(spv_cull_cs, live_cull_cs_module_)) {
                                 VioVkDescriptorSetLayoutBinding cb[3]{};
                                 for (uint32_t i = 0; i < 3u; ++i) cb[i] = {i, kVkDescTypeStorageBuffer, 1u, kVkStageComputeBit, nullptr};
@@ -4510,7 +4510,7 @@ private:
                                 }
                             }
                             std::vector<uint32_t> spv_part_cs;
-                            if (CompileGlslStageToSpirv("comp", "OOOVIO_STAGE_LIVE_PARTICLE_CS", spv_part_cs) &&
+                            if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_PARTICLE_CS", spv_part_cs) &&
                                 makeMod(spv_part_cs, live_particle_cs_module_)) {
                                 VioVkDescriptorSetLayoutBinding pb{0u, kVkDescTypeStorageBuffer, 1u, kVkStageComputeBit, nullptr};
                                 VioVkDescriptorSetLayoutCreateInfo pdsl{32u, nullptr, 0u, 1u, &pb};
@@ -4530,7 +4530,7 @@ private:
                                 }
                             }
                             std::vector<uint32_t> spv_ocean_cs;
-                            if (CompileGlslStageToSpirv("comp", "OOOVIO_STAGE_LIVE_OCEAN_CS", spv_ocean_cs) &&
+                            if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_OCEAN_CS", spv_ocean_cs) &&
                                 makeMod(spv_ocean_cs, live_ocean_cs_module_)) {
                                 VioVkDescriptorSetLayoutBinding ob{0u, kVkDescTypeStorageBuffer, 1u, kVkStageComputeBit, nullptr};
                                 VioVkDescriptorSetLayoutCreateInfo odsl{32u, nullptr, 0u, 1u, &ob};
@@ -4573,13 +4573,13 @@ private:
                                     }
                                 }
                             };
-                            makeComputePipe("OOOVIO_STAGE_LIVE_CLOUD_NOISE_3D_CS", 1u, 16u,
+                            makeComputePipe("OOO_STAGE_LIVE_CLOUD_NOISE_3D_CS", 1u, 16u,
                                             live_cloud_noise_cs_module_, compute_cloud_noise_dsl_, compute_cloud_noise_layout_, live_cloud_noise_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_OCEAN_FFT_SPEC_CS", 3u, static_cast<uint32_t>(sizeof(GpuOceanFftParams)),
+                            makeComputePipe("OOO_STAGE_LIVE_OCEAN_FFT_SPEC_CS", 3u, static_cast<uint32_t>(sizeof(GpuOceanFftParams)),
                                             live_ocean_fft_spec_cs_module_, compute_ocean_fft_spec_dsl_, compute_ocean_fft_spec_layout_, live_ocean_fft_spec_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_OCEAN_FFT_PASS_CS", 6u, 16u,
+                            makeComputePipe("OOO_STAGE_LIVE_OCEAN_FFT_PASS_CS", 6u, 16u,
                                             live_ocean_fft_pass_cs_module_, compute_ocean_fft_pass_dsl_, compute_ocean_fft_pass_layout_, live_ocean_fft_pass_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_OCEAN_FFT_FINAL_CS", 4u, static_cast<uint32_t>(sizeof(GpuOceanFftParams)),
+                            makeComputePipe("OOO_STAGE_LIVE_OCEAN_FFT_FINAL_CS", 4u, static_cast<uint32_t>(sizeof(GpuOceanFftParams)),
                                             live_ocean_fft_final_cs_module_, compute_ocean_fft_final_dsl_, compute_ocean_fft_final_layout_, live_ocean_fft_final_pipeline_);
 
                             // Wave 7 Track 4a: Pure-GPU 3D Navier-Stokes Fluid Compute Pipelines
@@ -4593,37 +4593,37 @@ private:
                                     stats_.pipelines_created++;
                                 }
                             };
-                            makeComputePipe("OOOVIO_STAGE_LIVE_FLUID3D_INJECT_CS", 5u, static_cast<uint32_t>(sizeof(GpuFluidStepParams)),
+                            makeComputePipe("OOO_STAGE_LIVE_FLUID3D_INJECT_CS", 5u, static_cast<uint32_t>(sizeof(GpuFluidStepParams)),
                                             live_fluid_inject_cs_module_, compute_fluid_5_dsl_, compute_fluid_5_layout_, live_fluid_inject_pipeline_);
-                            makeSharedLayoutCompute("OOOVIO_STAGE_LIVE_FLUID3D_ADVECT_CS", compute_fluid_5_layout_, live_fluid_advect_cs_module_, live_fluid_advect_pipeline_);
-                            makeSharedLayoutCompute("OOOVIO_STAGE_LIVE_FLUID3D_PROJECT_CS", compute_fluid_5_layout_, live_fluid_project_cs_module_, live_fluid_project_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_FLUID3D_DIV_CS", 3u, static_cast<uint32_t>(sizeof(GpuFluidStepParams)),
+                            makeSharedLayoutCompute("OOO_STAGE_LIVE_FLUID3D_ADVECT_CS", compute_fluid_5_layout_, live_fluid_advect_cs_module_, live_fluid_advect_pipeline_);
+                            makeSharedLayoutCompute("OOO_STAGE_LIVE_FLUID3D_PROJECT_CS", compute_fluid_5_layout_, live_fluid_project_cs_module_, live_fluid_project_pipeline_);
+                            makeComputePipe("OOO_STAGE_LIVE_FLUID3D_DIV_CS", 3u, static_cast<uint32_t>(sizeof(GpuFluidStepParams)),
                                             live_fluid_div_cs_module_, compute_fluid_3_dsl_, compute_fluid_3_layout_, live_fluid_div_pipeline_);
-                            makeSharedLayoutCompute("OOOVIO_STAGE_LIVE_FLUID3D_JACOBI_CS", compute_fluid_3_layout_, live_fluid_jacobi_cs_module_, live_fluid_jacobi_pipeline_);
+                            makeSharedLayoutCompute("OOO_STAGE_LIVE_FLUID3D_JACOBI_CS", compute_fluid_3_layout_, live_fluid_jacobi_cs_module_, live_fluid_jacobi_pipeline_);
 
                             // Wave 7 Track 4b/4c, Track 2, Track 5 Compute Pipelines
-                            makeComputePipe("OOOVIO_STAGE_LIVE_CLUSTERED_LIGHT_CS", 3u, 96u,
+                            makeComputePipe("OOO_STAGE_LIVE_CLUSTERED_LIGHT_CS", 3u, 96u,
                                             live_clustered_light_cs_module_, compute_clustered_light_dsl_, compute_clustered_light_layout_, live_clustered_light_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_MESHLET_CULL_CS", 3u, 128u,
+                            makeComputePipe("OOO_STAGE_LIVE_MESHLET_CULL_CS", 3u, 128u,
                                             live_meshlet_cull_cs_module_, compute_meshlet_cull_dsl_, compute_meshlet_cull_layout_, live_meshlet_cull_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_SPARSE_GI_CS", 5u, static_cast<uint32_t>(sizeof(GpuSparseSdfHeader)),
+                            makeComputePipe("OOO_STAGE_LIVE_SPARSE_GI_CS", 5u, static_cast<uint32_t>(sizeof(GpuSparseSdfHeader)),
                                             live_sparse_gi_cs_module_, compute_sparse_gi_dsl_, compute_sparse_gi_layout_, live_sparse_gi_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_CLOTH_PREDICT_CS", 2u, static_cast<uint32_t>(sizeof(GpuClothStepParams)),
+                            makeComputePipe("OOO_STAGE_LIVE_CLOTH_PREDICT_CS", 2u, static_cast<uint32_t>(sizeof(GpuClothStepParams)),
                                             live_cloth_predict_cs_module_, compute_cloth_2_dsl_, compute_cloth_2_layout_, live_cloth_predict_pipeline_);
-                            makeSharedLayoutCompute("OOOVIO_STAGE_LIVE_CLOTH_APPLY_CS", compute_cloth_2_layout_, live_cloth_apply_cs_module_, live_cloth_apply_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_CLOTH_SOLVE_CS", 3u, static_cast<uint32_t>(sizeof(GpuClothStepParams)),
+                            makeSharedLayoutCompute("OOO_STAGE_LIVE_CLOTH_APPLY_CS", compute_cloth_2_layout_, live_cloth_apply_cs_module_, live_cloth_apply_pipeline_);
+                            makeComputePipe("OOO_STAGE_LIVE_CLOTH_SOLVE_CS", 3u, static_cast<uint32_t>(sizeof(GpuClothStepParams)),
                                             live_cloth_solve_cs_module_, compute_cloth_3_dsl_, compute_cloth_3_layout_, live_cloth_solve_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_HAIR_SIM_CS", 2u, static_cast<uint32_t>(sizeof(GpuHairStepParams)),
+                            makeComputePipe("OOO_STAGE_LIVE_HAIR_SIM_CS", 2u, static_cast<uint32_t>(sizeof(GpuHairStepParams)),
                                             live_hair_sim_cs_module_, compute_hair_dsl_, compute_hair_layout_, live_hair_sim_pipeline_);
 
                             // Wave 8 Track 3: Vulkan 1.3 Visibility Buffer Compute Pipelines (Clear, SW Raster, Classify, Shade)
-                            makeComputePipe("OOOVIO_STAGE_LIVE_VISBUF_CLEAR_CS", 2u, 96u,
+                            makeComputePipe("OOO_STAGE_LIVE_VISBUF_CLEAR_CS", 2u, 96u,
                                             live_visbuf_clear_cs_module_, compute_visbuf_clear_dsl_, compute_visbuf_clear_layout_, live_visbuf_clear_pipeline_);
-                            makeComputePipe("OOOVIO_STAGE_LIVE_VISBUF_CLASSIFY_CS", 4u, 96u,
+                            makeComputePipe("OOO_STAGE_LIVE_VISBUF_CLASSIFY_CS", 4u, 96u,
                                             live_visbuf_classify_cs_module_, compute_visbuf_classify_dsl_, compute_visbuf_classify_layout_, live_visbuf_classify_pipeline_);
                             {
                                 std::vector<uint32_t> spv_sw;
-                                if (CompileGlslStageToSpirv("comp", "OOOVIO_STAGE_LIVE_VISBUF_SW_RASTER_CS", spv_sw) &&
+                                if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_VISBUF_SW_RASTER_CS", spv_sw) &&
                                     makeMod(spv_sw, live_visbuf_sw_raster_cs_module_)) {
                                     VioVkDescriptorSetLayoutBinding b[10]{};
                                     b[0] = {0u, kVkDescTypeUniformBuffer, 1u, kVkStageComputeBit, nullptr};
@@ -4645,7 +4645,7 @@ private:
                             }
                             {
                                 std::vector<uint32_t> spv_shd;
-                                if (CompileGlslStageToSpirv("comp", "OOOVIO_STAGE_LIVE_VISBUF_SHADE_CS", spv_shd) &&
+                                if (CompileGlslStageToSpirv("comp", "OOO_STAGE_LIVE_VISBUF_SHADE_CS", spv_shd) &&
                                     makeMod(spv_shd, live_visbuf_shade_cs_module_)) {
                                     VioVkDescriptorSetLayoutBinding b[9]{};
                                     b[0] = {0u, kVkDescTypeUniformBuffer, 1u, kVkStageComputeBit, nullptr};
@@ -4671,8 +4671,8 @@ private:
                         // 5c. Wave 7 Track 4b: Omnidirectional Point-Light Shadow Cubemap Graphics Pipeline
                         {
                             std::vector<uint32_t> spv_ps_vs, spv_ps_fs;
-                            if (CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_POINT_SHADOW_VS", spv_ps_vs) &&
-                                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_POINT_SHADOW_FS", spv_ps_fs) &&
+                            if (CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_POINT_SHADOW_VS", spv_ps_vs) &&
+                                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_POINT_SHADOW_FS", spv_ps_fs) &&
                                 makeMod(spv_ps_vs, point_shadow_vs_module_) && makeMod(spv_ps_fs, point_shadow_fs_module_)) {
                                 VioVkPushConstantRange pspcr{kVkStageVertexBit, 0u, 80u};
                                 VioVkPipelineLayoutCreateInfo pspl{30u, nullptr, 0u, 0u, nullptr, 1u, &pspcr};
@@ -4714,7 +4714,7 @@ private:
                             no_ds.depthTestEnable = 0u; no_ds.depthWriteEnable = 0u;
 
                             std::vector<uint32_t> spv_c3d;
-                            if (CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_CLOUDS_3D_FS", spv_c3d) &&
+                            if (CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_CLOUDS_3D_FS", spv_c3d) &&
                                 makeMod(spv_c3d, clouds_3d_fs_module_)) {
                                 VioVkPipelineRenderingCreateInfo prci_c{};
                                 prci_c.colorAttachmentCount = 1u; prci_c.pColorAttachmentFormats = &hdr_fmt;
@@ -4734,7 +4734,7 @@ private:
                             }
 
                             std::vector<uint32_t> spv_f3d;
-                            if (CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_FLUID3D_FS", spv_f3d) &&
+                            if (CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_FLUID3D_FS", spv_f3d) &&
                                 makeMod(spv_f3d, fluid3d_fs_module_)) {
                                 VioVkPipelineRenderingCreateInfo prci_f{};
                                 prci_f.colorAttachmentCount = 1u; prci_f.pColorAttachmentFormats = &hdr_fmt;
@@ -4760,7 +4760,7 @@ private:
                             }
 
                             std::vector<uint32_t> spv_taau;
-                            if (CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_TAAU_FS", spv_taau) &&
+                            if (CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_TAAU_FS", spv_taau) &&
                                 makeMod(spv_taau, taau_fs_module_)) {
                                 VioVkPipelineRenderingCreateInfo prci_t{};
                                 prci_t.colorAttachmentCount = 1u; prci_t.pColorAttachmentFormats = &sdr_fmt;
@@ -4791,8 +4791,8 @@ private:
                             pv_ds.depthTestEnable = 1u; pv_ds.depthWriteEnable = 1u; pv_ds.depthCompareOp = 3u;
 
                             std::vector<uint32_t> spv_pick_vs, spv_pick_fs;
-                            if (CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_PICK_VS", spv_pick_vs) &&
-                                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_PICK_FS", spv_pick_fs) &&
+                            if (CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_PICK_VS", spv_pick_vs) &&
+                                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_PICK_FS", spv_pick_fs) &&
                                 makeMod(spv_pick_vs, pick_vs_module_) && makeMod(spv_pick_fs, pick_fs_module_)) {
                                 VioVkPushConstantRange ppcr{kVkStageVertexBit, 0u, 80u};
                                 VioVkPipelineLayoutCreateInfo ppl{30u, nullptr, 0u, 1u, &desc_set_layout_, 1u, &ppcr};
@@ -4821,8 +4821,8 @@ private:
                             }
 
                             std::vector<uint32_t> spv_vel_vs, spv_vel_fs;
-                            if (CompileGlslStageToSpirv("vert", "OOOVIO_STAGE_LIVE_VEL_VS", spv_vel_vs) &&
-                                CompileGlslStageToSpirv("frag", "OOOVIO_STAGE_LIVE_VEL_FS", spv_vel_fs) &&
+                            if (CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_VEL_VS", spv_vel_vs) &&
+                                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_VEL_FS", spv_vel_fs) &&
                                 makeMod(spv_vel_vs, vel_vs_module_) && makeMod(spv_vel_fs, vel_fs_module_)) {
                                 VioVkPushConstantRange vpcr{kVkStageVertexBit, 0u, 128u};
                                 VioVkPipelineLayoutCreateInfo vpl{30u, nullptr, 0u, 1u, &desc_set_layout_, 1u, &vpcr};
@@ -6036,7 +6036,7 @@ VulkanRuntimeStats GetVulkanRuntimeStats(const IRHIDevice* dev) {
 
 bool VerifyVulkanCudaExternalInterop(uint32_t vertex_count, float* out_max_err) {
     if (out_max_err) *out_max_err = 999.0f;
-#if !defined(_WIN32) || !defined(OOOVIO_ENABLE_CUDA)
+#if !defined(_WIN32) || !defined(OOO_ENABLE_CUDA)
     (void)vertex_count;
     return false;
 #else
@@ -6352,4 +6352,4 @@ VioVkResult CreateLinuxVulkanSurface(const FVulkanDispatchTable& fn,
     return -1;
 }
 
-} // namespace ooovio
+} // namespace ooo

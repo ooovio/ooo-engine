@@ -7,7 +7,7 @@ class FSubsystemCollection;
 using FSubsystemCollectionBase = FSubsystemCollection;
 
 class USubsystem : public UObject {
-    OOOVIO_DECLARE_CLASS(USubsystem, UObject, Engine)
+    OOO_DECLARE_CLASS(USubsystem, UObject, Engine)
 public:
     virtual bool ShouldCreateSubsystem(UObject* Outer) const { (void)Outer; return true; }
     virtual void Initialize() {}
@@ -16,17 +16,17 @@ public:
 };
 
 class UEngineSubsystem : public USubsystem {
-    OOOVIO_DECLARE_CLASS(UEngineSubsystem, USubsystem, Engine)
+    OOO_DECLARE_CLASS(UEngineSubsystem, USubsystem, Engine)
 };
 
 class UGameInstanceSubsystem : public USubsystem {
-    OOOVIO_DECLARE_CLASS(UGameInstanceSubsystem, USubsystem, Engine)
+    OOO_DECLARE_CLASS(UGameInstanceSubsystem, USubsystem, Engine)
 public:
     UGameInstance* GetGameInstance() const;
 };
 
 class UWorldSubsystem : public USubsystem {
-    OOOVIO_DECLARE_CLASS(UWorldSubsystem, USubsystem, Engine)
+    OOO_DECLARE_CLASS(UWorldSubsystem, USubsystem, Engine)
 public:
     class UWorld* WorldPrivate = nullptr;
     class UWorld* GetWorld() const { return WorldPrivate; }
@@ -60,7 +60,7 @@ public:
         return it != Subsystems.end() ? Cast<T>(it->second) : nullptr;
     }
 
-    void RegisterSubsystem(const ooovio::Uuid7& ClassId, USubsystem* Sub) {
+    void RegisterSubsystem(const ooo::Uuid7& ClassId, USubsystem* Sub) {
         Subsystems[ClassId] = Sub;
     }
 
@@ -87,5 +87,5 @@ public:
     }
 
 private:
-    std::unordered_map<ooovio::Uuid7, USubsystem*> Subsystems;
+    std::unordered_map<ooo::Uuid7, USubsystem*> Subsystems;
 };

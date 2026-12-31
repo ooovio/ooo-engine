@@ -1,4 +1,4 @@
-#include "ooovio/vio_sequencer.h"
+#include "ooo/vio_sequencer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -45,7 +45,7 @@ inline FVector ComputeAutoVectorTangent(const std::vector<FVioTransformKey>& key
 // UVioLevelSequence
 // ============================================================================
 
-void UVioLevelSequence::AddTransformKey(const ooovio::Uuid7& target_id, const FVioTransformKey& key) {
+void UVioLevelSequence::AddTransformKey(const ooo::Uuid7& target_id, const FVioTransformKey& key) {
     FVioTransformTrack& track = TransformTracks[target_id];
     track.TargetId = target_id;
     track.Keys.push_back(key);
@@ -58,7 +58,7 @@ void UVioLevelSequence::AddTransformKey(const ooovio::Uuid7& target_id, const FV
     }
 }
 
-void UVioLevelSequence::AddFovKey(const ooovio::Uuid7& target_id, const FVioFloatKey& key) {
+void UVioLevelSequence::AddFovKey(const ooo::Uuid7& target_id, const FVioFloatKey& key) {
     FVioFloatTrack& track = FovTracks[target_id];
     track.TargetId = target_id;
     track.Keys.push_back(key);
@@ -268,11 +268,11 @@ void UVioSequencePlayer::EvaluateAndApply(double t) {
 
     // Apply transform tracks via strict UUIDv7 ObjectRegistry lookup
     for (const auto& kv : Sequence_->TransformTracks) {
-        const ooovio::Uuid7& target_id = kv.first;
+        const ooo::Uuid7& target_id = kv.first;
         const FVioTransformTrack& track = kv.second;
         if (track.Keys.empty()) continue;
 
-        UObject* obj = ooovio::ObjectRegistry::Get().FindObjectById(target_id);
+        UObject* obj = ooo::ObjectRegistry::Get().FindObjectById(target_id);
         if (!obj || obj->IsGarbage()) continue;
 
         const FTransform xf = UVioLevelSequence::EvaluateTransformKeys(track.Keys, t);
@@ -286,11 +286,11 @@ void UVioSequencePlayer::EvaluateAndApply(double t) {
 
     // Apply camera FOV tracks via strict UUIDv7 ObjectRegistry lookup
     for (const auto& kv : Sequence_->FovTracks) {
-        const ooovio::Uuid7& target_id = kv.first;
+        const ooo::Uuid7& target_id = kv.first;
         const FVioFloatTrack& track = kv.second;
         if (track.Keys.empty()) continue;
 
-        UObject* obj = ooovio::ObjectRegistry::Get().FindObjectById(target_id);
+        UObject* obj = ooo::ObjectRegistry::Get().FindObjectById(target_id);
         if (!obj || obj->IsGarbage()) continue;
 
         const float fov = UVioLevelSequence::EvaluateFloatKeys(track.Keys, t);

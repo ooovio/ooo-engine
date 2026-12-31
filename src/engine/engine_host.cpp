@@ -1,16 +1,16 @@
-#include "ooovio/engine_host.h"
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/builder.h"
-#include "ooovio/renderer.h"
-#include "ooovio/window.h"
-#include "ooovio/audio.h"
-#include "ooovio/telemetry.h"
-#include "ooovio/pak_vfs.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/umap_loader.h"
-#include "ooovio/vio_dynamic_mesh.h"
-#include "ooovio/vio_net.h"
-#include "ooovio/vio_net_advanced.h"
+#include "ooo/engine_host.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/builder.h"
+#include "ooo/renderer.h"
+#include "ooo/window.h"
+#include "ooo/audio.h"
+#include "ooo/telemetry.h"
+#include "ooo/pak_vfs.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/umap_loader.h"
+#include "ooo/vio_dynamic_mesh.h"
+#include "ooo/vio_net.h"
+#include "ooo/vio_net_advanced.h"
 #include "ue/AI/NavigationSystem.h"
 #include "ue/CoreMinimal.h"
 #include "ue/AbilitySystemComponent.h"
@@ -52,17 +52,17 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 #ifdef _WIN32
 static HMODULE CopyDllAndPdbToShadowAndLoad(const fs::path& src_lib, fs::path& out_copy_path, std::string& out_err) {
     std::error_code ec;
     const std::string hr_tag = Uuid7::New().ToString().substr(0, 13);
-    fs::path tmp_dir = src_lib.parent_path() / ".ooovio_shadow";
+    fs::path tmp_dir = src_lib.parent_path() / ".ooo_shadow";
     fs::create_directories(tmp_dir, ec);
     if (ec) {
-        tmp_dir = fs::temp_directory_path(ec) / "ooovio_hotreload";
+        tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
         fs::create_directories(tmp_dir, ec);
     }
     fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hot_" + hr_tag + src_lib.extension().string());
@@ -210,7 +210,7 @@ std::string ResolveMapDiskPath(const std::string& map_spec) {
             if (PakVFS::Get().ReadFile(vp, pak_bytes) && !pak_bytes.empty()) {
                 const bool is_json = vp.size() >= 5u && vp.compare(vp.size() - 5u, 5u, ".json") == 0;
                 std::error_code tmp_ec;
-                std::string tmp_path = (fs::temp_directory_path(tmp_ec) / ("ooovio_pak_map_" + Uuid7::New().ToString() + (is_json ? ".viomap.json" : ".umap"))).string();
+                std::string tmp_path = (fs::temp_directory_path(tmp_ec) / ("ooo_pak_map_" + Uuid7::New().ToString() + (is_json ? ".viomap.json" : ".umap"))).string();
                 std::ofstream tf(tmp_path, std::ios::binary | std::ios::trunc);
                 if (tf) {
                     tf.write(reinterpret_cast<const char*>(pak_bytes.data()), static_cast<std::streamsize>(pak_bytes.size()));
@@ -321,7 +321,7 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
         }
         fs::path module_bin_dir = !resolved_mod_dir.empty()
             ? fs::absolute(resolved_mod_dir).lexically_normal()
-            : (proj_dir / "Binaries" / "Ooovio");
+            : (proj_dir / "Binaries" / "Ooo");
 #if defined(__APPLE__)
         fs::path lib_path = module_bin_dir / ("lib" + mod_name + ".dylib");
 #elif defined(_WIN32)
@@ -339,14 +339,14 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
             out.error = "Failed to load module " + lib_path.string() + ": " + load_err;
             return false;
         }
-        if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooovio_module_abi_signature"))) {
+        if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooo_module_abi_signature"))) {
             const char* got = abi_fn();
             if (!got || expected_abi != got) {
                 out.error = "ABI signature mismatch in " + lib_path.string() + " (rebuild with ooo build)";
                 return false;
             }
         }
-        if (auto fn = reinterpret_cast<CreateFn>(GetProcAddress(h, "ooovio_create_primary_module"))) {
+        if (auto fn = reinterpret_cast<CreateFn>(GetProcAddress(h, "ooo_create_primary_module"))) {
             if (IModuleInterface* mi = fn()) mi->StartupModule();
         }
 #else
@@ -356,14 +356,14 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
             out.error = "Failed to load module " + lib_path.string() + ": " + (derr ? derr : "unknown");
             return false;
         }
-        if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooovio_module_abi_signature"))) {
+        if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooo_module_abi_signature"))) {
             const char* got = abi_fn();
             if (!got || expected_abi != got) {
                 out.error = "ABI signature mismatch in " + lib_path.string() + " (rebuild with ooo build)";
                 return false;
             }
         }
-        if (auto fn = reinterpret_cast<CreateFn>(dlsym(h, "ooovio_create_primary_module"))) {
+        if (auto fn = reinterpret_cast<CreateFn>(dlsym(h, "ooo_create_primary_module"))) {
             if (IModuleInterface* mi = fn()) mi->StartupModule();
         }
 #endif
@@ -395,7 +395,7 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
     ParsedBlueprintInfo gm_bp;
     UClass* gm_class = ResolveClassOrBlueprint(cfg.global_default_game_mode, &gm_bp);
     if (!gm_class) {
-        Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Display,
+        Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Display,
             "GlobalDefaultGameMode '" + cfg.global_default_game_mode +
             "' resolved to Blueprint-only fallback AGameModeBase");
         gm_class = AGameModeBase::StaticClass();
@@ -489,7 +489,7 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
                 }
             }
         } else {
-            Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Warning,
+            Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Warning,
                 "Failed to load map " + map_disk + ": " + out.map_result.error);
         }
     }
@@ -745,21 +745,21 @@ int RunProject(const RunOptions& opts) {
     const bool fixed_render_res = (opts.window_width > 0 || opts.window_height > 0);
     std::string win_title = fs::path(opts.uproject_path).stem().string();
     if (!window.Create(win_title, win_w, win_h, opts.headless)) {
-        Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Error, "Failed to create platform window");
+        Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Error, "Failed to create platform window");
         return 3;
     }
 
     Renderer renderer;
     bool rhi_ok = renderer.Initialize(opts.width, opts.height, opts.headless, window.GetNativeHandle(), opts.rhi_backend);
     if (!rhi_ok) {
-        Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Warning,
+        Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Warning,
             "GPU RHI unavailable in current environment; continuing simulation without GPU frame output");
     }
 
     ProjectBootstrapResult boot;
     if (!BootstrapProjectWorld(opts.uproject_path, opts.map_override, opts.project_args,
                                opts.width, opts.height, boot, opts.module_dir_override)) {
-        Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Error, boot.error);
+        Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Error, boot.error);
         renderer.Shutdown();
         window.Destroy();
         return 4;
@@ -770,9 +770,9 @@ int RunProject(const RunOptions& opts) {
             if (v == "True" || v == "true") cv->Set(1, ECVF_SetByCode);
             else if (v == "False" || v == "false") cv->Set(0, ECVF_SetByCode);
             else cv->Set(v.c_str(), ECVF_SetByCode);
-            Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Display, "CVar override: " + k + "=" + v);
+            Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Display, "CVar override: " + k + "=" + v);
         } else {
-            Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Warning, "Unknown CVar override: " + k);
+            Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Warning, "Unknown CVar override: " + k);
         }
     }
 
@@ -874,7 +874,7 @@ int RunProject(const RunOptions& opts) {
                 }
                 std::sort(cam_kfs.begin(), cam_kfs.end(),
                           [](const CamKeyframe& a, const CamKeyframe& b) { return a.t < b.t; });
-                Telemetry::Get().EmitLog("LogOoovioHost", LogSeverity::Display,
+                Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Display,
                     "Loaded camera path with " + std::to_string(cam_kfs.size()) + " keyframes from " + opts.camera_path_json);
             }
         }
@@ -1147,19 +1147,19 @@ HotReloadResult ReloadGameModule(UWorld* world,
     }
     const std::string copy_utf8 = shadow_copy.string();
     res.loaded_copy_path = copy_utf8;
-    if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooovio_module_abi_signature"))) {
+    if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooo_module_abi_signature"))) {
         const char* got = abi_fn();
         if (!got || expected_abi != got) {
             res.error = "ABI signature mismatch during hot-reload of " + copy_utf8;
             return res;
         }
     }
-    if (auto fn = reinterpret_cast<CreateFn>(GetProcAddress(h, "ooovio_create_primary_module"))) {
+    if (auto fn = reinterpret_cast<CreateFn>(GetProcAddress(h, "ooo_create_primary_module"))) {
         if (IModuleInterface* mi = fn()) mi->StartupModule();
     }
 #else
     const std::string hr_tag = Uuid7::New().ToString().substr(0, 13);
-    fs::path tmp_dir = fs::temp_directory_path(ec) / "ooovio_hotreload";
+    fs::path tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
     fs::create_directories(tmp_dir, ec);
     fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hr_" + hr_tag + src_lib.extension().string());
     fs::copy_file(src_lib, copy_path, fs::copy_options::overwrite_existing, ec);
@@ -1174,14 +1174,14 @@ HotReloadResult ReloadGameModule(UWorld* world,
         res.error = "dlopen failed on " + copy_path.string() + ": " + (derr ? derr : "unknown");
         return res;
     }
-    if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooovio_module_abi_signature"))) {
+    if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooo_module_abi_signature"))) {
         const char* got = abi_fn();
         if (!got || expected_abi != got) {
             res.error = "ABI signature mismatch during hot-reload of " + copy_path.string();
             return res;
         }
     }
-    if (auto fn = reinterpret_cast<CreateFn>(dlsym(h, "ooovio_create_primary_module"))) {
+    if (auto fn = reinterpret_cast<CreateFn>(dlsym(h, "ooo_create_primary_module"))) {
         if (IModuleInterface* mi = fn()) mi->StartupModule();
     }
 #endif
@@ -1260,7 +1260,7 @@ HotReloadResult ReloadGameModule(UWorld* world,
         }
     }
 
-    Telemetry::Get().EmitLog("LogOoovioHotReload", LogSeverity::Display,
+    Telemetry::Get().EmitLog("LogOooHotReload", LogSeverity::Display,
         "Hot-reloaded " + src_lib.filename().string() + " -> refreshed " +
         std::to_string(res.classes_refreshed) + " class(es), migrated " +
         std::to_string(res.actors_migrated) + " actor(s)");
@@ -1268,4 +1268,4 @@ HotReloadResult ReloadGameModule(UWorld* world,
     return res;
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -1,11 +1,11 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/bvh.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/bvh.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-using namespace ooovio;
+using namespace ooo;
 
 namespace {
 
@@ -54,14 +54,14 @@ static void MakeUnitCubeMesh(std::vector<GpuVertex>& verts, std::vector<uint32_t
 
 } // namespace
 
-OOOVIO_TEST(Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefit) {
+OOO_TEST(Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefit) {
     static_assert(sizeof(GpuRtInstanceMeta) == 32, "GpuRtInstanceMeta size");
     static_assert(sizeof(GpuFrameConstants) == 2240, "GpuFrameConstants size");
     static_assert(sizeof(GpuDrawUniforms) == 128, "GpuDrawUniforms size");
     static_assert(sizeof(BVHNode) == 32, "BVHNode size");
 
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefit");
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefit");
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev != nullptr);
     CHECK(dev->Initialize(256, 144, true, nullptr));
 
@@ -208,7 +208,7 @@ OOOVIO_TEST(Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefi
     dev->Shutdown();
 }
 
-OOOVIO_TEST(Track9_DX12VulkanFullShaderParityAndCudaBvhRefitXpbdCloth) {
+OOO_TEST(Track9_DX12VulkanFullShaderParityAndCudaBvhRefitXpbdCloth) {
     // 1. DX12 HLSL SM 6.x parity (now includes GpuRtInstanceMeta, FmsEms, coat_spec, ContactShadows 4096u)
     std::string dx_rep;
     CHECK(ValidateDX12ShaderParity(&dx_rep));

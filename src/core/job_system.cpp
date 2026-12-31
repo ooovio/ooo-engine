@@ -1,4 +1,4 @@
-#include "ooovio/job_system.h"
+#include "ooo/job_system.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 thread_local int g_job_parallel_depth = 0;
@@ -192,4 +192,4 @@ void JobSystem::ParallelFor(size_t count, size_t grain, const std::function<void
     }
 }
 
-} // namespace ooovio
+} // namespace ooo

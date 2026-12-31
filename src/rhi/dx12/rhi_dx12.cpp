@@ -1,11 +1,11 @@
-#include "ooovio/rhi_dx12.h"
-#include "ooovio/engine_paths.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/vio_font.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_sdf_gi.h"
-#include "ooovio/telemetry.h"
+#include "ooo/rhi_dx12.h"
+#include "ooo/engine_paths.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/vio_font.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_sdf_gi.h"
+#include "ooo/telemetry.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,7 +32,7 @@
 #include <d3dcompiler.h>
 #include <wincodec.h>
 
-#ifdef OOOVIO_ENABLE_CUDA
+#ifdef OOO_ENABLE_CUDA
 #include <cuda_runtime.h>
 #endif
 
@@ -43,7 +43,7 @@ using Microsoft::WRL::ComPtr;
 #include <unistd.h>
 #endif
 
-namespace ooovio {
+namespace ooo {
 
 // Shared 6-plane per-page VSM frustum culling helper (parity with Metal 3 & Vulkan 1.3)
 [[maybe_unused]] static void FilterDrawsForVsmPageDX12(const std::vector<RenderDrawItem>& draws,
@@ -100,8 +100,8 @@ const char* GetDX12ShaderSourcePath() {
     namespace fs = std::filesystem;
     static std::string s_path;
     std::error_code ec;
-    if (const char* env_dir = std::getenv("OOOVIO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
-        fs::path cand = fs::path(env_dir) / "ooovio_dx12.hlsl";
+    if (const char* env_dir = std::getenv("OOO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
+        fs::path cand = fs::path(env_dir) / "ooo_dx12.hlsl";
         if (fs::is_regular_file(cand, ec)) {
             s_path = cand.string();
             return s_path.c_str();
@@ -109,16 +109,16 @@ const char* GetDX12ShaderSourcePath() {
     }
     const fs::path exe_dir = GetCurrentExeDirDX12();
     if (!exe_dir.empty()) {
-        fs::path c1 = exe_dir.parent_path() / "Shaders" / "ooovio_dx12.hlsl";
+        fs::path c1 = exe_dir.parent_path() / "Shaders" / "ooo_dx12.hlsl";
         if (fs::is_regular_file(c1, ec)) { s_path = c1.string(); return s_path.c_str(); }
-        fs::path c2 = exe_dir / "Shaders" / "ooovio_dx12.hlsl";
+        fs::path c2 = exe_dir / "Shaders" / "ooo_dx12.hlsl";
         if (fs::is_regular_file(c2, ec)) { s_path = c2.string(); return s_path.c_str(); }
     }
     {
-        fs::path c3(ResolveEngineFilePath("src/rhi/dx12/shaders/ooovio_dx12.hlsl"));
+        fs::path c3(ResolveEngineFilePath("src/rhi/dx12/shaders/ooo_dx12.hlsl"));
         if (fs::is_regular_file(c3, ec)) { s_path = c3.string(); return s_path.c_str(); }
     }
-    s_path = "src/rhi/dx12/shaders/ooovio_dx12.hlsl";
+    s_path = "src/rhi/dx12/shaders/ooo_dx12.hlsl";
     return s_path.c_str();
 }
 
@@ -419,22 +419,22 @@ bool ValidateDX12ShaderParity(std::string* out_report) {
 }
 
 
-} // namespace ooovio
+} // namespace ooo
 
 #ifdef _WIN32
 #include "rhi_dx12_win32.inl"
 #else
-namespace ooovio {
+namespace ooo {
 DX12DeviceInfo QueryDX12DeviceInfo() { return DX12DeviceInfo{}; }
 std::unique_ptr<IRHIDevice> CreateDX12RHIDevice() { return nullptr; }
 uint32_t GetLastDX12ValidationErrorCount() { return 0u; }
 DX12ValidationDiagnostics GetLastDX12ValidationDiagnostics() { return DX12ValidationDiagnostics{}; }
 bool VerifyDX12CudaExternalInterop(uint32_t, float*) { return false; }
-} // namespace ooovio
+} // namespace ooo
 #endif
 
 #ifndef __APPLE__
-namespace ooovio {
+namespace ooo {
 std::unique_ptr<IRHIDevice> CreateMetalRHIDevice() { return nullptr; }
-} // namespace ooovio
+} // namespace ooo
 #endif

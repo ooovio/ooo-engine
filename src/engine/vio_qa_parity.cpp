@@ -1,5 +1,5 @@
-#include "ooovio/vio_qa_parity.h"
-#include "ooovio/telemetry.h"
+#include "ooo/vio_qa_parity.h"
+#include "ooo/telemetry.h"
 #include "ue/Dom/JsonObject.h"
 #include "ue/Serialization/JsonSerializer.h"
 
@@ -8,7 +8,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace ooovio {
+namespace ooo {
 
 bool ParseCompositionLightingJson(const std::string& json_text, FVioCompositionLightingMetrics& out) {
     out = FVioCompositionLightingMetrics{};
@@ -258,4 +258,4 @@ std::string FVioCrossBackendDiffReport::ToJson() const {
     return ss.str();
 }
 
-} // namespace ooovio
+} // namespace ooo

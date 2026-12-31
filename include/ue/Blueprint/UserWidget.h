@@ -9,8 +9,8 @@
 
 using FVector2d = FVector2D;
 
-#ifndef OOOVIO_ESLATEVISIBILITY_DEFINED
-#define OOOVIO_ESLATEVISIBILITY_DEFINED
+#ifndef OOO_ESLATEVISIBILITY_DEFINED
+#define OOO_ESLATEVISIBILITY_DEFINED
 enum class ESlateVisibility : uint8 {
     Visible = 0,
     Collapsed = 1,
@@ -42,8 +42,8 @@ inline ESlateVisibility FromVioWidgetVisibility(EWidgetVisibility InVisibility) 
     return ESlateVisibility::Visible;
 }
 
-#ifndef OOOVIO_FGEOMETRY_DEFINED
-#define OOOVIO_FGEOMETRY_DEFINED
+#ifndef OOO_FGEOMETRY_DEFINED
+#define OOO_FGEOMETRY_DEFINED
 struct FGeometry {
     FVector2D LocalSize = FVector2D::ZeroVector;
     FVector2D AbsolutePosition = FVector2D::ZeroVector;
@@ -68,8 +68,8 @@ struct FGeometry {
 };
 #endif
 
-#ifndef OOOVIO_FANCHORS_DEFINED
-#define OOOVIO_FANCHORS_DEFINED
+#ifndef OOO_FANCHORS_DEFINED
+#define OOO_FANCHORS_DEFINED
 struct FAnchors {
     FVector2D Minimum = FVector2D(0.0, 0.0);
     FVector2D Maximum = FVector2D(0.0, 0.0);
@@ -99,8 +99,8 @@ struct FAnchors {
 };
 #endif
 
-#ifndef OOOVIO_FWIDGETTRANSFORM_DEFINED
-#define OOOVIO_FWIDGETTRANSFORM_DEFINED
+#ifndef OOO_FWIDGETTRANSFORM_DEFINED
+#define OOO_FWIDGETTRANSFORM_DEFINED
 struct FWidgetTransform {
     FVector2D Translation = FVector2D::ZeroVector;
     FVector2D Scale = FVector2D(1.0, 1.0);
@@ -116,8 +116,8 @@ struct FWidgetTransform {
 };
 #endif
 
-#ifndef OOOVIO_FSLATECOLOR_DEFINED
-#define OOOVIO_FSLATECOLOR_DEFINED
+#ifndef OOO_FSLATECOLOR_DEFINED
+#define OOO_FSLATECOLOR_DEFINED
 struct FSlateColor {
     FLinearColor SpecifiedColor = FLinearColor::White;
 
@@ -137,8 +137,8 @@ struct FSlateColor {
 };
 #endif
 
-#ifndef OOOVIO_FSLATEBRUSH_DEFINED
-#define OOOVIO_FSLATEBRUSH_DEFINED
+#ifndef OOO_FSLATEBRUSH_DEFINED
+#define OOO_FSLATEBRUSH_DEFINED
 struct FSlateBrush {
     FVector2D ImageSize = FVector2D(32.0, 32.0);
     FMargin Margin;
@@ -152,18 +152,18 @@ struct FSlateBrush {
 };
 #endif
 
-#ifndef OOOVIO_UMG_BASE_WIDGETS_DEFINED
-#define OOOVIO_UMG_BASE_WIDGETS_DEFINED
+#ifndef OOO_UMG_BASE_WIDGETS_DEFINED
+#define OOO_UMG_BASE_WIDGETS_DEFINED
 
 class UWidget;
 class UPanelWidget;
 class UPanelSlot;
 
-namespace ooovio::ui_detail {
+namespace ooo::ui_detail {
 
 struct SlotRegistry {
     std::mutex Mutex;
-    std::unordered_map<ooovio::Uuid7, UPanelSlot*> SlotsByObjectId;
+    std::unordered_map<ooo::Uuid7, UPanelSlot*> SlotsByObjectId;
 };
 
 inline SlotRegistry& GetSlotRegistry() {
@@ -196,10 +196,10 @@ inline void ClearSlotForObject(const UObject* Obj) {
 
 inline std::shared_ptr<FVioWidget> ExtractVioWidget(UObject* Obj);
 
-} // namespace ooovio::ui_detail
+} // namespace ooo::ui_detail
 
 class UPanelSlot : public UObject {
-    OOOVIO_DECLARE_CLASS(UPanelSlot, UObject, UMG)
+    OOO_DECLARE_CLASS(UPanelSlot, UObject, UMG)
 public:
     UPanelWidget* Parent = nullptr;
     UWidget* Content = nullptr;
@@ -215,7 +215,7 @@ public:
 };
 
 class UWidget : public UObject {
-    OOOVIO_DECLARE_CLASS(UWidget, UObject, UMG)
+    OOO_DECLARE_CLASS(UWidget, UObject, UMG)
 public:
     UPanelSlot* Slot = nullptr;
     ESlateVisibility Visibility = ESlateVisibility::Visible;
@@ -304,7 +304,7 @@ public:
 };
 
 class UPanelWidget : public UWidget {
-    OOOVIO_DECLARE_CLASS(UPanelWidget, UWidget, UMG)
+    OOO_DECLARE_CLASS(UPanelWidget, UWidget, UMG)
 public:
     TArray<UPanelSlot*> Slots;
 
@@ -326,7 +326,7 @@ public:
 
     int32 GetChildIndexByObject(const UObject* ContentObj) const {
         if (!ContentObj) return INDEX_NONE;
-        const ooovio::Uuid7 TargetId = ContentObj->GetObjectId();
+        const ooo::Uuid7 TargetId = ContentObj->GetObjectId();
         for (int32 i = 0; i < Slots.Num(); ++i) {
             if (Slots[i] && Slots[i]->ContentObject &&
                 Slots[i]->ContentObject->GetObjectId() == TargetId) {
@@ -351,7 +351,7 @@ public:
         NewSlot->Content = Content;
         NewSlot->ContentObject = Content;
         Content->Slot = NewSlot;
-        ::ooovio::ui_detail::SetSlotForObject(Content, NewSlot);
+        ::ooo::ui_detail::SetSlotForObject(Content, NewSlot);
 
         Slots.Add(NewSlot);
         OnSlotAdded(NewSlot);
@@ -362,7 +362,7 @@ public:
         requires (std::is_base_of_v<UUserWidget, T> && !std::is_base_of_v<UWidget, T>)
     UPanelSlot* AddChild(T* Content) {
         if (!Content) return nullptr;
-        if (UPanelSlot* ExistingSlot = ::ooovio::ui_detail::GetSlotForObject(Content)) {
+        if (UPanelSlot* ExistingSlot = ::ooo::ui_detail::GetSlotForObject(Content)) {
             if (ExistingSlot->Parent) {
                 ExistingSlot->Parent->RemoveChildObject(Content);
             }
@@ -378,8 +378,8 @@ public:
             Content->Slot = NewSlot;
         }
         Content->ParentWidget = this;
-        ::ooovio::ui_detail::SetSlotForObject(Content, NewSlot);
-        ::ooovio::RegisterChildUserWidget(Content);
+        ::ooo::ui_detail::SetSlotForObject(Content, NewSlot);
+        ::ooo::RegisterChildUserWidget(Content);
 
         Slots.Add(NewSlot);
         OnSlotAdded(NewSlot);
@@ -416,9 +416,9 @@ public:
                 if (UUserWidget* ChildUW = Cast<UUserWidget>(SlotToRemove->ContentObject)) {
                     ChildUW->Slot = nullptr;
                     ChildUW->ParentWidget = nullptr;
-                    ::ooovio::UnregisterChildUserWidget(ChildUW);
+                    ::ooo::UnregisterChildUserWidget(ChildUW);
                 }
-                ::ooovio::ui_detail::ClearSlotForObject(SlotToRemove->ContentObject);
+                ::ooo::ui_detail::ClearSlotForObject(SlotToRemove->ContentObject);
             }
             SlotToRemove->Parent = nullptr;
             SlotToRemove->Content = nullptr;
@@ -451,7 +451,7 @@ protected:
 };
 
 class UContentWidget : public UPanelWidget {
-    OOOVIO_DECLARE_CLASS(UContentWidget, UPanelWidget, UMG)
+    OOO_DECLARE_CLASS(UContentWidget, UPanelWidget, UMG)
 public:
     UPanelSlot* GetContentSlot() const { return Slots.Num() > 0 ? Slots[0] : nullptr; }
 
@@ -476,7 +476,7 @@ inline void UWidget::RemoveFromParent() {
     }
 }
 
-namespace ooovio::ui_detail {
+namespace ooo::ui_detail {
 
 inline std::shared_ptr<FVioWidget> ExtractVioWidget(UObject* Obj) {
     if (!Obj) return nullptr;
@@ -489,9 +489,9 @@ inline std::shared_ptr<FVioWidget> ExtractVioWidget(UObject* Obj) {
     return nullptr;
 }
 
-} // namespace ooovio::ui_detail
+} // namespace ooo::ui_detail
 
-#endif // OOOVIO_UMG_BASE_WIDGETS_DEFINED
+#endif // OOO_UMG_BASE_WIDGETS_DEFINED
 
 // 2/3-argument UE-compatible CreateWidget overloads (1-arg versions live in UI/UserWidget.h)
 template <typename WidgetT = UUserWidget>

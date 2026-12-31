@@ -5,10 +5,10 @@ We follow strict Software Development Life Cycle (SDLC) standards across every c
 ## Engineering Standards
 
 1. **ID-Based Lookups Only**: Always key and resolve actors, components, assets, materials, and subsystems via RFC 9562 `Uuid7` identifiers — never by human-readable names.
-2. **Clean-Room Naming**: Do not introduce third-party trademarked subsystem names. Create original `ooovio` / `Vio*` names for engine subsystems and features.
+2. **Clean-Room Naming**: Do not introduce third-party trademarked subsystem names. Create original `ooo` / `Vio*` names for engine subsystems and features.
 3. **No Partial Implementations or Legacy Fallbacks**: Implement features end-to-end and remove dead/legacy fallback paths when refactoring.
-4. **Cross-Platform Portability**: Never commit hardcoded machine or home-directory paths or prebuilt platform binaries. Use `ooovio_test::ArtifactDir()` and environment-variable overrides in tests.
-5. **Compatibility Surface Discipline**: Keep native engine code in `include/ooovio/` and `src/`. Avoid unnecessary edits to `include/ue/`.
+4. **Cross-Platform Portability**: Never commit hardcoded machine or home-directory paths or prebuilt platform binaries. Use `ooo_test::ArtifactDir()` and environment-variable overrides in tests.
+5. **Compatibility Surface Discipline**: Keep native engine code in `include/ooo/` and `src/`. Avoid unnecessary edits to `include/ue/`.
 6. **Tests Required**: Every behavioral change or new subsystem must add or update unit tests under `tests/`.
 
 ## Required Pre-Commit Verification Checklist

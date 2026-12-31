@@ -2,7 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/World.h"
-#include "ooovio/vio_particles.h"
+#include "ooo/vio_particles.h"
 
 enum class ENCPoolMethod : uint8 {
     None = 0,
@@ -13,11 +13,11 @@ enum class ENCPoolMethod : uint8 {
 };
 
 class UNiagaraSystem : public UVioParticleSystem {
-    OOOVIO_DECLARE_CLASS(UNiagaraSystem, UVioParticleSystem, Niagara)
+    OOO_DECLARE_CLASS(UNiagaraSystem, UVioParticleSystem, Niagara)
 };
 
 class UNiagaraComponent : public UVioParticleComponent {
-    OOOVIO_DECLARE_CLASS(UNiagaraComponent, UVioParticleComponent, Niagara)
+    OOO_DECLARE_CLASS(UNiagaraComponent, UVioParticleComponent, Niagara)
 public:
     bool bAutoManageAttachment = false;
     bool bAutoDestroy = false;

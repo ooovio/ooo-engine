@@ -1,5 +1,5 @@
-#include "ooovio/asset_importer.h"
-#include "ooovio/vio_usd.h"
+#include "ooo/asset_importer.h"
+#include "ooo/vio_usd.h"
 #include "ue/Serialization/JsonSerializer.h"
 
 #include <zlib.h>
@@ -16,7 +16,7 @@
 
 namespace fs = std::filesystem;
 
-namespace ooovio {
+namespace ooo {
 namespace {
 
 constexpr uint32_t kGltfMagic = 0x46546C67u;     // "glTF"
@@ -1558,7 +1558,7 @@ bool ImportMeshFile(const std::string& path, FImportedSceneResult& out) {
 }
 
 // ============================================================================
-// .pak v11 Asset Cooker (compatible with ooovio::PakVFS::MountPak)
+// .pak v11 Asset Cooker (compatible with ooo::PakVFS::MountPak)
 // ============================================================================
 bool CookDirectoryToPak(const std::string& src_dir,
                         const std::string& out_pak_path,
@@ -1694,4 +1694,4 @@ bool CookDirectoryToPak(const std::string& src_dir,
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo

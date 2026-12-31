@@ -3,7 +3,7 @@
 #include "BehaviorTree/BehaviorTreeTypes.h"
 
 class UBTDecorator : public UBTAuxiliaryNode {
-    OOOVIO_DECLARE_CLASS(UBTDecorator, UBTAuxiliaryNode, AIModule)
+    OOO_DECLARE_CLASS(UBTDecorator, UBTAuxiliaryNode, AIModule)
 public:
     EBTFlowAbortMode::Type FlowAbortMode = EBTFlowAbortMode::None;
     uint8 bInverseCondition : 1;

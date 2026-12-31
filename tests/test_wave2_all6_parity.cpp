@@ -1,21 +1,21 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/blueprint_runtime.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/mcp_server.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/uasset_data_decoders.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_dynamic_mesh.h"
-#include "ooovio/vio_meshlet.h"
-#include "ooovio/vio_net.h"
-#include "ooovio/vio_net_advanced.h"
-#include "ooovio/vio_virtual_texture.h"
+#include "ooo/blueprint_runtime.h"
+#include "ooo/material_compiler.h"
+#include "ooo/mcp_server.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/uasset_data_decoders.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_dynamic_mesh.h"
+#include "ooo/vio_meshlet.h"
+#include "ooo/vio_net.h"
+#include "ooo/vio_net_advanced.h"
+#include "ooo/vio_virtual_texture.h"
 
 #include "ue/AIController.h"
 #include "ue/AI/BehaviorTree.h"
@@ -53,7 +53,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
 GpuMat4 MulMat4W2(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -208,17 +208,17 @@ TSharedPtr<FJsonObject> CallMcpW2(McpServer& srv, int id, const std::string& too
 // Wave 2 Track 1: Live Hardware Vulkan 1.3 AAA Parity (Textured PBR, 3-Cascade CSM,
 // Custom Material Graph GLSL/SPIR-V, HDR Bloom/ACES Post, Live GPU Compute Skin + Cull)
 // ============================================================================
-OOOVIO_TEST(Wave2_Track1_Vulkan13AAAParity) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave2_Track1_Vulkan13AAAParity");
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave2_Track1_Vulkan13AAAParity");
+OOO_TEST(Wave2_Track1_Vulkan13AAAParity) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave2_Track1_Vulkan13AAAParity");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave2_Track1_Vulkan13AAAParity");
 
     auto vk_info = QueryVulkanDeviceInfo();
     CHECK(vk_info.available);
     CHECK(vk_info.physical_device_count >= 1);
 
     const int W = 640, H = 360;
-    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
+    auto metal = ooo_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     CHECK(metal->Initialize(W, H, true, nullptr));
     CHECK(vk->Initialize(W, H, true, nullptr));
@@ -357,7 +357,7 @@ OOOVIO_TEST(Wave2_Track1_Vulkan13AAAParity) {
     CHECK(metal->RenderFrame(frame, draws, hud, nullptr));
     CHECK(vk->RenderFrame(frame, draws, hud, nullptr));
 
-    const std::string art_dir = ooovio_test::ArtifactDir();
+    const std::string art_dir = ooo_test::ArtifactDir();
     std::error_code ec;
     if (fs::is_directory(art_dir, ec)) {
         CHECK(metal->SaveLastFramePNG(art_dir + "/wave2_track1_metal3_ref.png"));
@@ -434,10 +434,10 @@ OOOVIO_TEST(Wave2_Track1_Vulkan13AAAParity) {
 // Wave 2 Track 2: Full Playable Cropout RTS Gameplay Loop (.uasset DataTables,
 // .uasset BehaviorTrees, DynamicMesh Island NavMesh, AI Villager & ISM Resource)
 // ============================================================================
-OOOVIO_TEST(Wave2_Track2_CropoutRTSLoop) {
-    using namespace ooovio;
+OOO_TEST(Wave2_Track2_CropoutRTSLoop) {
+    using namespace ooo;
 
-    const std::string crop_root = ooovio_test::CropoutRoot();
+    const std::string crop_root = ooo_test::CropoutRoot();
     std::error_code ec;
     if (fs::is_directory(crop_root, ec)) {
         // 1. Reflected DataTable decoding from real Cropout UE 5.3 .uasset files
@@ -510,12 +510,12 @@ OOOVIO_TEST(Wave2_Track2_CropoutRTSLoop) {
 // ============================================================================
 // Wave 2 Track 3: Metal 3 Custom Material Meshlet PSO + Two-Phase Hi-Z Disocclusion Rescue
 // ============================================================================
-OOOVIO_TEST(Wave2_Track3_MeshletCustomAndTwoPhaseHiZ) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave2_Track3_MeshletCustomAndTwoPhaseHiZ");
+OOO_TEST(Wave2_Track3_MeshletCustomAndTwoPhaseHiZ) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave2_Track3_MeshletCustomAndTwoPhaseHiZ");
 
     const int W = 320, H = 180;
-    auto dev = ooovio_test::CreatePlatformTestRHIDevice();
+    auto dev = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(dev->Initialize(W, H, true, nullptr));
 
     auto* cv_ind = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GpuDrivenIndirect"));
@@ -648,16 +648,16 @@ OOOVIO_TEST(Wave2_Track3_MeshletCustomAndTwoPhaseHiZ) {
 // ============================================================================
 // Wave 2 Track 4: GPU-Feedback Driven Scene-Baked Runtime Virtual Texturing
 // ============================================================================
-OOOVIO_TEST(Wave2_Track4_GpuFeedbackRvtBaking) {
-    using namespace ooovio;
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave2_Track4_GpuFeedbackRvtBaking");
+OOO_TEST(Wave2_Track4_GpuFeedbackRvtBaking) {
+    using namespace ooo;
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave2_Track4_GpuFeedbackRvtBaking");
 
     auto* cv_vt = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioVT"));
     int saved_vt = cv_vt ? cv_vt->GetInt() : 1;
     if (cv_vt) cv_vt->Set(1);
 
     Renderer renderer;
-    CHECK(renderer.Initialize(320, 180, true, nullptr, ooovio_test::PlatformTestBackendPref()));
+    CHECK(renderer.Initialize(320, 180, true, nullptr, ooo_test::PlatformTestBackendPref()));
 
     UWorld* world = NewObject<UWorld>(nullptr, TEXT("Wave2_RvtFeedbackWorld"));
 
@@ -709,8 +709,8 @@ OOOVIO_TEST(Wave2_Track4_GpuFeedbackRvtBaking) {
 // Wave 2 Track 5: Authoritative Dedicated-Server Multiplayer Under Network Impairment
 // (1 Server + 2 Clients over Real Localhost UDP with 100ms RTT, 5% Loss, 2% Reorder)
 // ============================================================================
-OOOVIO_TEST(Wave2_Track5_DedicatedServerImpairedMultiplayer) {
-    using namespace ooovio;
+OOO_TEST(Wave2_Track5_DedicatedServerImpairedMultiplayer) {
+    using namespace ooo;
 
     auto* srv_net = NewObject<UVioNetDriver>(nullptr, TEXT("Wave2_DedicatedSrvNet"));
     auto* c1_net  = NewObject<UVioNetDriver>(nullptr, TEXT("Wave2_Client1Net"));
@@ -883,12 +883,12 @@ OOOVIO_TEST(Wave2_Track5_DedicatedServerImpairedMultiplayer) {
 
 // ============================================================================
 // Wave 2 Track 6: AI-Agent Authoring (material_graph_edit + anim_bp_create),
-// Profiler Two-Phase/Meshlet/RVT Telemetry & ooovio bench Verification
+// Profiler Two-Phase/Meshlet/RVT Telemetry & ooo bench Verification
 // ============================================================================
-OOOVIO_TEST(Wave2_Track6_AgentAuthoringAndBench) {
-    using namespace ooovio;
+OOO_TEST(Wave2_Track6_AgentAuthoringAndBench) {
+    using namespace ooo;
 
-    fs::path tmp_proj = fs::temp_directory_path() / ("ooovio_wave2_t6_" + Uuid7::New().ToString().substr(0, 8));
+    fs::path tmp_proj = fs::temp_directory_path() / ("ooo_wave2_t6_" + Uuid7::New().ToString().substr(0, 8));
     fs::create_directories(tmp_proj / "Content");
     const FString saved_dir = FPaths::ProjectDir();
     FPaths::SetProjectDir(FString(tmp_proj.string()));

@@ -4,7 +4,7 @@
 
 #include <atomic>
 
-namespace ooovio_trace {
+namespace ooo_trace {
 
 struct FIntCounter {
     const TCHAR* Name = TEXT("");
@@ -35,22 +35,22 @@ struct FFloatCounter {
     double Get() const { return Value.load(std::memory_order_relaxed); }
 };
 
-} // namespace ooovio_trace
+} // namespace ooo_trace
 
 #define TRACE_DECLARE_INT_COUNTER(CounterName, CounterDisplayName) \
-    ::ooovio_trace::FIntCounter CounterName(CounterDisplayName)
+    ::ooo_trace::FIntCounter CounterName(CounterDisplayName)
 
 #define TRACE_DECLARE_INT_COUNTER_EXTERN(CounterName) \
-    extern ::ooovio_trace::FIntCounter CounterName
+    extern ::ooo_trace::FIntCounter CounterName
 
 #define TRACE_DECLARE_ATOMIC_INT_COUNTER(CounterName, CounterDisplayName) \
-    ::ooovio_trace::FIntCounter CounterName(CounterDisplayName)
+    ::ooo_trace::FIntCounter CounterName(CounterDisplayName)
 
 #define TRACE_DECLARE_MEMORY_COUNTER(CounterName, CounterDisplayName) \
-    ::ooovio_trace::FIntCounter CounterName(CounterDisplayName)
+    ::ooo_trace::FIntCounter CounterName(CounterDisplayName)
 
 #define TRACE_DECLARE_FLOAT_COUNTER(CounterName, CounterDisplayName) \
-    ::ooovio_trace::FFloatCounter CounterName(CounterDisplayName)
+    ::ooo_trace::FFloatCounter CounterName(CounterDisplayName)
 
 #define TRACE_COUNTER_SET(CounterName, Value) \
     (CounterName).Set(Value)

@@ -1,19 +1,19 @@
 #include "test_framework.h"
 #include "test_platform_helpers.h"
 
-#include "ooovio/builder.h"
-#include "ooovio/engine_host.h"
-#include "ooovio/material_compiler.h"
-#include "ooovio/renderer.h"
-#include "ooovio/rhi.h"
-#include "ooovio/rhi_cuda.h"
-#include "ooovio/rhi_metal.h"
-#include "ooovio/rhi_vulkan.h"
-#include "ooovio/uasset_reader.h"
-#include "ooovio/vio_anim_ext.h"
-#include "ooovio/vio_font.h"
-#include "ooovio/vio_media.h"
-#include "ooovio/window.h"
+#include "ooo/builder.h"
+#include "ooo/engine_host.h"
+#include "ooo/material_compiler.h"
+#include "ooo/renderer.h"
+#include "ooo/rhi.h"
+#include "ooo/rhi_cuda.h"
+#include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
+#include "ooo/uasset_reader.h"
+#include "ooo/vio_anim_ext.h"
+#include "ooo/vio_font.h"
+#include "ooo/vio_media.h"
+#include "ooo/window.h"
 
 #include "ue/Animation/AnimSequence.h"
 #include "ue/Dom/JsonObject.h"
@@ -43,9 +43,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-using namespace ooovio;
+using namespace ooo;
 
-static const std::string kWave4ArtifactDir = ooovio_test::ArtifactDir();
+static const std::string kWave4ArtifactDir = ooo_test::ArtifactDir();
 
 GpuMat4 MulMat4W4(const GpuMat4& a, const GpuMat4& b) {
     GpuMat4 r{};
@@ -310,18 +310,18 @@ struct ChildMcpProcW4 {
 //   - Cropout /Game/Village (NavMesh + Blueprint warm-up + overview camera)
 //   - ActionRoguelike TestLevel live combat loop via isolated MCP process
 // ============================================================================
-OOOVIO_TEST(Wave4_Track1_CropoutPopulatedVillageAndArCombatLoop) {
+OOO_TEST(Wave4_Track1_CropoutPopulatedVillageAndArCombatLoop) {
     const fs::path art_dir(kWave4ArtifactDir);
     std::error_code ec;
     fs::create_directories(art_dir, ec);
 
 #ifndef _WIN32
-    const std::string bin_path = ooovio_test::EngineCliBinaryPath();
-    const std::string crop_uproj = ooovio_test::CropoutRoot() + "/CropoutSampleProject.uproject";
-    const std::string ar_uproj = ooovio_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
+    const std::string bin_path = ooo_test::EngineCliBinaryPath();
+    const std::string crop_uproj = ooo_test::CropoutRoot() + "/CropoutSampleProject.uproject";
+    const std::string ar_uproj = ooo_test::ActionRoguelikeRoot() + "/ActionRoguelike.uproject";
 
     if (fs::is_regular_file(bin_path, ec) && fs::is_regular_file(crop_uproj, ec)) {
-        const fs::path tmp_dir = fs::temp_directory_path() / ("ooovio_w4_crop_" + Uuid7::New().ToString().substr(0, 8));
+        const fs::path tmp_dir = fs::temp_directory_path() / ("ooo_w4_crop_" + Uuid7::New().ToString().substr(0, 8));
         const fs::path frames_dir = tmp_dir / "frames";
         const fs::path out_json = tmp_dir / "bench.json";
         fs::create_directories(frames_dir, ec);
@@ -383,13 +383,13 @@ OOOVIO_TEST(Wave4_Track1_CropoutPopulatedVillageAndArCombatLoop) {
         CHECK(t_sec > 0.15);
         CHECK(post_actors > 20);
 
-        if (ooovio_test::HasLivePlatformGpu()) {
+        if (ooo_test::HasLivePlatformGpu()) {
             const fs::path ar_png = art_dir / "wave4_track1_ar_combat_live.png";
             auto cap = mcp.CallTool("render_frame_and_capture",
                 std::string("{\"output_path\":\"") + ar_png.string() + "\"}");
             CHECK(cap.IsValid() && cap->GetBoolField(TEXT("ok")));
             CHECK(fs::is_regular_file(ar_png, ec) && fs::file_size(ar_png) > 15000u);
-        } else if (ooovio_test::RequireLiveGpu()) {
+        } else if (ooo_test::RequireLiveGpu()) {
             CHECK(false);
         }
         std::printf("  [Wave4 Track 1b] ActionRoguelike TestLevel combat loop OK (actors=%d->%d, t=%.2fs)\n",
@@ -405,11 +405,11 @@ OOOVIO_TEST(Wave4_Track1_CropoutPopulatedVillageAndArCombatLoop) {
 //   - Live Vulkan 1.3 GPU Compute Particle Simulation vs CpuReferenceParticleSim
 //   - Live CAMetalLayer VK_EXT_metal_surface + VkSwapchainKHR windowed present
 // ============================================================================
-OOOVIO_TEST(Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain) {
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain");
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain");
+OOO_TEST(Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain");
     const int W = 640, H = 360;
-    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
+    auto metal = ooo_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     CHECK(metal != nullptr && vk != nullptr);
     CHECK(metal->Initialize(W, H, true, nullptr));
@@ -615,7 +615,7 @@ OOOVIO_TEST(Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain) {
         badge.texture_id = id_icon;
         hud.push_back(badge);
 
-        AppendHudTextW4(hud, "OOOVIO ENGINE", 82.f, 20.f, 20.f, 0.96f, 0.98f, 1.0f, 1.0f, 1u);
+        AppendHudTextW4(hud, "OOO ENGINE", 82.f, 20.f, 20.f, 0.96f, 0.98f, 1.0f, 1.0f, 1u);
         AppendHudTextW4(hud, "VULKAN 1.3 HUD", 82.f, 44.f, 18.f, 0.35f, 0.95f, 0.78f, 1.0f, 2u);
     }
 
@@ -711,7 +711,7 @@ OOOVIO_TEST(Wave4_Track2_Vulkan13HudRvtGpuParticlesAndSwapchain) {
 // ============================================================================
 // Wave 4 Track 3: Native Apple VideoToolbox H.264 MP4 Hardware Decode -> GPU
 // ============================================================================
-OOOVIO_TEST(Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu) {
+OOO_TEST(Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu) {
 #if defined(__APPLE__) || defined(_WIN32)
     const int VW = 320, VH = 180;
     std::vector<FVioVideoFrame> src_frames(12);
@@ -755,7 +755,7 @@ OOOVIO_TEST(Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu) {
     }
 
     const fs::path mp4_path = fs::temp_directory_path() /
-        ("ooovio_w4_test_h264_" + Uuid7::New().ToString().substr(0, 8) + ".mp4");
+        ("ooo_w4_test_h264_" + Uuid7::New().ToString().substr(0, 8) + ".mp4");
     std::error_code ec;
     CHECK(EncodeTestMp4VideoHardware(mp4_path.string(), src_frames, 30.0f));
     CHECK(fs::is_regular_file(mp4_path, ec) && fs::file_size(mp4_path) > 1024u);
@@ -791,9 +791,9 @@ OOOVIO_TEST(Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu) {
 
     // Render live hardware-decoded video frame onto a 3D cinema screen via live Metal 3
     CHECK(media_tex->UpdateResourceFromPlayer());
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu");
     const int W = 960, H = 540;
-    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
+    auto metal = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(metal && metal->Initialize(W, H, true, nullptr));
 
     std::vector<GpuVertex> floor_v, bezel_v, screen_v;
@@ -892,13 +892,13 @@ OOOVIO_TEST(Wave4_Track3_AppleVideoToolboxH264Mp4DecodeToGpu) {
 // Wave 4 Track 4: Deep Binary .uasset AnimBP Decoding, 2D BlendSpace +
 // Per-Bone Upper-Body Montage Layering, and Stylized Water Material Parity
 // ============================================================================
-OOOVIO_TEST(Wave4_Track4_BinaryAnimBpLayeredSlotBlendSpaceAndWaterMat) {
+OOO_TEST(Wave4_Track4_BinaryAnimBpLayeredSlotBlendSpaceAndWaterMat) {
     std::error_code ec;
     // Part A: Real binary ActionRoguelike .uasset AnimBP & BlendSpace/AimOffset parsing
-    const std::string gideon_abp = ooovio_test::ActionRoguelikeRoot() + "/Content/ControlRig/Characters/Mannequins/Animations/Gideon/GideonManny_AnimBlueprint.uasset";
-    const std::string ao_bs = ooovio_test::ActionRoguelikeRoot() + "/Content/ControlRig/Characters/Mannequins/Animations/Gideon/AO_Blendspace.uasset";
-    const std::string spider_bs = ooovio_test::ActionRoguelikeRoot() + "/Content/ExampleContent/Enemy_Great_Spider/Animation/BS_SpiderBoss.uasset";
-    const std::string spider_abp = ooovio_test::ActionRoguelikeRoot() + "/Content/ExampleContent/Enemy_Great_Spider/Animation/ABP_SpiderBoss.uasset";
+    const std::string gideon_abp = ooo_test::ActionRoguelikeRoot() + "/Content/ControlRig/Characters/Mannequins/Animations/Gideon/GideonManny_AnimBlueprint.uasset";
+    const std::string ao_bs = ooo_test::ActionRoguelikeRoot() + "/Content/ControlRig/Characters/Mannequins/Animations/Gideon/AO_Blendspace.uasset";
+    const std::string spider_bs = ooo_test::ActionRoguelikeRoot() + "/Content/ExampleContent/Enemy_Great_Spider/Animation/BS_SpiderBoss.uasset";
+    const std::string spider_abp = ooo_test::ActionRoguelikeRoot() + "/Content/ExampleContent/Enemy_Great_Spider/Animation/ABP_SpiderBoss.uasset";
 
     if (fs::is_regular_file(gideon_abp, ec)) {
         ParsedAnimBPGraph g{};
@@ -1031,9 +1031,9 @@ OOOVIO_TEST(Wave4_Track4_BinaryAnimBpLayeredSlotBlendSpaceAndWaterMat) {
     CHECK(water_msl.source.find("exp(") != std::string::npos);
     CHECK(water_glsl.source.find("exp(") != std::string::npos);
 
-    OOOVIO_SKIP_IF_NO_VULKAN_GPU("Wave4_Track4_WaterMatGpu");
-    OOOVIO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track4_WaterMatGpu");
-    auto metal = ooovio_test::CreatePlatformTestRHIDevice();
+    OOO_SKIP_IF_NO_VULKAN_GPU("Wave4_Track4_WaterMatGpu");
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Wave4_Track4_WaterMatGpu");
+    auto metal = ooo_test::CreatePlatformTestRHIDevice();
     auto vk = CreateVulkanRHIDevice();
     CHECK(metal && metal->Initialize(128, 128, true, nullptr));
     CHECK(vk && vk->Initialize(128, 128, true, nullptr));
@@ -1060,11 +1060,11 @@ OOOVIO_TEST(Wave4_Track4_BinaryAnimBpLayeredSlotBlendSpaceAndWaterMat) {
 // ============================================================================
 // Wave 4 Track 5: Multi-Process Concurrent Module Build Lock (flock) Stress
 // ============================================================================
-OOOVIO_TEST(Wave4_Track5_ConcurrentModuleBuildLockStress) {
+OOO_TEST(Wave4_Track5_ConcurrentModuleBuildLockStress) {
 #ifndef _WIN32
     std::error_code ec;
     const std::string suffix = Uuid7::New().ToString().substr(0, 8);
-    const fs::path proj_dir = fs::temp_directory_path() / ("ooovio_w4_lock_proj_" + suffix);
+    const fs::path proj_dir = fs::temp_directory_path() / ("ooo_w4_lock_proj_" + suffix);
     const fs::path mod_dir = proj_dir / "Source" / "LockTestMod";
     fs::create_directories(mod_dir, ec);
 
@@ -1085,7 +1085,7 @@ OOOVIO_TEST(Wave4_Track5_ConcurrentModuleBuildLockStress) {
           << "IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, LockTestMod, \"LockTestMod\");\n";
     }
 
-    const std::string self_bin = ooovio_test::CurrentTestBinaryPath();
+    const std::string self_bin = ooo_test::CurrentTestBinaryPath();
     CHECK(fs::is_regular_file(self_bin, ec));
     const std::string uproj_str = uproj.string();
 
@@ -1156,9 +1156,9 @@ OOOVIO_TEST(Wave4_Track5_ConcurrentModuleBuildLockStress) {
     std::printf("  [Wave4 Track 5] 3-way concurrent module build flock() stress OK (rebuilt=%d/3, dylib=%zuB)\n",
                 rebuilt_count, static_cast<size_t>(fs::file_size(dylib_path)));
 
-    // Clean up temp project and its ooovio_mod_cache/<hash> directory
+    // Clean up temp project and its ooo_mod_cache/<hash> directory
     fs::path cache_entry = fs::path(shared_bins).parent_path().parent_path();
-    if (cache_entry.parent_path().filename() == "ooovio_mod_cache") {
+    if (cache_entry.parent_path().filename() == "ooo_mod_cache") {
         fs::remove_all(cache_entry, ec);
     }
     fs::remove_all(proj_dir, ec);

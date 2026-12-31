@@ -62,7 +62,7 @@ private:
 inline const FGenericTeamId FGenericTeamId::NoTeam{FGenericTeamId::NoTeamId};
 
 class UGenericTeamAgentInterface : public UObject {
-    OOOVIO_DECLARE_CLASS(UGenericTeamAgentInterface, UObject, AIModule)
+    OOO_DECLARE_CLASS(UGenericTeamAgentInterface, UObject, AIModule)
 public:
 };
 

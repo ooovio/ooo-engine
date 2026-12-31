@@ -10,7 +10,7 @@ class UAnimInstance;
 class UAnimMontage;
 
 class USkeletalMeshComponent : public USkinnedMeshComponent {
-    OOOVIO_DECLARE_CLASS(USkeletalMeshComponent, USkinnedMeshComponent, Engine)
+    OOO_DECLARE_CLASS(USkeletalMeshComponent, USkinnedMeshComponent, Engine)
 public:
     UAnimInstance* AnimScriptInstance = nullptr;
     UAnimSequence* SingleNodeAnim = nullptr;

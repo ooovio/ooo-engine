@@ -1,5 +1,5 @@
-#include "ooovio/uasset_data_decoders.h"
-#include "ooovio/uasset_reader.h"
+#include "ooo/uasset_data_decoders.h"
+#include "ooo/uasset_reader.h"
 
 #include <algorithm>
 #include <cctype>
@@ -8,7 +8,7 @@
 #include <fstream>
 #include <unordered_set>
 
-namespace ooovio {
+namespace ooo {
 
 namespace {
 
@@ -803,4 +803,4 @@ bool ExtractUAssetGameplayEffect(const std::string& file_path, FVioDecodedGamepl
     return true;
 }
 
-} // namespace ooovio
+} // namespace ooo

@@ -1,6 +1,6 @@
 #include "GameFramework/Character.h"
-#include "ooovio/vio_sim_ext.h"
-#include "ooovio/vio_net_advanced.h"
+#include "ooo/vio_sim_ext.h"
+#include "ooo/vio_net_advanced.h"
 #include <cstring>
 #include <algorithm>
 #include <cmath>
@@ -9,7 +9,7 @@
 namespace {
 struct FPawnReflectedPropsRegistrar {
     FPawnReflectedPropsRegistrar() {
-        ooovio::RegisterReflectedProperty(APawn::StaticClass(), "AIControllerClass", &APawn::AIControllerClass);
+        ooo::RegisterReflectedProperty(APawn::StaticClass(), "AIControllerClass", &APawn::AIControllerClass);
     }
 };
 static FPawnReflectedPropsRegistrar GPawnReflectedPropsRegistrar;
@@ -50,7 +50,7 @@ void UCapsuleComponent::SyncCollisionBody() {
     CollisionBodyId = W->Collision.AddOrUpdateLazyBody(
         CollisionBodyId,
         local_box,
-        [r, h]() -> std::shared_ptr<ooovio::BVHMesh> {
+        [r, h]() -> std::shared_ptr<ooo::BVHMesh> {
             const float rf = static_cast<float>(r);
             const float hf = static_cast<float>(h);
             const float v[8][3] = {
@@ -62,16 +62,16 @@ void UCapsuleComponent::SyncCollisionBody() {
                 {0,1,5},{0,5,4}, {2,3,7},{2,7,6},
                 {0,4,7},{0,7,3}, {1,2,6},{1,6,5}
             };
-            std::vector<ooovio::BVHTriangle> tris;
+            std::vector<ooo::BVHTriangle> tris;
             tris.reserve(12);
             for (int i = 0; i < 12; ++i) {
-                ooovio::BVHTriangle t{};
+                ooo::BVHTriangle t{};
                 std::memcpy(t.v0, v[kIdx[i][0]], sizeof(t.v0));
                 std::memcpy(t.v1, v[kIdx[i][1]], sizeof(t.v1));
                 std::memcpy(t.v2, v[kIdx[i][2]], sizeof(t.v2));
                 tris.push_back(t);
             }
-            auto bvh = std::make_shared<ooovio::BVHMesh>();
+            auto bvh = std::make_shared<ooo::BVHMesh>();
             bvh->Build(std::move(tris));
             return bvh;
         },
@@ -259,8 +259,8 @@ void UCharacterMovementComponent::TickMovement(float DeltaSeconds) {
 }
 
 namespace {
-std::unordered_map<ooovio::Uuid7, FVioPredictionController>& GetMovePredictionControllers() {
-    static std::unordered_map<ooovio::Uuid7, FVioPredictionController> map;
+std::unordered_map<ooo::Uuid7, FVioPredictionController>& GetMovePredictionControllers() {
+    static std::unordered_map<ooo::Uuid7, FVioPredictionController> map;
     return map;
 }
 } // namespace

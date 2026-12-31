@@ -2,7 +2,7 @@
 #include "GameFramework/GameplayFrameworkExt.h"
 #include "Components/DecalComponent.h"
 #include "Components/LandscapeComponent.h"
-#include "ooovio/vio_net_advanced.h"
+#include "ooo/vio_net_advanced.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,7 +15,7 @@
 // 1. Gameplay Framework Extensions, Gameplay Tags, VioGAS & UVioControlRig
 // ============================================================================
 
-OOOVIO_TEST(gameplay_tags_ability_system_and_control_rig) {
+OOO_TEST(gameplay_tags_ability_system_and_control_rig) {
     // --- UGameInstance, AGameStateBase, APlayerState (UUIDv7 lookup) ---
     UWorld* world = NewObject<UWorld>();
     UGameInstance* gi = NewObject<UGameInstance>(world);
@@ -143,9 +143,9 @@ OOOVIO_TEST(gameplay_tags_ability_system_and_control_rig) {
     AActor* hero = world->SpawnActor<AActor>();
     UVioAbilitySystemComponent* asc = NewObject<UVioAbilitySystemComponent>(hero);
     UVioAttributeSet* attrs = asc->GetOrCreateAttributeSet();
-    const ooovio::Uuid7 attr_health = attrs->RegisterAttribute(100.0f, 0.0f, 200.0f, TEXT("Health"));
-    const ooovio::Uuid7 attr_mana = attrs->RegisterAttribute(60.0f, 0.0f, 100.0f, TEXT("Mana"));
-    const ooovio::Uuid7 attr_power = attrs->RegisterAttribute(20.0f, 0.0f, 500.0f, TEXT("AttackPower"));
+    const ooo::Uuid7 attr_health = attrs->RegisterAttribute(100.0f, 0.0f, 200.0f, TEXT("Health"));
+    const ooo::Uuid7 attr_mana = attrs->RegisterAttribute(60.0f, 0.0f, 100.0f, TEXT("Mana"));
+    const ooo::Uuid7 attr_power = attrs->RegisterAttribute(20.0f, 0.0f, 500.0f, TEXT("AttackPower"));
 
     // Instant damage effect
     FVioGameplayEffect dmg_eff;
@@ -163,7 +163,7 @@ OOOVIO_TEST(gameplay_tags_ability_system_and_control_rig) {
     buff_eff.Modifiers.Add({attr_power, EVioModifierOp::Additive, 10.0f});
     buff_eff.Modifiers.Add({attr_power, EVioModifierOp::Multiplicative, 1.5f});
     buff_eff.GrantedTags.AddTag(tag_empowered);
-    const ooovio::Uuid7 buff_handle = asc->ApplyEffect(buff_eff);
+    const ooo::Uuid7 buff_handle = asc->ApplyEffect(buff_eff);
     CHECK(buff_handle.IsValid());
     CHECK(asc->HasMatchingTag(tag_empowered));
     CHECK_NEAR(attrs->GetCurrentValue(attr_power), (20.0f + 10.0f) * 1.5f, 1e-4);
@@ -189,7 +189,7 @@ OOOVIO_TEST(gameplay_tags_ability_system_and_control_rig) {
         ++callback_hits;
     };
 
-    const ooovio::Uuid7 slash_id = asc->GrantAbility(slash);
+    const ooo::Uuid7 slash_id = asc->GrantAbility(slash);
     CHECK(slash_id.IsValid());
 
     // Blocked when Stunned tag present
@@ -310,7 +310,7 @@ OOOVIO_TEST(gameplay_tags_ability_system_and_control_rig) {
 // 2. Landscape Heightmap, Quadtree/Chunk LOD, BVH Raycast & Decal Component
 // ============================================================================
 
-OOOVIO_TEST(landscape_heightmap_lod_bvh_and_decal_component) {
+OOO_TEST(landscape_heightmap_lod_bvh_and_decal_component) {
     UWorld* world = NewObject<UWorld>();
     AActor* terrain_actor = world->SpawnActor<AActor>();
     ULandscapeComponent* land = NewObject<ULandscapeComponent>(terrain_actor);
@@ -425,7 +425,7 @@ OOOVIO_TEST(landscape_heightmap_lod_bvh_and_decal_component) {
 // 3. VioNet Advanced: Prediction/Reconciliation, Replication Graph & Crypto
 // ============================================================================
 
-OOOVIO_TEST(vionet_prediction_reconciliation_repgraph_and_crypto) {
+OOO_TEST(vionet_prediction_reconciliation_repgraph_and_crypto) {
     // --- Client-Side Prediction & Server Reconciliation ---
     FVioPredictionController client;
     client.ResetState(FVector(0.0, 0.0, 0.0), FVector::ZeroVector, true);
@@ -481,10 +481,10 @@ OOOVIO_TEST(vionet_prediction_reconciliation_repgraph_and_crypto) {
 
     // --- Spatial Replication Graph ---
     FVioReplicationGraph graph(1000.0);
-    const ooovio::Uuid7 id_near_hi = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id_near_lo = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id_far = ooovio::Uuid7::New();
-    const ooovio::Uuid7 id_global = ooovio::Uuid7::New();
+    const ooo::Uuid7 id_near_hi = ooo::Uuid7::New();
+    const ooo::Uuid7 id_near_lo = ooo::Uuid7::New();
+    const ooo::Uuid7 id_far = ooo::Uuid7::New();
+    const ooo::Uuid7 id_global = ooo::Uuid7::New();
 
     graph.RegisterActor({id_near_hi, FVector(200.0, 100.0, 0.0), 5.0f, 3000.0f, 0});
     graph.RegisterActor({id_near_lo, FVector(400.0, 100.0, 0.0), 1.0f, 3000.0f, 0});
@@ -492,7 +492,7 @@ OOOVIO_TEST(vionet_prediction_reconciliation_repgraph_and_crypto) {
     graph.RegisterActor({id_global, FVector(50000.0, 0.0, 0.0), 2.0f, 0.0f, 0});
     CHECK_EQ(graph.GetActorCount(), 4u);
 
-    std::vector<ooovio::Uuid7> gathered;
+    std::vector<ooo::Uuid7> gathered;
     graph.GatherRelevantActorsForClient(FVector::ZeroVector, 10, 2, gathered);
     CHECK_EQ(gathered.size(), 2u);
     CHECK(gathered[0] == id_near_hi);
@@ -521,7 +521,7 @@ OOOVIO_TEST(vionet_prediction_reconciliation_repgraph_and_crypto) {
     VioNetCrypto sender(key);
     VioNetCrypto receiver(key);
 
-    const std::string msg1 = "ooovio-authenticated-datagram-payload-0123456789-abcdefghijklmnopqrstuvwxyz";
+    const std::string msg1 = "ooo-authenticated-datagram-payload-0123456789-abcdefghijklmnopqrstuvwxyz";
     const std::vector<uint8_t> pt1(msg1.begin(), msg1.end());
     std::vector<uint8_t> pkt1, pkt2, pkt3, out_pt;
     uint64_t rx_nonce = 0;

@@ -13,6 +13,8 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+set(CMAKE_MACOSX_RPATH ON)
 
 option(OOOVIO_ENABLE_CUDA "Enable CUDA compute RHI backend" OFF)
 option(OOOVIO_ENABLE_VULKAN "Enable direct Vulkan SDK link" OFF)
@@ -227,13 +229,14 @@ endif()
 
 # CLI executable (`ooo`)
 add_executable(ooo-cli src/tools/ooovio_cli.cpp)
-set_target_properties(ooo-cli PROPERTIES
-    OUTPUT_NAME "ooo"
-    BUILD_RPATH "$ORIGIN"
-)
+set_target_properties(ooo-cli PROPERTIES OUTPUT_NAME "ooo")
 if(APPLE)
+    set_target_properties(ooo-cli PROPERTIES SKIP_BUILD_RPATH ON)
+    target_link_options(ooo-cli PRIVATE "-Wl,-rpath,@executable_path")
+elseif(UNIX)
     set_target_properties(ooo-cli PROPERTIES
-        BUILD_RPATH "@executable_path"
+        BUILD_RPATH "$ORIGIN"
+        BUILD_RPATH_USE_ORIGIN ON
     )
 endif()
 if(MSVC)
@@ -258,12 +261,12 @@ if(OOOVIO_BUILD_TESTS)
     file(GLOB OOOVIO_TEST_SRCS CONFIGURE_DEPENDS "tests/*.cpp")
     add_executable(ooo-tests ${OOOVIO_TEST_SRCS})
     if(APPLE)
-        set_target_properties(ooo-tests PROPERTIES
-            BUILD_RPATH "@executable_path"
-        )
-    else()
+        set_target_properties(ooo-tests PROPERTIES SKIP_BUILD_RPATH ON)
+        target_link_options(ooo-tests PRIVATE "-Wl,-rpath,@executable_path")
+    elseif(UNIX)
         set_target_properties(ooo-tests PROPERTIES
             BUILD_RPATH "$ORIGIN"
+            BUILD_RPATH_USE_ORIGIN ON
         )
     endif()
     target_link_libraries(ooo-tests PRIVATE ooo)

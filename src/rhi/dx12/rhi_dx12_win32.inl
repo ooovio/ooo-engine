@@ -24,6 +24,19 @@ namespace ooovio {
 namespace {
 
 static std::atomic<uint32_t> g_dx12_validation_errors{0u};
+static std::atomic<uint32_t> g_dx12_validation_warnings{0u};
+static std::atomic<uint32_t> g_dx12_last_debug_hresult{0u};
+static std::atomic<bool> g_dx12_debug_layer_active{false};
+static std::atomic<bool> g_dx12_gbv_active{false};
+static std::atomic<bool> g_dx12_agility_factory_active{false};
+
+// Local GUID definitions so Agility SDK / Debug activation links cleanly on any Windows SDK.
+static const GUID kOoovioClsidD3D12Debug = {
+    0xf2352aeb, 0xdd84, 0x49fe, {0xb9, 0x7b, 0xa9, 0xdc, 0xfd, 0xcc, 0x1b, 0x4f}
+};
+static const GUID kOoovioClsidD3D12SDKConfiguration = {
+    0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}
+};
 
 void BuildFontAtlasR8(std::vector<uint8_t>& out, int& out_w, int& out_h) {
     const auto& atlas = FVioFontAtlas::GetDefault();
@@ -489,6 +502,17 @@ uint32_t GetLastDX12ValidationErrorCount() {
     return g_dx12_validation_errors.load(std::memory_order_acquire);
 }
 
+DX12ValidationDiagnostics GetLastDX12ValidationDiagnostics() {
+    DX12ValidationDiagnostics diag{};
+    diag.debug_layer_active = g_dx12_debug_layer_active.load(std::memory_order_acquire);
+    diag.gbv_active = g_dx12_gbv_active.load(std::memory_order_acquire);
+    diag.agility_sdk_factory_active = g_dx12_agility_factory_active.load(std::memory_order_acquire);
+    diag.validation_errors = g_dx12_validation_errors.load(std::memory_order_acquire);
+    diag.validation_warnings = g_dx12_validation_warnings.load(std::memory_order_acquire);
+    diag.last_debug_hresult = g_dx12_last_debug_hresult.load(std::memory_order_acquire);
+    return diag;
+}
+
 DX12DeviceInfo QueryDX12DeviceInfo() {
     DX12DeviceInfo info;
     if (const char* fw = std::getenv("OOOVIO_DX12_FORCE_WARP"); fw && fw[0] == '1') {
@@ -543,27 +567,101 @@ public:
         headless_ = headless;
         hwnd_ = static_cast<HWND>(native_handle);
         g_dx12_validation_errors.store(0u, std::memory_order_release);
+        g_dx12_validation_warnings.store(0u, std::memory_order_release);
+        g_dx12_last_debug_hresult.store(0u, std::memory_order_release);
+        g_dx12_debug_layer_active.store(false, std::memory_order_release);
+        g_dx12_gbv_active.store(false, std::memory_order_release);
+        g_dx12_agility_factory_active.store(false, std::memory_order_release);
+        debug_layer_enabled_ = false;
+        gbv_enabled_ = false;
+        agility_sdk_factory_active_ = false;
+
+        const bool want_debug = []() {
+            const char* dbg = std::getenv("OOOVIO_DX12_DEBUG");
+            return dbg && dbg[0] == '1';
+        }();
+        const bool want_gbv = []() {
+            const char* gbv = std::getenv("OOOVIO_DX12_GBV");
+            return gbv && gbv[0] == '1';
+        }();
+        const bool require_debug = []() {
+            const char* req = std::getenv("OOOVIO_DX12_REQUIRE_DEBUG");
+            return req && req[0] == '1';
+        }();
 
         UINT factory_flags = 0;
-        if (const char* dbg = std::getenv("OOOVIO_DX12_DEBUG"); dbg && dbg[0] == '1') {
+        if (want_debug) {
+            HRESULT dhr = E_FAIL;
             ComPtr<ID3D12Debug> debug_ctrl;
-            HRESULT dhr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug_ctrl));
-            if (SUCCEEDED(dhr)) {
+
+#ifdef __ID3D12SDKConfiguration1_INTERFACE_DEFINED__
+            // Try Agility SDK isolated device factory first so bundled D3D12\d3d12SDKLayers.dll can load
+            // even without system-wide Windows Graphics Tools installed.
+            ComPtr<ID3D12SDKConfiguration1> sdk_cfg1;
+            HRESULT shr = D3D12GetInterface(kOoovioClsidD3D12SDKConfiguration, IID_PPV_ARGS(&sdk_cfg1));
+            if (SUCCEEDED(shr) && sdk_cfg1) {
+                std::string sdk_path = ".\\D3D12\\";
+                std::error_code ec;
+                const std::filesystem::path exe_sdk = GetCurrentExeDirDX12() / "D3D12";
+                if (std::filesystem::is_directory(exe_sdk, ec)) {
+                    sdk_path = exe_sdk.string();
+                    if (!sdk_path.empty() && sdk_path.back() != '\\' && sdk_path.back() != '/') {
+                        sdk_path.push_back('\\');
+                    }
+                }
+                constexpr UINT kAgilitySdkVersion = 621u;
+                HRESULT fhr = sdk_cfg1->CreateDeviceFactory(kAgilitySdkVersion, sdk_path.c_str(), IID_PPV_ARGS(&device_factory_));
+                if (SUCCEEDED(fhr) && device_factory_) {
+                    agility_sdk_factory_active_ = true;
+                    g_dx12_agility_factory_active.store(true, std::memory_order_release);
+                    dhr = device_factory_->GetConfigurationInterface(kOoovioClsidD3D12Debug, IID_PPV_ARGS(&debug_ctrl));
+                    if (FAILED(dhr)) {
+                        std::fprintf(stderr, "[DX12Debug] ID3D12DeviceFactory::GetConfigurationInterface(CLSID_D3D12Debug) failed (hr=0x%08lX)\n",
+                                     static_cast<unsigned long>(dhr));
+                        device_factory_.Reset();
+                        agility_sdk_factory_active_ = false;
+                        g_dx12_agility_factory_active.store(false, std::memory_order_release);
+                    }
+                } else {
+                    std::fprintf(stderr, "[DX12Debug] ID3D12SDKConfiguration1::CreateDeviceFactory failed (hr=0x%08lX, path=%s)\n",
+                                 static_cast<unsigned long>(fhr), sdk_path.c_str());
+                }
+            }
+#endif
+            if (!debug_ctrl) {
+                dhr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug_ctrl));
+            }
+            if (SUCCEEDED(dhr) && debug_ctrl) {
                 debug_ctrl->EnableDebugLayer();
                 factory_flags |= DXGI_CREATE_FACTORY_DEBUG;
                 debug_layer_enabled_ = true;
-                if (const char* gbv = std::getenv("OOOVIO_DX12_GBV"); gbv && gbv[0] == '1') {
+                g_dx12_debug_layer_active.store(true, std::memory_order_release);
+                if (want_gbv) {
                     ComPtr<ID3D12Debug1> debug1;
                     if (SUCCEEDED(debug_ctrl.As(&debug1))) {
                         debug1->SetEnableGPUBasedValidation(TRUE);
                         gbv_enabled_ = true;
+                        g_dx12_gbv_active.store(true, std::memory_order_release);
                     }
                 }
             } else {
+                g_dx12_last_debug_hresult.store(static_cast<uint32_t>(dhr), std::memory_order_release);
                 std::fprintf(stderr, "[DX12Debug] D3D12GetDebugInterface failed (hr=0x%08lX)\n",
                              static_cast<unsigned long>(dhr));
+                if (require_debug) {
+                    return false;
+                }
             }
         }
+
+        auto createD3D12Device = [&](IUnknown* adp) -> HRESULT {
+#ifdef __ID3D12SDKConfiguration1_INTERFACE_DEFINED__
+            if (device_factory_) {
+                return device_factory_->CreateDevice(adp, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device_));
+            }
+#endif
+            return D3D12CreateDevice(adp, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device_));
+        };
 
         ComPtr<IDXGIFactory6> factory;
         if (FAILED(CreateDXGIFactory2(factory_flags, IID_PPV_ARGS(&factory)))) return false;
@@ -579,7 +677,7 @@ public:
             DXGI_ADAPTER_DESC1 desc{};
             adapter->GetDesc1(&desc);
             if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { adapter.Reset(); continue; }
-            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device_)))) {
+            if (SUCCEEDED(createD3D12Device(adapter.Get()))) {
                 device_name_ = WideToUtf8(desc.Description);
                 break;
             }
@@ -588,7 +686,7 @@ public:
         if (!device_) {
             ComPtr<IDXGIAdapter> warp;
             if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) &&
-                SUCCEEDED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device_)))) {
+                SUCCEEDED(createD3D12Device(warp.Get()))) {
                 device_name_ = "Microsoft Basic Render Driver (D3D12 WARP)";
             } else {
                 return false;
@@ -1026,9 +1124,20 @@ public:
         cmd_list_.Reset(); cmd_alloc_.Reset(); queue_.Reset();
         fence_.Reset();
         if (fence_event_) { CloseHandle(fence_event_); fence_event_ = nullptr; }
+        HarvestValidationErrors();
+        if (debug_layer_enabled_ && device_) {
+            ComPtr<ID3D12DebugDevice> debug_dev;
+            if (SUCCEEDED(device_.As(&debug_dev)) && debug_dev) {
+                debug_dev->ReportLiveDeviceObjects(D3D12_RLDO_SUMMARY | D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL);
+            }
+            HarvestValidationErrors();
+        }
         info_queue_.Reset();
         dxc_.Shutdown();
         device_.Reset();
+#ifdef __ID3D12SDKConfiguration1_INTERFACE_DEFINED__
+        device_factory_.Reset();
+#endif
         initialized_ = false;
     }
 
@@ -5674,24 +5783,31 @@ private:
         if (!info_queue_) return;
         UINT64 count = info_queue_->GetNumStoredMessages();
         uint32_t errs = 0;
+        uint32_t warns = 0;
         for (UINT64 i = 0; i < count; ++i) {
             SIZE_T len = 0;
             if (FAILED(info_queue_->GetMessage(i, nullptr, &len)) || len == 0) continue;
             std::vector<uint8_t> buf(len);
             auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
             if (SUCCEEDED(info_queue_->GetMessage(i, msg, &len))) {
+                const char* desc = msg->pDescription ? msg->pDescription : "D3D12 validation message";
                 if (msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
                     msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
                     errs++;
-                    const char* desc = msg->pDescription ? msg->pDescription : "D3D12 validation error";
                     if (debug_layer_enabled_) {
                         std::fprintf(stderr, "[DX12Debug] %s\n", desc);
                     }
                     Telemetry::Get().EmitLog("LogOoovioDX12Debug", LogSeverity::Error, desc);
+                } else if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING) {
+                    warns++;
+                    if (debug_layer_enabled_) {
+                        std::fprintf(stderr, "[DX12Debug][WARN] %s\n", desc);
+                    }
                 }
             }
         }
         if (errs > 0) g_dx12_validation_errors.fetch_add(errs, std::memory_order_release);
+        if (warns > 0) g_dx12_validation_warnings.fetch_add(warns, std::memory_order_release);
         info_queue_->ClearStoredMessages();
     }
 
@@ -7531,7 +7647,11 @@ PSOut aux_skin_ps(VSOut i) {
     bool last_shader_cache_hit_ = false;
     bool debug_layer_enabled_ = false;
     bool gbv_enabled_ = false;
+    bool agility_sdk_factory_active_ = false;
 
+#ifdef __ID3D12SDKConfiguration1_INTERFACE_DEFINED__
+    ComPtr<ID3D12DeviceFactory> device_factory_;
+#endif
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12InfoQueue> info_queue_;
     ComPtr<ID3D12CommandQueue> queue_;

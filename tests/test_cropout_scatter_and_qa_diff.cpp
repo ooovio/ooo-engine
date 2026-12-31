@@ -4,6 +4,9 @@
 #include "ooovio/blueprint_runtime.h"
 #include "ooovio/mcp_server.h"
 #include "ooovio/renderer.h"
+#include "ooovio/rhi_cuda.h"
+#include "ooovio/rhi_dx12.h"
+#include "ooovio/rhi_vulkan.h"
 #include "ooovio/vio_dynamic_mesh.h"
 #include "ooovio/vio_qa_parity.h"
 #include "ooovio/vio_script_vm.h"
@@ -14,6 +17,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -329,4 +333,117 @@ OOOVIO_TEST(Issue19_CrossBackendMcpQaSwarmAndCompositionDiff) {
     CHECK(!fail_rep.passed);
     CHECK(!fail_rep.swarm_hash_matched);
     CHECK(fail_rep.regressions.size() >= 5u);
+}
+
+// ============================================================================
+// Issue #19: Live Cross-Backend DX12 vs Vulkan 1.3 vs CUDA Direct Scatter & QA
+// ============================================================================
+OOOVIO_TEST(Issue19_LiveCrossBackendDx12VulkanCudaScatterAndQaDiff) {
+    // 1. Verify deterministic elevation-band scatter 64-hex BLAKE3 hash
+    UWorld* scatter_world = NewObject<UWorld>(nullptr, TEXT("Issue19_LiveScatterWorld"));
+    UVioDynamicMeshComponent* dm = BuildTestCropoutIsland(scatter_world);
+    CHECK(dm != nullptr && dm->bIslandWelded);
+    FVioIslandScatterConfig scfg{};
+    scfg.seed = 424242ULL;
+    scfg.target_building_pads = 4;
+    scfg.target_trees = 18;
+    scfg.target_stones = 14;
+    scfg.target_bushes = 16;
+    scfg.town_center_clear_radius_cm = 260.0;
+    scfg.town_center_local_xy = FVector2D(0.0, 0.0);
+    const std::string ref_scatter_hash =
+        UVioDynamicMeshComponent::ComputeScatterLayoutHashHex(dm->GenerateElevationBandScatter(scfg));
+    CHECK_EQ(ref_scatter_hash.size(), 64u);
+
+    // 2. Capture live 1280x720 renders & QA swarm across available backends
+    struct BackendCapture {
+        const char* label = "";
+        RHIBackendPreference pref = RHIBackendPreference::Auto;
+        bool captured = false;
+        std::string scatter_hash;
+        FVioQaSwarmMetrics swarm;
+        FVioCompositionLightingMetrics comp;
+        std::vector<uint8_t> rgba;
+        int w = 0;
+        int h = 0;
+    };
+
+    const bool has_dx12 = QueryDX12DeviceInfo().available;
+    const bool has_vk = QueryVulkanDeviceInfo().available;
+    const bool has_cuda = QueryCudaDeviceInfo().available;
+
+    std::vector<BackendCapture> targets;
+    if (has_dx12) targets.push_back({"dx12", RHIBackendPreference::DirectX12});
+    if (has_vk)   targets.push_back({"vulkan", RHIBackendPreference::Vulkan});
+    if (has_cuda) targets.push_back({"cuda", RHIBackendPreference::CUDA});
+
+    if (targets.size() < 2u) {
+        OOOVIO_SKIP_TEST("Fewer than 2 live GPU backends (DX12/Vulkan/CUDA) available for cross-backend visual diff");
+    }
+
+    for (auto& t : targets) {
+        // Re-verify deterministic scatter hash per backend session
+        t.scatter_hash = UVioDynamicMeshComponent::ComputeScatterLayoutHashHex(dm->GenerateElevationBandScatter(scfg));
+        CHECK(t.scatter_hash == ref_scatter_hash);
+
+        McpServer srv;
+        McpServerConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.rhi_backend = t.pref;
+        if (!srv.Initialize(cfg)) {
+            std::printf("  [Issue19] backend=%s failed to initialize, skipping\n", t.label);
+            continue;
+        }
+        (void)srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
+
+        CHECK(!CallMcpRawTextI19(srv, 1, "actor_spawn",
+            R"({"kind":"static_mesh","shape":"plane","size_cm":1400,"location":[0,0,0],"color":[0.35,0.55,0.28,1.0]})").empty());
+        CHECK(!CallMcpRawTextI19(srv, 2, "actor_spawn",
+            R"({"kind":"static_mesh","shape":"box","size_cm":130,"location":[240,0,65],"color":[0.85,0.40,0.20,1.0]})").empty());
+
+        const std::string swarm_json = CallMcpRawTextI19(srv, 3, "qa_run_autonomous_playtest_swarm",
+            R"({"world_count":6,"steps_per_world":15,"seed":2026,"max_fall_z_cm":-500})");
+        CHECK(ParseQaSwarmJson(swarm_json, t.swarm));
+        CHECK_EQ(t.swarm.worlds_run, 6);
+        CHECK_EQ(t.swarm.passed, 6);
+        CHECK_EQ(t.swarm.failed, 0);
+        CHECK_EQ(t.swarm.swarm_hash.size(), 64u);
+
+        const std::string comp_json = CallMcpRawTextI19(srv, 4, "scene_analyze_composition_and_lighting",
+            R"({"render_first":true})");
+        CHECK(ParseCompositionLightingJson(comp_json, t.comp));
+        CHECK_EQ(t.comp.width, 1280);
+        CHECK_EQ(t.comp.height, 720);
+        CHECK(srv.GetRenderer() && srv.GetRenderer()->ReadbackRGBA8(t.rgba, t.w, t.h));
+        CHECK_EQ(t.w, 1280);
+        CHECK_EQ(t.h, 720);
+        t.captured = true;
+        std::printf("  [Issue19] captured %s (%s) %dx%d luma=%.3f swarm=%s\n",
+                    t.label, t.comp.backend.c_str(), t.w, t.h,
+                    t.comp.mean_luminance, t.swarm.swarm_hash.substr(0, 12).c_str());
+        srv.Shutdown();
+    }
+
+    // Collect valid captures and compare against the first baseline (DX12 when available)
+    std::vector<const BackendCapture*> valid;
+    for (const auto& t : targets) {
+        if (t.captured) valid.push_back(&t);
+    }
+    CHECK(valid.size() >= 2u);
+    const BackendCapture* base = valid[0];
+    for (size_t i = 1; i < valid.size(); ++i) {
+        const BackendCapture* cand = valid[i];
+        CHECK(base->scatter_hash == cand->scatter_hash);
+        CHECK(base->swarm.swarm_hash == cand->swarm.swarm_hash);
+
+        const FVioVisualDiffMetrics diff = ComputeImageVisualDiff(
+            base->rgba.data(), cand->rgba.data(), base->w, base->h);
+        std::printf("  [Issue19 Diff] %s vs %s: ssim=%.4f psnr=%.2fdB mae=%.4f max_delta=%u valid=%d\n",
+                    base->label, cand->label, diff.ssim, diff.psnr_db, diff.mae, diff.max_delta,
+                    diff.valid ? 1 : 0);
+        CHECK(diff.valid);
+        CHECK(diff.ssim > 0.55);
+    }
 }

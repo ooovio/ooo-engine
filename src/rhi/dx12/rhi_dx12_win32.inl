@@ -670,6 +670,12 @@ public:
             const char* fw = std::getenv("OOO_DX12_FORCE_WARP");
             return fw && fw[0] == '1';
         }();
+        adapter_vendor_id_ = 0u;
+        dxr_tier_ = 0u;
+        is_warp_adapter_ = false;
+        last_rt_pass_enabled_ = false;
+        last_rt_internal_w_ = 0u;
+        last_rt_internal_h_ = 0u;
         ComPtr<IDXGIAdapter1> adapter;
         for (UINT i = 0;
              !force_warp && factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND;
@@ -679,6 +685,8 @@ public:
             if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { adapter.Reset(); continue; }
             if (SUCCEEDED(createD3D12Device(adapter.Get()))) {
                 device_name_ = WideToUtf8(desc.Description);
+                adapter_vendor_id_ = desc.VendorId;
+                is_warp_adapter_ = false;
                 break;
             }
             adapter.Reset();
@@ -688,8 +696,20 @@ public:
             if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) &&
                 SUCCEEDED(createD3D12Device(warp.Get()))) {
                 device_name_ = "Microsoft Basic Render Driver (D3D12 WARP)";
+                adapter_vendor_id_ = 0u;
+                is_warp_adapter_ = true;
             } else {
                 return false;
+            }
+        }
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
+            if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)))) {
+                if (opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1) {
+                    dxr_tier_ = 11u;
+                } else if (opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_0) {
+                    dxr_tier_ = 10u;
+                }
             }
         }
 
@@ -945,7 +965,8 @@ public:
             "DirectX 12 SM 6.5 RHI initialized on " + device_name_ + " (" +
             std::to_string(width_) + "x" + std::to_string(height_) +
             ", dxc=" + std::string(dxc_.IsReady() ? "YES" : "FALLBACK") +
-            ", dxr=" + std::string(SupportsHardwareRayTracing() ? "YES" : "NO") +
+            ", dxr_api=" + std::string(SupportsRayTracingApi() ? "YES" : "NO") +
+            ", dxr_hw=" + std::string(RayTracingAccelerationTierName(GetRayTracingCapabilities().acceleration_tier)) +
             ", mesh=" + std::string(SupportsMeshShaders() ? "YES" : "NO") +
             ", debug=" + std::string(debug_layer_enabled_ ? "YES" : "NO") +
             ", gbv=" + std::string(gbv_enabled_ ? "YES" : "NO") + ")");
@@ -3164,6 +3185,9 @@ public:
                                 rt_svgf_temporal_pso_ && rt_svgf_atrous_pso_ && svgf_cb_ring_ && rt_raw_tex_ &&
                                 rt_restir_hist_[0] && rt_restir_hist_[1] && rt_restir_spatial_tex_ &&
                                 rt_svgf_hist_[0] && rt_svgf_hist_[1] && rt_svgf_moments_[0] && rt_svgf_moments_[1] && rt_svgf_ping_tex_;
+            last_rt_pass_enabled_ = run_rt;
+            last_rt_internal_w_ = run_rt ? static_cast<uint32_t>(std::max(1, width_ / 4)) : 0u;
+            last_rt_internal_h_ = run_rt ? static_cast<uint32_t>(std::max(1, height_ / 4)) : 0u;
             if (run_rt) {
                 const int ts_rt = tsBegin("HardwareRayTracing");
                 const UINT rtw = static_cast<UINT>(std::max(1, width_ / 4));
@@ -5076,18 +5100,27 @@ public:
         return true;
     }
 
-    // ---- DXR 1.1 Hardware Ray Tracing (BLAS Build, Refit, and TLAS Build) ----
-    bool SupportsHardwareRayTracing() const override {
-        if (!initialized_ || !device_) return false;
-        D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
-        if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)))) {
-            return opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
-        }
-        return false;
+    // ---- DXR 1.1 Ray Tracing Capabilities (API vs Dedicated Hardware vs Active Pass) ----
+    GpuRayTracingCapabilities GetRayTracingCapabilities() const override {
+        GpuRayTracingProbeInput in{};
+        in.backend = RHIBackendType::DirectX12;
+        in.device_name = device_name_;
+        in.available = initialized_ && (device_ != nullptr);
+        in.api_supported = (dxr_tier_ >= 11u);
+        in.dxr_tier = dxr_tier_;
+        in.vendor_id = adapter_vendor_id_;
+        in.is_software_adapter = is_warp_adapter_;
+        return ClassifyRayTracingCapabilities(in);
+    }
+
+    void GetLastRayTracingPassInfo(bool& out_pass_enabled, uint32_t& out_internal_w, uint32_t& out_internal_h) const override {
+        out_pass_enabled = last_rt_pass_enabled_;
+        out_internal_w = last_rt_internal_w_;
+        out_internal_h = last_rt_internal_h_;
     }
 
     bool BuildRayTracingBLAS(const Uuid7& mesh_id) override {
-        if (!SupportsHardwareRayTracing()) return false;
+        if (!SupportsRayTracingApi()) return false;
         auto it = mesh_cache_.find(mesh_id);
         if (it == mesh_cache_.end() || !it->second.vb || !it->second.ib) return false;
         ComPtr<ID3D12Device5> dev5;
@@ -5139,7 +5172,7 @@ public:
     }
 
     bool RefitRayTracingBLAS(const Uuid7& mesh_id) override {
-        if (!SupportsHardwareRayTracing()) return false;
+        if (!SupportsRayTracingApi()) return false;
         auto it = mesh_cache_.find(mesh_id);
         auto bit = rt_blas_cache_.find(mesh_id);
         if (it == mesh_cache_.end() || !it->second.vb || !it->second.ib) return false;
@@ -5189,7 +5222,7 @@ public:
     }
 
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
-        if (!SupportsHardwareRayTracing() || instances.empty()) return false;
+        if (!SupportsRayTracingApi() || instances.empty()) return false;
         ComPtr<ID3D12Device5> dev5;
         ComPtr<ID3D12GraphicsCommandList4> cl4;
         if (FAILED(device_.As(&dev5)) || FAILED(cmd_list_.As(&cl4))) return false;
@@ -7734,6 +7767,12 @@ PSOut aux_skin_ps(VSOut i) {
     uint32_t taa_hist_idx_ = 0;
     bool taa_history_valid_ = false;
     bool rt_temporal_valid_ = false;
+    uint32_t adapter_vendor_id_ = 0u;
+    uint32_t dxr_tier_ = 0u;
+    bool is_warp_adapter_ = false;
+    bool last_rt_pass_enabled_ = false;
+    uint32_t last_rt_internal_w_ = 0u;
+    uint32_t last_rt_internal_h_ = 0u;
     uint32_t rt_restir_idx_ = 0;
     uint32_t rt_svgf_idx_ = 0;
     uint32_t rt_refl_ao_idx_ = 0;

@@ -23,6 +23,8 @@ struct FLightTypeCounts {
 struct FWorldLightInventory {
     FLightTypeCounts world{};         // All registered light components in world->SceneComponents
     FLightTypeCounts active_render{}; // Visible light components accepted within renderer pass limits
+    int              clustered_lights_mode   = 1;
+    bool             clustered_lights_active = false;
 };
 
 class Renderer {
@@ -31,9 +33,11 @@ public:
     static constexpr uint32_t kMaxRenderSkyLights         = 1u;
     static constexpr uint32_t kMaxRenderDirectPointLights = 16u;
     static constexpr uint32_t kMaxRenderDirectSpotLights  = 8u;
+    static constexpr uint32_t kMaxRenderLocalSpotShadows  = 4u;
     static constexpr uint32_t kMaxRenderRectLights        = 4u;
     static constexpr uint32_t kMaxRenderClusteredLights   = 1024u;
 
+    static bool ShouldUseClusteredLights(int cluster_mode, uint32_t clustered_light_count);
     static bool IsSceneComponentEffectivelyVisible(const USceneComponent* sc);
     static FWorldLightInventory InspectWorldLights(const UWorld* world);
 

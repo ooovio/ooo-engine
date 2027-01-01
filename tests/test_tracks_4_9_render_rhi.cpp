@@ -80,7 +80,7 @@ OOO_TEST(Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefit) 
     CHECK(dev->UploadStaticMesh(coat_id, cube_v.data(), static_cast<uint32_t>(cube_v.size()),
                                 cube_i.data(), static_cast<uint32_t>(cube_i.size()), 1u));
 
-    if (dev->SupportsHardwareRayTracing()) {
+    if (dev->SupportsRayTracingApi()) {
         CHECK(dev->BuildRayTracingBLAS(floor_id));
         CHECK(dev->BuildRayTracingBLAS(emissive_id));
         CHECK(dev->BuildRayTracingBLAS(coat_id));
@@ -227,7 +227,10 @@ OOO_TEST(Track9_DX12VulkanFullShaderParityAndCudaBvhRefitXpbdCloth) {
     const Uuid7 vk_mesh = Uuid7::New();
     CHECK(vk->UploadStaticMesh(vk_mesh, cv.data(), static_cast<uint32_t>(cv.size()),
                                ci.data(), static_cast<uint32_t>(ci.size()), 1u));
-    CHECK(vk->SupportsHardwareRayTracing());
+    const auto vk_rt_cap = vk->GetRayTracingCapabilities();
+    if (!vk_rt_cap.api_supported) {
+        CHECK(!vk_rt_cap.HasDedicatedAcceleration());
+    }
     CHECK(vk->BuildRayTracingBLAS(vk_mesh));
     CHECK(vk->RefitRayTracingBLAS(vk_mesh));
     RtInstanceDesc inst{};

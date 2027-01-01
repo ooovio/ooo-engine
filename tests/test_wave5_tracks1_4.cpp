@@ -740,7 +740,7 @@ OOO_TEST(Wave5_Track3b_HardwareRtGlossyReflectionsAndAreaSoftShadows) {
     OOO_SKIP_IF_NO_PLATFORM_GPU("Wave5_Track3b_HardwareRtGlossyReflectionsAndAreaSoftShadows");
     auto rhi = ooo_test::CreatePlatformTestRHIDevice();
     CHECK(rhi && rhi->Initialize(640, 360, true, nullptr));
-    CHECK(rhi->SupportsHardwareRayTracing());
+    CHECK(rhi->SupportsRayTracingApi());
 
     std::vector<GpuVertex> fv, sv, pv;
     std::vector<uint32_t> fi, si, pi;

@@ -265,6 +265,7 @@ struct CachedMeshBuffers {
     uint64_t last_drawn_frame = 0;
     uint64_t deform_revision = 0;
     uint64_t last_pose_morph_hash = 0;
+    FBox local_bounds;
     std::string dedup_key;
 };
 
@@ -276,8 +277,75 @@ struct CachedSkinnedAsset {
     uint64_t upload_revision = 0;
     uint64_t gpu_bytes = 0;
     bool use_16bit_indices = false;
+    FBox local_bounds;
     std::string dedup_key;
 };
+
+struct VsmCasterKey {
+    uint32_t actor_pick_id = 0;
+    Uuid7    mesh_id;
+    uint32_t first_index = 0;
+    uint32_t index_count = 0;
+    uint32_t ordinal = 0;
+    bool operator==(const VsmCasterKey& o) const {
+        return actor_pick_id == o.actor_pick_id && mesh_id == o.mesh_id &&
+               first_index == o.first_index && index_count == o.index_count && ordinal == o.ordinal;
+    }
+};
+
+struct VsmCasterKeyHash {
+    size_t operator()(const VsmCasterKey& k) const {
+        size_t h = static_cast<size_t>(k.actor_pick_id) * 14695981039346656037ULL;
+        h ^= std::hash<Uuid7>{}(k.mesh_id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (static_cast<size_t>(k.first_index) << 32) ^ static_cast<size_t>(k.index_count);
+        h ^= static_cast<size_t>(k.ordinal) * 1099511628211ULL;
+        return h;
+    }
+};
+
+struct VsmCasterRecord {
+    uint64_t state_hash = 0;
+    FBox world_bounds;
+    std::vector<FBox> instance_bounds;
+    std::vector<uint64_t> instance_hashes;
+};
+
+static inline void ExpandBoxPointMtl(FBox& box, const FVector& p) {
+    if (!box.IsValid) {
+        box.Min = p;
+        box.Max = p;
+        box.IsValid = true;
+    } else {
+        box.Min.X = std::min(box.Min.X, p.X);
+        box.Min.Y = std::min(box.Min.Y, p.Y);
+        box.Min.Z = std::min(box.Min.Z, p.Z);
+        box.Max.X = std::max(box.Max.X, p.X);
+        box.Max.Y = std::max(box.Max.Y, p.Y);
+        box.Max.Z = std::max(box.Max.Z, p.Z);
+    }
+}
+
+static inline FBox TransformLocalBoxMtl(const FBox& local, const GpuMat4& m) {
+    FBox out{};
+    if (!local.IsValid) return out;
+    const double xs[2] = {local.Min.X, local.Max.X};
+    const double ys[2] = {local.Min.Y, local.Max.Y};
+    const double zs[2] = {local.Min.Z, local.Max.Z};
+    for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                const double wx = static_cast<double>(m.m[0]) * xs[ix] + static_cast<double>(m.m[4]) * ys[iy] +
+                                  static_cast<double>(m.m[8]) * zs[iz] + static_cast<double>(m.m[12]);
+                const double wy = static_cast<double>(m.m[1]) * xs[ix] + static_cast<double>(m.m[5]) * ys[iy] +
+                                  static_cast<double>(m.m[9]) * zs[iz] + static_cast<double>(m.m[13]);
+                const double wz = static_cast<double>(m.m[2]) * xs[ix] + static_cast<double>(m.m[6]) * ys[iy] +
+                                  static_cast<double>(m.m[10]) * zs[iz] + static_cast<double>(m.m[14]);
+                ExpandBoxPointMtl(out, FVector(wx, wy, wz));
+            }
+        }
+    }
+    return out;
+}
 
 struct alignas(16) SdfGiUniformsGpu {
     float    bounds_min[4];       // xyz = SDF min cm, w = has_sdf (0/1)
@@ -1215,6 +1283,7 @@ public:
             vsm_frame_counter_ = 0;
             vsm_req_scratch_.clear();
             vsm_dirty_pages_.clear();
+            vsm_caster_cache_.clear();
             rt_tlas_ = nil;
             rt_instance_meta_buf_ = nil;
             rt_instance_meta_count_ = 0u;
@@ -2666,6 +2735,11 @@ public:
                 allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, entry.gpu_bytes);
             }
             entry.gpu_bytes = 0u;
+            FBox local_bb{};
+            for (uint32_t vi = 0; vi < vertex_count; ++vi) {
+                ExpandBoxPointMtl(local_bb, FVector(vertices[vi].pos[0], vertices[vi].pos[1], vertices[vi].pos[2]));
+            }
+            entry.local_bounds = local_bb;
 
             const bool use16 = (vertex_count <= 65535u);
             std::vector<uint16_t> idx16;
@@ -2753,6 +2827,11 @@ public:
                 allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, entry.gpu_bytes);
             }
             entry.gpu_bytes = 0u;
+            FBox local_bb{};
+            for (uint32_t vi = 0; vi < vertex_count; ++vi) {
+                ExpandBoxPointMtl(local_bb, FVector(base_verts[vi].pos[0], base_verts[vi].pos[1], base_verts[vi].pos[2]));
+            }
+            entry.local_bounds = local_bb;
 
             const bool use16 = (vertex_count <= 65535u);
             std::vector<uint16_t> idx16;
@@ -3541,6 +3620,40 @@ public:
                         delta_scratch_.push_back(zero_delta);
                     }
 
+                    // Issue #133: Compute tight CPU-side deformed local bounds (bones + morphs, zero GPU readback) for VSM invalidation.
+                    {
+                        FBox base_bb = sa.local_bounds;
+                        if (base_bb.IsValid) {
+                            double max_morph_pad = 0.0;
+                            for (uint32_t di = 0; di < dcnt; ++di) {
+                                const auto& d = delta_scratch_[doff + di];
+                                if (d.weight == 0.f) continue;
+                                const double mag = std::sqrt(
+                                    static_cast<double>(d.pos_delta[0]) * d.pos_delta[0] +
+                                    static_cast<double>(d.pos_delta[1]) * d.pos_delta[1] +
+                                    static_cast<double>(d.pos_delta[2]) * d.pos_delta[2]);
+                                if (mag > max_morph_pad) max_morph_pad = mag;
+                            }
+                            if (max_morph_pad > 0.0) {
+                                base_bb.Min -= FVector(max_morph_pad, max_morph_pad, max_morph_pad);
+                                base_bb.Max += FVector(max_morph_pad, max_morph_pad, max_morph_pad);
+                            }
+                            FBox deformed_bb{};
+                            if (bcnt > 0 && sd.bone_matrices) {
+                                for (uint32_t bi = 0; bi < bcnt; ++bi) {
+                                    FBox bxf = TransformLocalBoxMtl(base_bb, sd.bone_matrices[bi]);
+                                    if (bxf.IsValid) {
+                                        ExpandBoxPointMtl(deformed_bb, bxf.Min);
+                                        ExpandBoxPointMtl(deformed_bb, bxf.Max);
+                                    }
+                                }
+                            } else {
+                                deformed_bb = base_bb;
+                            }
+                            inst.local_bounds = deformed_bb;
+                        }
+                    }
+
                     // Hash current bone + morph payload to advance deform_revision only when pose actually changes
                     uint64_t pm_hash = 14695981039346656037ULL;
                     auto mixPm = [&](uint64_t v) { pm_hash ^= v; pm_hash *= 1099511628211ULL; };
@@ -3730,6 +3843,7 @@ public:
                                      static_cast<uint64_t>(pt_bytes) * (2ULL * kMaxFramesInFlight);
                     allocated_gpu_bytes_ += vsm_gpu_bytes_;
                     vsm_atlas_initialized_ = false;
+                    vsm_caster_cache_.clear();
                 }
                 ensureSlotBuf(slot.vsm_page_table_buf, pt_bytes);
                 if (!slot.vsm_page_req_buf || slot.vsm_page_req_buf.length < pt_bytes) {
@@ -3740,6 +3854,134 @@ public:
                 if (vsm_atlas_tex_ && slot.vsm_page_req_buf && slot.vsm_page_table_buf) {
                     vsm_.UpdateClipmaps(FVector(frame.camera_pos[0], frame.camera_pos[1], frame.camera_pos[2]),
                                         FVector(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]));
+
+                    // Issue #133: Track dynamic shadow casters (move, spawn, remove, visibility, instanced motion,
+                    // stationary skinned/morph deformation) and invalidate only affected VSM page footprints.
+                    {
+                        std::unordered_map<VsmCasterKey, VsmCasterRecord, VsmCasterKeyHash> cur_casters;
+                        cur_casters.reserve(draws.size());
+                        std::unordered_map<VsmCasterKey, uint32_t, VsmCasterKeyHash> dup_ordinals;
+                        for (const auto& item : draws) {
+                            if (item.translucent || !item.cast_shadow || !item.in_shadow_range) continue;
+                            CachedMeshBuffers* mb = ResolveMesh(item);
+                            if (!mb || !mb->vbuf || !mb->ibuf) continue;
+                            VsmCasterKey base_key{item.actor_pick_id, item.mesh_id, item.first_index, item.index_count, 0u};
+                            const uint32_t ord = dup_ordinals[base_key]++;
+                            base_key.ordinal = ord;
+
+                            uint64_t ch = 14695981039346656037ULL;
+                            auto mixC = [&](uint64_t v) { ch ^= v; ch *= 1099511628211ULL; };
+                            uint64_t mw[8];
+                            std::memcpy(mw, item.uniforms.model.m, sizeof(mw));
+                            for (int w = 0; w < 8; ++w) mixC(mw[w]);
+                            mixC(item.geometry_revision);
+                            mixC(mb->deform_revision);
+                            mixC(mb->bound_asset_revision);
+                            mixC((static_cast<uint64_t>(mb->vcount) << 32) | mb->icount);
+                            uint32_t clip_bits = 0;
+                            std::memcpy(&clip_bits, &item.opacity_mask_clip, sizeof(clip_bits));
+                            mixC((static_cast<uint64_t>(item.masked ? 1u : 0u) << 32) | clip_bits);
+                            if (item.masked) {
+                                mixC(static_cast<uint64_t>(std::hash<Uuid7>{}(item.texture_id)));
+                                mixC(static_cast<uint64_t>(std::hash<Uuid7>{}(item.custom_texture_ids[0])));
+                            }
+                            mixC(static_cast<uint64_t>(item.instance_count));
+
+                            VsmCasterRecord rec{};
+                            const bool is_inst = (item.instance_models != nullptr && item.instance_count > 1);
+                            if (is_inst) {
+                                const bool track_per_inst = (item.instance_count <= 256u);
+                                if (track_per_inst) {
+                                    rec.instance_bounds.reserve(item.instance_count);
+                                    rec.instance_hashes.reserve(item.instance_count);
+                                }
+                                for (uint32_t ii = 0; ii < item.instance_count; ++ii) {
+                                    uint64_t imw[8];
+                                    std::memcpy(imw, item.instance_models[ii].m, sizeof(imw));
+                                    uint64_t ih = 14695981039346656037ULL;
+                                    for (int w = 0; w < 8; ++w) {
+                                        mixC(imw[w]);
+                                        ih ^= imw[w];
+                                        ih *= 1099511628211ULL;
+                                    }
+                                    ih ^= item.geometry_revision;
+                                    ih *= 1099511628211ULL;
+                                    FBox ibb = TransformLocalBoxMtl(mb->local_bounds, item.instance_models[ii]);
+                                    if (!ibb.IsValid) {
+                                        const FVector p(item.instance_models[ii].m[12], item.instance_models[ii].m[13], item.instance_models[ii].m[14]);
+                                        const double r = (item.bound_radius > 0.f) ? static_cast<double>(item.bound_radius) : 100.0;
+                                        ibb = FBox(p - FVector(r, r, r), p + FVector(r, r, r));
+                                    }
+                                    ExpandBoxPointMtl(rec.world_bounds, ibb.Min);
+                                    ExpandBoxPointMtl(rec.world_bounds, ibb.Max);
+                                    if (track_per_inst) {
+                                        rec.instance_bounds.push_back(ibb);
+                                        rec.instance_hashes.push_back(ih);
+                                    }
+                                }
+                            } else {
+                                FBox wb = TransformLocalBoxMtl(mb->local_bounds, item.uniforms.model);
+                                if (item.bound_radius > 0.0f && (!wb.IsValid || mb->is_skinned_inst)) {
+                                    const FVector o(item.bound_origin[0], item.bound_origin[1], item.bound_origin[2]);
+                                    const double r = static_cast<double>(item.bound_radius);
+                                    ExpandBoxPointMtl(wb, o - FVector(r, r, r));
+                                    ExpandBoxPointMtl(wb, o + FVector(r, r, r));
+                                }
+                                if (!wb.IsValid) {
+                                    const FVector p(item.uniforms.model.m[12], item.uniforms.model.m[13], item.uniforms.model.m[14]);
+                                    wb = FBox(p - FVector(100.0, 100.0, 100.0), p + FVector(100.0, 100.0, 100.0));
+                                }
+                                rec.world_bounds = wb;
+                            }
+                            rec.state_hash = ch;
+                            cur_casters.emplace(base_key, std::move(rec));
+                        }
+
+                        if (vsm_atlas_initialized_) {
+                            // 1. Removed casters (destroyed / hidden / cast_shadow disabled)
+                            for (const auto& [k, prev] : vsm_caster_cache_) {
+                                if (cur_casters.find(k) == cur_casters.end()) {
+                                    if (!prev.instance_bounds.empty()) {
+                                        for (const auto& ibb : prev.instance_bounds) vsm_.InvalidateRegion(ibb);
+                                    } else {
+                                        vsm_.InvalidateRegion(prev.world_bounds);
+                                    }
+                                }
+                            }
+                            // 2. Spawned or modified casters
+                            for (const auto& [k, cur] : cur_casters) {
+                                auto pit = vsm_caster_cache_.find(k);
+                                if (pit == vsm_caster_cache_.end()) {
+                                    if (!cur.instance_bounds.empty()) {
+                                        for (const auto& ibb : cur.instance_bounds) vsm_.InvalidateRegion(ibb);
+                                    } else {
+                                        vsm_.InvalidateRegion(cur.world_bounds);
+                                    }
+                                } else if (pit->second.state_hash != cur.state_hash) {
+                                    const auto& prev = pit->second;
+                                    if (!prev.instance_hashes.empty() && !cur.instance_hashes.empty()) {
+                                        const size_t nmin = std::min(prev.instance_hashes.size(), cur.instance_hashes.size());
+                                        for (size_t ii = 0; ii < nmin; ++ii) {
+                                            if (prev.instance_hashes[ii] != cur.instance_hashes[ii]) {
+                                                vsm_.InvalidateRegion(prev.instance_bounds[ii]);
+                                                vsm_.InvalidateRegion(cur.instance_bounds[ii]);
+                                            }
+                                        }
+                                        for (size_t ii = nmin; ii < prev.instance_bounds.size(); ++ii) {
+                                            vsm_.InvalidateRegion(prev.instance_bounds[ii]);
+                                        }
+                                        for (size_t ii = nmin; ii < cur.instance_bounds.size(); ++ii) {
+                                            vsm_.InvalidateRegion(cur.instance_bounds[ii]);
+                                        }
+                                    } else {
+                                        vsm_.InvalidateRegion(prev.world_bounds);
+                                        vsm_.InvalidateRegion(cur.world_bounds);
+                                    }
+                                }
+                            }
+                        }
+                        vsm_caster_cache_ = std::move(cur_casters);
+                    }
                     uint32_t page_cap = vsm_atlas_initialized_ ? 12u : 32u;
                     if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.MaxPagesPerFrame"))) {
                         page_cap = static_cast<uint32_t>(std::clamp(cv->GetInt(), 1, 64));
@@ -3907,7 +4149,7 @@ public:
             }
             markPass("VirtualShadowMaps", tp);
 
-            // Compute lightweight shadow-caster signature for static shadow map caching
+            // Compute lightweight shadow-caster signature for static shadow map caching (Issue #133: includes deformation, revision, and instances)
             uint64_t shadow_caster_sig = 14695981039346656037ULL ^ static_cast<uint64_t>(mesh_cache_.size());
             {
                 auto mixU64 = [&](uint64_t v) {
@@ -3915,8 +4157,15 @@ public:
                     shadow_caster_sig *= 1099511628211ULL;
                 };
                 for (const auto& item : draws) {
-                    if (item.translucent || !item.cast_shadow) continue;
+                    if (item.translucent || !item.cast_shadow || !item.in_shadow_range) continue;
                     mixU64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.mesh_id)));
+                    mixU64(item.geometry_revision);
+                    mixU64((static_cast<uint64_t>(item.first_index) << 32) | item.index_count);
+                    if (CachedMeshBuffers* mb = ResolveMesh(item)) {
+                        mixU64(mb->deform_revision);
+                        mixU64(mb->bound_asset_revision);
+                        mixU64((static_cast<uint64_t>(mb->vcount) << 32) | mb->icount);
+                    }
                     uint64_t mwords[8];
                     std::memcpy(mwords, item.uniforms.model.m, sizeof(mwords));
                     for (int w = 0; w < 8; ++w) mixU64(mwords[w]);
@@ -3925,8 +4174,16 @@ public:
                     mixU64((static_cast<uint64_t>(item.masked ? 1u : 0u) << 32) | clip_bits);
                     if (item.masked) {
                         mixU64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.texture_id)));
+                        mixU64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.custom_texture_ids[0])));
                     }
                     mixU64(static_cast<uint64_t>(item.instance_count));
+                    if (item.instance_models != nullptr && item.instance_count > 1) {
+                        for (uint32_t ii = 0; ii < item.instance_count; ++ii) {
+                            uint64_t imw[8];
+                            std::memcpy(imw, item.instance_models[ii].m, sizeof(imw));
+                            for (int w = 0; w < 8; ++w) mixU64(imw[w]);
+                        }
+                    }
                 }
             }
 
@@ -8839,6 +9096,7 @@ private:
     id<MTLBuffer> vsm_page_req_buf_ = nil;
     id<MTLBuffer> dummy_vsm_page_table_buf_ = nil;
     FVioVirtualShadowMap vsm_;
+    std::unordered_map<VsmCasterKey, VsmCasterRecord, VsmCasterKeyHash> vsm_caster_cache_;
     std::vector<uint32_t> vsm_req_scratch_;
     std::vector<FVioVsmDirtyPage> vsm_dirty_pages_;
     uint64_t vsm_gpu_bytes_ = 0;

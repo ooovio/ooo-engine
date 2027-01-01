@@ -2681,7 +2681,8 @@ static float SampleVirtualShadowMap(float3 world_pos, float3 world_normal, float
     uint vpx = min((uint)(vuv.x * 128.0), 127u);
     uint vpy = min((uint)(vuv.y * 128.0), 127u);
     uint packed = g_vsm_page_table.Load(int3(vpx, level * 128u + vpy, 0));
-    if ((packed & 0x00010000u) == 0u) {
+    // Issue #133: Require Resident (0x10000) AND NOT Dirty (0x20000); revoked/dirty pages fall back cleanly to CSM.
+    if ((packed & 0x00030000u) != 0x00010000u) {
         return SampleCascadeShadowPCF(world_pos, world_normal, dist_cm, ndl);
     }
 

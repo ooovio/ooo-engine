@@ -1013,6 +1013,7 @@ public:
             MTLSamplerDescriptor* clsd = [[MTLSamplerDescriptor alloc] init];
             clsd.minFilter = MTLSamplerMinMagFilterLinear;
             clsd.magFilter = MTLSamplerMinMagFilterLinear;
+            clsd.mipFilter = MTLSamplerMipFilterLinear;
             clsd.sAddressMode = MTLSamplerAddressModeClampToEdge;
             clsd.tAddressMode = MTLSamplerAddressModeClampToEdge;
             clamp_linear_sampler_ = [device_ newSamplerStateWithDescriptor:clsd];
@@ -1020,6 +1021,7 @@ public:
             MTLSamplerDescriptor* cnsd = [[MTLSamplerDescriptor alloc] init];
             cnsd.minFilter = MTLSamplerMinMagFilterNearest;
             cnsd.magFilter = MTLSamplerMinMagFilterNearest;
+            cnsd.mipFilter = MTLSamplerMipFilterNearest;
             cnsd.sAddressMode = MTLSamplerAddressModeClampToEdge;
             cnsd.tAddressMode = MTLSamplerAddressModeClampToEdge;
             clamp_nearest_sampler_ = [device_ newSamplerStateWithDescriptor:cnsd];

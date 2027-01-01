@@ -1807,6 +1807,13 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         std::ostringstream ss;
         ss << "{\"ok\":true,\"import_id\":\"" << res.import_id.ToString()
            << "\",\"static_mesh_ids\":[";
+        UMaterialInterface* fallback_mat = nullptr;
+        for (UMaterialInterface* cand : res.materials) {
+            if (cand) {
+                fallback_mat = cand;
+                break;
+            }
+        }
         std::vector<Uuid7> spawned_actors;
         for (size_t i = 0; i < res.static_meshes.size(); ++i) {
             if (i > 0) ss << ",";
@@ -1817,7 +1824,26 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
                 AActor* a = world_->SpawnActor<AActor>();
                 auto* smc = NewObject<UStaticMeshComponent>(a, TEXT("ImportedMesh"));
                 smc->SetStaticMesh(sm);
-                if (!res.materials.empty()) smc->SetMaterial(0, res.materials[0]);
+                if (fallback_mat) {
+                    const auto* rd = sm->GetRenderData();
+                    const bool has_sections = (rd && !rd->LODResources.IsEmpty() && !rd->LODResources[0].Sections.IsEmpty());
+                    if (has_sections) {
+                        for (const auto& sec : rd->LODResources[0].Sections) {
+                            const int32 slot = static_cast<int32>(sec.MaterialIndex);
+                            if (!smc->GetMaterial(slot)) {
+                                smc->SetMaterial(slot, fallback_mat);
+                            }
+                        }
+                    } else if (sm->StaticMaterials.IsEmpty()) {
+                        smc->SetMaterial(0, fallback_mat);
+                    } else {
+                        for (int32 slot = 0; slot < sm->StaticMaterials.Num(); ++slot) {
+                            if (!smc->GetMaterial(slot)) {
+                                smc->SetMaterial(slot, fallback_mat);
+                            }
+                        }
+                    }
+                }
                 smc->RegisterComponent();
                 a->RootComponent = smc;
                 a->SetActorLocation(spawn_loc);

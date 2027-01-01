@@ -198,7 +198,7 @@ OOO_TEST(XPlat_HlslDx12CudaCbufferAndWinLinuxPortabilityAudit) {
     CHECK_EQ(sizeof(GpuPointShadowInfo), 144u);
     CHECK_EQ(sizeof(GpuCustomMaterialParams), 512u);
     CHECK_EQ(sizeof(GpuMpcUniforms), 1024u);
-    CHECK_EQ(sizeof(GpuFrameConstants), 2240u);
+    CHECK_EQ(sizeof(GpuFrameConstants), 2304u);
     CHECK_EQ(sizeof(BVHNode), 32u);
 
     auto readAll = [](const std::string& rel) -> std::string {

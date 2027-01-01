@@ -77,6 +77,10 @@ struct GpuFrameConstants {
     float4        pp_fade_color;
     float4        reflection_probe;
     float4        gi_sh[4];
+    float4        prev_camera_pos;
+    float4        proj_depth_params;
+    float4        curr_eye_clip;
+    float4        prev_eye_clip;
 };
 
 struct GpuDrawUniforms {
@@ -465,6 +469,42 @@ static float3 ReconstructWorldPos(float2 uv, float depth) {
     return wp.xyz / max(abs(wp.w), 1e-5);
 }
 
+// Issue #106: Camera-relative translated world projection + exact eye-depth clip Z (DX12 HLSL parity with Metal).
+// Under #pragma pack_matrix(column_major), HLSL matrix indexing m[row][col] is still row-indexed, so
+// column 3 (world translation) is float3(model[0][3], model[1][3], model[2][3]).
+static float4 ProjectCameraRelativeOffset(float3 rel_pos, float4x4 vp,
+                                          float sz, float near_eq, float4 eye_clip) {
+    float4 rel_clip = mul(vp, float4(rel_pos, 0.0));
+    if (abs(sz) > 1e-6) {
+        return float4(rel_clip.x, rel_clip.y, (rel_clip.w - near_eq) * sz, rel_clip.w);
+    }
+    return rel_clip + eye_clip;
+}
+
+static float3 ComputeModelVertexCameraRelative(float4x4 model, float3 local_pos, float3 eye) {
+    float3 origin_rel = float3(model[0][3], model[1][3], model[2][3]) - eye;
+    float3 local_off  = mul((float3x3)model, local_pos);
+    return origin_rel + local_off;
+}
+
+static float4 ProjectModelVertexCurrCameraRelative(float4x4 model, float3 local_pos) {
+    float3 rel_pos = ComputeModelVertexCameraRelative(model, local_pos, g_frame.camera_pos.xyz);
+    return ProjectCameraRelativeOffset(rel_pos, g_frame.view_proj,
+                                       g_frame.proj_depth_params.x, g_frame.proj_depth_params.y, g_frame.curr_eye_clip);
+}
+
+static float4 ProjectModelVertexPrevCameraRelative(float4x4 model, float3 local_pos) {
+    float3 rel_pos = ComputeModelVertexCameraRelative(model, local_pos, g_frame.prev_camera_pos.xyz);
+    return ProjectCameraRelativeOffset(rel_pos, g_frame.prev_view_proj,
+                                       g_frame.proj_depth_params.z, g_frame.proj_depth_params.w, g_frame.prev_eye_clip);
+}
+
+static float4 ProjectWorldPosPrevCameraRelative(float3 wp) {
+    float3 rel_pos = wp - g_frame.prev_camera_pos.xyz;
+    return ProjectCameraRelativeOffset(rel_pos, g_frame.prev_view_proj,
+                                       g_frame.proj_depth_params.z, g_frame.proj_depth_params.w, g_frame.prev_eye_clip);
+}
+
 static float3 RgbToYCoCg(float3 c) {
     return float3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
                   0.5 * c.r - 0.5 * c.b,
@@ -847,7 +887,7 @@ struct PbrVSOut {
 
 PbrVSOut pbr_vs(PbrVSIn input) {
     float4 wp = mul(g_draw.model, float4(input.pos, 1.0));
-    float4 clip = mul(g_frame.view_proj, wp);
+    float4 clip = ProjectModelVertexCurrCameraRelative(g_draw.model, input.pos);
     float3 ln = normalize(input.normal.xyz);
     uint pt = (uint)((int)round(input.normal.w * 32767.0) & 0xFFFF);
     float4 lt = UnpackTangentFromNormal(ln, pt);
@@ -860,14 +900,14 @@ PbrVSOut pbr_vs(PbrVSIn input) {
     o.uv = float2(input.u, input.v);
     o.color = input.color;
     o.cur_clip = clip;
-    o.prev_clip = mul(g_frame.prev_view_proj, wp);
+    o.prev_clip = ProjectModelVertexPrevCameraRelative(g_draw.model, input.pos);
     return o;
 }
 
 PbrVSOut pbr_instanced_vs(PbrVSIn input, uint iid : SV_InstanceID) {
     float4x4 m = g_instance_models[iid];
     float4 wp = mul(m, float4(input.pos, 1.0));
-    float4 clip = mul(g_frame.view_proj, wp);
+    float4 clip = ProjectModelVertexCurrCameraRelative(m, input.pos);
     float3 ln = normalize(input.normal.xyz);
     uint pt = (uint)((int)round(input.normal.w * 32767.0) & 0xFFFF);
     float4 lt = UnpackTangentFromNormal(ln, pt);
@@ -880,7 +920,7 @@ PbrVSOut pbr_instanced_vs(PbrVSIn input, uint iid : SV_InstanceID) {
     o.uv = float2(input.u, input.v);
     o.color = input.color;
     o.cur_clip = clip;
-    o.prev_clip = mul(g_frame.prev_view_proj, wp);
+    o.prev_clip = ProjectModelVertexPrevCameraRelative(m, input.pos);
     return o;
 }
 
@@ -1849,7 +1889,7 @@ TaaTonemapOut taa_tonemap_mrt_ps(SkyVSOut input) {
         float reproj_d = d;
         if (d < 0.9998) {
             float3 wp = ReconstructWorldPos(input.uv, d);
-            float4 prev_clip = mul(g_frame.prev_view_proj, float4(wp, 1.0));
+            float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp);
             prev_uv = prev_clip.xy / max(abs(prev_clip.w), 1e-4) * float2(0.5, -0.5) + 0.5;
             reproj_d = prev_clip.z / max(abs(prev_clip.w), 1e-4);
         }
@@ -2252,7 +2292,7 @@ void meshlet_ms(uint mg_id : SV_GroupID, uint tid : SV_GroupIndex,
     if (tid < vcnt) {
         GpuVertex v = g_meshlet_vbuf_srv[g_meshlet_vidx_srv[m.vertex_offset + tid]];
         float4 wp = mul(g_draw.model, float4(v.pos, 1.0));
-        float4 clip = mul(g_frame.view_proj, wp);
+        float4 clip = ProjectModelVertexCurrCameraRelative(g_draw.model, v.pos);
         float3 ln = normalize(UnpackNormalSNorm16(v.normal_packed));
         float4 lt = UnpackTangentFromNormal(ln, v.normal_packed.y >> 16u);
         PbrVSOut o;
@@ -2265,7 +2305,7 @@ void meshlet_ms(uint mg_id : SV_GroupID, uint tid : SV_GroupIndex,
         o.color = float4((v.color_rgba8 & 255u) / 255.0, ((v.color_rgba8 >> 8) & 255u) / 255.0,
                          ((v.color_rgba8 >> 16) & 255u) / 255.0, ((v.color_rgba8 >> 24) & 255u) / 255.0);
         o.cur_clip = clip;
-        o.prev_clip = mul(g_frame.prev_view_proj, wp);
+        o.prev_clip = ProjectModelVertexPrevCameraRelative(g_draw.model, v.pos);
         verts[tid] = o;
     }
     for (uint t = tid; t < tcnt; t += 64u) {
@@ -2523,17 +2563,21 @@ static float3 EvalProceduralWPO(float3 world_pos, float3 local_pos, float weight
 }
 
 PbrVSOut pbr_wpo_vs(PbrVSIn input) {
-    float4 wp_base = mul(g_draw.model, float4(input.pos, 1.0));
+    float3 model_origin = float3(g_draw.model[0][3], g_draw.model[1][3], g_draw.model[2][3]);
+    float3 local_off = mul((float3x3)g_draw.model, input.pos);
+    float3 wp_base_xyz = model_origin + local_off;
     float wpo_weight = saturate(input.color.a);
     float cur_t = g_frame.camera_pos.w;
     float prev_dt = (g_wpo_params.w > 1e-5) ? g_wpo_params.w : (1.0 / 60.0);
 
-    float3 wpo_cur = EvalProceduralWPO(wp_base.xyz, input.pos, wpo_weight, cur_t);
-    float3 wpo_prev = EvalProceduralWPO(wp_base.xyz, input.pos, wpo_weight, cur_t - prev_dt);
+    float3 wpo_cur = EvalProceduralWPO(wp_base_xyz, input.pos, wpo_weight, cur_t);
+    float3 wpo_prev = EvalProceduralWPO(wp_base_xyz, input.pos, wpo_weight, cur_t - prev_dt);
 
-    float4 wp = float4(wp_base.xyz + wpo_cur, 1.0);
-    float4 prev_wp = float4(wp_base.xyz + wpo_prev, 1.0);
-    float4 clip = mul(g_frame.view_proj, wp);
+    float3 rel_cur = (model_origin - g_frame.camera_pos.xyz) + (local_off + wpo_cur);
+    float3 rel_prev = (model_origin - g_frame.prev_camera_pos.xyz) + (local_off + wpo_prev);
+    float4 wp = float4(wp_base_xyz + wpo_cur, 1.0);
+    float4 clip = ProjectCameraRelativeOffset(rel_cur, g_frame.view_proj,
+                                              g_frame.proj_depth_params.x, g_frame.proj_depth_params.y, g_frame.curr_eye_clip);
 
     float3 ln = normalize(input.normal.xyz);
     uint pt = (uint)((int)round(input.normal.w * 32767.0) & 0xFFFF);
@@ -2550,7 +2594,8 @@ PbrVSOut pbr_wpo_vs(PbrVSIn input) {
     o.uv = float2(input.u, input.v);
     o.color = input.color;
     o.cur_clip = clip;
-    o.prev_clip = mul(g_frame.prev_view_proj, prev_wp);
+    o.prev_clip = ProjectCameraRelativeOffset(rel_prev, g_frame.prev_view_proj,
+                                              g_frame.proj_depth_params.z, g_frame.proj_depth_params.w, g_frame.prev_eye_clip);
     return o;
 }
 
@@ -3061,7 +3106,7 @@ void rt_refl_ao_denoise_cs(uint3 gid : SV_DispatchThreadID) {
 
     // Temporal accumulation with depth + normal validation
     float3 wp = ReconstructWorldPos(cuv, c_d);
-    float4 prev_clip = mul(g_frame.prev_view_proj, float4(wp, 1.0));
+    float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp);
     float2 prev_uv = (prev_clip.xy / max(abs(prev_clip.w), 1e-4)) * float2(0.5, -0.5) + 0.5;
     float out_ao = cur_ao;
     float3 out_refl = cur_refl;
@@ -3107,7 +3152,7 @@ void rt_restir_temporal_cs(uint3 gid : SV_DispatchThreadID) {
 
     float3 N = normalize(cur_nr.xyz * 2.0 - 1.0);
     float3 wp = ReconstructWorldPos(uv, cur_d);
-    float4 prev_clip = mul(g_frame.prev_view_proj, float4(wp, 1.0));
+    float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp);
     float2 prev_uv = (prev_clip.xy / max(abs(prev_clip.w), 1e-4)) * float2(0.5, -0.5) + 0.5;
     float3 res_rad = FireflySoftClampHlsl(cur_r.rgb, 1.6, 3.6);
     float p_cur = max(dot(res_rad, float3(0.2126, 0.7152, 0.0722)), 0.01);
@@ -3195,7 +3240,7 @@ void rt_svgf_temporal_cs(uint3 gid : SV_DispatchThreadID) {
 
     float3 cur_n = normalize(cur_nr.xyz * 2.0 - 1.0);
     float3 wp = ReconstructWorldPos(uv, cur_d);
-    float4 prev_clip = mul(g_frame.prev_view_proj, float4(wp, 1.0));
+    float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp);
     float2 prev_uv = (prev_clip.xy / max(abs(prev_clip.w), 1e-4)) * float2(0.5, -0.5) + 0.5;
 
     float luma = dot(cur_in.rgb, float3(0.2126, 0.7152, 0.0722));
@@ -3468,8 +3513,7 @@ struct PickVelMRTOut {
 PickVelMRTOut pick_vel_mrt_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
     PbrMRTOut base = pbr_mrt_ps(input, is_front);
     float2 cur_ndc = input.cur_clip.xy / max(abs(input.cur_clip.w), 1e-4);
-    float4 prev_clip = mul(g_frame.prev_view_proj, float4(input.world_pos, 1.0));
-    float2 prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 1e-4);
+    float2 prev_ndc = input.prev_clip.xy / max(abs(input.prev_clip.w), 1e-4);
     PickVelMRTOut o;
     o.hdr_color = base.hdr_color;
     o.normal_rough = base.normal_rough;
@@ -4052,6 +4096,8 @@ cbuffer VisBufCB : register(b23) {
     float4   g_vb_frustum_planes[6]; // inward-pointing normalized world-space frustum planes
     uint4    g_vb_bindless_indices;  // x=draws_srv, y=tasks_srv, z=meshlets_srv, w=mverts_srv
     uint4    g_vb_bindless_indices2; // x=mtris_srv, y=verts_srv, z=max_tasks, w=total_candidate_meshlets
+    float4   g_vb_proj_depth_params; // x=curr_sz, y=curr_near_eq, z=jitter_x, w=jitter_y
+    float4   g_vb_eye_clip;          // exact curr_eye_clip for arbitrary projections
 };
 
 StructuredBuffer<VisBufDrawDescHlsl> g_vb_draws    : register(t51);
@@ -4160,16 +4206,19 @@ static void VisBufSwRasterImpl(uint tg_id, uint tid,
         uint v0 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i0];
         uint v1 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i1];
         uint v2 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i2];
-        float3 wp0 = mul(d.model, float4(verts_buf[v0].pos_u.xyz, 1.0)).xyz;
-        float3 wp1 = mul(d.model, float4(verts_buf[v1].pos_u.xyz, 1.0)).xyz;
-        float3 wp2 = mul(d.model, float4(verts_buf[v2].pos_u.xyz, 1.0)).xyz;
-        float3 fn = cross(wp1 - wp0, wp2 - wp0);
-        if (dot(fn, g_vb_cam_pos.xyz - wp0) <= 0.0) continue;
+        float3 rel0 = ComputeModelVertexCameraRelative(d.model, verts_buf[v0].pos_u.xyz, g_vb_cam_pos.xyz);
+        float3 rel1 = ComputeModelVertexCameraRelative(d.model, verts_buf[v1].pos_u.xyz, g_vb_cam_pos.xyz);
+        float3 rel2 = ComputeModelVertexCameraRelative(d.model, verts_buf[v2].pos_u.xyz, g_vb_cam_pos.xyz);
+        float3 fn = cross(rel1 - rel0, rel2 - rel0);
+        if (dot(fn, -rel0) <= 0.0) continue;
 
-        float4 c0 = mul(g_vb_view_proj, float4(wp0, 1.0));
-        float4 c1 = mul(g_vb_view_proj, float4(wp1, 1.0));
-        float4 c2 = mul(g_vb_view_proj, float4(wp2, 1.0));
+        float4 c0 = ProjectCameraRelativeOffset(rel0, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
+        float4 c1 = ProjectCameraRelativeOffset(rel1, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
+        float4 c2 = ProjectCameraRelativeOffset(rel2, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
         if (c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4) continue;
+        c0.xy += g_vb_proj_depth_params.zw * c0.w;
+        c1.xy += g_vb_proj_depth_params.zw * c1.w;
+        c2.xy += g_vb_proj_depth_params.zw * c2.w;
         float3 ndc0 = c0.xyz / c0.w;
         float3 ndc1 = c1.xyz / c1.w;
         float3 ndc2 = c2.xyz / c2.w;
@@ -4217,7 +4266,7 @@ static void VisBufSwRasterImpl(uint tg_id, uint tid,
             uint row_base = uint(py) * g_vb_dims_counts.x;
             for (int px = min_x; px <= max_x; ++px) {
                 if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z >= 0.0 && z <= 1.0) {
-                    uint dz = uint(z * 16777215.0);
+                    uint dz = asuint((z == 0.0) ? 0.0 : z);
                     uint pix = row_base + uint(px);
                     if (dz < g_vb_sw_depth[pix]) {
                         uint prev = 0xFFFFFFFFu;
@@ -4255,12 +4304,15 @@ static void VisBufSwRasterImpl(uint tg_id, uint tid,
         uint v0 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i0];
         uint v1 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i1];
         uint v2 = d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + i2];
-        float3 wp0 = mul(d.model, float4(verts_buf[v0].pos_u.xyz, 1.0)).xyz;
-        float3 wp1 = mul(d.model, float4(verts_buf[v1].pos_u.xyz, 1.0)).xyz;
-        float3 wp2 = mul(d.model, float4(verts_buf[v2].pos_u.xyz, 1.0)).xyz;
-        float4 c0 = mul(g_vb_view_proj, float4(wp0, 1.0));
-        float4 c1 = mul(g_vb_view_proj, float4(wp1, 1.0));
-        float4 c2 = mul(g_vb_view_proj, float4(wp2, 1.0));
+        float3 rel0 = ComputeModelVertexCameraRelative(d.model, verts_buf[v0].pos_u.xyz, g_vb_cam_pos.xyz);
+        float3 rel1 = ComputeModelVertexCameraRelative(d.model, verts_buf[v1].pos_u.xyz, g_vb_cam_pos.xyz);
+        float3 rel2 = ComputeModelVertexCameraRelative(d.model, verts_buf[v2].pos_u.xyz, g_vb_cam_pos.xyz);
+        float4 c0 = ProjectCameraRelativeOffset(rel0, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
+        float4 c1 = ProjectCameraRelativeOffset(rel1, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
+        float4 c2 = ProjectCameraRelativeOffset(rel2, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
+        c0.xy += g_vb_proj_depth_params.zw * c0.w;
+        c1.xy += g_vb_proj_depth_params.zw * c1.w;
+        c2.xy += g_vb_proj_depth_params.zw * c2.w;
         float3 ndc0 = c0.xyz / c0.w;
         float3 ndc1 = c1.xyz / c1.w;
         float3 ndc2 = c2.xyz / c2.w;
@@ -4289,7 +4341,7 @@ static void VisBufSwRasterImpl(uint tg_id, uint tid,
             if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
                 float z = w0 * ndc0.z + w1 * ndc1.z + w2 * ndc2.z;
                 if (z >= 0.0 && z <= 1.0) {
-                    uint dz = uint(z * 16777215.0);
+                    uint dz = asuint((z == 0.0) ? 0.0 : z);
                     uint pix = uint(py) * g_vb_dims_counts.x + uint(px);
                     if (dz < g_vb_sw_depth[pix]) {
                         uint prev = 0xFFFFFFFFu;
@@ -4366,12 +4418,15 @@ static void VisBufShadeImpl(uint3 gid,
     VisBufVertexHlsl gv1 = verts_buf[d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + mtris_buf[tb + 1u]]];
     VisBufVertexHlsl gv2 = verts_buf[d.mesh_offsets.x + mverts_buf[d.mesh_offsets.z + m.vertex_offset + mtris_buf[tb + 2u]]];
 
-    float3 wp0 = mul(d.model, float4(gv0.pos_u.xyz, 1.0)).xyz;
-    float3 wp1 = mul(d.model, float4(gv1.pos_u.xyz, 1.0)).xyz;
-    float3 wp2 = mul(d.model, float4(gv2.pos_u.xyz, 1.0)).xyz;
-    float4 c0 = mul(g_vb_view_proj, float4(wp0, 1.0));
-    float4 c1 = mul(g_vb_view_proj, float4(wp1, 1.0));
-    float4 c2 = mul(g_vb_view_proj, float4(wp2, 1.0));
+    float3 rel0 = ComputeModelVertexCameraRelative(d.model, gv0.pos_u.xyz, g_vb_cam_pos.xyz);
+    float3 rel1 = ComputeModelVertexCameraRelative(d.model, gv1.pos_u.xyz, g_vb_cam_pos.xyz);
+    float3 rel2 = ComputeModelVertexCameraRelative(d.model, gv2.pos_u.xyz, g_vb_cam_pos.xyz);
+    float4 c0 = ProjectCameraRelativeOffset(rel0, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
+    float4 c1 = ProjectCameraRelativeOffset(rel1, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
+    float4 c2 = ProjectCameraRelativeOffset(rel2, g_vb_view_proj, g_vb_proj_depth_params.x, g_vb_proj_depth_params.y, g_vb_eye_clip);
+    c0.xy += g_vb_proj_depth_params.zw * c0.w;
+    c1.xy += g_vb_proj_depth_params.zw * c1.w;
+    c2.xy += g_vb_proj_depth_params.zw * c2.w;
     float2 dim = float2(g_vb_dims_counts.x, g_vb_dims_counts.y);
     float2 s0 = float2((c0.x / max(c0.w, 1e-4) * 0.5 + 0.5) * dim.x, (0.5 - c0.y / max(c0.w, 1e-4) * 0.5) * dim.y);
     float2 s1 = float2((c1.x / max(c1.w, 1e-4) * 0.5 + 0.5) * dim.x, (0.5 - c1.y / max(c1.w, 1e-4) * 0.5) * dim.y);
@@ -4387,7 +4442,7 @@ static void VisBufShadeImpl(uint3 gid,
         bary = float3(iw0, iw1, iw2) / max(iw0 + iw1 + iw2, 1e-6);
     }
 
-    float3 wp = wp0 * bary.x + wp1 * bary.y + wp2 * bary.z;
+    float3 rel_p = rel0 * bary.x + rel1 * bary.y + rel2 * bary.z;
     float3 ln = normalize(gv0.norm_v.xyz * bary.x + gv1.norm_v.xyz * bary.y + gv2.norm_v.xyz * bary.z + float3(0, 0, 1e-5));
     float3 wn = normalize(mul((float3x3)d.model, ln) + float3(0, 0, 1e-5));
     float3 vc = pow(saturate(gv0.color.rgb * bary.x + gv1.color.rgb * bary.y + gv2.color.rgb * bary.z), 2.2);
@@ -4405,7 +4460,7 @@ static void VisBufShadeImpl(uint3 gid,
 #endif
     float metallic = saturate(d.mat_params.x);
     float rough = clamp(d.mat_params.y, 0.05, 1.0);
-    float3 V = normalize(g_vb_cam_pos.xyz - wp);
+    float3 V = normalize(-rel_p);
     float3 L = normalize(g_vb_sun_dir.xyz);
     float3 H = normalize(V + L);
     float ndl = max(dot(wn, L), 0.0);

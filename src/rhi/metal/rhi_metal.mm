@@ -3306,6 +3306,7 @@ public:
             };
 
             GpuFrameConstants frame = frame_in;
+            FinalizeFrameCameraRelativeProjection(frame);
             if (!taa_initialized_) {
                 frame.jitter_params[2] = 0.0f; // Never read uninitialized TAA history on frame 0 / resize!
             }

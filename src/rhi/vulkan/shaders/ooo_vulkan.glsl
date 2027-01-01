@@ -1,7 +1,7 @@
 // ooo-engine Vulkan 1.3 / GLSL 4.60 Full Feature-Parity Shader Suite
 // Bit-identical GPU struct layouts matching include/ooo/rhi.h, ooo_metal.metal, and ooo_dx12.hlsl:
 //   GpuVertex (32B), GpuSkinVertex (64B), GpuMorphDelta (32B), GpuDrawUniforms (128B),
-//   GpuFrameConstants (2240B), GpuParticleState (64B), GpuParticleSimParams (80B), GpuRtInstanceMeta (32B)
+//   GpuFrameConstants (2304B), GpuParticleState (64B), GpuParticleSimParams (80B), GpuRtInstanceMeta (32B)
 
 #version 460 core
 #extension GL_EXT_nonuniform_qualifier : enable
@@ -91,7 +91,7 @@ struct GpuDrawUniforms {
     vec4 extra_params;    // x=alpha_clip, y=emissive_scale, z=sss, w=clearcoat
 };
 
-// 2240-byte frame constants (std140)
+// 2304-byte frame constants (std140)
 layout(std140, set = 0, binding = 0) uniform FrameConstantsUBO {
     mat4 view_proj;
     mat4 inv_view_proj;
@@ -109,7 +109,7 @@ layout(std140, set = 0, binding = 0) uniform FrameConstantsUBO {
     vec4 screen_params;
     vec4 jitter_params;
     vec4 shadow_params;
-    vec4 reserved_pad[104];
+    vec4 reserved_pad[108];
 } g_frame;
 
 vec3 ReconstructWorldPos(vec2 uv, float depth) {
@@ -779,7 +779,7 @@ void hud_fs() {
 
 // ============================================================================
 // Live Hardware Vulkan 1.3 Graphics & Compute Stages (SPIR-V 1.3 via glslang)
-// Uses exact GpuFrameConstants (2240B) UBO + GpuDrawUniforms (128B) push constants
+// Uses exact GpuFrameConstants (2304B) UBO + GpuDrawUniforms (128B) push constants
 // Full AAA parity: 3-Cascade CSM shadows, textured PBR (albedo/normal/MRA),
 // HDR RGBA16F + 9-tap Bloom + TAA + ACES tonemap, GPU compute skinning & culling
 // ============================================================================
@@ -829,6 +829,10 @@ layout(std140, set = 0, binding = 1) uniform LiveFrameUBO {
     vec4             pp_fade_color;
     vec4             reflection_probe;
     vec4             gi_sh[4];
+    vec4             prev_camera_pos;
+    vec4             proj_depth_params;
+    vec4             curr_eye_clip;
+    vec4             prev_eye_clip;
 } u_frame;
 
 vec3 VkACESFilm(vec3 color) {

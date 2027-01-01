@@ -149,8 +149,9 @@ GpuMat4 MultiplyMat4(const GpuMat4& a, const GpuMat4& b) {
 }
 
 GpuMat4 InvertMat4(const GpuMat4& m) {
-    const float* a = m.m;
-    float inv[16];
+    double a[16];
+    for (int i = 0; i < 16; ++i) a[i] = static_cast<double>(m.m[i]);
+    double inv[16];
     inv[0] = a[5]*a[10]*a[15] - a[5]*a[11]*a[14] - a[9]*a[6]*a[15] + a[9]*a[7]*a[14] + a[13]*a[6]*a[11] - a[13]*a[7]*a[10];
     inv[4] = -a[4]*a[10]*a[15] + a[4]*a[11]*a[14] + a[8]*a[6]*a[15] - a[8]*a[7]*a[14] - a[12]*a[6]*a[11] + a[12]*a[7]*a[10];
     inv[8] = a[4]*a[9]*a[15] - a[4]*a[11]*a[13] - a[8]*a[5]*a[15] + a[8]*a[7]*a[13] + a[12]*a[5]*a[11] - a[12]*a[7]*a[9];
@@ -168,14 +169,14 @@ GpuMat4 InvertMat4(const GpuMat4& m) {
     inv[11] = -a[0]*a[5]*a[11] + a[0]*a[7]*a[9] + a[4]*a[1]*a[11] - a[4]*a[3]*a[9] - a[8]*a[1]*a[7] + a[8]*a[3]*a[5];
     inv[15] = a[0]*a[5]*a[10] - a[0]*a[6]*a[9] - a[4]*a[1]*a[10] + a[4]*a[2]*a[9] + a[8]*a[1]*a[6] - a[8]*a[2]*a[5];
 
-    float det = a[0]*inv[0] + a[1]*inv[4] + a[2]*inv[8] + a[3]*inv[12];
+    double det = a[0]*inv[0] + a[1]*inv[4] + a[2]*inv[8] + a[3]*inv[12];
     GpuMat4 out{};
-    if (std::fabs(det) < 1e-12f) {
+    if (std::fabs(det) < 1e-18) {
         out.m[0] = out.m[5] = out.m[10] = out.m[15] = 1.f;
         return out;
     }
-    float inv_det = 1.f / det;
-    for (int i = 0; i < 16; ++i) out.m[i] = inv[i] * inv_det;
+    double inv_det = 1.0 / det;
+    for (int i = 0; i < 16; ++i) out.m[i] = static_cast<float>(inv[i] * inv_det);
     return out;
 }
 
@@ -602,6 +603,7 @@ struct RendererCacheState {
     uint32_t prev_frame_tris = 0;
     bool has_prev_vp = false;
     GpuMat4 prev_view_proj{};
+    GpuMat4 prev_proj{};
     FVector prev_cam_pos{};
     FRotator prev_cam_rot{};
     // Reusable scratch staging vectors (never retain per-mesh CPU vertex buffers!)
@@ -2511,13 +2513,67 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     // Sync 3D spatial audio listener with active camera
     AudioEngine::Get().SetListenerTransform(cam_pos, cam_right);
 
-    // 2. Build Frame Constants & Lights (with Halton(2,3) TAA jitter + PrevViewProj motion tracking)
+    // 2. Build Frame Constants & Lights (double-precision VP/InvVP + camera-relative projection + Halton TAA jitter)
     GpuFrameConstants frame{};
-    float aspect = static_cast<float>(width_) / std::max(1.f, static_cast<float>(height_));
-    GpuMat4 view = MakeViewMatrixZUp(cam_pos, cam_rot);
-    GpuMat4 proj = MakePerspectiveMatrixZUp(fov, aspect, 2.f, 250000.f);
-    frame.view_proj = MultiplyMat4(proj, view);
-    frame.inv_view_proj = InvertMat4(frame.view_proj);
+    const double aspect_d = static_cast<double>(width_) / std::max(1.0, static_cast<double>(height_));
+    const float aspect = static_cast<float>(aspect_d);
+    const double near_z_d = 2.0;
+    const double far_z_d = 250000.0;
+    GpuMat4 proj{};
+    {
+        double V[16] = {};
+        V[0]  = cam_right.X; V[4]  = cam_right.Y; V[8]  = cam_right.Z;  V[12] = -FVector::DotProduct(cam_right, cam_pos);
+        V[1]  = cam_up.X;    V[5]  = cam_up.Y;    V[9]  = cam_up.Z;     V[13] = -FVector::DotProduct(cam_up, cam_pos);
+        V[2]  = cam_fwd.X;   V[6]  = cam_fwd.Y;   V[10] = cam_fwd.Z;    V[14] = -FVector::DotProduct(cam_fwd, cam_pos);
+        V[15] = 1.0;
+
+        const double half_hfov = static_cast<double>(fov) * 0.5 * (PI / 180.0);
+        const double sx = 1.0 / std::max(1e-4, std::tan(half_hfov));
+        const double sy = sx * std::max(0.1, aspect_d);
+        const double sz = far_z_d / (far_z_d - near_z_d);
+        const double tz = -(near_z_d * far_z_d) / (far_z_d - near_z_d);
+        double P[16] = {};
+        P[0] = sx;
+        P[5] = sy;
+        P[10] = sz;
+        P[11] = 1.0;
+        P[14] = tz;
+        for (int i = 0; i < 16; ++i) proj.m[i] = static_cast<float>(P[i]);
+
+        double VP[16] = {};
+        for (int col = 0; col < 4; ++col) {
+            for (int row = 0; row < 4; ++row) {
+                double sum = 0.0;
+                for (int k = 0; k < 4; ++k) sum += P[k * 4 + row] * V[col * 4 + k];
+                VP[col * 4 + row] = sum;
+                frame.view_proj.m[col * 4 + row] = static_cast<float>(sum);
+            }
+        }
+        double inv[16];
+        inv[0] = VP[5]*VP[10]*VP[15] - VP[5]*VP[11]*VP[14] - VP[9]*VP[6]*VP[15] + VP[9]*VP[7]*VP[14] + VP[13]*VP[6]*VP[11] - VP[13]*VP[7]*VP[10];
+        inv[4] = -VP[4]*VP[10]*VP[15] + VP[4]*VP[11]*VP[14] + VP[8]*VP[6]*VP[15] - VP[8]*VP[7]*VP[14] - VP[12]*VP[6]*VP[11] + VP[12]*VP[7]*VP[10];
+        inv[8] = VP[4]*VP[9]*VP[15] - VP[4]*VP[11]*VP[13] - VP[8]*VP[5]*VP[15] + VP[8]*VP[7]*VP[13] + VP[12]*VP[5]*VP[11] - VP[12]*VP[7]*VP[9];
+        inv[12] = -VP[4]*VP[9]*VP[14] + VP[4]*VP[10]*VP[13] + VP[8]*VP[5]*VP[14] - VP[8]*VP[6]*VP[13] - VP[12]*VP[5]*VP[10] + VP[12]*VP[6]*VP[9];
+        inv[1] = -VP[1]*VP[10]*VP[15] + VP[1]*VP[11]*VP[14] + VP[9]*VP[2]*VP[15] - VP[9]*VP[3]*VP[14] - VP[13]*VP[2]*VP[11] + VP[13]*VP[3]*VP[10];
+        inv[5] = VP[0]*VP[10]*VP[15] - VP[0]*VP[11]*VP[14] - VP[8]*VP[2]*VP[15] + VP[8]*VP[3]*VP[14] + VP[12]*VP[2]*VP[11] - VP[12]*VP[3]*VP[10];
+        inv[9] = -VP[0]*VP[9]*VP[15] + VP[0]*VP[11]*VP[13] + VP[8]*VP[1]*VP[15] - VP[8]*VP[3]*VP[13] - VP[12]*VP[1]*VP[11] + VP[12]*VP[3]*VP[9];
+        inv[13] = VP[0]*VP[9]*VP[14] - VP[0]*VP[10]*VP[13] - VP[8]*VP[1]*VP[14] + VP[8]*VP[2]*VP[13] + VP[12]*VP[1]*VP[10] - VP[12]*VP[2]*VP[9];
+        inv[2] = VP[1]*VP[6]*VP[15] - VP[1]*VP[7]*VP[14] - VP[5]*VP[2]*VP[15] + VP[5]*VP[3]*VP[14] + VP[13]*VP[2]*VP[7] - VP[13]*VP[3]*VP[6];
+        inv[6] = -VP[0]*VP[6]*VP[15] + VP[0]*VP[7]*VP[14] + VP[4]*VP[2]*VP[15] - VP[4]*VP[3]*VP[14] - VP[12]*VP[2]*VP[7] + VP[12]*VP[3]*VP[6];
+        inv[10] = VP[0]*VP[5]*VP[15] - VP[0]*VP[7]*VP[13] - VP[4]*VP[1]*VP[15] + VP[4]*VP[3]*VP[13] + VP[12]*VP[1]*VP[7] - VP[12]*VP[3]*VP[5];
+        inv[14] = -VP[0]*VP[5]*VP[14] + VP[0]*VP[6]*VP[13] + VP[4]*VP[1]*VP[14] - VP[4]*VP[2]*VP[13] - VP[12]*VP[1]*VP[6] + VP[12]*VP[2]*VP[5];
+        inv[3] = -VP[1]*VP[6]*VP[11] + VP[1]*VP[7]*VP[10] + VP[5]*VP[2]*VP[11] - VP[5]*VP[3]*VP[10] - VP[9]*VP[2]*VP[7] + VP[9]*VP[3]*VP[6];
+        inv[7] = VP[0]*VP[6]*VP[11] - VP[0]*VP[7]*VP[10] - VP[4]*VP[2]*VP[11] + VP[4]*VP[3]*VP[10] + VP[8]*VP[2]*VP[7] - VP[8]*VP[3]*VP[6];
+        inv[11] = -VP[0]*VP[5]*VP[11] + VP[0]*VP[7]*VP[9] + VP[4]*VP[1]*VP[11] - VP[4]*VP[3]*VP[9] - VP[8]*VP[1]*VP[7] + VP[8]*VP[3]*VP[5];
+        inv[15] = VP[0]*VP[5]*VP[10] - VP[0]*VP[6]*VP[9] - VP[4]*VP[1]*VP[10] + VP[4]*VP[2]*VP[9] + VP[8]*VP[1]*VP[6] - VP[8]*VP[2]*VP[5];
+        const double det = VP[0]*inv[0] + VP[1]*inv[4] + VP[2]*inv[8] + VP[3]*inv[12];
+        if (std::fabs(det) < 1e-18) {
+            frame.inv_view_proj.m[0] = frame.inv_view_proj.m[5] = frame.inv_view_proj.m[10] = frame.inv_view_proj.m[15] = 1.f;
+        } else {
+            const double inv_det = 1.0 / det;
+            for (int i = 0; i < 16; ++i) frame.inv_view_proj.m[i] = static_cast<float>(inv[i] * inv_det);
+        }
+    }
     SetActiveViewportProjection(frame.view_proj, width_, height_);
 
     // Extract 6 view-frustum planes early so both light shadow selection and draw culling can use them
@@ -2550,6 +2606,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         ((cam_pos - cs.prev_cam_pos).SizeSquared() > 250000.0) ||
         (std::fabs(cam_rot.Yaw - cs.prev_cam_rot.Yaw) > 25.0) ||
         (std::fabs(cam_rot.Pitch - cs.prev_cam_rot.Pitch) > 25.0);
+    GpuMat4 prev_proj_for_frame = proj;
+    FVector prev_cam_pos_for_frame = cam_pos;
     if (camera_cut) {
         frame.prev_view_proj = frame.view_proj;
         frame.jitter_params[0] = 0.f;
@@ -2557,6 +2615,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         frame.jitter_params[2] = 0.f; // Reset temporal history on frame 0 / teleport / cut
     } else {
         frame.prev_view_proj = cs.prev_view_proj;
+        prev_proj_for_frame = cs.prev_proj;
+        prev_cam_pos_for_frame = cs.prev_cam_pos;
         if (cvarEnabled(TEXT("r.VioTAA"))) {
             uint32_t hidx = static_cast<uint32_t>((cs.frame_counter % 16u) + 1u);
             const float rscale = device_ ? std::clamp(device_->GetRenderScale(), 0.25f, 1.0f) : 1.0f;
@@ -2652,6 +2712,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     frame.camera_pos[1] = static_cast<float>(cam_pos.Y);
     frame.camera_pos[2] = static_cast<float>(cam_pos.Z);
     frame.camera_pos[3] = static_cast<float>(world->GetTimeSeconds());
+    {
+        const double curr_eye_d[3] = {cam_pos.X, cam_pos.Y, cam_pos.Z};
+        const double prev_eye_d[3] = {prev_cam_pos_for_frame.X, prev_cam_pos_for_frame.Y, prev_cam_pos_for_frame.Z};
+        SetFrameCameraRelativeProjection(frame, proj, curr_eye_d, prev_proj_for_frame, prev_eye_d);
+    }
 
     FVector sun_dir = FRotator(-49.0, -49.0, 0.0).Vector() * -1.0;
     frame.sun_dir[0] = static_cast<float>(sun_dir.X);
@@ -5907,6 +5972,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     }
     LaunchQueuedAsyncShaders(cs, device_.get());
     cs.prev_view_proj = frame.view_proj;
+    cs.prev_proj = proj;
     cs.prev_cam_pos = cam_pos;
     cs.prev_cam_rot = cam_rot;
     cs.has_prev_vp = true;

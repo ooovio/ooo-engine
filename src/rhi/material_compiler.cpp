@@ -2379,10 +2379,14 @@ vertex PbrVSOut custom_pbr_vs(device const GpuVertex* verts [[buffer(0)]],
                               constant CustomMatParamBlock& inst_p [[buffer(11)]],
                               uint vid [[vertex_id]]) {
     GpuVertex v = verts[vid];
-    float4 wp = draw.model * float4(float3(v.pos), 1.0f);
+    float3 local_pos = float3(v.pos);
     float det_sign = 1.0f;
     float3x3 nmat = ComputeNormalMatrix(draw.model, det_sign);
     float3x3 tmat = float3x3(draw.model[0].xyz, draw.model[1].xyz, draw.model[2].xyz);
+    float3 origin_rel = draw.model[3].xyz - frame.camera_pos.xyz;
+    float3 local_off = tmat * local_pos;
+    float3 rel_pos = origin_rel + local_off;
+    float4 wp = float4(draw.model[3].xyz + local_off, 1.0f);
     float3 local_n = normalize(UnpackNormal(v.normal));
     float3 wn = normalize(nmat * local_n);
     float4 lt = UnpackTangentFromNormal(local_n, v.normal.w);
@@ -2394,19 +2398,21 @@ vertex PbrVSOut custom_pbr_vs(device const GpuVertex* verts [[buffer(0)]],
     vi.uv = uv;
     vi.vertex_color = col;
     vi.world_normal = wn;
-    vi.view_dir = normalize(frame.camera_pos.xyz - wp.xyz);
+    vi.view_dir = normalize(-rel_pos);
     vi.world_pos = wp.xyz;
     vi.object_pos = draw.model[3].xyz;
     vi.camera_pos = frame.camera_pos.xyz;
     vi.time = frame.camera_pos.w;
     vi.per_instance_random = draw.extra_params.y;
-    vi.view_depth = length(frame.camera_pos.xyz - wp.xyz);
+    vi.view_depth = length(rel_pos);
 
     FMaterialParams mat_p = ResolveCustomMatParams(inst_p);
     float3 wpo = EvaluateWorldPositionOffset(vi, mat_p, mpc);
+    rel_pos = origin_rel + (local_off + wpo);
     wp.xyz += wpo;
 
-    float4 clip = frame.view_proj * wp;
+    float4 clip = ProjectCameraRelativeOffset(rel_pos, frame.view_proj,
+                                              frame.proj_depth_params.x, frame.proj_depth_params.y, frame.curr_eye_clip);
     PbrVSOut o;
     o.position = clip;
     o.position.xy += frame.jitter_params.xy * clip.w;

@@ -121,6 +121,8 @@ struct ConsoleManagerState {
         regInt("r.Streaming.PoolSizeMB", 1024);
         regInt("r.ClusteredLights", 1);
         regInt("r.RayTracing", 1);
+        regInt("r.RayTracing.Quality", -1);
+        regFloat("r.RayTracing.TargetFrameMs", 16.6f);
         regInt("r.RayTracing.MaxNewBlasPerFrame", 8);
         regInt("r.RayTracing.MaxNewBlasTrisPerFrame", 120000);
         regFloat("r.RayTracing.MaxBlasBuildMs", 4.0f);

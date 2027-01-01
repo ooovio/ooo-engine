@@ -41,7 +41,7 @@ OOO_TEST(Bucket2_HardwareRayTracingFroxelsAndVolumetricClouds) {
 
     ooo::FrameMetrics fm{};
     CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
-    if (renderer.Device()->SupportsHardwareRayTracing()) {
+    if (renderer.Device()->SupportsRayTracingApi()) {
         CHECK(renderer.Device()->HasRayTracingTLAS());
     }
 

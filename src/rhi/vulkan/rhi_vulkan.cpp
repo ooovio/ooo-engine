@@ -3056,7 +3056,16 @@ public:
 
     GpuIndirectStats LastGpuDrivenStats() const override { return last_gpu_driven_stats_; }
 
-    bool SupportsHardwareRayTracing() const override { return initialized_; }
+    GpuRayTracingCapabilities GetRayTracingCapabilities() const override {
+        GpuRayTracingProbeInput in{};
+        in.backend = RHIBackendType::Vulkan;
+        in.device_name = info_.device_name;
+        in.available = initialized_ && stats_.hardware_active;
+        in.api_supported = stats_.hardware_active && (vk_.fn.vkCreateAccelerationStructureKHR != nullptr);
+        in.vendor_id = info_.vendor_id;
+        in.is_software_adapter = !stats_.hardware_active || hw_is_software_;
+        return ClassifyRayTracingCapabilities(in);
+    }
 
     bool BuildRayTracingBLAS(const Uuid7& mesh_id) override {
         auto it = meshes_.find(mesh_id);
@@ -4520,6 +4529,7 @@ private:
         info_.device_name = props.deviceName[0] ? std::string(props.deviceName) : std::string("Vulkan 1.3 Hardware Device");
         info_.vendor_id = props.vendorID;
         info_.device_id = props.deviceID;
+        hw_is_software_ = (props.deviceType == 4u); // VK_PHYSICAL_DEVICE_TYPE_CPU
         info_.api_version_major = (props.apiVersion >> 22) & 0x7Fu;
         info_.api_version_minor = (props.apiVersion >> 12) & 0x3FFu;
 
@@ -6534,6 +6544,7 @@ private:
 
     bool initialized_ = false;
     bool headless_ = true;
+    bool hw_is_software_ = false;
     void* native_layer_ = nullptr;
     int width_ = 0;
     int height_ = 0;

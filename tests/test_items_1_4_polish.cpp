@@ -484,7 +484,7 @@ OOO_TEST(Items1_4_RestirGiFireflySuppressionAndMultiBackendParity) {
     CHECK(dev->UploadStaticMesh(floor_id, fv.data(), static_cast<uint32_t>(fv.size()), fi.data(), static_cast<uint32_t>(fi.size()), 1u));
     CHECK(dev->UploadStaticMesh(mono_id, mv.data(), static_cast<uint32_t>(mv.size()), mi.data(), static_cast<uint32_t>(mi.size()), 1u));
 
-    if (dev->SupportsHardwareRayTracing()) {
+    if (dev->SupportsRayTracingApi()) {
         CHECK(dev->BuildRayTracingBLAS(floor_id));
         CHECK(dev->BuildRayTracingBLAS(mono_id));
         RtInstanceDesc d_floor{};

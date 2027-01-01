@@ -585,6 +585,8 @@ struct RendererCacheState {
     };
     std::vector<SceneRvtDecalStamp> rvt_decals;
     GpuRtStats rt_stats{};
+    double smoothed_gpu_ms = 0.0;
+    bool has_rendered_frame = false;
     Uuid7 uploaded_sdf_id;
     Uuid7 uploaded_probe_grid_id;
     std::unordered_map<std::string, UTexture2D*> default_slot_tex_cache;
@@ -1255,6 +1257,8 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.tex_mean_albedo.clear();
     cs.last_rt_hash = 0;
     cs.rt_stats = {};
+    cs.smoothed_gpu_ms = 0.0;
+    cs.has_rendered_frame = false;
     cs.streaming_pool.Clear();
     cs.uploaded_sdf_id = Uuid7::Nil();
     cs.uploaded_probe_grid_id = Uuid7::Nil();
@@ -1301,6 +1305,8 @@ void Renderer::Shutdown() {
     cs.tex_mean_albedo.clear();
     cs.last_rt_hash = 0;
     cs.rt_stats = {};
+    cs.smoothed_gpu_ms = 0.0;
+    cs.has_rendered_frame = false;
     cs.streaming_pool.Clear();
     cs.uploaded_sdf_id = Uuid7::Nil();
     cs.uploaded_probe_grid_id = Uuid7::Nil();
@@ -1319,6 +1325,233 @@ void Renderer::Shutdown() {
     }
 }
 
+GpuRayTracingCapabilities ClassifyRayTracingCapabilities(const GpuRayTracingProbeInput& in) {
+    GpuRayTracingCapabilities out{};
+    if (!in.available) {
+        out.acceleration_reason = "device_unavailable";
+        return out;
+    }
+    if (in.is_paravirtual) {
+        out.acceleration_reason = "paravirtual_gpu_unsupported";
+        return out;
+    }
+    if (in.is_software_adapter) {
+        out.acceleration_reason = "software_adapter_unsupported";
+        return out;
+    }
+
+    auto toLower = [](const std::string& s) {
+        std::string r = s;
+        for (char& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return r;
+    };
+    const std::string lname = toLower(in.device_name);
+    auto hasSub = [&](const char* needle) { return lname.find(needle) != std::string::npos; };
+
+    auto classifyVendorDevice = [&](const char* api_prefix) -> std::pair<ERayTracingAccelerationTier, std::string> {
+        const bool is_nvidia = (in.vendor_id == 0x10DEu) || hasSub("nvidia") || hasSub("geforce") || hasSub("quadro");
+        const bool is_amd    = (in.vendor_id == 0x1002u) || hasSub("amd") || hasSub("radeon");
+        const bool is_intel  = (in.vendor_id == 0x8086u) || hasSub("intel");
+        if (is_nvidia) {
+            if (hasSub("rtx") || hasSub("l40") || hasSub(" l4") || hasSub("a40") || hasSub("a10") ||
+                hasSub("a16") || hasSub("a6000") || hasSub("a5000") || hasSub("a4000") || hasSub("a2000")) {
+                return {ERayTracingAccelerationTier::DedicatedHardware, std::string(api_prefix) + "_nvidia_rtx_dedicated"};
+            }
+            if (hasSub("gtx")) {
+                return {ERayTracingAccelerationTier::ShaderEmulated, std::string(api_prefix) + "_nvidia_gtx_shader_emulated"};
+            }
+            return {ERayTracingAccelerationTier::Unknown, std::string(api_prefix) + "_nvidia_unrecognized_unknown"};
+        }
+        if (is_amd) {
+            if (hasSub("rx 6") || hasSub("rx 7") || hasSub("rx 8") || hasSub("rx 9") ||
+                hasSub("w6") || hasSub("w7") || hasSub("pro w")) {
+                return {ERayTracingAccelerationTier::DedicatedHardware, std::string(api_prefix) + "_amd_rdna_dedicated"};
+            }
+            return {ERayTracingAccelerationTier::Unknown, std::string(api_prefix) + "_amd_unrecognized_unknown"};
+        }
+        if (is_intel) {
+            if (hasSub("arc")) {
+                return {ERayTracingAccelerationTier::DedicatedHardware, std::string(api_prefix) + "_intel_arc_dedicated"};
+            }
+            return {ERayTracingAccelerationTier::Unknown, std::string(api_prefix) + "_intel_unrecognized_unknown"};
+        }
+        return {ERayTracingAccelerationTier::Unknown, std::string(api_prefix) + "_unrecognized_adapter_unknown"};
+    };
+
+    switch (in.backend) {
+        case RHIBackendType::Metal3: {
+            if (!in.api_supported) {
+                out.acceleration_reason = "metal_raytracing_api_unsupported";
+                return out;
+            }
+            out.api_supported = true;
+            out.api_name = "metal_raytracing";
+            if (in.supports_apple9_plus) {
+                out.acceleration_tier = ERayTracingAccelerationTier::DedicatedHardware;
+                out.acceleration_reason = "metal_apple9_dedicated_intersector";
+            } else if (in.is_apple_gpu) {
+                out.acceleration_tier = ERayTracingAccelerationTier::ShaderEmulated;
+                out.acceleration_reason = "metal_pre_apple9_shader_intersection";
+            } else {
+                out.acceleration_tier = ERayTracingAccelerationTier::Unknown;
+                out.acceleration_reason = "metal_unrecognized_gpu_family_unknown";
+            }
+            return out;
+        }
+        case RHIBackendType::DirectX12: {
+            if (!in.api_supported || in.dxr_tier < 11u) {
+                out.acceleration_reason = (in.dxr_tier == 10u) ? "dxr_1_0_inline_rayquery_unsupported" : "dxr_api_unsupported";
+                return out;
+            }
+            out.api_supported = true;
+            out.api_name = "dxr_1_1";
+            const auto [tier, reason] = classifyVendorDevice("dxr_1_1");
+            out.acceleration_tier = tier;
+            out.acceleration_reason = reason;
+            return out;
+        }
+        case RHIBackendType::Vulkan: {
+            if (!in.api_supported) {
+                out.acceleration_reason = "vulkan_rt_extensions_unsupported";
+                return out;
+            }
+            out.api_supported = true;
+            out.api_name = "vulkan_khr_ray_query";
+            if (in.supports_apple9_plus) {
+                out.acceleration_tier = ERayTracingAccelerationTier::DedicatedHardware;
+                out.acceleration_reason = "vulkan_apple9_dedicated_intersector";
+            } else if (in.is_apple_gpu) {
+                out.acceleration_tier = ERayTracingAccelerationTier::ShaderEmulated;
+                out.acceleration_reason = "vulkan_pre_apple9_shader_intersection";
+            } else {
+                const auto [tier, reason] = classifyVendorDevice("vulkan_khr_ray_query");
+                out.acceleration_tier = tier;
+                out.acceleration_reason = reason;
+            }
+            return out;
+        }
+        case RHIBackendType::CUDA: {
+            out.acceleration_reason = "cuda_rt_unsupported";
+            return out;
+        }
+    }
+    return out;
+}
+
+GpuRtBudget SelectRayTracingBudget(const GpuRtBudgetInput& in) {
+    GpuRtBudget b{};
+    if (!in.caps.api_supported) {
+        b.tier = ERayTracingQualityTier::Off;
+        b.selection_reason = "backend_rt_api_unsupported";
+        return b;
+    }
+    if (in.rt_cvar_mode <= 0) {
+        b.tier = ERayTracingQualityTier::Off;
+        b.selection_reason = "disabled_by_r_raytracing_0";
+        return b;
+    }
+    if (in.quality_override == 0) {
+        b.tier = ERayTracingQualityTier::Off;
+        b.selection_reason = "disabled_by_r_raytracing_quality_0";
+        return b;
+    }
+
+    const double target_ms = std::max(1.0, in.target_frame_ms);
+    if (in.quality_override >= 1 && in.quality_override <= 3) {
+        if (in.quality_override == 1) {
+            b.tier = ERayTracingQualityTier::Low;
+            b.selection_reason = "user_quality_override_low";
+        } else if (in.quality_override == 2) {
+            b.tier = ERayTracingQualityTier::Medium;
+            b.selection_reason = "user_quality_override_medium";
+        } else {
+            b.tier = ERayTracingQualityTier::High;
+            b.selection_reason = "user_quality_override_high";
+        }
+    } else if (in.rt_cvar_mode >= 2) {
+        b.tier = in.allow_multibounce ? ERayTracingQualityTier::High : ERayTracingQualityTier::Medium;
+        b.selection_reason = "user_forced_r_raytracing_override";
+    } else {
+        switch (in.caps.acceleration_tier) {
+            case ERayTracingAccelerationTier::DedicatedHardware:
+                if (in.measured_gpu_ms > target_ms * 1.50) {
+                    b.tier = ERayTracingQualityTier::Low;
+                    b.selection_reason = "auto_dedicated_hw_heavy_frame_time_low";
+                } else if (in.measured_gpu_ms > target_ms * 1.05) {
+                    b.tier = ERayTracingQualityTier::Medium;
+                    b.selection_reason = "auto_dedicated_hw_over_budget_medium";
+                } else {
+                    b.tier = ERayTracingQualityTier::High;
+                    b.selection_reason = "auto_dedicated_hw_within_budget_high";
+                }
+                break;
+            case ERayTracingAccelerationTier::ShaderEmulated:
+                if (in.measured_gpu_ms > target_ms * 1.15) {
+                    b.tier = ERayTracingQualityTier::Low;
+                    b.selection_reason = "auto_shader_emulated_over_budget_low";
+                } else {
+                    b.tier = ERayTracingQualityTier::Medium;
+                    b.selection_reason = "auto_shader_emulated_within_budget_medium";
+                }
+                break;
+            case ERayTracingAccelerationTier::Unknown:
+                b.tier = ERayTracingQualityTier::Low;
+                b.selection_reason = (in.measured_gpu_ms > target_ms)
+                    ? "auto_unknown_hw_over_budget_low"
+                    : "auto_unknown_hw_conservative_low";
+                break;
+            case ERayTracingAccelerationTier::Unsupported:
+                b.tier = ERayTracingQualityTier::Off;
+                b.selection_reason = "backend_rt_api_unsupported";
+                return b;
+        }
+    }
+
+    const uint32_t rw = std::max(1u, in.render_width);
+    const uint32_t rh = std::max(1u, in.render_height);
+    if (b.tier == ERayTracingQualityTier::Low) {
+        b.resolution_divisor   = 4u;
+        b.internal_width       = std::max(1u, rw / 4u);
+        b.internal_height      = std::max(1u, rh / 4u);
+        b.shadow_rays_per_px   = 1u;
+        b.refl_rays_per_px     = 1u;
+        b.gi_candidates_per_px = 0u;
+        b.max_bounces          = 1u;
+        b.multibounce_enabled  = false;
+        b.restir_enabled       = false;
+        b.denoise_enabled      = in.allow_denoise;
+    } else if (b.tier == ERayTracingQualityTier::Medium) {
+        b.resolution_divisor   = 2u;
+        b.internal_width       = std::max(1u, rw / 2u);
+        b.internal_height      = std::max(1u, rh / 2u);
+        b.shadow_rays_per_px   = 1u;
+        b.refl_rays_per_px     = 1u;
+        b.gi_candidates_per_px = in.allow_multibounce ? 1u : 0u;
+        b.max_bounces          = 1u;
+        b.multibounce_enabled  = in.allow_multibounce;
+        b.restir_enabled       = false;
+        b.denoise_enabled      = in.allow_denoise;
+    } else {
+        b.resolution_divisor   = 2u;
+        b.internal_width       = std::max(1u, rw / 2u);
+        b.internal_height      = std::max(1u, rh / 2u);
+        b.shadow_rays_per_px   = 1u;
+        b.refl_rays_per_px     = in.allow_multibounce ? 2u : 1u;
+        b.gi_candidates_per_px = in.allow_multibounce ? (in.allow_restir ? 2u : 1u) : 0u;
+        b.max_bounces          = in.allow_multibounce ? 2u : 1u;
+        b.multibounce_enabled  = in.allow_multibounce;
+        b.restir_enabled       = in.allow_multibounce && in.allow_restir;
+        b.denoise_enabled      = in.allow_denoise;
+    }
+    b.max_rays_per_pixel = b.shadow_rays_per_px + b.refl_rays_per_px + b.gi_candidates_per_px;
+    return b;
+}
+
+bool Renderer::ShouldUseClusteredLights(int cluster_mode, uint32_t clustered_light_count) {
+    return (cluster_mode >= 2 && clustered_light_count > 0u) ||
+           (cluster_mode == 1 && clustered_light_count > kMaxRenderDirectPointLights);
+}
+
 bool Renderer::IsSceneComponentEffectivelyVisible(const USceneComponent* sc) {
     if (!sc || !sc->IsVisible()) return false;
     const AActor* owner = sc->GetOwner();
@@ -1328,12 +1561,20 @@ bool Renderer::IsSceneComponentEffectivelyVisible(const USceneComponent* sc) {
 
 FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
     FWorldLightInventory inv{};
+    int cluster_mode = 1;
+    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ClusteredLights"))) {
+        cluster_mode = cv->GetInt();
+    }
+    inv.clustered_lights_mode = cluster_mode;
     if (!world) return inv;
 
-    uint32_t direct_points  = 0u;
-    uint32_t direct_spots   = 0u;
-    uint32_t rect_used      = 0u;
-    uint32_t clustered_used = 0u;
+    uint32_t direct_points     = 0u;
+    uint32_t direct_spots      = 0u;
+    uint32_t kept_shadow_spots = 0u;
+    uint32_t rect_used         = 0u;
+    uint32_t clustered_points  = 0u;
+    uint32_t clustered_spots   = 0u;
+    uint32_t clustered_used    = 0u;
 
     for (USceneComponent* sc : world->SceneComponents) {
         if (!sc) continue;
@@ -1343,33 +1584,26 @@ FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
         if (auto* spot = Cast<USpotLightComponent>(sc)) {
             inv.world.spot++;
             if (visible) {
-                bool active = false;
                 if (clustered_used < kMaxRenderClusteredLights && !spot->bCastShadows) {
                     clustered_used++;
-                    active = true;
+                    clustered_spots++;
                 }
                 if (direct_spots < kMaxRenderDirectSpotLights) {
+                    if (spot->bCastShadows && kept_shadow_spots < kMaxRenderLocalSpotShadows) {
+                        kept_shadow_spots++;
+                    }
                     direct_spots++;
-                    active = true;
-                }
-                if (active) {
-                    inv.active_render.spot++;
                 }
             }
         } else if (Cast<UPointLightComponent>(sc)) {
             inv.world.point++;
             if (visible) {
-                bool active = false;
                 if (clustered_used < kMaxRenderClusteredLights) {
                     clustered_used++;
-                    active = true;
+                    clustered_points++;
                 }
                 if (direct_points < kMaxRenderDirectPointLights) {
                     direct_points++;
-                    active = true;
-                }
-                if (active) {
-                    inv.active_render.point++;
                 }
             }
         } else if (Cast<URectLightComponent>(sc)) {
@@ -1390,6 +1624,11 @@ FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
             }
         }
     }
+
+    const bool use_clustered = ShouldUseClusteredLights(cluster_mode, clustered_used);
+    inv.clustered_lights_active = use_clustered;
+    inv.active_render.point = use_clustered ? clustered_points : direct_points;
+    inv.active_render.spot  = use_clustered ? (clustered_spots + kept_shadow_spots) : direct_spots;
     return inv;
 }
 
@@ -1514,10 +1753,41 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
         frame.jitter_params[2] = 0.78f;
     }
+    // Sync MetalFX / dynamic render scale & streaming VRAM budget from CVars before RT budget sizing
+    {
+        int sp = std::clamp(cvarInt(TEXT("r.ScreenPercentage"), 100), 50, 100);
+        bool mfx_on = cvarInt(TEXT("r.MetalFX"), 1) != 0;
+        float desired_scale = (mfx_on && sp < 100) ? (static_cast<float>(sp) / 100.0f) : 1.0f;
+        device_->SetRenderScale(desired_scale);
+
+        int pool_mb = std::max(64, cvarInt(TEXT("r.Streaming.PoolSizeMB"), 1024));
+        cs.streaming_pool.SetBudgetMB(static_cast<uint64_t>(pool_mb));
+    }
+
     const int rt_mode = cvarInt(TEXT("r.RayTracing"), 1);
+    const int rt_quality_override = cvarInt(TEXT("r.RayTracing.Quality"), -1);
+    const double rt_target_ms = std::max(1.0, static_cast<double>(cvarFloat(TEXT("r.RayTracing.TargetFrameMs"), 16.6f)));
+    const GpuRayTracingCapabilities rt_cap = device_->GetRayTracingCapabilities();
+    const float cur_rscale = std::clamp(device_->GetRenderScale(), 0.25f, 1.0f);
+    GpuRtBudgetInput rt_budget_in{};
+    rt_budget_in.caps              = rt_cap;
+    rt_budget_in.rt_cvar_mode      = rt_mode;
+    rt_budget_in.quality_override  = rt_quality_override;
+    rt_budget_in.allow_multibounce = (cvarInt(TEXT("r.RayTracing.MultiBounce"), 1) != 0);
+    rt_budget_in.allow_restir      = (cvarInt(TEXT("r.RayTracing.ReSTIR"), 1) != 0);
+    rt_budget_in.allow_denoise     = (cvarInt(TEXT("r.RayTracing.Denoise"), 1) != 0);
+    rt_budget_in.render_width      = static_cast<uint32_t>(std::max(1.0f, std::floor(static_cast<float>(width_) * cur_rscale + 0.5f)));
+    rt_budget_in.render_height     = static_cast<uint32_t>(std::max(1.0f, std::floor(static_cast<float>(height_) * cur_rscale + 0.5f)));
+    rt_budget_in.measured_gpu_ms   = cs.smoothed_gpu_ms;
+    rt_budget_in.target_frame_ms   = rt_target_ms;
+    const GpuRtBudget rt_budget    = SelectRayTracingBudget(rt_budget_in);
+
     const int vsm_mode = cvarInt(TEXT("r.Shadow.Virtual"), 1);
     const bool within_auto_budget = (cs.prev_frame_tris <= 2000000u);
-    const bool enable_rt_now = (rt_mode >= 1);
+    const bool enable_rt_now = (rt_budget.tier != ERayTracingQualityTier::Off);
+    if (enable_rt_now) {
+        device_->SetRayTracingResolutionDivisor(rt_budget.resolution_divisor);
+    }
     const bool enable_vsm_now = (vsm_mode >= 2) || (vsm_mode == 1 && within_auto_budget);
     uint32_t aaa_flags = 0u;
     if (cvarEnabled(TEXT("r.GTAO")))                  aaa_flags |= 1u;
@@ -1529,28 +1799,17 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     if (enable_rt_now)                                aaa_flags |= 64u;
     if (cvarInt(TEXT("r.VolumetricFog.Froxels"), 0) != 0)  aaa_flags |= 128u;
     if (cvarInt(TEXT("r.VolumetricClouds"), 1) != 0)       aaa_flags |= 256u;
-    if (cvarInt(TEXT("r.RayTracing.MultiBounce"), 1) != 0) aaa_flags |= 512u;
-    if (cvarInt(TEXT("r.RayTracing.Denoise"), 1) != 0)     aaa_flags |= 1024u;
+    if (enable_rt_now && rt_budget.multibounce_enabled)    aaa_flags |= 512u;
+    if (enable_rt_now && rt_budget.denoise_enabled)        aaa_flags |= 1024u;
     if (enable_vsm_now)                               aaa_flags |= 2048u;
     if (cvarInt(TEXT("r.ContactShadows"), 1) != 0)    aaa_flags |= 4096u;
-    if (cvarInt(TEXT("r.RayTracing.ReSTIR"), 1) != 0) aaa_flags |= 8192u;
+    if (enable_rt_now && rt_budget.restir_enabled)         aaa_flags |= 8192u;
     if ((aaa_flags & 8u) == 0u) {
         frame.jitter_params[0] = 0.f;
         frame.jitter_params[1] = 0.f;
         frame.jitter_params[2] = 0.f;
     }
     frame.jitter_params[3] = static_cast<float>(aaa_flags);
-
-    // Sync MetalFX / dynamic render scale & streaming VRAM budget from CVars
-    {
-        int sp = std::clamp(cvarInt(TEXT("r.ScreenPercentage"), 100), 50, 100);
-        bool mfx_on = cvarInt(TEXT("r.MetalFX"), 1) != 0;
-        float desired_scale = (mfx_on && sp < 100) ? (static_cast<float>(sp) / 100.0f) : 1.0f;
-        device_->SetRenderScale(desired_scale);
-
-        int pool_mb = std::max(64, cvarInt(TEXT("r.Streaming.PoolSizeMB"), 1024));
-        cs.streaming_pool.SetBudgetMB(static_cast<uint64_t>(pool_mb));
-    }
 
     frame.camera_pos[0] = static_cast<float>(cam_pos.X);
     frame.camera_pos[1] = static_cast<float>(cam_pos.Y);
@@ -1692,7 +1951,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 frame.spot_lights[sl_cnt].color_inten[3] = spot->Intensity;
                 frame.spot_lights[sl_cnt].cos_inner_pad[0] = cos_inner;
                 frame.spot_lights[sl_cnt].cos_inner_pad[1] = -1.0f;
-                if (spot->bCastShadows && local_shadow_cnt < 4u) {
+                if (spot->bCastShadows && local_shadow_cnt < kMaxRenderLocalSpotShadows) {
                     float fov_spot = std::clamp(spot->OuterConeAngle * 2.0f, 15.0f, 150.0f);
                     GpuMat4 sv = MakeLookAtMatrixZUp(p, p + d * 100.0, FVector::UpVector);
                     GpuMat4 sp = MakePerspectiveMatrixZUp(fov_spot, 1.0f, 10.0f, std::max(50.0f, spot->AttenuationRadius));
@@ -1882,8 +2141,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         device_->UploadPointShadowInfo(ps_info, ps_mats);
     }
     const int cluster_mode = cvarInt(TEXT("r.ClusteredLights"), 1);
-    const bool use_clustered = (cluster_mode >= 2 && !clustered_lights.empty()) ||
-                               (cluster_mode == 1 && clustered_lights.size() > 16u);
+    const bool use_clustered = ShouldUseClusteredLights(cluster_mode, static_cast<uint32_t>(clustered_lights.size()));
     if (use_clustered) {
         device_->UploadClusteredLights(clustered_lights);
         uint32_t kept_spots = 0;
@@ -4317,10 +4575,12 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         decals.push_back(di);
     }
 
-    // 4c. Streaming Proximity-Prioritized, Time-Sliced Hardware Ray Tracing BLAS/TLAS Build
+    // 4c. Streaming Proximity-Prioritized, Time-Sliced Ray Tracing BLAS/TLAS Build
     cs.rt_stats = {};
+    cs.rt_stats.capabilities = rt_cap;
     cs.rt_stats.blas_built_total = static_cast<uint32_t>(cs.rt_blas_built.size());
-    if ((aaa_flags & 64u) != 0u && device_->SupportsHardwareRayTracing()) {
+    cs.rt_stats.has_tlas = device_->HasRayTracingTLAS();
+    if ((aaa_flags & 64u) != 0u && device_->SupportsRayTracingApi()) {
         const double t_bl0 = FPlatformTime::Seconds();
         const bool high_poly_scene = (cs.prev_frame_tris > 2000000u);
         const uint32_t cfg_max_new_blas = static_cast<uint32_t>(std::max(1, cvarInt(TEXT("r.RayTracing.MaxNewBlasPerFrame"), 8)));
@@ -4766,6 +5026,57 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     double t1 = FPlatformTime::Seconds();
     out_metrics.render_ms = (t1 - t0) * 1000.0;
     out_metrics.gpu_ms = device_->LastFrameGpuMs();
+    if (out_metrics.gpu_ms > 0.0) {
+        cs.smoothed_gpu_ms = (cs.smoothed_gpu_ms > 0.0)
+            ? (cs.smoothed_gpu_ms * 0.8 + out_metrics.gpu_ms * 0.2)
+            : out_metrics.gpu_ms;
+    }
+    cs.has_rendered_frame = true;
+    {
+        bool pass_ran = false;
+        uint32_t actual_rt_w = 0u, actual_rt_h = 0u;
+        device_->GetLastRayTracingPassInfo(pass_ran, actual_rt_w, actual_rt_h);
+        cs.rt_stats.capabilities = rt_cap;
+        cs.rt_stats.has_tlas = device_->HasRayTracingTLAS();
+        cs.rt_stats.pass_enabled = pass_ran;
+        cs.rt_stats.rt_active = pass_ran;
+        cs.rt_stats.measured_gpu_ms = cs.smoothed_gpu_ms;
+        if (pass_ran) {
+            cs.rt_stats.quality_tier = rt_budget.tier;
+            cs.rt_stats.selection_reason = rt_budget.selection_reason;
+            cs.rt_stats.resolution_divisor = rt_budget.resolution_divisor;
+            cs.rt_stats.internal_width = (actual_rt_w > 0u) ? actual_rt_w : rt_budget.internal_width;
+            cs.rt_stats.internal_height = (actual_rt_h > 0u) ? actual_rt_h : rt_budget.internal_height;
+            cs.rt_stats.max_rays_per_pixel = rt_budget.max_rays_per_pixel;
+            cs.rt_stats.shadow_rays_per_pixel = rt_budget.shadow_rays_per_px;
+            cs.rt_stats.reflection_rays_per_pixel = rt_budget.refl_rays_per_px;
+            cs.rt_stats.gi_candidates_per_pixel = rt_budget.gi_candidates_per_px;
+            cs.rt_stats.max_bounces = rt_budget.max_bounces;
+            cs.rt_stats.multibounce_enabled = rt_budget.multibounce_enabled;
+            cs.rt_stats.restir_enabled = rt_budget.restir_enabled;
+            cs.rt_stats.denoise_enabled = rt_budget.denoise_enabled;
+        } else {
+            cs.rt_stats.quality_tier = ERayTracingQualityTier::Off;
+            if (rt_budget.tier == ERayTracingQualityTier::Off) {
+                cs.rt_stats.selection_reason = rt_budget.selection_reason;
+            } else if (!cs.rt_stats.has_tlas) {
+                cs.rt_stats.selection_reason = "no_live_tlas_geometry";
+            } else {
+                cs.rt_stats.selection_reason = "rt_pipeline_unavailable";
+            }
+            cs.rt_stats.resolution_divisor = 0u;
+            cs.rt_stats.internal_width = 0u;
+            cs.rt_stats.internal_height = 0u;
+            cs.rt_stats.max_rays_per_pixel = 0u;
+            cs.rt_stats.shadow_rays_per_pixel = 0u;
+            cs.rt_stats.reflection_rays_per_pixel = 0u;
+            cs.rt_stats.gi_candidates_per_pixel = 0u;
+            cs.rt_stats.max_bounces = 0u;
+            cs.rt_stats.multibounce_enabled = false;
+            cs.rt_stats.restir_enabled = false;
+            cs.rt_stats.denoise_enabled = false;
+        }
+    }
     uint32_t visible_draws = 0;
     for (const auto& d : draws) {
         if (!d.shadow_only) ++visible_draws;
@@ -5260,7 +5571,19 @@ GpuRvtStats Renderer::GetLastRvtStats() const {
 }
 
 GpuRtStats Renderer::GetLastRtStats() const {
-    return CacheState().rt_stats;
+    auto& cs = CacheState();
+    GpuRtStats st = cs.rt_stats;
+    if (device_) {
+        st.capabilities = device_->GetRayTracingCapabilities();
+        st.has_tlas = device_->HasRayTracingTLAS();
+    }
+    if (!cs.has_rendered_frame) {
+        st.pass_enabled = false;
+        st.rt_active = false;
+        st.quality_tier = ERayTracingQualityTier::Off;
+        st.selection_reason = "no_frame_rendered_yet";
+    }
+    return st;
 }
 
 Uuid7 Renderer::LookupActorIdByPickId(uint32_t pick_id) const {

@@ -588,6 +588,30 @@ public:
         return device_ ? std::string([[device_ name] UTF8String]) : "Unavailable";
     }
 
+    static GpuRayTracingCapabilities ProbeMetalRtCaps(id<MTLDevice> dev, bool is_paravirtual) {
+        GpuRayTracingProbeInput in{};
+        in.backend = RHIBackendType::Metal3;
+        in.available = (dev != nil);
+        in.is_paravirtual = is_paravirtual;
+        if (dev) {
+            NSString* devName = [dev name];
+            in.device_name = devName ? std::string([devName UTF8String]) : std::string("Unknown Metal Device");
+            if (@available(macOS 12.0, *)) {
+                in.api_supported = [dev supportsRaytracing] ? true : false;
+            }
+            if (@available(macOS 11.0, *)) {
+                in.is_apple_gpu = ([dev supportsFamily:MTLGPUFamilyApple7] ||
+                                   [dev supportsFamily:MTLGPUFamilyApple6]) ? true : false;
+            }
+            if (@available(macOS 14.0, *)) {
+                // MTLGPUFamilyApple9 (enum value 1009): first Apple Silicon family with dedicated RT intersector (M3/M4+)
+                in.supports_apple9_plus = [dev supportsFamily:static_cast<MTLGPUFamily>(1009)] ? true : false;
+                if (in.supports_apple9_plus) in.is_apple_gpu = true;
+            }
+        }
+        return ClassifyRayTracingCapabilities(in);
+    }
+
     GpuDeviceCapabilitySummary GetCapabilitySummary() const override {
         GpuDeviceCapabilitySummary cap{};
         cap.device_name = DeviceName();
@@ -597,7 +621,12 @@ public:
         cap.available = initialized_ && (device_ != nil);
         cap.is_paravirtual = is_paravirtual_;
         cap.supports_metal3 = supports_metal3_;
-        cap.supports_raytracing = SupportsHardwareRayTracing();
+        const GpuRayTracingCapabilities rt_cap = GetRayTracingCapabilities();
+        cap.supports_raytracing_api = rt_cap.api_supported;
+        cap.supports_dedicated_raytracing_hardware = rt_cap.HasDedicatedAcceleration();
+        cap.raytracing_acceleration_tier = rt_cap.acceleration_tier;
+        cap.raytracing_api_name = rt_cap.api_name;
+        cap.raytracing_acceleration_reason = rt_cap.acceleration_reason;
         cap.supports_indirect_draw = SupportsIndirectDraw();
         cap.supports_mesh_shaders = SupportsMeshShaders();
         cap.supports_visibility_buffer = SupportsVisibilityBuffer();
@@ -1180,6 +1209,10 @@ public:
             froxel_accum_tex_ = nil;
             dummy_froxel_tex_ = nil;
             rt_out_tex_ = nil;
+            rt_target_gpu_bytes_ = 0u;
+            last_rt_pass_enabled_ = false;
+            last_rt_internal_w_ = 0u;
+            last_rt_internal_h_ = 0u;
             rt_restir_init_rad_ = nil;
             rt_restir_init_meta_ = nil;
             rt_restir_rad_[0] = nil;
@@ -1674,12 +1707,27 @@ public:
 
     uint64_t AllocatedGpuBytes() const override { return allocated_gpu_bytes_; }
 
-    bool SupportsHardwareRayTracing() const override {
-        if (!initialized_ || !device_ || is_paravirtual_) return false;
-        if (@available(macOS 12.0, *)) {
-            return [device_ supportsRaytracing] ? true : false;
+    GpuRayTracingCapabilities GetRayTracingCapabilities() const override {
+        if (!initialized_ || !device_) return GpuRayTracingCapabilities{};
+        return ProbeMetalRtCaps(device_, is_paravirtual_);
+    }
+
+    void SetRayTracingResolutionDivisor(uint32_t divisor) override {
+        const uint32_t clamped = (divisor >= 4u) ? 4u : 2u;
+        if (clamped == rt_res_divisor_) return;
+        rt_res_divisor_ = clamped;
+        if (initialized_ && rt_out_tex_) {
+            @autoreleasepool {
+                DrainInFlightFrames();
+                ReleaseRtTargets();
+            }
         }
-        return false;
+    }
+
+    void GetLastRayTracingPassInfo(bool& out_pass_enabled, uint32_t& out_internal_w, uint32_t& out_internal_h) const override {
+        out_pass_enabled = last_rt_pass_enabled_;
+        out_internal_w = last_rt_internal_w_;
+        out_internal_h = last_rt_internal_h_;
     }
 
     id<MTLBuffer> EnsureRtScratchBuffer(NSUInteger min_bytes) {
@@ -1691,7 +1739,7 @@ public:
     }
 
     bool BuildRayTracingBLAS(const Uuid7& mesh_id) override {
-        if (!SupportsHardwareRayTracing()) return false;
+        if (!SupportsRayTracingApi()) return false;
         auto it = mesh_cache_.find(mesh_id);
         if (it == mesh_cache_.end() || !it->second.vbuf || !it->second.ibuf || it->second.icount < 3) return false;
         if (@available(macOS 12.0, *)) {
@@ -1735,7 +1783,7 @@ public:
     }
 
     bool RefitRayTracingBLAS(const Uuid7& mesh_id) override {
-        if (!SupportsHardwareRayTracing()) return false;
+        if (!SupportsRayTracingApi()) return false;
         auto mit = mesh_cache_.find(mesh_id);
         if (mit == mesh_cache_.end() || !mit->second.vbuf || !mit->second.ibuf || mit->second.icount < 3) return false;
         auto bit = rt_blas_cache_.find(mesh_id);
@@ -1782,7 +1830,7 @@ public:
     }
 
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
-        if (!SupportsHardwareRayTracing() || instances.empty()) return false;
+        if (!SupportsRayTracingApi() || instances.empty()) return false;
         if (@available(macOS 12.0, *)) {
             @autoreleasepool {
                 FlushPendingUploads(false);
@@ -5523,6 +5571,9 @@ public:
                 EnsureRtTargets();
             }
             const bool enable_rt = want_rt && (rt_out_tex_ != nil);
+            last_rt_pass_enabled_ = enable_rt;
+            last_rt_internal_w_ = enable_rt ? static_cast<uint32_t>(rt_out_tex_.width) : 0u;
+            last_rt_internal_h_ = enable_rt ? static_cast<uint32_t>(rt_out_tex_.height) : 0u;
             const bool enable_rt_multibounce = enable_rt && ((aaa_flags & 512u) != 0u) && (rt_multi_bounce_pso_ != nil) &&
                                                (rt_restir_init_rad_ != nil) && (rt_restir_init_meta_ != nil);
             const bool enable_rt_restir = enable_rt_multibounce && ((aaa_flags & 8192u) != 0u) &&
@@ -7392,6 +7443,7 @@ private:
         visbuf_resolved_depth_tex_ = nil;
         visbuf_sw_vis64_buf_ = nil;
         rt_out_tex_ = nil;
+        rt_target_gpu_bytes_ = 0u;
         rt_restir_init_rad_ = nil;
         rt_restir_init_meta_ = nil;
         rt_restir_rad_[0] = nil; rt_restir_rad_[1] = nil;
@@ -7653,9 +7705,32 @@ private:
         }
     }
 
+    void ReleaseRtTargets() {
+        if (target_gpu_bytes_ >= rt_target_gpu_bytes_) target_gpu_bytes_ -= rt_target_gpu_bytes_;
+        if (allocated_gpu_bytes_ >= rt_target_gpu_bytes_) allocated_gpu_bytes_ -= rt_target_gpu_bytes_;
+        rt_target_gpu_bytes_ = 0u;
+        rt_out_tex_ = nil;
+        rt_restir_init_rad_ = nil;
+        rt_restir_init_meta_ = nil;
+        rt_restir_rad_[0] = nil; rt_restir_rad_[1] = nil;
+        rt_restir_meta_[0] = nil; rt_restir_meta_[1] = nil;
+        rt_hist_tex_[0] = nil; rt_hist_tex_[1] = nil;
+        rt_moments_tex_[0] = nil; rt_moments_tex_[1] = nil;
+        rt_denoise_tex_[0] = nil; rt_denoise_tex_[1] = nil;
+        rt_prev_depth_tex_ = nil;
+        rt_prev_normal_tex_ = nil;
+        rt_restir_initialized_ = false;
+        rt_restir_idx_ = 0;
+        rt_svgf_initialized_ = false;
+        rt_svgf_hist_idx_ = 0;
+    }
+
     void EnsureRtTargets() {
         if (rt_out_tex_) return;
-        const int rhw = std::max(1, render_w_ / 2), rhh = std::max(1, render_h_ / 2);
+        const int div = (rt_res_divisor_ >= 4u) ? 4 : 2;
+        const int rhw = std::max(1, render_w_ / div);
+        const int rhh = std::max(1, render_h_ / div);
+        const uint64_t bytes_before = target_gpu_bytes_;
         rt_out_tex_          = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
         rt_restir_init_rad_  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
         rt_restir_init_meta_ = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
@@ -7671,6 +7746,7 @@ private:
         rt_denoise_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
         rt_prev_depth_tex_   = MakeLazyTarget2D(MTLPixelFormatR32Float,    rhw, rhh, 4, MTLTextureUsageShaderWrite);
         rt_prev_normal_tex_  = MakeLazyTarget2D(MTLPixelFormatRGBA8Unorm,  rhw, rhh, 4, MTLTextureUsageShaderWrite);
+        rt_target_gpu_bytes_ = (target_gpu_bytes_ >= bytes_before) ? (target_gpu_bytes_ - bytes_before) : 0u;
         rt_restir_initialized_ = false;
         rt_restir_idx_ = 0;
         rt_svgf_initialized_ = false;
@@ -7993,6 +8069,11 @@ private:
     id<MTLTexture> froxel_accum_tex_ = nil;
     id<MTLTexture> dummy_froxel_tex_ = nil;
     id<MTLTexture> rt_out_tex_ = nil;
+    uint32_t rt_res_divisor_ = 2u;
+    uint64_t rt_target_gpu_bytes_ = 0u;
+    bool last_rt_pass_enabled_ = false;
+    uint32_t last_rt_internal_w_ = 0u;
+    uint32_t last_rt_internal_h_ = 0u;
     id<MTLTexture> rt_restir_init_rad_ = nil;
     id<MTLTexture> rt_restir_init_meta_ = nil;
     id<MTLTexture> rt_restir_rad_[2] = {nil, nil};
@@ -8188,8 +8269,13 @@ GpuDeviceCapabilitySummary ProbeMetalDeviceCapabilities() {
         if (@available(macOS 13.0, *)) {
             cap.supports_metal3 = [dev supportsFamily:MTLGPUFamilyMetal3] ? true : false;
         }
-        if (@available(macOS 12.0, *)) {
-            cap.supports_raytracing = (!cap.is_paravirtual && [dev supportsRaytracing]) ? true : false;
+        {
+            const GpuRayTracingCapabilities rt_cap = MetalRHIDevice::ProbeMetalRtCaps(dev, cap.is_paravirtual);
+            cap.supports_raytracing_api = rt_cap.api_supported;
+            cap.supports_dedicated_raytracing_hardware = rt_cap.HasDedicatedAcceleration();
+            cap.raytracing_acceleration_tier = rt_cap.acceleration_tier;
+            cap.raytracing_api_name = rt_cap.api_name;
+            cap.raytracing_acceleration_reason = rt_cap.acceleration_reason;
         }
         if (@available(macOS 13.0, *)) {
             if (!cap.is_paravirtual && cap.supports_metal3 &&

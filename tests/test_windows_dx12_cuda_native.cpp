@@ -132,7 +132,7 @@ OOO_TEST(WindowsNative_Dx12CapabilitiesAndAAAFeatures) {
     CHECK(dev->Initialize(1280, 720, true, nullptr));
 
     if (hw_gpu) {
-        CHECK(dev->SupportsHardwareRayTracing());
+        CHECK(dev->SupportsRayTracingApi());
         CHECK(dev->SupportsMeshShaders());
     }
     CHECK(dev->SupportsVisibilityBuffer());
@@ -146,7 +146,7 @@ OOO_TEST(WindowsNative_Dx12CapabilitiesAndAAAFeatures) {
     Uuid7 cube_id = Uuid7::New();
     CHECK(dev->UploadStaticMesh(cube_id, cv.data(), static_cast<uint32_t>(cv.size()),
                                 ci.data(), static_cast<uint32_t>(ci.size()), 1u));
-    if (dev->SupportsHardwareRayTracing()) {
+    if (dev->SupportsRayTracingApi()) {
         CHECK(dev->BuildRayTracingBLAS(cube_id));
         CHECK(dev->RefitRayTracingBLAS(cube_id));
         RtInstanceDesc inst{};

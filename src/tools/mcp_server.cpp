@@ -1140,12 +1140,20 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
         return ss.str();
     }
     if (uri == "ooo://rhi/info") {
-        const bool hw_rt = (renderer_ && renderer_->Device()) ? renderer_->Device()->SupportsHardwareRayTracing() : false;
+        IRHIDevice* dev = (renderer_ && renderer_->Device()) ? renderer_->Device() : nullptr;
+        const GpuRayTracingCapabilities rt_cap = dev ? dev->GetRayTracingCapabilities() : GpuRayTracingCapabilities{};
+        const bool has_tlas = dev ? dev->HasRayTracingTLAS() : false;
         std::ostringstream ss;
         ss << "{\"ready\":" << (renderer_ready_ ? "true" : "false")
-           << ",\"backend\":\"" << (renderer_ && renderer_->Device() ? BackendTypeName(renderer_->Device()->BackendType()) : "None") << "\""
-           << ",\"device\":\"" << (renderer_ && renderer_->Device() ? EscapeJsonStr(renderer_->Device()->DeviceName()) : "None") << "\""
-           << ",\"hardware_raytracing\":" << (hw_rt ? "true" : "false")
+           << ",\"backend\":\"" << (dev ? BackendTypeName(dev->BackendType()) : "None") << "\""
+           << ",\"device\":\"" << (dev ? EscapeJsonStr(dev->DeviceName()) : "None") << "\""
+           << ",\"hardware_raytracing\":" << (rt_cap.HasDedicatedAcceleration() ? "true" : "false")
+           << ",\"raytracing_api_supported\":" << (rt_cap.api_supported ? "true" : "false")
+           << ",\"dedicated_raytracing_hardware\":" << (rt_cap.HasDedicatedAcceleration() ? "true" : "false")
+           << ",\"raytracing_acceleration_tier\":\"" << RayTracingAccelerationTierName(rt_cap.acceleration_tier) << "\""
+           << ",\"raytracing_api\":\"" << EscapeJsonStr(rt_cap.api_name) << "\""
+           << ",\"raytracing_acceleration_reason\":\"" << EscapeJsonStr(rt_cap.acceleration_reason) << "\""
+           << ",\"has_rt_tlas\":" << (has_tlas ? "true" : "false")
            << ",\"font_atlas\":\"" << EscapeJsonStr(FVioFontAtlas::GetDefault().LoadedSourceName()) << "\""
            << ",\"width\":" << config_.width << ",\"height\":" << config_.height
            << ",\"features\":[\"3-Cascade CSM\",\"Local Spot Shadows\",\"RectLight\",\"HDR MRT\",\"Deferred Decals\",\"GTAO\",\"VioGI+SDF_SH\",\"Dual-Kawase Bloom\",\"VioTAA\",\"PostProcessVolume\",\"VioMeshlet\",\"SDF Typography\",\"Custom Material PSO\"]}";
@@ -3790,16 +3798,50 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"spot\":" << light_inv.active_render.spot
            << ",\"rect\":" << light_inv.active_render.rect
            << ",\"sky\":" << light_inv.active_render.sky
-           << ",\"total\":" << light_inv.active_render.Total() << "}"
+           << ",\"total\":" << light_inv.active_render.Total()
+           << ",\"clustered_lights_mode\":" << light_inv.clustered_lights_mode
+           << ",\"clustered_lights_active\":" << (light_inv.clustered_lights_active ? "true" : "false") << "}"
            << ",\"blueprint_runtimes\":" << bp_runtimes
            << ",\"vioscript_natives\":" << VioScriptVM::Get().RegisteredNativeCount()
            << ",\"pending_async_shaders\":" << (renderer_ ? renderer_->PendingAsyncShaderCount() : 0u)
            << ",\"rss_mb\":" << GetProcessRSSMB()
            << ",\"rhi\":{";
         if (dev) {
+            const GpuRayTracingCapabilities rt_cap = dev->GetRayTracingCapabilities();
+            const GpuRtStats rt_st = renderer_ ? renderer_->GetLastRtStats() : GpuRtStats{};
+            const bool has_tlas = dev->HasRayTracingTLAS();
             ss << "\"device_name\":\"" << EscapeJsonStr(dev->DeviceName()) << "\""
-               << ",\"hardware_raytracing\":" << (dev->SupportsHardwareRayTracing() ? "true" : "false")
-               << ",\"has_rt_tlas\":" << (dev->HasRayTracingTLAS() ? "true" : "false")
+               << ",\"hardware_raytracing\":" << (rt_cap.HasDedicatedAcceleration() ? "true" : "false")
+               << ",\"raytracing_api_supported\":" << (rt_cap.api_supported ? "true" : "false")
+               << ",\"dedicated_raytracing_hardware\":" << (rt_cap.HasDedicatedAcceleration() ? "true" : "false")
+               << ",\"raytracing_acceleration_tier\":\"" << RayTracingAccelerationTierName(rt_cap.acceleration_tier) << "\""
+               << ",\"raytracing_api\":\"" << EscapeJsonStr(rt_cap.api_name) << "\""
+               << ",\"raytracing_acceleration_reason\":\"" << EscapeJsonStr(rt_cap.acceleration_reason) << "\""
+               << ",\"has_rt_tlas\":" << (has_tlas ? "true" : "false")
+               << ",\"ray_tracing\":{\"api_supported\":" << (rt_cap.api_supported ? "true" : "false")
+               << ",\"dedicated_hardware\":" << (rt_cap.HasDedicatedAcceleration() ? "true" : "false")
+               << ",\"acceleration_tier\":\"" << RayTracingAccelerationTierName(rt_cap.acceleration_tier) << "\""
+               << ",\"api\":\"" << EscapeJsonStr(rt_cap.api_name) << "\""
+               << ",\"acceleration_reason\":\"" << EscapeJsonStr(rt_cap.acceleration_reason) << "\""
+               << ",\"has_tlas\":" << (has_tlas ? "true" : "false")
+               << ",\"pass_enabled\":" << (rt_st.pass_enabled ? "true" : "false")
+               << ",\"quality_tier\":\"" << RayTracingQualityTierName(rt_st.quality_tier) << "\""
+               << ",\"quality_reason\":\"" << EscapeJsonStr(rt_st.selection_reason) << "\""
+               << ",\"resolution_divisor\":" << rt_st.resolution_divisor
+               << ",\"internal_width\":" << rt_st.internal_width
+               << ",\"internal_height\":" << rt_st.internal_height
+               << ",\"max_rays_per_pixel\":" << rt_st.max_rays_per_pixel
+               << ",\"shadow_rays_per_pixel\":" << rt_st.shadow_rays_per_pixel
+               << ",\"reflection_rays_per_pixel\":" << rt_st.reflection_rays_per_pixel
+               << ",\"gi_candidates_per_pixel\":" << rt_st.gi_candidates_per_pixel
+               << ",\"max_bounces\":" << rt_st.max_bounces
+               << ",\"multibounce_enabled\":" << (rt_st.multibounce_enabled ? "true" : "false")
+               << ",\"restir_enabled\":" << (rt_st.restir_enabled ? "true" : "false")
+               << ",\"denoise_enabled\":" << (rt_st.denoise_enabled ? "true" : "false")
+               << ",\"measured_gpu_ms\":" << rt_st.measured_gpu_ms
+               << ",\"blas_built_total\":" << rt_st.blas_built_total
+               << ",\"blas_built_this_frame\":" << rt_st.blas_built_this_frame
+               << ",\"tlas_instances\":" << rt_st.tlas_instances << "}"
                << ",\"mesh_shaders\":" << (dev->SupportsMeshShaders() ? "true" : "false")
                << ",\"indirect_draw\":" << (dev->SupportsIndirectDraw() ? "true" : "false")
                << ",\"temporal_upscaler\":" << (dev->SupportsTemporalUpscaler() ? "true" : "false")
@@ -3992,7 +4034,20 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"meshlet_custom_pso_draws\":" << gpu_ind.meshlet_custom_pso_draws
            << ",\"meshlet_groups_tested\":" << gpu_ind.meshlet_groups_tested
            << ",\"meshlet_indirect_dispatches\":" << gpu_ind.meshlet_indirect_dispatches << "}"
-           << ",\"ray_tracing\":{\"blas_built_total\":" << rt_st.blas_built_total
+           << ",\"ray_tracing\":{\"api_supported\":" << (rt_st.capabilities.api_supported ? "true" : "false")
+           << ",\"dedicated_hardware\":" << (rt_st.capabilities.HasDedicatedAcceleration() ? "true" : "false")
+           << ",\"acceleration_tier\":\"" << RayTracingAccelerationTierName(rt_st.capabilities.acceleration_tier) << "\""
+           << ",\"api\":\"" << EscapeJsonStr(rt_st.capabilities.api_name) << "\""
+           << ",\"acceleration_reason\":\"" << EscapeJsonStr(rt_st.capabilities.acceleration_reason) << "\""
+           << ",\"has_tlas\":" << (rt_st.has_tlas ? "true" : "false")
+           << ",\"pass_enabled\":" << (rt_st.pass_enabled ? "true" : "false")
+           << ",\"quality_tier\":\"" << RayTracingQualityTierName(rt_st.quality_tier) << "\""
+           << ",\"quality_reason\":\"" << EscapeJsonStr(rt_st.selection_reason) << "\""
+           << ",\"resolution_divisor\":" << rt_st.resolution_divisor
+           << ",\"internal_width\":" << rt_st.internal_width
+           << ",\"internal_height\":" << rt_st.internal_height
+           << ",\"max_rays_per_pixel\":" << rt_st.max_rays_per_pixel
+           << ",\"blas_built_total\":" << rt_st.blas_built_total
            << ",\"blas_built_this_frame\":" << rt_st.blas_built_this_frame
            << ",\"tlas_instances\":" << rt_st.tlas_instances
            << ",\"rt_active\":" << (rt_st.rt_active ? "true" : "false") << "}"

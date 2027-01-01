@@ -372,7 +372,7 @@ OOO_TEST(rhi_metal_aaa_pipeline_decals_custom_material_pso_and_taa) {
     CHECK(sphere_sm->BuildMeshletHierarchy(3));
     CHECK(sphere_sm->MeshletData != nullptr && !sphere_sm->MeshletData->meshlets.empty());
     CHECK(renderer.RenderWorld(W, nullptr, nullptr, fm));
-    if (renderer.Device()->SupportsHardwareRayTracing()) {
+    if (renderer.Device()->SupportsRayTracingApi()) {
         CHECK(renderer.Device()->BuildRayTracingBLAS(sphere_sm->ObjectId));
     }
 }
@@ -538,7 +538,7 @@ OOO_TEST(Metal3_Audit_GpuSceneRingAndDedupReclaim) {
     CHECK(!mm.meshlets.empty());
     CHECK(dev->UploadMeshletMesh(id_b, mm));
     CHECK(dev->HasMeshletMesh(id_b));
-    if (dev->SupportsHardwareRayTracing()) {
+    if (dev->SupportsRayTracingApi()) {
         CHECK(dev->BuildRayTracingBLAS(id_b));
     }
     dev->ReleaseMeshBuffer(id_b);
@@ -670,7 +670,7 @@ OOO_TEST(Metal3_Audit_OddHiZ_InstancedShadows_RtRestirOnly_ObjVelZeroId) {
 
     // Enable RT + MultiBounce + ReSTIR (NO SVGF Denoise: bit 1024 = 0!) + VSM (2048) + GTAO (1)
     uint32_t flags = 1u | 2048u;
-    if (dev->SupportsHardwareRayTracing()) {
+    if (dev->SupportsRayTracingApi()) {
         CHECK(dev->BuildRayTracingBLAS(mesh_id));
         ooo::RtInstanceDesc rti{};
         rti.mesh_id = mesh_id;

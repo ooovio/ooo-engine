@@ -522,11 +522,73 @@ struct GpuIndirectStats {
     uint32_t meshlet_budget_fallback_draws = 0;
 };
 
+enum class ERayTracingAccelerationTier : uint8_t {
+    Unsupported       = 0,
+    ShaderEmulated    = 1,
+    DedicatedHardware = 2,
+    Unknown           = 3
+};
+
+enum class ERayTracingQualityTier : uint8_t {
+    Off    = 0,
+    Low    = 1,
+    Medium = 2,
+    High   = 3
+};
+
+inline const char* RayTracingAccelerationTierName(ERayTracingAccelerationTier tier) {
+    switch (tier) {
+        case ERayTracingAccelerationTier::Unsupported:       return "unsupported";
+        case ERayTracingAccelerationTier::ShaderEmulated:    return "shader_emulated";
+        case ERayTracingAccelerationTier::DedicatedHardware: return "dedicated_hardware";
+        case ERayTracingAccelerationTier::Unknown:           return "unknown";
+    }
+    return "unknown";
+}
+
+inline const char* RayTracingQualityTierName(ERayTracingQualityTier tier) {
+    switch (tier) {
+        case ERayTracingQualityTier::Off:    return "off";
+        case ERayTracingQualityTier::Low:    return "low";
+        case ERayTracingQualityTier::Medium: return "medium";
+        case ERayTracingQualityTier::High:   return "high";
+    }
+    return "off";
+}
+
+struct GpuRayTracingCapabilities {
+    bool                        api_supported       = false;
+    ERayTracingAccelerationTier acceleration_tier   = ERayTracingAccelerationTier::Unsupported;
+    std::string                 api_name            = "none";
+    std::string                 acceleration_reason = "unsupported";
+
+    bool HasDedicatedAcceleration() const {
+        return acceleration_tier == ERayTracingAccelerationTier::DedicatedHardware;
+    }
+};
+
 struct GpuRtStats {
-    uint32_t blas_built_total = 0;
-    uint32_t blas_built_this_frame = 0;
-    uint32_t tlas_instances = 0;
-    bool     rt_active = false;
+    GpuRayTracingCapabilities capabilities{};
+    uint32_t               blas_built_total = 0;
+    uint32_t               blas_built_this_frame = 0;
+    uint32_t               tlas_instances = 0;
+    bool                   has_tlas = false;
+    bool                   pass_enabled = false;
+    bool                   rt_active = false;
+    ERayTracingQualityTier quality_tier = ERayTracingQualityTier::Off;
+    std::string            selection_reason = "no_frame_rendered_yet";
+    uint32_t               resolution_divisor = 0u;
+    uint32_t               internal_width = 0u;
+    uint32_t               internal_height = 0u;
+    uint32_t               max_rays_per_pixel = 0u;
+    uint32_t               shadow_rays_per_pixel = 0u;
+    uint32_t               reflection_rays_per_pixel = 0u;
+    uint32_t               gi_candidates_per_pixel = 0u;
+    uint32_t               max_bounces = 0u;
+    bool                   multibounce_enabled = false;
+    bool                   restir_enabled = false;
+    bool                   denoise_enabled = false;
+    double                 measured_gpu_ms = 0.0;
 };
 
 struct GpuVtFeedbackEntry {
@@ -568,18 +630,67 @@ enum class RHIBackendPreference : uint8_t {
     Vulkan    = 4
 };
 
+struct GpuRayTracingProbeInput {
+    RHIBackendType backend              = RHIBackendType::Metal3;
+    std::string    device_name;
+    bool           available            = false;
+    bool           is_paravirtual       = false;
+    bool           api_supported        = false;
+    bool           supports_apple9_plus = false;
+    bool           is_apple_gpu         = false;
+    uint32_t       dxr_tier             = 0u; // 0=none, 10=DXR 1.0, 11=DXR 1.1
+    uint32_t       vendor_id            = 0u; // PCI vendor ID (0x10DE=NVIDIA, 0x1002=AMD, 0x8086=Intel)
+    bool           is_software_adapter  = false;
+};
+
+struct GpuRtBudgetInput {
+    GpuRayTracingCapabilities caps{};
+    int      rt_cvar_mode         = 1;     // r.RayTracing: 0=off, 1=auto, >=2=force on
+    int      quality_override     = -1;    // r.RayTracing.Quality: -1=auto, 0=off, 1=low, 2=medium, 3=high
+    bool     allow_multibounce    = true;
+    bool     allow_restir         = true;
+    bool     allow_denoise        = true;
+    uint32_t render_width         = 1280u;
+    uint32_t render_height        = 720u;
+    double   measured_gpu_ms      = 0.0;
+    double   target_frame_ms      = 16.6;
+};
+
+struct GpuRtBudget {
+    ERayTracingQualityTier tier                 = ERayTracingQualityTier::Off;
+    uint32_t               resolution_divisor   = 2u;
+    uint32_t               internal_width       = 0u;
+    uint32_t               internal_height      = 0u;
+    uint32_t               shadow_rays_per_px   = 0u;
+    uint32_t               refl_rays_per_px     = 0u;
+    uint32_t               gi_candidates_per_px = 0u;
+    uint32_t               max_rays_per_pixel   = 0u;
+    uint32_t               max_bounces          = 0u;
+    bool                   multibounce_enabled  = false;
+    bool                   restir_enabled       = false;
+    bool                   denoise_enabled      = false;
+    std::string            selection_reason;
+};
+
+GpuRayTracingCapabilities ClassifyRayTracingCapabilities(const GpuRayTracingProbeInput& in);
+GpuRtBudget SelectRayTracingBudget(const GpuRtBudgetInput& in);
+
 struct GpuDeviceCapabilitySummary {
-    std::string device_name;
-    std::string backend_name;
-    bool        available                  = false;
-    bool        is_paravirtual             = false;
-    bool        supports_metal3            = false;
-    bool        supports_raytracing        = false;
-    bool        supports_indirect_draw     = false;
-    bool        supports_mesh_shaders      = false;
-    bool        supports_visibility_buffer = false;
-    bool        supports_temporal_upscaler = false;
-    bool        supports_binary_archive    = false;
+    std::string                 device_name;
+    std::string                 backend_name;
+    bool                        available                              = false;
+    bool                        is_paravirtual                         = false;
+    bool                        supports_metal3                        = false;
+    bool                        supports_raytracing_api                = false;
+    bool                        supports_dedicated_raytracing_hardware = false;
+    ERayTracingAccelerationTier raytracing_acceleration_tier           = ERayTracingAccelerationTier::Unsupported;
+    std::string                 raytracing_api_name                    = "none";
+    std::string                 raytracing_acceleration_reason         = "unsupported";
+    bool                        supports_indirect_draw                 = false;
+    bool                        supports_mesh_shaders                  = false;
+    bool                        supports_visibility_buffer             = false;
+    bool                        supports_temporal_upscaler             = false;
+    bool                        supports_binary_archive                = false;
 };
 
 class IRHIDevice {
@@ -599,7 +710,12 @@ public:
             case RHIBackendType::Vulkan:    cap.backend_name = "Vulkan 1.3"; break;
         }
         cap.available = !cap.device_name.empty() && cap.device_name != "Unavailable";
-        cap.supports_raytracing = SupportsHardwareRayTracing();
+        const GpuRayTracingCapabilities rt_cap = GetRayTracingCapabilities();
+        cap.supports_raytracing_api = rt_cap.api_supported;
+        cap.supports_dedicated_raytracing_hardware = rt_cap.HasDedicatedAcceleration();
+        cap.raytracing_acceleration_tier = rt_cap.acceleration_tier;
+        cap.raytracing_api_name = rt_cap.api_name;
+        cap.raytracing_acceleration_reason = rt_cap.acceleration_reason;
         cap.supports_indirect_draw = SupportsIndirectDraw();
         cap.supports_mesh_shaders = SupportsMeshShaders();
         cap.supports_visibility_buffer = SupportsVisibilityBuffer();
@@ -699,8 +815,16 @@ public:
 
     virtual uint64_t AllocatedGpuBytes() const { return 0; }
 
-    // Hardware Ray Tracing (Metal 3 MTLAccelerationStructure / DXR / Vulkan KHR) capability & BLAS/TLAS build/refit
-    virtual bool SupportsHardwareRayTracing() const { return false; }
+    // Ray Tracing capabilities (API support vs dedicated intersection hardware vs active pass state)
+    virtual GpuRayTracingCapabilities GetRayTracingCapabilities() const { return GpuRayTracingCapabilities{}; }
+    bool SupportsRayTracingApi() const { return GetRayTracingCapabilities().api_supported; }
+    bool SupportsDedicatedRayTracingHardware() const { return GetRayTracingCapabilities().HasDedicatedAcceleration(); }
+    virtual void SetRayTracingResolutionDivisor(uint32_t divisor) { (void)divisor; }
+    virtual void GetLastRayTracingPassInfo(bool& out_pass_enabled, uint32_t& out_internal_w, uint32_t& out_internal_h) const {
+        out_pass_enabled = false;
+        out_internal_w = 0u;
+        out_internal_h = 0u;
+    }
     virtual bool BuildRayTracingBLAS(const Uuid7& mesh_id) { (void)mesh_id; return false; }
     virtual bool RefitRayTracingBLAS(const Uuid7& mesh_id) { (void)mesh_id; return false; }
     virtual bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) { (void)instances; return false; }

@@ -1319,6 +1319,13 @@ void Renderer::Shutdown() {
     }
 }
 
+bool Renderer::IsSceneComponentEffectivelyVisible(const USceneComponent* sc) {
+    if (!sc || !sc->IsVisible()) return false;
+    const AActor* owner = sc->GetOwner();
+    if (owner && (owner->IsHidden() || owner->IsActorBeingDestroyed())) return false;
+    return true;
+}
+
 FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
     FWorldLightInventory inv{};
     if (!world) return inv;
@@ -1330,7 +1337,7 @@ FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
 
     for (USceneComponent* sc : world->SceneComponents) {
         if (!sc) continue;
-        const bool visible = sc->IsVisible();
+        const bool visible = IsSceneComponentEffectivelyVisible(sc);
         // Check most-specific derived light classes first (USpotLightComponent derives from UPointLightComponent)
         // so every light component is classified accurately and counted exactly once.
         if (auto* spot = Cast<USpotLightComponent>(sc)) {
@@ -1624,9 +1631,15 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         double dist_sq;
     };
     std::vector<PointShadowCand> point_shadow_cands;
+    bool has_any_dir_light = false, has_visible_dir_light = false;
+    bool has_any_sky_light = false, has_visible_sky_light = false;
     for (USceneComponent* sc : world->SceneComponents) {
-        if (!sc || !sc->IsVisible()) continue;
+        if (!sc) continue;
+        if (Cast<UDirectionalLightComponent>(sc)) has_any_dir_light = true;
+        else if (Cast<USkyLightComponent>(sc)) has_any_sky_light = true;
+        if (!IsSceneComponentEffectivelyVisible(sc)) continue;
         if (auto* dl = Cast<UDirectionalLightComponent>(sc)) {
+            has_visible_dir_light = true;
             sun_dir = -dl->GetComponentRotation().Vector().GetSafeNormal();
             frame.sun_dir[0] = static_cast<float>(sun_dir.X);
             frame.sun_dir[1] = static_cast<float>(sun_dir.Y);
@@ -1636,6 +1649,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             frame.sun_color[1] = dl->LightColor.G;
             frame.sun_color[2] = dl->LightColor.B;
         } else if (auto* sl = Cast<USkyLightComponent>(sc)) {
+            has_visible_sky_light = true;
             frame.sun_color[3] = sl->Intensity;
             frame.sky_color[0] = sl->LightColor.R;
             frame.sky_color[1] = sl->LightColor.G;
@@ -1768,6 +1782,12 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 pl_cnt++;
             }
         }
+    }
+    if (has_any_dir_light && !has_visible_dir_light) {
+        frame.sun_dir[3] = 0.0f;
+    }
+    if (has_any_sky_light && !has_visible_sky_light) {
+        frame.sun_color[3] = 0.0f;
     }
 
     // Build omnidirectional point-light shadow cubemap face matrices (up to 4 nearest shadow-casting point lights)
@@ -2577,8 +2597,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     if (cs.prev_comp_models.size() > 8192u) cs.prev_comp_models.clear();
 
     for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
-        if (!pc || !pc->IsVisible()) continue;
-        if (pc->GetOwner() && pc->GetOwner()->bHidden) continue;
+        if (!IsSceneComponentEffectivelyVisible(pc)) continue;
 
         if (!pc->bBoundsValid) pc->UpdateBounds();
         const size_t draw_start_idx = draws.size();
@@ -4226,8 +4245,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     EmitUIViewportQuads(width_, height_, active_pc, hud_quads);
     // Project visible UWidgetComponents into post-TAA UI overlay
     for (USceneComponent* sc : world->SceneComponents) {
-        if (!sc || !sc->IsVisible()) continue;
-        if (sc->GetOwner() && sc->GetOwner()->bHidden) continue;
+        if (!IsSceneComponentEffectivelyVisible(sc)) continue;
         auto* wc = Cast<UWidgetComponent>(sc);
         if (!wc || !wc->Widget || !wc->Widget->RootWidget) continue;
         float wx = 0.f, wy = 0.f;
@@ -4261,8 +4279,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     // 4b. Collect Deferred Decals (sorted by SortOrder)
     std::vector<UDecalComponent*> visible_decals;
     for (USceneComponent* sc : world->SceneComponents) {
-        if (!sc || !sc->IsVisible()) continue;
-        if (sc->GetOwner() && sc->GetOwner()->bHidden) continue;
+        if (!IsSceneComponentEffectivelyVisible(sc)) continue;
         if (auto* dc = Cast<UDecalComponent>(sc)) {
             visible_decals.push_back(dc);
         }

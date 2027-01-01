@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #ifndef _WIN32
@@ -694,6 +695,23 @@ OOO_TEST(Issue84_StaleCacheInvalidationAllInputsAndProcessRestart) {
     {
         auto r = CallMcpToolRaw(srv, 17, "project_rebuild_and_hot_reload", rebuild_args);
         CHECK(r.has_envelope && !r.is_error && r.json.IsValid() && r.json->GetBoolField(TEXT("rebuilt")));
+    }
+
+    // 10. Rapid back-to-back same-millisecond hot-reload burst: every staged shadow copy path must be unique
+    {
+        std::unordered_set<std::string> seen_shadow_paths;
+        for (int burst = 0; burst < 12; ++burst) {
+            auto r = CallMcpToolRaw(srv, 100 + burst, "project_rebuild_and_hot_reload", rebuild_args);
+            CHECK(r.has_envelope && !r.is_error && r.json.IsValid());
+            if (r.json.IsValid()) {
+                CHECK(r.json->GetBoolField(TEXT("ok")));
+                CHECK(!r.json->GetBoolField(TEXT("rebuilt")));
+                const std::string copy_path = r.json->GetStringField(TEXT("reloaded_module")).Std();
+                CHECK(!copy_path.empty());
+                CHECK(seen_shadow_paths.insert(copy_path).second);
+            }
+        }
+        CHECK_EQ(seen_shadow_paths.size(), 12u);
     }
 
     srv.Shutdown();

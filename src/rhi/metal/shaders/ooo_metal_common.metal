@@ -419,8 +419,9 @@ static inline float SampleVirtualShadowMap(depth2d<float> vsm_atlas,
         uint vx = min(pages_per_axis - 1u, uint(floor(page_f.x)));
         uint vy = min(pages_per_axis - 1u, uint(floor(page_f.y)));
         uint entry = page_table[lvl * pages_per_clipmap + vy * pages_per_axis + vx];
-        if ((entry & 0x00010000u) == 0u) {
-            if (dist_cm >= 0.0f) return 1.0f; // Fall back cleanly to CSM when target clipmap page isn't resident yet
+        // Issue #133: Require Resident (0x10000) AND NOT Dirty (0x20000); revoked/dirty pages fall back cleanly to CSM.
+        if ((entry & 0x00030000u) != 0x00010000u) {
+            if (dist_cm >= 0.0f) return 1.0f; // Fall back cleanly to CSM when target clipmap page isn't resident/clean yet
             continue;
         }
         uint phys_x = entry & 0xFFu;

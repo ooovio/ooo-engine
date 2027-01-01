@@ -364,14 +364,21 @@ void FVioVirtualShadowMap::InvalidateRegion(const FBox& world_bounds) {
         }
         if (max_u < 0.0f || min_u > 1.0f || max_v < 0.0f || min_v > 1.0f) continue;
 
+        // Issue #133: Pad by 2 virtual texels so 9-tap PCF filters across page borders never sample stale silhouettes.
+        const float pad = 2.0f / static_cast<float>(kVirtualRes);
+        const float pad_min_u = min_u - pad;
+        const float pad_max_u = max_u + pad;
+        const float pad_min_v = min_v - pad;
+        const float pad_max_v = max_v + pad;
+
         const uint32_t px0 = static_cast<uint32_t>(std::clamp(
-            static_cast<int>(std::floor(min_u * static_cast<float>(kPagesPerAxis))), 0, static_cast<int>(kPagesPerAxis - 1u)));
+            static_cast<int>(std::floor(pad_min_u * static_cast<float>(kPagesPerAxis))), 0, static_cast<int>(kPagesPerAxis - 1u)));
         const uint32_t px1 = static_cast<uint32_t>(std::clamp(
-            static_cast<int>(std::floor(max_u * static_cast<float>(kPagesPerAxis))), 0, static_cast<int>(kPagesPerAxis - 1u)));
+            static_cast<int>(std::floor(pad_max_u * static_cast<float>(kPagesPerAxis))), 0, static_cast<int>(kPagesPerAxis - 1u)));
         const uint32_t py0 = static_cast<uint32_t>(std::clamp(
-            static_cast<int>(std::floor(min_v * static_cast<float>(kPagesPerAxis))), 0, static_cast<int>(kPagesPerAxis - 1u)));
+            static_cast<int>(std::floor(pad_min_v * static_cast<float>(kPagesPerAxis))), 0, static_cast<int>(kPagesPerAxis - 1u)));
         const uint32_t py1 = static_cast<uint32_t>(std::clamp(
-            static_cast<int>(std::floor(max_v * static_cast<float>(kPagesPerAxis))), 0, static_cast<int>(kPagesPerAxis - 1u)));
+            static_cast<int>(std::floor(pad_max_v * static_cast<float>(kPagesPerAxis))), 0, static_cast<int>(kPagesPerAxis - 1u)));
 
         const size_t base = static_cast<size_t>(lvl) * kPagesPerClipmap;
         for (uint32_t py = py0; py <= py1; ++py) {

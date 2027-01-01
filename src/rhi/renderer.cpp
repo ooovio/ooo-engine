@@ -1319,6 +1319,73 @@ void Renderer::Shutdown() {
     }
 }
 
+FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
+    FWorldLightInventory inv{};
+    if (!world) return inv;
+
+    uint32_t direct_points  = 0u;
+    uint32_t direct_spots   = 0u;
+    uint32_t rect_used      = 0u;
+    uint32_t clustered_used = 0u;
+
+    for (USceneComponent* sc : world->SceneComponents) {
+        if (!sc) continue;
+        const bool visible = sc->IsVisible();
+        // Check most-specific derived light classes first (USpotLightComponent derives from UPointLightComponent)
+        // so every light component is classified accurately and counted exactly once.
+        if (auto* spot = Cast<USpotLightComponent>(sc)) {
+            inv.world.spot++;
+            if (visible) {
+                bool active = false;
+                if (clustered_used < kMaxRenderClusteredLights && !spot->bCastShadows) {
+                    clustered_used++;
+                    active = true;
+                }
+                if (direct_spots < kMaxRenderDirectSpotLights) {
+                    direct_spots++;
+                    active = true;
+                }
+                if (active) {
+                    inv.active_render.spot++;
+                }
+            }
+        } else if (Cast<UPointLightComponent>(sc)) {
+            inv.world.point++;
+            if (visible) {
+                bool active = false;
+                if (clustered_used < kMaxRenderClusteredLights) {
+                    clustered_used++;
+                    active = true;
+                }
+                if (direct_points < kMaxRenderDirectPointLights) {
+                    direct_points++;
+                    active = true;
+                }
+                if (active) {
+                    inv.active_render.point++;
+                }
+            }
+        } else if (Cast<URectLightComponent>(sc)) {
+            inv.world.rect++;
+            if (visible && rect_used < kMaxRenderRectLights) {
+                rect_used++;
+                inv.active_render.rect++;
+            }
+        } else if (Cast<UDirectionalLightComponent>(sc)) {
+            inv.world.directional++;
+            if (visible && inv.active_render.directional < kMaxRenderDirectionalLights) {
+                inv.active_render.directional++;
+            }
+        } else if (Cast<USkyLightComponent>(sc)) {
+            inv.world.sky++;
+            if (visible && inv.active_render.sky < kMaxRenderSkyLights) {
+                inv.active_render.sky++;
+            }
+        }
+    }
+    return inv;
+}
+
 bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, FrameMetrics& out_metrics) {
     if (!device_ || !world) return false;
     OOO_TRACE_SCOPE("Renderer::RenderWorld", "render");
@@ -1578,7 +1645,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             FVector d = spot->GetComponentRotation().Vector().GetSafeNormal();
             float cos_outer = std::cos(spot->OuterConeAngle * static_cast<float>(PI / 180.0));
             float cos_inner = std::cos(spot->InnerConeAngle * static_cast<float>(PI / 180.0));
-            if (clustered_lights.size() < 1024u && !spot->bCastShadows) {
+            if (clustered_lights.size() < kMaxRenderClusteredLights && !spot->bCastShadows) {
                 GpuClusteredLight cl{};
                 cl.pos_radius[0] = static_cast<float>(p.X);
                 cl.pos_radius[1] = static_cast<float>(p.Y);
@@ -1596,7 +1663,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cl.type_cos_inner[1] = cos_inner;
                 clustered_lights.push_back(cl);
             }
-            if (sl_cnt < 8) {
+            if (sl_cnt < kMaxRenderDirectSpotLights) {
                 frame.spot_lights[sl_cnt].pos_radius[0] = static_cast<float>(p.X);
                 frame.spot_lights[sl_cnt].pos_radius[1] = static_cast<float>(p.Y);
                 frame.spot_lights[sl_cnt].pos_radius[2] = static_cast<float>(p.Z);
@@ -1622,7 +1689,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 sl_cnt++;
             }
         } else if (auto* rl = Cast<URectLightComponent>(sc)) {
-            if (rl_cnt < 4u) {
+            if (rl_cnt < kMaxRenderRectLights) {
                 FVector p = rl->GetComponentLocation();
                 FVector r_ax = rl->GetRightVector().GetSafeNormal();
                 FVector u_ax = rl->GetUpVector().GetSafeNormal();
@@ -1673,7 +1740,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                                              : (pl->Intensity * kUnitlessToCd));
             // Unified cross-backend GPU intensity ABI: all shaders scale color_inten.w * 0.0005 to recover eff_cd.
             const float gpu_inten = eff_cd * 2000.0f;
-            if (clustered_lights.size() < 1024u) {
+            if (clustered_lights.size() < kMaxRenderClusteredLights) {
                 GpuClusteredLight cl{};
                 cl.pos_radius[0] = static_cast<float>(p.X);
                 cl.pos_radius[1] = static_cast<float>(p.Y);
@@ -1686,7 +1753,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cl.type_cos_inner[0] = 0.0f; // point light
                 clustered_lights.push_back(cl);
             }
-            if (pl_cnt < 16) {
+            if (pl_cnt < kMaxRenderDirectPointLights) {
                 frame.point_lights[pl_cnt].pos_radius[0] = static_cast<float>(p.X);
                 frame.point_lights[pl_cnt].pos_radius[1] = static_cast<float>(p.Y);
                 frame.point_lights[pl_cnt].pos_radius[2] = static_cast<float>(p.Z);

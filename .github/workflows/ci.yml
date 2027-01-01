@@ -55,6 +55,7 @@ jobs:
           cp build_cmake/ooo "$STAGE/bin/"
           cp build_cmake/libooo.dylib "$STAGE/bin/"
           cp src/rhi/metal/shaders/ooo_metal.metal "$STAGE/Shaders/"
+          cp src/rhi/metal/shaders/ooo_metal_common.metal "$STAGE/Shaders/"
           cp src/rhi/vulkan/shaders/ooo_vulkan.glsl "$STAGE/Shaders/"
           cp src/rhi/dx12/shaders/ooo_dx12.hlsl "$STAGE/Shaders/"
           cp -R include "$STAGE/"
@@ -142,6 +143,7 @@ jobs:
           cp build_cmake/ooo "$STAGE/bin/"
           cp build_cmake/libooo.so "$STAGE/bin/"
           cp src/rhi/metal/shaders/ooo_metal.metal "$STAGE/Shaders/"
+          cp src/rhi/metal/shaders/ooo_metal_common.metal "$STAGE/Shaders/"
           cp src/rhi/vulkan/shaders/ooo_vulkan.glsl "$STAGE/Shaders/"
           cp src/rhi/dx12/shaders/ooo_dx12.hlsl "$STAGE/Shaders/"
           cp -R include "$STAGE/"
@@ -220,6 +222,7 @@ jobs:
             Copy-Item "build_cmake\Release\D3D12" "$stage\bin\D3D12" -Recurse
           }
           Copy-Item "src\rhi\metal\shaders\ooo_metal.metal" "$stage\Shaders\"
+          Copy-Item "src\rhi\metal\shaders\ooo_metal_common.metal" "$stage\Shaders\"
           Copy-Item "src\rhi\vulkan\shaders\ooo_vulkan.glsl" "$stage\Shaders\"
           Copy-Item "src\rhi\dx12\shaders\ooo_dx12.hlsl" "$stage\Shaders\"
           Copy-Item "include" "$stage\include" -Recurse

@@ -45,11 +45,13 @@ public:
     uint64_t GetGpuGroomStepCount() const { return gpu_groom_steps_; }
 
     IRHIDevice* Device() const { return device_.get(); }
+    const std::string& LastInitError() const { return last_init_error_; }
     int Width() const { return width_; }
     int Height() const { return height_; }
 
 private:
     std::unique_ptr<IRHIDevice> device_;
+    std::string last_init_error_;
     FVioGpuSceneBuffer gpu_scene_;
     uint64_t gpu_cloth_steps_ = 0;
     uint64_t gpu_groom_steps_ = 0;

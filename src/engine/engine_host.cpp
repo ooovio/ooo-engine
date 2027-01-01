@@ -367,12 +367,20 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
             out.error = "Failed to load module " + lib_path.string() + ": " + load_err;
             return false;
         }
-        if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooo_module_abi_signature"))) {
-            const char* got = abi_fn();
-            if (!got || expected_abi != got) {
-                out.error = "ABI signature mismatch in " + lib_path.string() + " (rebuild with ooo build)";
-                return false;
-            }
+        auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooo_module_abi_signature"));
+        if (!abi_fn) {
+            FreeLibrary(h);
+            out.error = "Module '" + mod_name + "' (" + lib_path.string() +
+                        ") does not export required ooo_module_abi_signature symbol (stale or incompatible binary)";
+            return false;
+        }
+        const char* got = abi_fn();
+        if (!got || expected_abi != got) {
+            std::string got_str = got ? std::string(got) : std::string("<null>");
+            FreeLibrary(h);
+            out.error = "ABI signature mismatch in module '" + mod_name + "' (" + lib_path.string() +
+                        "): expected " + expected_abi + ", exported " + got_str;
+            return false;
         }
         if (auto fn = reinterpret_cast<CreateFn>(GetProcAddress(h, "ooo_create_primary_module"))) {
             if (IModuleInterface* mi = fn()) mi->StartupModule();
@@ -385,12 +393,20 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
             out.error = "Failed to load module " + lib_path.string() + ": " + load_err;
             return false;
         }
-        if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooo_module_abi_signature"))) {
-            const char* got = abi_fn();
-            if (!got || expected_abi != got) {
-                out.error = "ABI signature mismatch in " + lib_path.string() + " (rebuild with ooo build)";
-                return false;
-            }
+        auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooo_module_abi_signature"));
+        if (!abi_fn) {
+            dlclose(h);
+            out.error = "Module '" + mod_name + "' (" + lib_path.string() +
+                        ") does not export required ooo_module_abi_signature symbol (stale or incompatible binary)";
+            return false;
+        }
+        const char* got = abi_fn();
+        if (!got || expected_abi != got) {
+            std::string got_str = got ? std::string(got) : std::string("<null>");
+            dlclose(h);
+            out.error = "ABI signature mismatch in module '" + mod_name + "' (" + lib_path.string() +
+                        "): expected " + expected_abi + ", exported " + got_str;
+            return false;
         }
         if (auto fn = reinterpret_cast<CreateFn>(dlsym(h, "ooo_create_primary_module"))) {
             if (IModuleInterface* mi = fn()) mi->StartupModule();
@@ -1240,7 +1256,10 @@ HotReloadResult ReloadGameModule(UWorld* world,
     if (auto abi_fn = reinterpret_cast<AbiSigFn>(GetProcAddress(h, "ooo_module_abi_signature"))) {
         const char* got = abi_fn();
         if (!got || expected_abi != got) {
-            res.error = "ABI signature mismatch during hot-reload of " + copy_utf8;
+            std::string got_str = got ? std::string(got) : std::string("<null>");
+            FreeLibrary(h);
+            res.error = "ABI signature mismatch during hot-reload of " + copy_utf8 +
+                        ": expected " + expected_abi + ", exported " + got_str;
             return res;
         }
     }
@@ -1259,7 +1278,10 @@ HotReloadResult ReloadGameModule(UWorld* world,
     if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooo_module_abi_signature"))) {
         const char* got = abi_fn();
         if (!got || expected_abi != got) {
-            res.error = "ABI signature mismatch during hot-reload of " + res.loaded_copy_path;
+            std::string got_str = got ? std::string(got) : std::string("<null>");
+            dlclose(h);
+            res.error = "ABI signature mismatch during hot-reload of " + res.loaded_copy_path +
+                        ": expected " + expected_abi + ", exported " + got_str;
             return res;
         }
     }

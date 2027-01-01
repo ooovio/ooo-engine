@@ -434,69 +434,139 @@ static void ExtractFrustumPlanesFromVP(const GpuMat4& vp, float out_planes[6][4]
 // Smooth SDF vector glyph atlas comes directly from FVioFontAtlas::GetDefault() (1024x384 R8)
 
 static std::string FindPrecompiledMetalLibPath() {
-    std::vector<fs::path> candidates;
+    std::error_code ec;
     if (const char* env_dir = std::getenv("OOO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
-        candidates.push_back(fs::path(env_dir) / "ooo_metal.metallib");
+        fs::path p = fs::path(env_dir) / "ooo_metal.metallib";
+        return fs::is_regular_file(p, ec) ? p.string() : std::string();
     }
+    std::vector<fs::path> candidates;
     char exe_buf[4096]{};
     uint32_t exe_sz = sizeof(exe_buf);
     if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
-        std::error_code ec;
         fs::path exe_p = fs::weakly_canonical(fs::path(exe_buf), ec);
         if (!ec) {
             candidates.push_back(exe_p.parent_path() / "ooo_metal.metallib");
             candidates.push_back(exe_p.parent_path() / "../Shaders/ooo_metal.metallib");
         }
     }
+    candidates.push_back(fs::path(ResolveEngineFilePath("build/ooo_metal.metallib")));
     candidates.push_back(fs::path("build/ooo_metal.metallib"));
-    std::error_code ec;
     for (const auto& p : candidates) {
         if (fs::is_regular_file(p, ec)) return p.string();
     }
     return {};
 }
 
-static std::string LoadMetalShaderSource() {
-    std::vector<std::string> candidates;
-    if (const char* env_dir = std::getenv("OOO_SHADER_DIR"); env_dir && env_dir[0] != '\0') {
-        candidates.push_back(std::string(env_dir) + "/ooo_metal.metal");
+static bool ExpandMetalShaderIncludes(const fs::path& file_path,
+                                      bool restrict_to_shader_dir,
+                                      std::unordered_set<std::string>& active_stack,
+                                      std::string& out_src,
+                                      std::string* out_error) {
+    std::error_code ec;
+    const std::string key = fs::weakly_canonical(file_path, ec).string();
+    const std::string guard = key.empty() ? file_path.lexically_normal().string() : key;
+    if (!active_stack.insert(guard).second) {
+        if (out_error) {
+            *out_error = "Cyclic Metal shader include detected at '" + file_path.filename().string() + "'";
+        }
+        return false;
     }
-    {
+
+    std::ifstream f(file_path);
+    if (!f) {
+        active_stack.erase(guard);
+        if (out_error) {
+            *out_error = "Could not open Metal shader file '" + file_path.filename().string() +
+                         "' at " + file_path.string();
+        }
+        return false;
+    }
+
+    std::ostringstream out;
+    std::string line;
+    while (std::getline(f, line)) {
+        std::string trimmed = line;
+        size_t first = trimmed.find_first_not_of(" \t");
+        if (first != std::string::npos) trimmed = trimmed.substr(first);
+        if (trimmed.rfind("#include", 0) == 0) {
+            size_t q1 = trimmed.find('"');
+            size_t q2 = (q1 != std::string::npos) ? trimmed.find('"', q1 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+                const std::string inc_name = trimmed.substr(q1 + 1, q2 - q1 - 1);
+                fs::path inc_path = file_path.parent_path() / inc_name;
+                if (!fs::is_regular_file(inc_path, ec) && !restrict_to_shader_dir) {
+                    fs::path fallback = ResolveEngineFilePath("src/rhi/metal/shaders/" + inc_name);
+                    if (fs::is_regular_file(fallback, ec)) {
+                        inc_path = fallback;
+                    }
+                }
+                if (!fs::is_regular_file(inc_path, ec)) {
+                    active_stack.erase(guard);
+                    if (out_error) {
+                        *out_error = "Missing Metal shader include dependency '" + inc_name +
+                                     "' required by " + file_path.string() +
+                                     " (expected at " + (file_path.parent_path() / inc_name).string() + ")";
+                    }
+                    return false;
+                }
+                std::string inc_src;
+                if (!ExpandMetalShaderIncludes(inc_path, restrict_to_shader_dir, active_stack, inc_src, out_error)) {
+                    active_stack.erase(guard);
+                    return false;
+                }
+                out << inc_src;
+                if (!inc_src.empty() && inc_src.back() != '\n') out << '\n';
+                continue;
+            }
+        }
+        out << line << '\n';
+    }
+    active_stack.erase(guard);
+    out_src = out.str();
+    return true;
+}
+
+static std::string LoadMetalShaderSource(std::string* out_error = nullptr) {
+    if (out_error) out_error->clear();
+    std::error_code ec;
+    const char* env_dir = std::getenv("OOO_SHADER_DIR");
+    const bool restrict_to_env_dir = (env_dir && env_dir[0] != '\0');
+    std::vector<fs::path> candidates;
+    if (restrict_to_env_dir) {
+        candidates.push_back(fs::path(env_dir) / "ooo_metal.metal");
+    } else {
         char exe_buf[4096]{};
         uint32_t exe_sz = sizeof(exe_buf);
         if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
-            std::error_code ec;
             fs::path exe_p = fs::weakly_canonical(fs::path(exe_buf), ec);
             if (!ec) {
-                candidates.push_back((exe_p.parent_path() / "../Shaders/ooo_metal.metal").string());
-                candidates.push_back((exe_p.parent_path() / "Shaders/ooo_metal.metal").string());
+                candidates.push_back(exe_p.parent_path() / "../Shaders/ooo_metal.metal");
+                candidates.push_back(exe_p.parent_path() / "Shaders/ooo_metal.metal");
             }
         }
+        candidates.push_back(fs::path(ResolveEngineFilePath("src/rhi/metal/shaders/ooo_metal.metal")));
+        candidates.push_back(fs::path("src/rhi/metal/shaders/ooo_metal.metal"));
     }
-    candidates.push_back(ResolveEngineFilePath("src/rhi/metal/shaders/ooo_metal.metal"));
-    candidates.push_back("src/rhi/metal/shaders/ooo_metal.metal");
+
     for (const auto& p : candidates) {
-        std::ifstream f(p);
-        if (!f) continue;
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        std::string src = ss.str();
-        // Inline #include "ooo_metal_common.metal" so runtime newLibraryWithSource compiles cleanly
-        const std::string inc_token = "#include \"ooo_metal_common.metal\"";
-        const size_t pos = src.find(inc_token);
-        if (pos != std::string::npos) {
-            fs::path common_p = fs::path(p).parent_path() / "ooo_metal_common.metal";
-            std::ifstream cf(common_p);
-            if (!cf) {
-                cf.open(ResolveEngineFilePath("src/rhi/metal/shaders/ooo_metal_common.metal"));
-            }
-            if (cf) {
-                std::ostringstream css;
-                css << cf.rdbuf();
-                src.replace(pos, inc_token.size(), css.str());
-            }
+        if (!fs::is_regular_file(p, ec)) continue;
+        std::unordered_set<std::string> active_stack;
+        std::string expanded;
+        if (!ExpandMetalShaderIncludes(p, restrict_to_env_dir, active_stack, expanded, out_error)) {
+            return {};
         }
-        return src;
+        return expanded;
+    }
+
+    if (out_error) {
+        std::ostringstream msg;
+        msg << "Missing Metal shader source 'ooo_metal.metal' (searched ";
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (i > 0) msg << ", ";
+            msg << candidates[i].string();
+        }
+        msg << ")";
+        *out_error = msg.str();
     }
     return {};
 }
@@ -530,6 +600,7 @@ public:
 
     bool Initialize(int width, int height, bool headless, void* native_layer) override {
         @autoreleasepool {
+            last_init_error_.clear();
             width_ = std::max(1, width);
             height_ = std::max(1, height);
             headless_ = headless;
@@ -538,7 +609,8 @@ public:
 
             device_ = MTLCreateSystemDefaultDevice();
             if (!device_) {
-                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, "MTLCreateSystemDefaultDevice() returned nil");
+                last_init_error_ = "Metal hardware unavailable: MTLCreateSystemDefaultDevice() returned nil";
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, last_init_error_);
                 return false;
             }
             NSString* devName = [device_ name];
@@ -551,14 +623,18 @@ public:
             supports_metal3_ = supports_metal3;
             const char* allow_pv = std::getenv("OOO_ALLOW_PARAVIRTUAL_METAL");
             if (is_paravirtual && !(allow_pv && allow_pv[0] == '1')) {
-                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning,
+                last_init_error_ =
                     "Metal 3 hardware unavailable (Apple Paravirtual VM GPU detected: " +
-                    DeviceName() + "); set OOO_ALLOW_PARAVIRTUAL_METAL=1 to force init");
+                    DeviceName() + "); set OOO_ALLOW_PARAVIRTUAL_METAL=1 to force init";
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning, last_init_error_);
                 device_ = nil;
                 return false;
             }
             queue_ = [device_ newCommandQueue];
-            if (!queue_) return false;
+            if (!queue_) {
+                last_init_error_ = "Failed to create Metal command queue";
+                return false;
+            }
 
             if (!headless && native_layer) {
                 CAMetalLayer* layer = (__bridge CAMetalLayer*)native_layer;
@@ -6799,16 +6875,21 @@ private:
             }
         }
         if (!library_) {
-            std::string src = LoadMetalShaderSource();
+            std::string shader_err;
+            std::string src = LoadMetalShaderSource(&shader_err);
             if (src.empty()) {
-                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, "Could not load ooo_metal.metal shader source");
+                last_init_error_ = shader_err.empty()
+                    ? "Could not load ooo_metal.metal shader source"
+                    : shader_err;
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, last_init_error_);
                 return false;
             }
             NSError* err = nil;
             library_ = CompileMslToMetalLibrary(device_, src, true, &err);
             if (!library_) {
                 std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown shader error";
-                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, "Metal shader compile failed: " + msg);
+                last_init_error_ = "Metal shader compile failed: " + msg;
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error, last_init_error_);
                 return false;
             }
         }
@@ -7917,7 +7998,10 @@ private:
     std::unordered_map<size_t, id<MTLRenderPipelineState>> custom_indirect_pso_by_src_hash_;
     std::unordered_map<Uuid7, id<MTLRenderPipelineState>> custom_meshlet_psos_;
     std::unordered_map<size_t, id<MTLRenderPipelineState>> custom_meshlet_pso_by_src_hash_;
+    std::string LastInitError() const override { return last_init_error_; }
+
     std::vector<PassTimingEntry> last_pass_timings_;
+    std::string last_init_error_;
     uint64_t target_gpu_bytes_ = 0;
     uint64_t allocated_gpu_bytes_ = 0;
     uint32_t taa_hist_idx_ = 0;

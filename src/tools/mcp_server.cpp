@@ -7759,6 +7759,16 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"visbuf_passes\":" << vb.visbuf_passes
            << ",\"meshlets_hw\":" << vb.meshlets_hw
            << ",\"meshlets_sw\":" << vb.meshlets_sw
+           << ",\"tasks_capacity\":" << vb.tasks_capacity
+           << ",\"tasks_accepted_meshlets\":" << vb.tasks_accepted_meshlets
+           << ",\"tasks_hw_requested\":" << vb.tasks_hw_requested
+           << ",\"tasks_sw_requested\":" << vb.tasks_sw_requested
+           << ",\"tasks_hw_emitted\":" << vb.tasks_hw_emitted
+           << ",\"tasks_sw_emitted\":" << vb.tasks_sw_emitted
+           << ",\"tasks_culled\":" << vb.tasks_culled
+           << ",\"tasks_dropped_overflow\":" << vb.tasks_dropped_overflow
+           << ",\"draws_rerouted_overflow\":" << vb.draws_rerouted_overflow
+           << ",\"meshlets_rerouted_overflow\":" << vb.meshlets_rerouted_overflow
            << ",\"sw_tris_rasterized\":" << vb.sw_tris_rasterized
            << ",\"pixels_shaded\":" << vb.visbuf_pixels_shaded
            << ",\"tiles_classified\":" << vb.tiles_classified

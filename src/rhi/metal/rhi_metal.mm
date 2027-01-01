@@ -4221,6 +4221,8 @@ public:
                 };
                 std::vector<PendingVisBufPoolAppend> pending_vb_appends;
                 uint32_t vb_total_meshlets = 0u;
+                uint32_t vb_draws_rerouted_overflow = 0u;
+                uint32_t vb_meshlets_rerouted_overflow = 0u;
 
                 if (visbuf_enabled_) {
                     EnsureVisBufTargets();
@@ -4250,6 +4252,16 @@ public:
                             !mit->second.vbuf || !mit->second.meshlet_buf ||
                             !mit->second.meshlet_vert_buf || !mit->second.meshlet_tri_buf) continue;
                         const CachedMeshletMesh& cm = mit->second;
+
+                        // Issue #126: Reserve conservative capacity before transferring a draw to VisBuf.
+                        // If accepting this draw could exceed the 65,536-task queue capacity (in HW, SW, or mixed),
+                        // keep the ENTIRE draw on the ordinary opaque path (zero dropped meshlets, zero CPU readback).
+                        if (cm.meshlet_count > kMaxVisBufTasks ||
+                            vb_total_meshlets > kMaxVisBufTasks - cm.meshlet_count) {
+                            vb_draws_rerouted_overflow++;
+                            vb_meshlets_rerouted_overflow += cm.meshlet_count;
+                            continue;
+                        }
 
                         VisBufPoolAlloc pa{};
                         auto pit = visbuf_pool_map_.find(ml_id);
@@ -4334,6 +4346,10 @@ public:
                         visbuf_draws_cpu.push_back(dd);
                         handled_by_visbuf[di] = 1u;
                     }
+                    frame_visbuf_stats.tasks_capacity = kMaxVisBufTasks;
+                    frame_visbuf_stats.tasks_accepted_meshlets = vb_total_meshlets;
+                    frame_visbuf_stats.draws_rerouted_overflow = vb_draws_rerouted_overflow;
+                    frame_visbuf_stats.meshlets_rerouted_overflow = vb_meshlets_rerouted_overflow;
                 }
 
                 id<MTLTexture> active_rvt_pt = (rvt_u_.dims_enabled[3] != 0u && rvt_page_table_tex_) ? rvt_page_table_tex_ : dummy_rvt_pt_tex_;
@@ -5245,7 +5261,6 @@ public:
 
                 // 2A-VisBuf: GPU-Driven Visibility Buffer (Persistent Private Pools + HW ICB + 64-bit Atomic SW Rasterizer)
                 if (!visbuf_draws_cpu.empty() && vb_total_meshlets > 0u) {
-                    constexpr uint32_t kMaxVisBufTasks = 65536u;
                     const uint32_t max_tasks = std::min<uint32_t>(vb_total_meshlets, kMaxVisBufTasks);
                     ensureSlotBuf(slot.visbuf_draws_buf, visbuf_draws_cpu.size() * sizeof(GpuVisBufDrawDescCpu));
                     std::memcpy([slot.visbuf_draws_buf contents], visbuf_draws_cpu.data(), visbuf_draws_cpu.size() * sizeof(GpuVisBufDrawDescCpu));
@@ -6534,10 +6549,26 @@ public:
                     if (cap_vb_counters) {
                         uint32_t vtc[4] = {0u, 0u, 0u, 0u};
                         std::memcpy(vtc, [cap_vb_counters contents], sizeof(vtc));
-                        done_vb.meshlets_hw = vtc[0];
-                        done_vb.meshlets_sw = vtc[1];
-                        const uint32_t kept = vtc[0] + vtc[1];
-                        done_vb.tasks_culled = (cap_vb_total_meshlets >= kept) ? (cap_vb_total_meshlets - kept) : 0u;
+                        done_vb.tasks_hw_requested = vtc[0];
+                        done_vb.tasks_sw_requested = vtc[1];
+                        done_vb.tasks_hw_emitted   = vtc[2];
+                        done_vb.tasks_sw_emitted   = vtc[3];
+                        done_vb.tasks_dropped_overflow =
+                            (vtc[0] > vtc[2] ? (vtc[0] - vtc[2]) : 0u) +
+                            (vtc[1] > vtc[3] ? (vtc[1] - vtc[3]) : 0u);
+                        // Report actual emitted work, never inflated raw requested counts (#126)
+                        done_vb.meshlets_hw = vtc[2];
+                        done_vb.meshlets_sw = vtc[3];
+                        const uint32_t requested = vtc[0] + vtc[1];
+                        done_vb.tasks_culled = (cap_vb_total_meshlets >= requested) ? (cap_vb_total_meshlets - requested) : 0u;
+                        if (done_vb.tasks_dropped_overflow > 0u) {
+                            Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Error,
+                                "VisBuf task overflow dropped " + std::to_string(done_vb.tasks_dropped_overflow) +
+                                " visible meshlet tasks (hw_req=" + std::to_string(vtc[0]) +
+                                " hw_emit=" + std::to_string(vtc[2]) +
+                                " sw_req=" + std::to_string(vtc[1]) +
+                                " sw_emit=" + std::to_string(vtc[3]) + ")");
+                        }
                     }
                     if (cap_vb_stats) {
                         uint32_t vsc[4] = {0u, 0u, 0u, 0u};
@@ -8270,7 +8301,7 @@ private:
                 vbd.maxVertexBufferBindCount = 8;
                 vbd.maxFragmentBufferBindCount = 0;
                 visbuf_hw_icb_ = [device_ newIndirectCommandBufferWithDescriptor:vbd
-                                                                 maxCommandCount:65536
+                                                                 maxCommandCount:kMaxVisBufTasks
                                                                          options:MTLResourceStorageModePrivate];
                 if (visbuf_hw_icb_) {
                     const uint64_t rid = visbuf_hw_icb_.gpuResourceID._impl;
@@ -8341,6 +8372,7 @@ private:
 
     static constexpr uint32_t kMaxFramesInFlight = 3u;
     static constexpr uint32_t kMaxCounterSamples = 512u;
+    static constexpr uint32_t kMaxVisBufTasks    = 65536u;
 
     struct FrameRingSlot {
         id<MTLBuffer> frame_cb_buf = nil;

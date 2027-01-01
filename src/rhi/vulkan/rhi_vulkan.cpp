@@ -3261,9 +3261,13 @@ public:
         rt_inst_geoms_.clear();
         rt_inst_geoms_.reserve(instances.size());
         rt_tlas_has_masked_ = false;
+        std::unordered_map<Uuid7, std::pair<uint32_t, uint32_t>> mesh_pool_offsets;
+        std::unordered_map<Uuid7, uint32_t> tex_slot_map;
+        uint32_t next_vb_off = 0u, next_ib_off = 0u, next_tex_slot = 0u;
         for (const auto& inst : instances) {
             if (rt_blas_bytes_.find(inst.mesh_id) == rt_blas_bytes_.end()) BuildRayTracingBLAS(inst.mesh_id);
-            if ((inst.mask & 0x02u) != 0u && inst.mask != 0xFFu) rt_tlas_has_masked_ = true;
+            const bool is_masked = ((inst.mask & 0x02u) != 0u && inst.mask != 0xFFu);
+            if (is_masked) rt_tlas_has_masked_ = true;
             GpuRtInstanceGeomVk gd{};
             gd.tint_scale[0] = inst.tint_color[0];
             gd.tint_scale[1] = inst.tint_color[1];
@@ -3276,15 +3280,29 @@ public:
             if (mit != meshes_.end() && !mit->second.verts.empty()) {
                 const uint32_t m_vcnt = static_cast<uint32_t>(mit->second.verts.size());
                 const uint32_t m_icnt = static_cast<uint32_t>(mit->second.indices.size());
+                auto [oit, inserted] = mesh_pool_offsets.emplace(inst.mesh_id, std::make_pair(next_vb_off, next_ib_off));
+                if (inserted) {
+                    next_vb_off += m_vcnt;
+                    next_ib_off += m_icnt;
+                }
+                gd.vb_offset_verts = oit->second.first;
+                gd.ib_offset_idx   = oit->second.second;
                 gd.first_index = (inst.first_index < m_icnt) ? inst.first_index : 0u;
                 const uint32_t icnt = (inst.index_count > 0u && gd.first_index + inst.index_count <= m_icnt)
                     ? inst.index_count : (m_icnt - gd.first_index);
                 gd.index_end = gd.first_index + icnt;
                 gd.vertex_count = m_vcnt;
                 gd.flags |= 8u; // valid_geom
-                if (inst.texture_id.IsValid() && textures_.find(inst.texture_id) != textures_.end()) {
-                    gd.flags |= 1u; // has_tex
-                    if (inst.tex_is_srgb) gd.flags |= 4u;
+                if (is_masked) gd.flags |= 16u; // masked alpha-cutout foliage
+                if (inst.texture_id.IsValid()) {
+                    auto tit = textures_.find(inst.texture_id);
+                    if (tit != textures_.end()) {
+                        auto [tsit, tins] = tex_slot_map.emplace(inst.texture_id, next_tex_slot);
+                        if (tins) next_tex_slot++;
+                        gd.tex_index = tsit->second;
+                        gd.flags |= 1u; // has_tex
+                        if (inst.tex_is_srgb || tit->second.is_srgb) gd.flags |= 4u;
+                    }
                 }
             }
             rt_inst_geoms_.push_back(gd);
@@ -6733,7 +6751,7 @@ private:
         VkGpuBuf vis_count_buf{};
     };
     struct SkinRec { std::vector<GpuSkinVertex> verts; std::vector<uint32_t> indices; VkGpuBuf vb{}; VkGpuBuf ib{}; };
-    struct TexRec  { int w = 0; int h = 0; size_t bytes = 0; VkGpuImg gpu{}; };
+    struct TexRec  { int w = 0; int h = 0; size_t bytes = 0; VkGpuImg gpu{}; bool is_srgb = false; };
     struct AccelRec { VioVkAccelerationStructureKHR as = VIO_VK_NULL_HANDLE; VkGpuBuf backing{}; };
 
     bool initialized_ = false;

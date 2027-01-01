@@ -1669,11 +1669,7 @@ public:
                 d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
                 d.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
-                d.colorAttachments[3].blendingEnabled = YES;
-                d.colorAttachments[3].rgbBlendOperation = MTLBlendOperationAdd;
-                d.colorAttachments[3].sourceRGBBlendFactor = MTLBlendFactorZero;
-                d.colorAttachments[3].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                d.colorAttachments[3].writeMask = MTLColorWriteMaskAll;
+                d.colorAttachments[3].writeMask = MTLColorWriteMaskNone;
             }
             d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             if (@available(macOS 11.0, *)) {
@@ -1867,6 +1863,7 @@ public:
             std::memcpy([clustered_lights_buf_ contents], lights.data(), cnt * sizeof(GpuClusteredLight));
         }
         clustered_light_count_ = cnt;
+        restir_lights_explicit_ = false;
         return true;
     }
 
@@ -2173,6 +2170,39 @@ public:
                 if (!scratch) return false;
 
                 // Issue #68: Async refit using persistent scratch buffer (zero CPU stall!)
+                // Also refit any cached multi-section submesh BLASes for this mesh_id so skinned/deformable submeshes stay in sync!
+                struct PendingSubRefit {
+                    id<MTLAccelerationStructure> as;
+                    MTLPrimitiveAccelerationStructureDescriptor* desc;
+                };
+                std::vector<PendingSubRefit> sub_refits;
+                NSUInteger max_refit_scratch = sizes.refitScratchBufferSize;
+                for (const auto& [skey, sblas] : rt_submesh_blas_cache_) {
+                    if (skey.mesh_id != mesh_id || !sblas || skey.index_count < 3u ||
+                        skey.first_index + skey.index_count > mit->second.icount) continue;
+                    MTLAccelerationStructureTriangleGeometryDescriptor* sgeo =
+                        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                    sgeo.vertexBuffer = mit->second.vbuf;
+                    sgeo.vertexStride = sizeof(GpuVertex);
+                    sgeo.vertexFormat = MTLAttributeFormatFloat3;
+                    sgeo.indexBuffer = mit->second.ibuf;
+                    sgeo.indexBufferOffset = static_cast<NSUInteger>(skey.first_index) *
+                                             (mit->second.use_16bit_indices ? sizeof(uint16_t) : sizeof(uint32_t));
+                    sgeo.indexType = mit->second.use_16bit_indices ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+                    sgeo.triangleCount = skey.index_count / 3u;
+                    MTLPrimitiveAccelerationStructureDescriptor* sdesc =
+                        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                    sdesc.geometryDescriptors = @[sgeo];
+                    sdesc.usage = MTLAccelerationStructureUsageRefit;
+                    MTLAccelerationStructureSizes ssizes = [device_ accelerationStructureSizesWithDescriptor:sdesc];
+                    max_refit_scratch = std::max(max_refit_scratch, ssizes.refitScratchBufferSize);
+                    sub_refits.push_back({sblas, sdesc});
+                }
+                if (max_refit_scratch > sizes.refitScratchBufferSize) {
+                    scratch = EnsureRtScratchBuffer(max_refit_scratch);
+                    if (!scratch) return false;
+                }
+
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                 id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
                 [enc refitAccelerationStructure:bit->second
@@ -2180,6 +2210,13 @@ public:
                                     destination:bit->second
                                   scratchBuffer:scratch
                             scratchBufferOffset:0];
+                for (const auto& sr : sub_refits) {
+                    [enc refitAccelerationStructure:sr.as
+                                         descriptor:sr.desc
+                                        destination:sr.as
+                                      scratchBuffer:scratch
+                                scratchBufferOffset:0];
+                }
                 [enc endEncoding];
                 [cb commit];
                 return true;
@@ -4918,11 +4955,21 @@ public:
                             GpuClusteredLight cl{};
                             std::memcpy(cl.pos_radius, frame.rect_lights[i].pos_radius, 16);
                             std::memcpy(cl.color_inten, frame.rect_lights[i].color_inten, 16);
+                            const float* rw = frame.rect_lights[i].right_width;
+                            const float* uh = frame.rect_lights[i].up_height;
+                            float nx = rw[1] * uh[2] - rw[2] * uh[1];
+                            float ny = rw[2] * uh[0] - rw[0] * uh[2];
+                            float nz = rw[0] * uh[1] - rw[1] * uh[0];
+                            const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            if (nl > 1e-5f) { nx /= nl; ny /= nl; nz /= nl; } else { nx = 0.0f; ny = 0.0f; nz = -1.0f; }
+                            cl.dir_cos_outer[0] = nx;
+                            cl.dir_cos_outer[1] = ny;
+                            cl.dir_cos_outer[2] = nz;
+                            cl.dir_cos_outer[3] = rw[3];
                             cl.type_cos_inner[0] = 2.0f;
-                            cl.type_cos_inner[1] = frame.rect_lights[i].up_height[3];
+                            cl.type_cos_inner[1] = uh[3];
                             cl.type_cos_inner[2] = sh_on;
                             cl.type_cos_inner[3] = static_cast<float>(i);
-                            cl.dir_cos_outer[3]  = frame.rect_lights[i].right_width[3];
                             auto_rl.push_back(cl);
                         }
                     }
@@ -7138,6 +7185,18 @@ public:
                     [cenc dispatchThreadgroups:raGroups threadsPerThreadgroup:rtTg];
                 }
                 [cenc endEncoding];
+            } else if ((enable_rt_soft_sun || enable_restir_di) && rt_copy_gbuf_pso_ && rt_prev_depth_tex_ && rt_prev_normal_tex_) {
+                id<MTLComputeCommandEncoder> cenc = newComputeEncoder(cb);
+                const MTLSize rtTg = MTLSizeMake(8, 8, 1);
+                const MTLSize gbGroups = MTLSizeMake((rt_prev_depth_tex_.width + 7u) / 8u, (rt_prev_depth_tex_.height + 7u) / 8u, 1);
+                [cenc setComputePipelineState:rt_copy_gbuf_pso_];
+                [cenc setTexture:depth_tex_ atIndex:0];
+                [cenc setTexture:normal_rough_tex_ atIndex:1];
+                [cenc setTexture:rt_prev_depth_tex_ atIndex:2];
+                [cenc setTexture:rt_prev_normal_tex_ atIndex:3];
+                [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
+                [cenc dispatchThreadgroups:gbGroups threadsPerThreadgroup:rtTg];
+                [cenc endEncoding];
             }
             markPass("HardwareRayTracing", tp);
 
@@ -9195,11 +9254,7 @@ private:
                 d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
                 d.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
-                d.colorAttachments[3].blendingEnabled = YES;
-                d.colorAttachments[3].rgbBlendOperation = MTLBlendOperationAdd;
-                d.colorAttachments[3].sourceRGBBlendFactor = MTLBlendFactorZero;
-                d.colorAttachments[3].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                d.colorAttachments[3].writeMask = MTLColorWriteMaskAll;
+                d.colorAttachments[3].writeMask = MTLColorWriteMaskNone;
             }
             d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             return buildRenderPSO(d);
@@ -9794,12 +9849,12 @@ private:
         const int diw = (render_w_ <= 640) ? render_w_ : std::max(1, render_w_ / 2);
         const int dih = (render_w_ <= 640) ? render_h_ : std::max(1, render_h_ / 2);
         const uint64_t bytes_before = target_gpu_bytes_;
-        // Half-res temporal & validated-visibility reservoirs (RGBA32F) + full-res RG11B10F BRDF shade/temporal history (lean 4 B/px!)
-        rt_restir_di_res_[0]  = MakeLazyTarget2D(MTLPixelFormatRGBA32Float,  diw, dih, 16, MTLTextureUsageShaderWrite);
-        rt_restir_di_res_[1]  = MakeLazyTarget2D(MTLPixelFormatRGBA32Float,  diw, dih, 16, MTLTextureUsageShaderWrite);
-        rt_restir_di_raw_tex_ = MakeLazyTarget2D(MTLPixelFormatRGBA32Float,  diw, dih, 16, MTLTextureUsageShaderWrite);
-        rt_restir_di_hist_[0] = MakeLazyTarget2D(MTLPixelFormatRG11B10Float, render_w_, render_h_, 4, MTLTextureUsageShaderWrite);
-        rt_restir_di_hist_[1] = MakeLazyTarget2D(MTLPixelFormatRG11B10Float, render_w_, render_h_, 4, MTLTextureUsageShaderWrite);
+        // Half-res temporal & validated-visibility reservoirs (RGBA32F) + full-res RGBA16F BRDF shade/temporal history (alpha = exact full-res linear distance in meters!)
+        rt_restir_di_res_[0]  = MakeLazyTarget2D(MTLPixelFormatRGBA32Float, diw, dih, 16, MTLTextureUsageShaderWrite);
+        rt_restir_di_res_[1]  = MakeLazyTarget2D(MTLPixelFormatRGBA32Float, diw, dih, 16, MTLTextureUsageShaderWrite);
+        rt_restir_di_raw_tex_ = MakeLazyTarget2D(MTLPixelFormatRGBA32Float, diw, dih, 16, MTLTextureUsageShaderWrite);
+        rt_restir_di_hist_[0] = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, render_w_, render_h_, 8, MTLTextureUsageShaderWrite);
+        rt_restir_di_hist_[1] = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, render_w_, render_h_, 8, MTLTextureUsageShaderWrite);
         rt_direct_target_gpu_bytes_ += (target_gpu_bytes_ >= bytes_before) ? (target_gpu_bytes_ - bytes_before) : 0u;
         rt_restir_di_idx_ = 0u;
         rt_restir_di_initialized_ = false;

@@ -1502,7 +1502,7 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
     float3 sun_trans = g_frame.sun_color.rgb * rayleigh_sun;
     float3 radiance = sun_trans * (g_frame.sun_dir.w * 1.24);
     bool is_foliage_mat = (g_draw.material_flags.z > 2.5 && g_draw.material_flags.z < 3.5);
-    const bool defer_rt_sun = ((g_cluster_info.y & 4u) != 0u) && (alpha > 0.99) && !is_water;
+    const bool defer_rt_sun = ((g_cluster_info.y & 4u) != 0u) && (alpha > 0.99) && !is_water && (dist_cm < 17500.0);
     const bool defer_restir_di = ((g_cluster_info.y & 8u) != 0u) && (alpha > 0.99) && !is_water;
     float shadow = 1.0;
     if (!defer_rt_sun && (ndl > 0.0001 || is_foliage_mat || is_hair)) {
@@ -1766,10 +1766,11 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
     float amb_ratio = saturate(amb_luma / max(tot_luma, 1e-4));
     PbrMRTOut o;
     const bool defer_any = defer_rt_sun || defer_restir_di;
-    o.hdr_color = float4(color, defer_any ? (2.0 + amb_luma * (1.0 - fog_w)) : ((alpha > 0.99) ? amb_ratio : alpha));
+    // Store un-fogged amb_luma and un-fogged sun_unshadowed (syncs Metal 3): rt_direct_resolve_cs applies (1 - fog_w) ONCE!
+    o.hdr_color = float4(color, defer_any ? (2.0 + max(amb_luma, 0.0)) : ((alpha > 0.99) ? amb_ratio : alpha));
     o.normal_rough = float4(N * 0.5 + 0.5, rough);
     o.albedo_metal = float4(sqrt(saturate(albedo)), metallic);
-    o.sun_direct = float4(defer_rt_sun ? max(sun_unshadowed * (1.0 - fog_w), float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0), 0.0);
+    o.sun_direct = float4(defer_rt_sun ? max(sun_unshadowed, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0), 0.0);
     return o;
 }
 
@@ -5172,6 +5173,13 @@ void rt_soft_sun_shadow_cs(uint3 gid : SV_DispatchThreadID) {
     g_rt_sun_raw_uav.GetDimensions(w, h);
     if (gid.x >= w || gid.y >= h) return;
 
+    float3 sun_dir_rad = g_sun_direct_srv.Load(int3(gid.xy, 0)).rgb;
+    if (dot(sun_dir_rad, float3(1.0, 1.0, 1.0)) <= 1e-5) {
+        // Non-sunlit sentinel (-2.0): prevents bilateral denoise taps from bleeding lit=1.0 into shadowed terminators!
+        g_rt_sun_raw_uav[gid.xy] = float2(-2.0, 0.0);
+        return;
+    }
+
     bool temporal_on = (g_rt_direct_u0.w != 0u);
     uint seed_f = temporal_on ? g_rt_direct_u0.x : 0u;
     if (temporal_on && (((gid.x + gid.y + seed_f) & 1u) != 0u)) {
@@ -5183,7 +5191,7 @@ void rt_soft_sun_shadow_cs(uint3 gid : SV_DispatchThreadID) {
     float d = g_depth_tex.SampleLevel(g_nearest_samp, uv, 0);
     float4 nr = g_normal_rough.SampleLevel(g_nearest_samp, uv, 0);
     if (d >= 0.9998 || nr.a <= 0.001) {
-        g_rt_sun_raw_uav[gid.xy] = float2(1.0, 0.0);
+        g_rt_sun_raw_uav[gid.xy] = float2(-2.0, 0.0);
         return;
     }
 
@@ -5191,11 +5199,8 @@ void rt_soft_sun_shadow_cs(uint3 gid : SV_DispatchThreadID) {
     float3 N = normalize(nr.xyz * 2.0 - 1.0);
     float3 L = normalize(g_frame.sun_dir.xyz);
     float cam_d = length(g_frame.camera_pos.xyz - P);
-    float ndl = max(dot(N, L), 0.0);
-    if (ndl <= 1e-4) {
-        g_rt_sun_raw_uav[gid.xy] = float2(1.0, 0.0);
-        return;
-    }
+    float raw_ndl = dot(N, L);
+    float ndl = max(raw_ndl, 0.0);
 
     float vis = 1.0;
     float blocker_dist = 0.0;
@@ -5209,14 +5214,17 @@ void rt_soft_sun_shadow_cs(uint3 gid : SV_DispatchThreadID) {
     float r_disc = sqrt(clamp(u1, 0.0, 0.9999)) * sun_tan_half;
     float phi = 6.2831853 * u2;
     float3 L_cone = normalize(L + T_sun * (cos(phi) * r_disc) + B_sun * (sin(phi) * r_disc));
-    if (dot(L_cone, N) < 0.015) L_cone = L;
+    if (raw_ndl > 0.02 && dot(L_cone, N) < 0.015) L_cone = L;
 
-    float normal_bias = clamp(0.14 + cam_d * 0.00035 + (1.0 - ndl) * 0.70, 0.15, 3.0);
+    float normal_bias = clamp(0.09 + cam_d * 0.00025 + (1.0 - ndl) * 0.50, 0.10, 2.2);
     RayDesc sray;
-    sray.Origin = P + N * normal_bias;
+    sray.Origin = (raw_ndl > 0.02) ? (P + N * normal_bias) : (P + L * max(normal_bias, 1.5));
     sray.Direction = L_cone;
-    sray.TMin = 0.25;
+    sray.TMin = (raw_ndl > 0.02) ? 0.18 : 1.5;
     sray.TMax = 18000.0;
+    // Single-ray traversal against solid (0x01) + emissive bulbs (0x08) + optional masked foliage (0x02):
+    // keeps zero bindless texture/geom state live across the sun ray (maximal GPU RT occupancy!),
+    // while masked foliage hits resolve cleanly via VSM/CSM alpha-tested shadow maps!
     uint trace_mask = ((g_rt_direct_u0.z & 1u) != 0u) ? 0x0Bu : 0x09u;
     RayQuery<RAY_FLAG_NONE> sq;
     sq.TraceRayInline(g_rt_tlas, RAY_FLAG_NONE, trace_mask, sray);
@@ -5260,6 +5268,11 @@ void rt_soft_sun_shadow_denoise_cs(uint3 gid : SV_DispatchThreadID) {
     g_rt_sun_raw_uav.GetDimensions(w, h);
     if (gid.x >= w || gid.y >= h) return;
 
+    if (dot(g_sun_direct_srv.Load(int3(gid.xy, 0)).rgb, float3(1.0, 1.0, 1.0)) <= 1e-5) {
+        g_rt_sun_raw_uav[gid.xy] = float2(1.0, 0.0);
+        return;
+    }
+
     float2 texel = 1.0 / float2(w, h);
     float2 uv = (float2(gid.xy) + 0.5) * texel;
     float c_d = g_depth_tex.SampleLevel(g_nearest_samp, uv, 0);
@@ -5288,11 +5301,13 @@ void rt_soft_sun_shadow_denoise_cs(uint3 gid : SV_DispatchThreadID) {
     float nb_min = (c_raw.x >= -0.5) ? c_raw.x : 1.0;
     float nb_max = (c_raw.x >= -0.5) ? c_raw.x : 0.0;
 
+    bool checker_isolated = false;
     if (c_raw.x < -0.5) {
         static const float2 kOrtho[4] = {
             float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1)
         };
         float rv_sum = 0.0, rw_sum = 0.0;
+        float rel_v_sum = 0.0, rel_w_sum = 0.0;
         bool any_foliage = false;
         [unroll]
         for (int oi = 0; oi < 4; ++oi) {
@@ -5303,7 +5318,8 @@ void rt_soft_sun_shadow_denoise_cs(uint3 gid : SV_DispatchThreadID) {
             float4 q_nr = g_normal_rough.SampleLevel(g_nearest_samp, suv, 0);
             if (q_d >= 0.9998 || q_nr.a <= 0.001) continue;
             float3 q_N = normalize(q_nr.xyz * 2.0 - 1.0);
-            float wt = pow(saturate(dot(c_N, q_N)), 24.0) * exp(-abs(c_d - q_d) * 360.0);
+            float nd = saturate(dot(c_N, q_N));
+            float wt = pow(nd, 24.0) * exp(-abs(c_d - q_d) * 360.0);
             if (wt > 1e-4) {
                 rv_sum += q_raw.x * wt;
                 rw_sum += wt;
@@ -5312,10 +5328,25 @@ void rt_soft_sun_shadow_denoise_cs(uint3 gid : SV_DispatchThreadID) {
                 if (q_raw.x < 0.99) any_shadow = 1.0;
                 if (q_raw.y > 0.01) min_blocker = min(min_blocker, q_raw.y);
                 else if (q_raw.y < -0.5) any_foliage = true;
+            } else {
+                float rel_w = pow(nd, 4.0) * exp(-abs(c_d - q_d) * 60.0);
+                if (rel_w > 1e-3) {
+                    rel_v_sum += q_raw.x * rel_w;
+                    rel_w_sum += rel_w;
+                }
             }
         }
-        center_vis = (rw_sum > 1e-4) ? saturate(rv_sum / rw_sum) : 1.0;
-        if (rw_sum <= 1e-4) { nb_min = center_vis; nb_max = center_vis; }
+        if (rw_sum > 1e-4) {
+            center_vis = saturate(rv_sum / rw_sum);
+        } else if (rel_w_sum > 1e-3) {
+            center_vis = saturate(rel_v_sum / rel_w_sum);
+            nb_min = 0.0; nb_max = 1.0;
+            checker_isolated = true;
+        } else {
+            center_vis = 1.0;
+            nb_min = 0.0; nb_max = 1.0;
+            checker_isolated = true;
+        }
         if (any_foliage && min_blocker > 1e8) {
             g_rt_sun_raw_uav[gid.xy] = float2(center_vis, cur_dist_m);
             return;
@@ -5331,11 +5362,13 @@ void rt_soft_sun_shadow_denoise_cs(uint3 gid : SV_DispatchThreadID) {
             if (abs(c_d - q_d) > 0.006) continue;
             float2 q_raw = g_rt_sun_shadow_srv.SampleLevel(g_nearest_samp, suv, 0);
             if (q_raw.x < -0.5) continue;
+            nb_min = min(nb_min, q_raw.x);
+            nb_max = max(nb_max, q_raw.x);
             if (q_raw.x < 0.99) any_shadow = 1.0;
             if (q_raw.y > 0.01) min_blocker = min(min_blocker, q_raw.y);
         }
     }
-    if (any_shadow < 0.5 && min_blocker > 1e8) {
+    if (!checker_isolated && any_shadow < 0.5 && min_blocker > 1e8) {
         g_rt_sun_raw_uav[gid.xy] = float2(1.0, cur_dist_m);
         return;
     }
@@ -5386,8 +5419,13 @@ void rt_soft_sun_shadow_denoise_cs(uint3 gid : SV_DispatchThreadID) {
             float prev_dist_m = length(g_frame.prev_camera_pos.xyz - P) * 0.01;
             float2 prev_s = g_svgf_hist_radiance.SampleLevel(g_nearest_samp, prev_uv, 0).rg;
             if (prev_s.y > 0.005 && abs(prev_s.y - prev_dist_m) < max(0.08, prev_dist_m * 0.025)) {
-                float hist_v = clamp(g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0).r, nb_min, nb_max);
-                out_vis = lerp(hist_v, cur_vis, (filter_rad_px > 0.6) ? 0.14 : 0.28);
+                if (checker_isolated) {
+                    out_vis = saturate(prev_s.x);
+                } else {
+                    float hist_v = clamp(g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0).r, nb_min, nb_max);
+                    float alpha_t = (c_raw.x < -0.5) ? 0.18 : ((filter_rad_px > 0.6) ? 0.14 : 0.26);
+                    out_vis = lerp(hist_v, cur_vis, alpha_t);
+                }
             }
         }
     }
@@ -5457,7 +5495,11 @@ static RestirDiEvalDX12 EvaluateRestirDiLightDX12(float3 P, float3 N, float3 V, 
         float att = saturate(1.0 - dist / radius);
         att = att * att * cone * cone;
         float3 s_rad = cl.color_inten.rgb * (cl.color_inten.w * 0.0008 * att);
-        o.radiance = (albedo * (1.0 - metallic) * (1.0 / 3.14159265)) * s_rad * s_ndl;
+        float3 sH = normalize(V + sl);
+        float3 sF = F0 + (1.0 - F0) * pow(1.0 - saturate(dot(V, sH)), 5.0);
+        float3 sSpec = min((D_GGX(max(dot(N, sH), 0.0), rough) * G_Smith(ndv, s_ndl, rough) * sF) / max(4.0 * ndv * s_ndl, 0.001), float3(1.4, 1.4, 1.4));
+        float3 sKd = (1.0 - sF) * (1.0 - metallic);
+        o.radiance = (sKd * albedo * (1.0 / 3.14159265) + sSpec) * s_rad * s_ndl;
         o.clearance_cm = max(cl.type_cos_inner.w, 12.0);
     } else if (ltype < 2.5) {
         int ridx = (int)round(cl.type_cos_inner.w);
@@ -5466,6 +5508,20 @@ static RestirDiEvalDX12 EvaluateRestirDiLightDX12(float3 P, float3 N, float3 V, 
             o.radiance = EvaluateRectLightLTC(rl, P, N, V, albedo, F0, rough, metallic);
             float2 jit = area_u * 2.0 - 1.0;
             o.sample_pos = rl.pos_radius.xyz + rl.right_width.xyz * (jit.x * rl.right_width.w) + rl.up_height.xyz * (jit.y * rl.up_height.w);
+        } else {
+            float3 to_l = cl.pos_radius.xyz - P;
+            float dist = length(to_l);
+            if (dist >= radius * 1.4) return o;
+            float3 rl_dir = to_l / max(dist, 1e-4);
+            float r_ndl = max(dot(N, rl_dir), 0.0);
+            float front = max(dot(-rl_dir, normalize(cl.dir_cos_outer.xyz)), 0.0);
+            if (r_ndl <= 0.0 || front <= 0.0) return o;
+            float att = saturate(1.0 - dist / (radius * 1.4));
+            att *= att;
+            float area_m2 = max(cl.dir_cos_outer.w * cl.type_cos_inner.y * 4.0 * 0.0001, 0.05);
+            float dist_m = dist * 0.01;
+            float form = (area_m2 * front) / (dist_m * dist_m + area_m2 + 0.15);
+            o.radiance = (albedo * (1.0 - metallic) * (1.0 / 3.14159265)) * cl.color_inten.rgb * (cl.color_inten.w * 0.0006 * form * att) * r_ndl;
         }
         o.clearance_cm = 12.0;
     } else {
@@ -5488,7 +5544,7 @@ static RestirDiEvalDX12 EvaluateRestirDiLightDX12(float3 P, float3 N, float3 V, 
     return o;
 }
 
-static bool TraceRestirDiVisDX12(float3 P, float3 N, float3 V, float cam_d, float3 sample_pos, float clearance_cm) {
+static bool TraceRestirDiVisDX12(float3 P, float3 N, float3 V, float cam_d, float3 sample_pos, float clearance_cm, bool has_masked) {
 #if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6) && (__SHADER_TARGET_MINOR >= 5)
     float3 to_l = sample_pos - P;
     float dist = length(to_l);
@@ -5507,32 +5563,36 @@ static bool TraceRestirDiVisDX12(float3 P, float3 N, float3 V, float cam_d, floa
     lray.TMin = min_t;
     lray.TMax = max_t;
 #if (__SHADER_TARGET_MINOR >= 6)
-    uint gcnt = 0u, gstride = 0u;
-    g_rt_inst_geom.GetDimensions(gcnt, gstride);
-    if (gcnt > 0u) {
-        [loop]
-        for (int step = 0; step < 4; ++step) {
-            RayQuery<RAY_FLAG_NONE> lq;
-            lq.TraceRayInline(g_rt_tlas, RAY_FLAG_NONE, 0x03, lray);
-            lq.Proceed();
-            if (lq.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return true;
-            uint iid = min(lq.CommittedInstanceIndex(), gcnt - 1u);
-            if ((g_rt_inst_geom[iid].geom_flags.z & 16u) == 0u) return false;
-            float a = SampleRtHitAlphaDX12(iid, lq.CommittedPrimitiveIndex(), lq.CommittedTriangleBarycentrics(), lq.CommittedRayT());
-            if (a >= 0.40) return false;
-            float next_t = lq.CommittedRayT() + 0.5;
-            if (next_t >= lray.TMax) return true;
-            lray.TMin = next_t;
+    if (has_masked) {
+        uint gcnt = 0u, gstride = 0u;
+        g_rt_inst_geom.GetDimensions(gcnt, gstride);
+        if (gcnt > 0u) {
+            [loop]
+            for (int step = 0; step < 3; ++step) {
+                RayQuery<RAY_FLAG_NONE> lq;
+                lq.TraceRayInline(g_rt_tlas, RAY_FLAG_NONE, 0x03u, lray);
+                lq.Proceed();
+                if (lq.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return true;
+                uint iid = min(lq.CommittedInstanceIndex(), gcnt - 1u);
+                if ((g_rt_inst_geom[iid].geom_flags.z & 16u) == 0u) return false;
+                float a = SampleRtHitAlphaDX12(iid, lq.CommittedPrimitiveIndex(), lq.CommittedTriangleBarycentrics(), lq.CommittedRayT());
+                if (a >= 0.40) return false;
+                float next_t = lq.CommittedRayT() + 0.5;
+                if (next_t >= lray.TMax) return true;
+                lray.TMin = next_t;
+            }
+            return true;
         }
-        return true;
     }
+#else
+    (void)has_masked;
 #endif
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> lq;
-    lq.TraceRayInline(g_rt_tlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x01, lray);
+    lq.TraceRayInline(g_rt_tlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x01u, lray);
     lq.Proceed();
     return (lq.CommittedStatus() != COMMITTED_TRIANGLE_HIT);
 #else
-    (void)P; (void)N; (void)V; (void)cam_d; (void)sample_pos; (void)clearance_cm;
+    (void)P; (void)N; (void)V; (void)cam_d; (void)sample_pos; (void)clearance_cm; (void)has_masked;
     return true;
 #endif
 }
@@ -5576,8 +5636,8 @@ void rt_restir_di_temporal_cs(uint3 gid : SV_DispatchThreadID) {
     float sel_clear = 15.0;
     float wsum = 0.0;
 
-    bool exact_enum = (light_cnt <= 32u);
-    uint cand_cnt = exact_enum ? light_cnt : 32u;
+    bool exact_enum = (light_cnt <= 20u);
+    uint cand_cnt = exact_enum ? light_cnt : 16u;
     float inv_src_pdf = exact_enum ? 1.0 : (float(light_cnt) / float(cand_cnt));
 
     for (uint ci = 0u; ci < cand_cnt; ++ci) {
@@ -5602,8 +5662,10 @@ void rt_restir_di_temporal_cs(uint3 gid : SV_DispatchThreadID) {
 
     float cur_W = (sel_idx != kInvalidLight && sel_pdf > 1e-6) ? (wsum / sel_pdf) : 0.0;
     float cur_M = (sel_idx != kInvalidLight) ? 1.0 : 0.0;
+    float cam_d = length(g_frame.camera_pos.xyz - P);
+    float cur_dist_m = clamp(cam_d * 0.01, 0.01, 4096.0);
     if (sel_idx != kInvalidLight && cur_W > 0.0 && g_restir_lights_srv[sel_idx].type_cos_inner.z > 0.5) {
-        if (!TraceRestirDiVisDX12(P, N, V, length(g_frame.camera_pos.xyz - P), sel_pos, sel_clear)) cur_W = 0.0;
+        if (!TraceRestirDiVisDX12(P, N, V, cam_d, sel_pos, sel_clear, false)) cur_W = 0.0;
     }
 
     uint out_idx = sel_idx;
@@ -5611,16 +5673,18 @@ void rt_restir_di_temporal_cs(uint3 gid : SV_DispatchThreadID) {
     float comb_wsum = (sel_idx != kInvalidLight) ? (sel_pdf * cur_W * cur_M) : 0.0;
     float comb_M = cur_M;
 
-    if (g_rt_direct_u0.z == 0u) {
+    if ((g_rt_direct_u0.z & 1u) == 0u) {
         float4 prev_clip = ProjectWorldPosPrevCameraRelative(P);
         float inv_pw = 1.0 / max(abs(prev_clip.w), 1e-4);
         float2 prev_uv = prev_clip.xy * inv_pw * float2(0.5, -0.5) + 0.5;
         if (prev_clip.w > 0.01 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 && prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
             float4 pres = g_restir_di_res_srv.SampleLevel(g_nearest_samp, prev_uv, 0);
+            float prev_dist_m = length(g_frame.prev_camera_pos.xyz - P) * 0.01;
             uint p_idx = asuint(pres.x);
             float p_W = isfinite(pres.y) ? clamp(pres.y, 0.0, 32.0) : 0.0;
-            float p_M = clamp(pres.z, 0.0, 20.0);
-            if (p_idx < light_cnt && p_M > 0.5) {
+            float p_M = clamp(pres.z, 0.0, 16.0);
+            // Validate temporal distance stored in pres.w to prevent disocclusion light leaks!
+            if (pres.w > 0.005 && abs(pres.w - prev_dist_m) < max(0.12, prev_dist_m * 0.035) && p_idx < light_cnt && p_M > 0.5) {
                 RestirDiEvalDX12 pev = EvaluateRestirDiLightDX12(P, N, V, rough, albedo, metallic, g_restir_lights_srv[p_idx], area_u);
                 float w_prev = pev.target_pdf * p_W * p_M;
                 comb_wsum += w_prev;
@@ -5636,7 +5700,7 @@ void rt_restir_di_temporal_cs(uint3 gid : SV_DispatchThreadID) {
 
     float out_W = (out_idx != kInvalidLight && out_pdf > 1e-6 && comb_M > 0.0) ? clamp((comb_wsum / comb_M) / out_pdf, 0.0, 32.0) : 0.0;
     if (!isfinite(out_W)) out_W = 0.0;
-    g_restir_di_res_uav[gid.xy] = float4(asfloat(out_idx), out_W, min(comb_M, 20.0), out_pdf);
+    g_restir_di_res_uav[gid.xy] = float4(asfloat(out_idx), out_W, min(comb_M, 16.0), cur_dist_m);
 }
 
 [numthreads(8, 8, 1)]
@@ -5683,21 +5747,20 @@ void rt_restir_di_spatial_shade_cs(uint3 gid : SV_DispatchThreadID) {
     uint out_idx = kInvalidLight;
     float out_pdf = 0.0;
     float wsum = 0.0;
-    float c_active_M = 0.0;
     if (c_idx < light_cnt && c_W > 0.0 && c_M > 0.5) {
         RestirDiEvalDX12 cev = EvaluateRestirDiLightDX12(P, c_N, V, c_rough, albedo, metallic, g_restir_lights_srv[c_idx], area_u);
         if (cev.target_pdf > 1e-6) {
             out_idx = c_idx;
             out_pdf = cev.target_pdf;
             wsum = cev.target_pdf * c_W * c_M;
-            c_active_M = c_M;
         }
     }
-    float total_M = c_active_M;
 
     float3 nb_P[5];
     float3 nb_N[5];
     float  nb_M[5];
+    uint   nb_idx[5];
+    bool   nb_zero_w[5];
     int nb_cnt = 0;
     float base_ang = RtIgnNoiseDX12(float2(gid.xy), seed_f + 41u) * 6.2831853;
     float rad_px = float(max(g_rt_direct_u0.w, 5u));
@@ -5709,38 +5772,42 @@ void rt_restir_di_spatial_shade_cs(uint3 gid : SV_DispatchThreadID) {
         float4 q_nr = g_normal_rough.SampleLevel(g_nearest_samp, suv, 0);
         if (q_d >= 0.9998 || q_nr.a <= 0.001 || abs(c_d - q_d) > max(0.003, (1.0 - min(c_d, q_d)) * 0.16)) continue;
         float3 q_N = normalize(q_nr.xyz * 2.0 - 1.0);
-        if (dot(c_N, q_N) < 0.85) continue;
+        if (dot(c_N, q_N) < 0.72) continue;
 
         float4 qres = g_restir_di_res_srv.SampleLevel(g_nearest_samp, suv, 0);
         uint q_idx = asuint(qres.x);
         float q_W = isfinite(qres.y) ? clamp(qres.y, 0.0, 32.0) : 0.0;
         float q_M = clamp(qres.z, 0.0, 20.0);
-        if (q_M <= 0.5 || q_W <= 0.0 || q_idx >= light_cnt) continue;
+        if (q_M <= 0.5 || q_idx >= light_cnt) continue;
         nb_P[nb_cnt] = ReconstructWorldPosUnjittered(suv, q_d);
         nb_N[nb_cnt] = q_N;
         nb_M[nb_cnt] = q_M;
+        nb_idx[nb_cnt] = q_idx;
+        nb_zero_w[nb_cnt] = (q_W <= 0.0);
         nb_cnt++;
-        total_M += q_M;
-        RestirDiEvalDX12 qev = EvaluateRestirDiLightDX12(P, c_N, V, c_rough, albedo, metallic, g_restir_lights_srv[q_idx], area_u);
-        float w_q = qev.target_pdf * q_W * q_M;
-        wsum += w_q;
-        float u_s = Hash12(float2(gid.xy) + float2(float(s) * 23.1 + float(seed_f & 255u) * 5.7, 89.3));
-        if (w_q > 0.0 && (out_idx == kInvalidLight || u_s * wsum < w_q)) {
-            out_idx = q_idx;
-            out_pdf = qev.target_pdf;
+        if (q_W > 0.0) {
+            RestirDiEvalDX12 qev = EvaluateRestirDiLightDX12(P, c_N, V, c_rough, albedo, metallic, g_restir_lights_srv[q_idx], area_u);
+            float w_q = qev.target_pdf * q_W * q_M;
+            wsum += w_q;
+            float u_s = Hash12(float2(gid.xy) + float2(float(s) * 23.1 + float(seed_f & 255u) * 5.7, 89.3));
+            if (w_q > 0.0 && (out_idx == kInvalidLight || u_s * wsum < w_q)) {
+                out_idx = q_idx;
+                out_pdf = qev.target_pdf;
+            }
         }
     }
 
-    if (out_idx == kInvalidLight || out_pdf <= 1e-6 || wsum <= 1e-6 || total_M <= 0.0) {
+    if (out_idx == kInvalidLight || out_pdf <= 1e-6 || wsum <= 1e-6) {
         g_restir_di_out_uav[gid.xy] = float4(asfloat(kInvalidLight), 0.0, c_d, 0.0);
         return;
     }
 
     GpuClusteredLightDX12 win_l = g_restir_lights_srv[out_idx];
-    float Z_mis = c_active_M;
+    float Z_mis = (c_M > 0.5) ? c_M : 0.0;
     float win_rad = max(win_l.pos_radius.w, 1.0);
-    float win_rad2 = win_rad * win_rad;
+    float win_rad2 = win_rad * win_rad * ((win_l.type_cos_inner.x > 1.5 && win_l.type_cos_inner.x < 2.5) ? 1.96 : 1.0);
     for (int i = 0; i < nb_cnt; ++i) {
+        if (nb_zero_w[i] && nb_idx[i] == out_idx) continue;
         float3 dvec = win_l.pos_radius.xyz - nb_P[i];
         if (dot(dvec, dvec) < win_rad2 && dot(nb_N[i], dvec) > 0.0) Z_mis += nb_M[i];
     }
@@ -5751,7 +5818,8 @@ void rt_restir_di_spatial_shade_cs(uint3 gid : SV_DispatchThreadID) {
         g_restir_di_out_uav[gid.xy] = float4(asfloat(kInvalidLight), 0.0, c_d, 0.0);
         return;
     }
-    if (win_l.type_cos_inner.z > 0.5 && !TraceRestirDiVisDX12(P, c_N, V, length(g_frame.camera_pos.xyz - P), fev.sample_pos, fev.clearance_cm)) {
+    bool di_has_masked = ((g_rt_direct_u0.z & 2u) != 0u);
+    if (win_l.type_cos_inner.z > 0.5 && !TraceRestirDiVisDX12(P, c_N, V, length(g_frame.camera_pos.xyz - P), fev.sample_pos, fev.clearance_cm, di_has_masked)) {
         g_restir_di_out_uav[gid.xy] = float4(asfloat(kInvalidLight), 0.0, c_d, 0.0);
         return;
     }
@@ -5776,29 +5844,19 @@ void rt_restir_di_denoise_cs(uint3 gid : SV_DispatchThreadID) {
     float2 sr_texel = 1.0 / float2(max(sw, 1u), max(sh, 1u));
     float2 uv = (float2(gid.xy) + 0.5) / float2(w, h);
 
-    float4 r0, r1, r2, r3;
-    float bw0, bw1, bw2, bw3;
     bool full_res_res = (sw == w && sh == h);
-    if (full_res_res) {
-        r0 = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, uv, 0);
-        r1 = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(uv + float2( sr_texel.x, 0.0), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
-        r2 = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(uv + float2(-sr_texel.x, 0.0), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
-        r3 = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(uv + float2( 0.0, sr_texel.y), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
-        bw0 = 1.0; bw1 = 0.25; bw2 = 0.25; bw3 = 0.25;
-    } else {
-        float2 lr_pos = uv * float2(sw, sh) - 0.5;
-        float2 lr_base = (floor(lr_pos) + 0.5) * sr_texel;
-        float2 f = saturate(frac(lr_pos));
-        r0 = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(lr_base, float2(0.001, 0.001), float2(0.999, 0.999)), 0);
-        r1 = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(lr_base + float2(sr_texel.x, 0.0), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
-        r2 = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(lr_base + float2(0.0, sr_texel.y), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
-        r3 = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(lr_base + sr_texel, float2(0.001, 0.001), float2(0.999, 0.999)), 0);
-        bw0 = (1.0 - f.x) * (1.0 - f.y);
-        bw1 = f.x * (1.0 - f.y);
-        bw2 = (1.0 - f.x) * f.y;
-        bw3 = f.x * f.y;
+    float2 base_uv = uv;
+    if (!full_res_res) {
+        float2 lr_pos = uv * float2(sw, sh);
+        base_uv = (floor(lr_pos) + 0.5) * sr_texel;
     }
-    if (r0.w + r1.w + r2.w + r3.w < 0.5) {
+    float4 rc = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(base_uv, float2(0.001, 0.001), float2(0.999, 0.999)), 0);
+    float4 rl = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(base_uv + float2(-sr_texel.x, 0.0), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
+    float4 rr = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(base_uv + float2( sr_texel.x, 0.0), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
+    float4 ru = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(base_uv + float2(0.0, -sr_texel.y), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
+    float4 rd = g_restir_di_tex_srv.SampleLevel(g_nearest_samp, clamp(base_uv + float2(0.0,  sr_texel.y), float2(0.001, 0.001), float2(0.999, 0.999)), 0);
+    const bool has_cur_tap = (rc.w + rl.w + rr.w + ru.w + rd.w >= 0.5);
+    if (!has_cur_tap && ((g_rt_direct_u0.z & 1u) != 0u)) {
         g_restir_di_out_uav[gid.xy] = float4(0, 0, 0, 0);
         return;
     }
@@ -5811,63 +5869,81 @@ void rt_restir_di_denoise_cs(uint3 gid : SV_DispatchThreadID) {
     }
 
     float3 P = ReconstructWorldPosUnjittered(uv, c_d);
-    float3 c_N = normalize(c_nr.xyz * 2.0 - 1.0);
-    float c_rough = clamp(c_nr.a, 0.04, 0.98);
-    float3 V = normalize(g_frame.camera_pos.xyz - P);
-    float4 am = g_albedo_metal_tex.Load(int3(gid.xy, 0));
-    float3 albedo = am.rgb * am.rgb;
-    float metallic = am.a;
-    uint seed_f = g_rt_direct_u0.x;
-    float2 area_u = float2(RtIgnNoiseDX12(float2(gid.xy), seed_f + 23u),
-                           RtIgnNoiseDX12(float2(gid.xy) + float2(31.1, 11.9), seed_f + 37u));
-    float d_scale = 3.2 / max(0.0025, (1.0 - c_d) * 0.14);
-
-    uint cached_li = kInvalidLight;
-    float3 cached_rad = float3(0, 0, 0);
-    float3 sum_rad = float3(0, 0, 0);
-    float tot_bw = 0.0;
+    float3 to_cam = g_frame.camera_pos.xyz - P;
+    float cam_d = length(to_cam);
+    float cur_dist_m = clamp(cam_d * 0.01, 0.01, 4096.0);
+    float3 cur_filtered = float3(0, 0, 0);
     float3 nb_min = float3(1e9, 1e9, 1e9);
     float3 nb_max = float3(0, 0, 0);
 
-    [unroll]
-    for (int ti = 0; ti < 4; ++ti) {
-        float4 r = (ti == 0) ? r0 : ((ti == 1) ? r1 : ((ti == 2) ? r2 : r3));
-        float b = (ti == 0) ? bw0 : ((ti == 1) ? bw1 : ((ti == 2) ? bw2 : bw3));
-        float dw = (full_res_res && ti == 0) ? 1.0 : exp(-abs(c_d - r.z) * d_scale);
-        float wt = b * (dw + 1e-4);
-        tot_bw += wt;
-        float3 t_rad = float3(0, 0, 0);
-        if (r.w > 0.5) {
-            uint li = asuint(r.x);
-            float lw = (li < light_cnt && isfinite(r.y) && r.y > 0.0) ? clamp(r.y, 0.0, 16.0) : 0.0;
-            if (lw > 0.0) {
-                if (li != cached_li) {
-                    cached_li = li;
-                    cached_rad = EvaluateRestirDiLightDX12(P, c_N, V, c_rough, albedo, metallic, g_restir_lights_srv[li], area_u).radiance;
-                }
-                t_rad = cached_rad * lw;
-                float tl = dot(t_rad, float3(0.2126, 0.7152, 0.0722));
-                if (tl > 14.0) t_rad *= (14.0 + 22.0 * (1.0 - exp(-(tl - 14.0) / 22.0))) / max(tl, 1e-5);
-            }
-        }
-        sum_rad += t_rad * wt;
-        nb_min = min(nb_min, t_rad);
-        nb_max = max(nb_max, t_rad);
-    }
-    if (nb_min.x > 1e8) nb_min = float3(0, 0, 0);
-    float3 out_di = sum_rad / max(tot_bw, 1e-4);
+    if (has_cur_tap) {
+        float3 c_N = normalize(c_nr.xyz * 2.0 - 1.0);
+        float c_rough = clamp(c_nr.a, 0.04, 0.98);
+        float3 V = to_cam / max(cam_d, 1e-4);
+        float4 am = g_albedo_metal_tex.Load(int3(gid.xy, 0));
+        float3 albedo = am.rgb * am.rgb;
+        float metallic = am.a;
+        uint seed_f = g_rt_direct_u0.x;
+        float2 area_u = float2(RtIgnNoiseDX12(float2(gid.xy), seed_f + 23u),
+                               RtIgnNoiseDX12(float2(gid.xy) + float2(31.1, 11.9), seed_f + 37u));
+        float d_scale = 3.6 / max(0.0022, (1.0 - c_d) * 0.12);
 
-    if (g_rt_direct_u0.z == 0u) {
+        uint cached_li = kInvalidLight;
+        float3 cached_rad = float3(0, 0, 0);
+        float3 sum_rad = float3(0, 0, 0);
+        float tot_bw = 0.0;
+
+        [unroll]
+        for (int ti = 0; ti < 5; ++ti) {
+            float4 r = (ti == 0) ? rc : ((ti == 1) ? rl : ((ti == 2) ? rr : ((ti == 3) ? ru : rd)));
+            float b = (ti == 0) ? 1.0 : 0.55;
+            float dw = (ti == 0 && full_res_res) ? 1.0 : exp(-abs(c_d - r.z) * d_scale);
+            float wt = b * (dw + 1e-4);
+            tot_bw += wt;
+            float3 t_rad = float3(0, 0, 0);
+            if (r.w > 0.5) {
+                uint li = asuint(r.x);
+                float lw = (li < light_cnt && isfinite(r.y) && r.y > 0.0) ? clamp(r.y, 0.0, 16.0) : 0.0;
+                if (lw > 0.0) {
+                    if (li != cached_li) {
+                        cached_li = li;
+                        cached_rad = EvaluateRestirDiLightDX12(P, c_N, V, c_rough, albedo, metallic, g_restir_lights_srv[li], area_u).radiance;
+                    }
+                    t_rad = cached_rad * lw;
+                    float tl = dot(t_rad, float3(0.2126, 0.7152, 0.0722));
+                    if (tl > 14.0) t_rad *= (14.0 + 22.0 * (1.0 - exp(-(tl - 14.0) / 22.0))) / max(tl, 1e-5);
+                }
+            }
+            sum_rad += t_rad * wt;
+            nb_min = min(nb_min, t_rad);
+            nb_max = max(nb_max, t_rad);
+        }
+        if (nb_min.x > 1e8) nb_min = float3(0, 0, 0);
+        cur_filtered = sum_rad / max(tot_bw, 1e-4);
+    } else {
+        nb_min = float3(0, 0, 0);
+    }
+    float3 out_di = cur_filtered;
+
+    if ((g_rt_direct_u0.z & 1u) == 0u) {
         float4 prev_clip = ProjectWorldPosPrevCameraRelative(P);
         float inv_pw = 1.0 / max(abs(prev_clip.w), 1e-4);
         float2 prev_uv = prev_clip.xy * inv_pw * float2(0.5, -0.5) + 0.5;
         if (prev_clip.w > 0.01 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 && prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
-            float3 hist = clamp(max(g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0).rgb, float3(0, 0, 0)),
-                                nb_min * 0.50, nb_max * 1.65 + float3(0.04, 0.04, 0.04));
-            out_di = lerp(hist, out_di, 0.16);
+            float prev_dist_m = length(g_frame.prev_camera_pos.xyz - P) * 0.01;
+            float4 prev_n = g_svgf_hist_radiance.SampleLevel(g_nearest_samp, prev_uv, 0);
+            if (prev_n.a > 0.005 && abs(prev_n.a - prev_dist_m) < max(0.08, prev_dist_m * 0.025)) {
+                float3 raw_hist = max(g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0).rgb, float3(0, 0, 0));
+                if (has_cur_tap) {
+                    float3 hist = clamp(raw_hist, nb_min * 0.50, nb_max * 1.65 + float3(0.04, 0.04, 0.04));
+                    out_di = lerp(hist, cur_filtered, 0.14);
+                } else if (dot(raw_hist, float3(1.0, 1.0, 1.0)) > 1e-5) {
+                    out_di = raw_hist * 0.86;
+                }
+            }
         }
     }
-    g_restir_di_out_uav[gid.xy] = float4(all(isfinite(out_di)) ? max(out_di, float3(0, 0, 0)) : float3(0, 0, 0), 1.0);
+    g_restir_di_out_uav[gid.xy] = float4(all(isfinite(out_di)) ? max(out_di, float3(0, 0, 0)) : float3(0, 0, 0), cur_dist_m);
 }
 
 [numthreads(8, 8, 1)]
@@ -5896,7 +5972,7 @@ void rt_direct_resolve_cs(uint3 gid : SV_DispatchThreadID) {
     if (((uint)g_frame.jitter_params.w & 16u) != 0u && ((uint)g_frame.jitter_params.w & 128u) == 0u) {
         float d_res = g_depth_tex.SampleLevel(g_nearest_samp, uv, 0);
         if (d_res < 0.9998) {
-            float3 wp = ReconstructWorldPos(uv, d_res);
+            float3 wp = ReconstructWorldPosUnjittered(uv, d_res);
             float dist_m = length(g_frame.camera_pos.xyz - wp) * 0.01;
             float height_falloff = exp(-max(wp.z, 0.0) * 0.00022);
             float fog_k = (g_frame.fog_params.x > 1e-6) ? (g_frame.fog_params.x * 16.0) : 0.00015;

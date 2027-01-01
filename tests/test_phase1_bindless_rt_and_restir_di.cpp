@@ -913,4 +913,208 @@ OOO_TEST(Phase1_ReSTIR_DI_UnlimitedLocalLightRtShadows) {
 
     renderer.Shutdown();
 }
+
+// ============================================================================
+// Test D: ReSTIR DI Overlapping Multi-Light Energy Conservation (Unbiased Z_mis)
+//         + Temporal Convergence (r.VioTAA=1) + Dynamic Rigid-Body TLAS Rebuild
+// Proves:
+//   (D1) With 8 overlapping local lights (4 visible + 4 occluded behind a blocker wall
+//        at identical distance to the test patch), ReSTIR DI converges to the true
+//        4-visible-light ground-truth luminance with ZERO 2x over-brightening Z_mis bias
+//        and tight multi-frame temporal stability.
+//   (D2) Translating an existing rigid-body blocker in a dynamic scene triggers TLAS
+//        rebuild via rt_hash so RT soft sun shadows immediately track the moved blocker.
+// ============================================================================
+OOO_TEST(Phase1_ReSTIR_DI_OverlappingOcclusionEnergyConservationAndDynamicTLAS) {
+    ScopedCvarIntP1 g_rt("r.RayTracing", 1);
+    ScopedCvarIntP1 g_soft("r.RayTracing.SoftShadows", 1);
+    ScopedCvarIntP1 g_di("r.RayTracing.ReSTIR.DI", 1);
+    ScopedCvarIntP1 g_taa("r.VioTAA", 1); // Enables temporal reuse in ReSTIR DI & RT soft shadows!
+    ScopedCvarIntP1 g_ae("r.AutoExposure", 0);
+    ScopedCvarIntP1 g_gi("r.VioGI", 1);
+    ScopedCvarIntP1 g_cl("r.ClusteredLights", 1);
+
+    Renderer renderer;
+    if (!renderer.Initialize(320, 180, true, nullptr, RHIBackendPreference::Metal3)) {
+        std::printf("  [skip] Metal renderer unavailable\n");
+        return;
+    }
+
+    // --- Sub-test D1: 8 overlapping local lights (4 visible + 4 occluded behind blocker) vs 4-visible ground truth ---
+    auto makeOverlapWorld = [&](bool add_occluded_four) -> UWorld* {
+        auto* world = NewObject<UWorld>(nullptr, add_occluded_four ? TEXT("P1Overlap8") : TEXT("P1Overlap4Ref"));
+        auto* sun_a = world->SpawnActor<AActor>();
+        auto* dl = NewObject<UDirectionalLightComponent>(sun_a, TEXT("ZeroSun"));
+        dl->Intensity = 0.0f;
+        dl->LightColor = FLinearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        dl->RegisterComponent();
+        sun_a->RootComponent = dl;
+        auto* sky = NewObject<USkyLightComponent>(sun_a, TEXT("ZeroSky"));
+        sky->Intensity = 0.01f;
+        sky->LightColor = FLinearColor(0.01f, 0.01f, 0.01f, 1.0f);
+        sky->RegisterComponent();
+
+        auto* floor_a = world->SpawnActor<AActor>();
+        auto* fmc = NewObject<UStaticMeshComponent>(floor_a, TEXT("Floor"));
+        fmc->SetStaticMesh(CreateBoxStaticMeshAssetP1(1200.f, 1200.f, 5.f, 0.72f, 0.72f, 0.72f, 0.90f));
+        fmc->SetWorldLocation(FVector(0.0, 0.0, -5.0));
+        fmc->RegisterComponent();
+        floor_a->RootComponent = fmc;
+
+        // Opaque blocker wall at X=+130 separating 4 visible lights (X=+50) from 4 occluded lights (X=+185)
+        auto* wall_a = world->SpawnActor<AActor>();
+        auto* wmc = NewObject<UStaticMeshComponent>(wall_a, TEXT("Wall"));
+        wmc->SetStaticMesh(CreateBoxStaticMeshAssetP1(10.f, 400.f, 160.f, 0.30f, 0.30f, 0.30f, 0.92f));
+        wmc->SetWorldLocation(FVector(130.0, 0.0, 160.0));
+        wmc->RegisterComponent();
+        wall_a->RootComponent = wmc;
+
+        // 4 visible point lights above the open floor patch (X=0..+60, Y=-60..+60)
+        for (int i = 0; i < 4; ++i) {
+            auto* la = world->SpawnActor<AActor>();
+            auto* pl = NewObject<UPointLightComponent>(la, FName(("VisPt_" + std::to_string(i)).c_str()));
+            pl->SetWorldLocation(FVector(25.0, -75.0 + i * 50.0, 110.0));
+            pl->SetIntensity(2200.0f);
+            pl->SetAttenuationRadius(520.0f);
+            pl->SetSourceRadius(4.0f);
+            pl->SetLightColor(FLinearColor(1.0f, 0.95f, 0.88f, 1.0f));
+            pl->SetCastShadows(true);
+            pl->RegisterComponent();
+            la->RootComponent = pl;
+        }
+        // 4 occluded point lights behind the blocker wall (same Y/Z, X=+185 — in range of floor patch X=0, 100% occluded!)
+        if (add_occluded_four) {
+            for (int i = 0; i < 4; ++i) {
+                auto* la = world->SpawnActor<AActor>();
+                auto* pl = NewObject<UPointLightComponent>(la, FName(("OccPt_" + std::to_string(i)).c_str()));
+                pl->SetWorldLocation(FVector(185.0, -75.0 + i * 50.0, 110.0));
+                pl->SetIntensity(2200.0f);
+                pl->SetAttenuationRadius(520.0f);
+                pl->SetSourceRadius(4.0f);
+                pl->SetLightColor(FLinearColor(1.0f, 0.95f, 0.88f, 1.0f));
+                pl->SetCastShadows(true);
+                pl->RegisterComponent();
+                la->RootComponent = pl;
+            }
+        }
+
+        auto* cam_a = world->SpawnActor<ACameraActor>();
+        auto* cam_c = cam_a->GetCameraComponent();
+        cam_a->SetActorLocation(FVector(-260.0, 0.0, 175.0));
+        cam_a->SetActorRotation(FRotator(-35.0, 0.0, 0.0));
+        cam_c->FieldOfView = 68.0f;
+        auto* pc = world->SpawnActor<APlayerController>();
+        pc->SetViewTarget(cam_a);
+        world->FirstPlayerController = pc;
+        return world;
+    };
+
+    FrameMetrics fm{};
+    int rw = 0, rh = 0;
+    std::vector<uint8_t> ref_rgba, di_f14, di_f15;
+
+    // Ground truth: ONLY the 4 visible lights (DI=0 -> analytic 4-light sum, no occluded lights)
+    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.ReSTIR.DI"))) cv->Set(0, ECVF_SetByCode);
+    UWorld* w_ref = makeOverlapWorld(false);
+    for (int f = 0; f < 6; ++f) CHECK(renderer.RenderWorld(w_ref, nullptr, nullptr, fm));
+    CHECK(renderer.ReadbackRGBA8(ref_rgba, rw, rh));
+
+    // ReSTIR DI=1 with 8 overlapping lights (4 visible + 4 occluded) + temporal reuse ON
+    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.ReSTIR.DI"))) cv->Set(1, ECVF_SetByCode);
+    UWorld* w_8 = makeOverlapWorld(true);
+    for (int f = 0; f < 16; ++f) {
+        CHECK(renderer.RenderWorld(w_8, nullptr, nullptr, fm));
+        if (f == 14) CHECK(renderer.ReadbackRGBA8(di_f14, rw, rh));
+        if (f == 15) CHECK(renderer.ReadbackRGBA8(di_f15, rw, rh));
+    }
+
+    double rr = 0, rg = 0, rb = 0, dr = 0, dg = 0, db = 0;
+    // Measure floor patch in front of the wall (center-bottom of frame)
+    ComputeRegionMeanRgbP1(ref_rgba, rw, rh, 110, 105, 210, 155, rr, rg, rb);
+    ComputeRegionMeanRgbP1(di_f15,   rw, rh, 110, 105, 210, 155, dr, dg, db);
+    const double ref_luma = 0.2126 * rr + 0.7152 * rg + 0.0722 * rb;
+    const double di_luma  = 0.2126 * dr + 0.7152 * dg + 0.0722 * db;
+    double mad_1415 = 0.0;
+    for (size_t i = 0; i < static_cast<size_t>(rw * rh); ++i) {
+        const size_t o = i * 4u;
+        mad_1415 += (std::fabs(double(di_f15[o]) - di_f14[o]) + std::fabs(double(di_f15[o+1]) - di_f14[o+1]) + std::fabs(double(di_f15[o+2]) - di_f14[o+2])) / 3.0;
+    }
+    mad_1415 /= static_cast<double>(std::max(1, rw * rh));
+    const double energy_ratio = di_luma / std::max(1.0, ref_luma);
+    std::printf("  [Phase1 D1 OverlapEnergy] 4vis_ref=%.1f 4vis+4occ_DI=%.1f ratio=%.3f temporal_mad=%.2f\n",
+                ref_luma, di_luma, energy_ratio, mad_1415);
+    CHECK(ref_luma > 55.0);
+    // Unbiased Z_mis must NOT exhibit 1.5x-2.0x over-brightening bias when half of overlapping lights are occluded!
+    CHECK(energy_ratio >= 0.78 && energy_ratio <= 1.18);
+    CHECK(mad_1415 < 3.0);
+
+    // --- Sub-test D2: Dynamic Rigid-Body TLAS Rebuild (moving blocker moves RT Soft Sun Shadow!) ---
+    auto* w_dyn = NewObject<UWorld>(nullptr, TEXT("P1DynTlas"));
+    {
+        auto* sun_a = w_dyn->SpawnActor<AActor>();
+        auto* dl = NewObject<UDirectionalLightComponent>(sun_a, TEXT("OverheadSun"));
+        dl->SetWorldRotation(FRotator(-88.0, 0.0, 0.0)); // nearly straight down (-Z -> sun_dir ~= +Z)
+        dl->Intensity = 5.0f;
+        dl->LightColor = FLinearColor(1.0f, 0.98f, 0.95f, 1.0f);
+        dl->RegisterComponent();
+        sun_a->RootComponent = dl;
+        auto* sky = NewObject<USkyLightComponent>(sun_a, TEXT("Sky"));
+        sky->Intensity = 0.25f;
+        sky->LightColor = FLinearColor(0.20f, 0.24f, 0.30f, 1.0f);
+        sky->RegisterComponent();
+    }
+    {
+        auto* floor_a = w_dyn->SpawnActor<AActor>();
+        auto* fmc = NewObject<UStaticMeshComponent>(floor_a, TEXT("DynFloor"));
+        fmc->SetStaticMesh(CreateBoxStaticMeshAssetP1(1000.f, 1000.f, 5.f, 0.78f, 0.78f, 0.78f, 0.88f));
+        fmc->SetWorldLocation(FVector(0.0, 0.0, -5.0));
+        fmc->RegisterComponent();
+        floor_a->RootComponent = fmc;
+    }
+    UStaticMeshComponent* mover_mc = nullptr;
+    {
+        auto* blk_a = w_dyn->SpawnActor<AActor>();
+        mover_mc = NewObject<UStaticMeshComponent>(blk_a, TEXT("MovingBlocker"));
+        mover_mc->SetStaticMesh(CreateBoxStaticMeshAssetP1(140.f, 95.f, 8.f, 0.30f, 0.30f, 0.30f, 0.90f));
+        // Start over LEFT half of frame (Y = -110, Z = 190 above camera frustum!)
+        mover_mc->SetWorldLocation(FVector(60.0, -110.0, 190.0));
+        mover_mc->RegisterComponent();
+        blk_a->RootComponent = mover_mc;
+    }
+    {
+        auto* cam_a = w_dyn->SpawnActor<ACameraActor>();
+        auto* cam_c = cam_a->GetCameraComponent();
+        cam_a->SetActorLocation(FVector(-220.0, 0.0, 145.0));
+        cam_a->SetActorRotation(FRotator(-32.0, 0.0, 0.0));
+        cam_c->FieldOfView = 68.0f;
+        auto* pc = w_dyn->SpawnActor<APlayerController>();
+        pc->SetViewTarget(cam_a);
+        w_dyn->FirstPlayerController = pc;
+    }
+
+    std::vector<uint8_t> dyn_left, dyn_right;
+    for (int f = 0; f < 8; ++f) CHECK(renderer.RenderWorld(w_dyn, nullptr, nullptr, fm));
+    CHECK(renderer.ReadbackRGBA8(dyn_left, rw, rh));
+
+    // Move rigid-body blocker from Y=-110 (left) to Y=+110 (right) WITHOUT adding/removing draws!
+    mover_mc->SetWorldLocation(FVector(60.0, +110.0, 190.0));
+    for (int f = 0; f < 10; ++f) CHECK(renderer.RenderWorld(w_dyn, nullptr, nullptr, fm));
+    CHECK(renderer.ReadbackRGBA8(dyn_right, rw, rh));
+
+    double l1r=0,l1g=0,l1b=0, r1r=0,r1g=0,r1b=0;
+    double l2r=0,l2g=0,l2b=0, r2r=0,r2g=0,r2b=0;
+    ComputeRegionMeanRgbP1(dyn_left,  rw, rh,  55, 85, 125, 145, l1r, l1g, l1b);
+    ComputeRegionMeanRgbP1(dyn_left,  rw, rh, 195, 85, 265, 145, r1r, r1g, r1b);
+    ComputeRegionMeanRgbP1(dyn_right, rw, rh,  55, 85, 125, 145, l2r, l2g, l2b);
+    ComputeRegionMeanRgbP1(dyn_right, rw, rh, 195, 85, 265, 145, r2r, r2g, r2b);
+    const double l1 = 0.2126*l1r + 0.7152*l1g + 0.0722*l1b;
+    const double r1 = 0.2126*r1r + 0.7152*r1g + 0.0722*r1b;
+    const double l2 = 0.2126*l2r + 0.7152*l2g + 0.0722*l2b;
+    const double r2 = 0.2126*r2r + 0.7152*r2g + 0.0722*r2b;
+    std::printf("  [Phase1 D2 DynamicTLAS] before(L=%.1f,R=%.1f) -> afterMove(L=%.1f,R=%.1f)\n", l1, r1, l2, r2);
+    CHECK(r1 > l1 + 30.0); // Before move: left shadowed, right sunlit
+    CHECK(l2 > r2 + 30.0); // After move: TLAS rebuilt cleanly -> left sunlit, right shadowed!
+
+    renderer.Shutdown();
+}
 #endif

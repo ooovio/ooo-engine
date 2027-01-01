@@ -5629,6 +5629,60 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         decals.push_back(di);
     }
 
+    // 4b-bis. Collect compact standalone bright Emissive fixtures into unified ReSTIR DI local light list
+    // BEFORE 4c TLAS build so standalone emissive bulbs ALSO get TLAS mask 0x08u (escaping self-occlusion!)
+    {
+        uint32_t emissive_added = 0u;
+        const size_t base_light_cnt = restir_lights.size();
+        for (const auto& d : draws) {
+            if (emissive_added >= 16u || restir_lights.size() >= kMaxRenderClusteredLights) break;
+            if (d.translucent || d.shadow_only || d.masked || d.bound_radius < 2.0f || d.bound_radius > 30.0f) continue;
+            if (d.uniforms.extra_params[2] < 2.0f) continue;
+            float er = 0.0f, eg = 0.0f, eb = 0.0f;
+            uint32_t em_pk = 0u;
+            std::memcpy(&em_pk, &d.uniforms.extra_params[3], 4u);
+            if ((em_pk >> 24u) == 0x3Fu) {
+                er = static_cast<float>((em_pk >> 16u) & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
+                eg = static_cast<float>((em_pk >> 8u) & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
+                eb = static_cast<float>(em_pk & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
+            } else {
+                er = std::clamp(d.uniforms.base_color[0], 0.0f, 1.0f) * d.uniforms.extra_params[2];
+                eg = std::clamp(d.uniforms.base_color[1], 0.0f, 1.0f) * d.uniforms.extra_params[2];
+                eb = std::clamp(d.uniforms.base_color[2], 0.0f, 1.0f) * d.uniforms.extra_params[2];
+            }
+            const float elum = er * 0.2126f + eg * 0.7152f + eb * 0.0722f;
+            if (elum <= 2.5f) continue;
+            // Skip emissive fixtures already co-located with an explicit Point/Spot/Rect light to avoid double-lighting
+            bool near_explicit = false;
+            for (size_t li = 0; li < base_light_cnt; ++li) {
+                const float dx = d.bound_origin[0] - restir_lights[li].pos_radius[0];
+                const float dy = d.bound_origin[1] - restir_lights[li].pos_radius[1];
+                const float dz = d.bound_origin[2] - restir_lights[li].pos_radius[2];
+                if (dx * dx + dy * dy + dz * dz < 110.0f * 110.0f) {
+                    near_explicit = true;
+                    break;
+                }
+            }
+            if (near_explicit) continue;
+            GpuClusteredLight el{};
+            el.pos_radius[0] = d.bound_origin[0];
+            el.pos_radius[1] = d.bound_origin[1];
+            el.pos_radius[2] = d.bound_origin[2];
+            el.pos_radius[3] = std::clamp(d.bound_radius * 10.0f, 120.0f, 350.0f);
+            el.color_inten[0] = er;
+            el.color_inten[1] = eg;
+            el.color_inten[2] = eb;
+            el.color_inten[3] = 1.0f;
+            el.type_cos_inner[0] = 3.0f; // Emissive area light
+            el.type_cos_inner[1] = 0.0f;
+            el.type_cos_inner[2] = shadows_enabled_global ? 1.0f : 0.0f; // casts RT shadow
+            el.type_cos_inner[3] = std::clamp(d.bound_radius * 0.35f, 2.0f, 10.0f);
+            restir_lights.push_back(el);
+            emissive_added++;
+        }
+        device_->UploadRestirLights(restir_lights);
+    }
+
     // 4c. Streaming Proximity-Prioritized, Time-Sliced Ray Tracing BLAS/TLAS Build
     cs.rt_stats = {};
     cs.rt_stats.capabilities = rt_cap;
@@ -5739,31 +5793,48 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 }
                 const uint64_t rt_mat_key = (rt_tex_id.IsValid() ? static_cast<uint64_t>(std::hash<Uuid7>{}(rt_tex_id)) : 0ULL)
                     ^ ((static_cast<uint64_t>(d.first_index) << 32) | static_cast<uint64_t>(d.index_count));
-                // Compact emissive light-fixture globes co-located with explicit local lights use mask 0x08u so
-                // reflections/GI/sun still see them while local-light ReSTIR DI shadow rays escape the bulb cleanly!
-                bool is_colocated_light_fixture = false;
-                if (!d.masked && d.cast_shadow && (er + eg + eb) > 0.40f && d.bound_radius <= 45.0f) {
-                    const float max_d = std::max(d.bound_radius + 18.0f, 45.0f);
-                    const float max_d2 = max_d * max_d;
-                    for (const auto& rl : restir_lights) {
-                        const float ldx = d.bound_origin[0] - rl.pos_radius[0];
-                        const float ldy = d.bound_origin[1] - rl.pos_radius[1];
-                        const float ldz = d.bound_origin[2] - rl.pos_radius[2];
-                        if (ldx * ldx + ldy * ldy + ldz * ldz <= max_d2) {
-                            is_colocated_light_fixture = true;
-                            break;
-                        }
+                auto hashMat4AndProps = [&](const GpuMat4& tm, uint8_t mask) {
+                    uint64_t h = static_cast<uint64_t>(std::hash<Uuid7>{}(d.mesh_id)) ^ rt_mat_key ^ (static_cast<uint64_t>(mask) << 56);
+                    // Include quantized transform (translation + basis) and material radiance so rigid-body movement/material changes rebuild TLAS
+                    for (int mi = 0; mi < 15; ++mi) {
+                        const int32_t q = static_cast<int32_t>(std::lround(tm.m[mi] * ((mi >= 12) ? 10.0f : 100.0f)));
+                        h ^= static_cast<uint64_t>(static_cast<uint32_t>(q)) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
                     }
-                }
-                const uint8_t rt_inst_mask = d.masked ? 0x02u
-                    : (!d.cast_shadow ? 0x04u : (is_colocated_light_fixture ? 0x08u : 0x01u));
+                    const uint32_t q_albedo = (static_cast<uint32_t>(std::clamp(ar, 0.0f, 1.0f) * 255.0f) << 16)
+                                            | (static_cast<uint32_t>(std::clamp(ag, 0.0f, 1.0f) * 255.0f) << 8)
+                                            | static_cast<uint32_t>(std::clamp(ab, 0.0f, 1.0f) * 255.0f);
+                    const uint32_t q_em = (static_cast<uint32_t>(std::clamp(er, 0.0f, 4.0f) * 63.0f) << 16)
+                                        | (static_cast<uint32_t>(std::clamp(eg, 0.0f, 4.0f) * 63.0f) << 8)
+                                        | static_cast<uint32_t>(std::clamp(eb, 0.0f, 4.0f) * 63.0f);
+                    h ^= (static_cast<uint64_t>(q_albedo) << 24) ^ static_cast<uint64_t>(q_em);
+                    rt_hash ^= h;
+                    rt_hash *= 1099511628211ULL;
+                };
+                // Compact emissive light-fixture globes co-located with explicit/emissive local lights use mask 0x08u so
+                // reflections/GI/sun still see them while local-light ReSTIR DI shadow rays escape the bulb cleanly!
+                const bool emissive_fixture_cand = !d.masked && d.cast_shadow && (er + eg + eb) > 0.40f && d.bound_radius <= 45.0f;
+                const float coloc_max_d = std::max(d.bound_radius + 18.0f, 45.0f);
+                const float coloc_max_d2 = coloc_max_d * coloc_max_d;
+                auto isColocatedAt = [&](float px, float py, float pz) -> bool {
+                    if (!emissive_fixture_cand) return false;
+                    for (const auto& rl : restir_lights) {
+                        const float ldx = px - rl.pos_radius[0];
+                        const float ldy = py - rl.pos_radius[1];
+                        const float ldz = pz - rl.pos_radius[2];
+                        if (ldx * ldx + ldy * ldy + ldz * ldz <= coloc_max_d2) return true;
+                    }
+                    return false;
+                };
                 if (d.instance_models && d.instance_count > 0) {
                     const uint32_t lim = std::min<uint32_t>(d.instance_count, max_tlas_insts - static_cast<uint32_t>(rt_instances.size()));
                     for (uint32_t ii = 0; ii < lim; ++ii) {
+                        const GpuMat4& im = d.instance_models[ii];
+                        const uint8_t imask = d.masked ? 0x02u
+                            : (!d.cast_shadow ? 0x04u : (isColocatedAt(im.m[12], im.m[13], im.m[14]) ? 0x08u : 0x01u));
                         RtInstanceDesc desc{};
                         desc.mesh_id = d.mesh_id;
-                        desc.transform = d.instance_models[ii];
-                        desc.mask = rt_inst_mask;
+                        desc.transform = im;
+                        desc.mask = imask;
                         desc.albedo[0] = ar; desc.albedo[1] = ag; desc.albedo[2] = ab;
                         desc.roughness = d.uniforms.material_params[0];
                         desc.emissive[0] = er; desc.emissive[1] = eg; desc.emissive[2] = eb;
@@ -5772,10 +5843,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         desc.first_index = d.first_index;
                         desc.index_count = d.index_count;
                         rt_instances.push_back(desc);
-                        rt_hash ^= static_cast<uint64_t>(std::hash<Uuid7>{}(d.mesh_id)) ^ rt_mat_key;
-                        rt_hash *= 1099511628211ULL;
+                        hashMat4AndProps(im, imask);
                     }
                 } else {
+                    const uint8_t rt_inst_mask = d.masked ? 0x02u
+                        : (!d.cast_shadow ? 0x04u : (isColocatedAt(d.bound_origin[0], d.bound_origin[1], d.bound_origin[2]) ? 0x08u : 0x01u));
                     RtInstanceDesc desc{};
                     desc.mesh_id = d.mesh_id;
                     desc.transform = d.uniforms.model;
@@ -5788,8 +5860,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     desc.first_index = d.first_index;
                     desc.index_count = d.index_count;
                     rt_instances.push_back(desc);
-                    rt_hash ^= static_cast<uint64_t>(std::hash<Uuid7>{}(d.mesh_id)) ^ rt_mat_key;
-                    rt_hash *= 1099511628211ULL;
+                    hashMat4AndProps(d.uniforms.model, rt_inst_mask);
                 }
             }
             // Refit dynamic skinned mesh BLASes when already built so RT tracks skeletal poses
@@ -5816,59 +5887,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             cs.rt_stats.rt_active = device_->HasRayTracingTLAS() && !rt_instances.empty();
         }
         if (profile_frame1) pf_blas_ms += (FPlatformTime::Seconds() - t_bl0) * 1000.0;
-    }
-
-    // 4d. Upload unified ReSTIR DI local light list (Point + Spot + Rect + compact standalone bright Emissive fixtures)
-    {
-        uint32_t emissive_added = 0u;
-        const size_t base_light_cnt = restir_lights.size();
-        for (const auto& d : draws) {
-            if (emissive_added >= 16u || restir_lights.size() >= kMaxRenderClusteredLights) break;
-            if (d.translucent || d.shadow_only || d.masked || d.bound_radius < 2.0f || d.bound_radius > 30.0f) continue;
-            if (d.uniforms.extra_params[2] < 2.0f) continue;
-            float er = 0.0f, eg = 0.0f, eb = 0.0f;
-            uint32_t em_pk = 0u;
-            std::memcpy(&em_pk, &d.uniforms.extra_params[3], 4u);
-            if ((em_pk >> 24u) == 0x3Fu) {
-                er = static_cast<float>((em_pk >> 16u) & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
-                eg = static_cast<float>((em_pk >> 8u) & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
-                eb = static_cast<float>(em_pk & 0xFFu) * (1.0f / 255.0f) * d.uniforms.extra_params[2];
-            } else {
-                er = std::clamp(d.uniforms.base_color[0], 0.0f, 1.0f) * d.uniforms.extra_params[2];
-                eg = std::clamp(d.uniforms.base_color[1], 0.0f, 1.0f) * d.uniforms.extra_params[2];
-                eb = std::clamp(d.uniforms.base_color[2], 0.0f, 1.0f) * d.uniforms.extra_params[2];
-            }
-            const float elum = er * 0.2126f + eg * 0.7152f + eb * 0.0722f;
-            if (elum <= 2.5f) continue;
-            // Skip emissive fixtures already co-located with an explicit Point/Spot/Rect light to avoid double-lighting
-            bool near_explicit = false;
-            for (size_t li = 0; li < base_light_cnt; ++li) {
-                const float dx = d.bound_origin[0] - restir_lights[li].pos_radius[0];
-                const float dy = d.bound_origin[1] - restir_lights[li].pos_radius[1];
-                const float dz = d.bound_origin[2] - restir_lights[li].pos_radius[2];
-                if (dx * dx + dy * dy + dz * dz < 110.0f * 110.0f) {
-                    near_explicit = true;
-                    break;
-                }
-            }
-            if (near_explicit) continue;
-            GpuClusteredLight el{};
-            el.pos_radius[0] = d.bound_origin[0];
-            el.pos_radius[1] = d.bound_origin[1];
-            el.pos_radius[2] = d.bound_origin[2];
-            el.pos_radius[3] = std::clamp(d.bound_radius * 10.0f, 120.0f, 350.0f);
-            el.color_inten[0] = er;
-            el.color_inten[1] = eg;
-            el.color_inten[2] = eb;
-            el.color_inten[3] = 1.0f;
-            el.type_cos_inner[0] = 3.0f; // Emissive area light
-            el.type_cos_inner[1] = 0.0f;
-            el.type_cos_inner[2] = shadows_enabled_global ? 1.0f : 0.0f; // casts RT shadow
-            el.type_cos_inner[3] = std::clamp(d.bound_radius * 0.35f, 2.0f, 10.0f);
-            restir_lights.push_back(el);
-            emissive_added++;
-        }
-        device_->UploadRestirLights(restir_lights);
     }
 
     // 5. Upload live Material Parameter Collection (MPC) uniform snapshot & Runtime Virtual Texture (RVT) before executing the AAA Render Frame

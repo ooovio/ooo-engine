@@ -34,6 +34,7 @@ public:
     static constexpr uint32_t kMaxRenderRectLights        = 4u;
     static constexpr uint32_t kMaxRenderClusteredLights   = 1024u;
 
+    static bool IsSceneComponentEffectivelyVisible(const USceneComponent* sc);
     static FWorldLightInventory InspectWorldLights(const UWorld* world);
 
     Renderer() = default;

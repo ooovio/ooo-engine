@@ -1646,6 +1646,10 @@ public:
         return last_pass_timings_;
     }
 
+    GpuFrameTimingSummary LastFrameTimingSummary() const override {
+        return last_frame_timing_summary_;
+    }
+
     bool RenderFrameEx(const GpuFrameConstants& frame,
                        const std::vector<GpuSkinDispatchItem>& skin_dispatches,
                        const std::vector<RenderDrawItem>& draws,
@@ -3996,6 +4000,9 @@ public:
         WaitForGpu();
 
         // Read back REAL hardware GPU frame & per-pass timestamps (zero synthetic shares!)
+        last_frame_timing_summary_ = GpuFrameTimingSummary{};
+        last_frame_timing_summary_.stage_boundary_counters_supported = false;
+        last_frame_timing_summary_.stage_boundary_counters_enabled = false;
         if (ts_readback_buf_ && timestamp_freq_ > 0) {
             uint64_t* tp = nullptr;
             if (SUCCEEDED(ts_readback_buf_->Map(0, nullptr, reinterpret_cast<void**>(&tp))) && tp) {
@@ -4003,14 +4010,56 @@ public:
                 if (tp[1] >= tp[0]) {
                     last_frame_gpu_ms_ = static_cast<double>(tp[1] - tp[0]) * to_ms;
                 }
+                last_frame_timing_summary_.source = EGpuPassTimingSource::HardwarePassTimestamps;
+                last_frame_timing_summary_.coverage = EGpuPassTimingCoverage::Full;
+                last_frame_timing_summary_.has_command_buffer_gpu_ms = (last_frame_gpu_ms_ > 0.0);
+                last_frame_timing_summary_.command_buffer_gpu_ms = last_frame_gpu_ms_;
+                last_frame_timing_summary_.clock_calibration.method = "gpu_timestamp_frequency";
+                last_frame_timing_summary_.clock_calibration.valid = true;
+                last_frame_timing_summary_.clock_calibration.ns_per_gpu_tick = 1e9 / static_cast<double>(timestamp_freq_);
                 bool saw_ibl = false;
+                double sum_ms = 0.0;
                 for (const auto& p : frame_ts_passes_) {
-                    const double pms = (tp[p.q_end] >= tp[p.q_start]) ? (static_cast<double>(tp[p.q_end] - tp[p.q_start]) * to_ms) : 0.0;
-                    last_pass_timings_.push_back({p.name, pms, pms});
+                    const bool ok_ts = (tp[p.q_end] >= tp[p.q_start]);
+                    const double pms = ok_ts ? (static_cast<double>(tp[p.q_end] - tp[p.q_start]) * to_ms) : 0.0;
+                    PassTimingEntry pe{};
+                    pe.name = p.name;
+                    pe.cpu_ms = pms;
+                    pe.gpu_ms = pms;
+                    pe.source = ok_ts ? EGpuPassTimingSource::HardwarePassTimestamps : EGpuPassTimingSource::Unavailable;
+                    pe.coverage = ok_ts ? EGpuPassTimingCoverage::Full : EGpuPassTimingCoverage::None;
+                    pe.has_measured_gpu = ok_ts;
+                    pe.has_span = ok_ts;
+                    pe.gpu_active_ms = pms;
+                    pe.gpu_span_ms = pms;
+                    pe.span_start_ms = (tp[p.q_start] >= tp[0]) ? (static_cast<double>(tp[p.q_start] - tp[0]) * to_ms) : 0.0;
+                    pe.span_end_ms = (tp[p.q_end] >= tp[0]) ? (static_cast<double>(tp[p.q_end] - tp[0]) * to_ms) : pe.span_start_ms;
+                    pe.encoders_total = 1u;
+                    pe.encoders_sampled = ok_ts ? 1u : 0u;
+                    pe.encoders_complete = ok_ts ? 1u : 0u;
+                    last_frame_timing_summary_.encoders_total++;
+                    if (ok_ts) {
+                        last_frame_timing_summary_.encoders_sampled++;
+                        last_frame_timing_summary_.encoders_complete++;
+                        sum_ms += pms;
+                    }
+                    last_pass_timings_.push_back(std::move(pe));
                     if (std::strcmp(p.name, "SkyIBL_Prefilter") == 0) saw_ibl = true;
                 }
                 if (!saw_ibl && sky_ibl_valid_) {
-                    last_pass_timings_.push_back({"SkyIBL_Prefilter", 0.0, 0.0});
+                    PassTimingEntry pe{};
+                    pe.name = "SkyIBL_Prefilter";
+                    pe.source = EGpuPassTimingSource::NoGpuWork;
+                    pe.coverage = EGpuPassTimingCoverage::None;
+                    last_pass_timings_.push_back(std::move(pe));
+                }
+                if (last_frame_timing_summary_.encoders_sampled > 0u) {
+                    last_frame_timing_summary_.has_timeline_metrics = true;
+                    last_frame_timing_summary_.sampled_timeline_span_ms = last_frame_gpu_ms_;
+                    last_frame_timing_summary_.sampled_active_union_ms = sum_ms;
+                    last_frame_timing_summary_.sum_pass_active_ms = sum_ms;
+                    last_frame_timing_summary_.sum_pass_span_ms = sum_ms;
+                    last_frame_timing_summary_.total_timeline_gap_ms = std::max(0.0, last_frame_gpu_ms_ - sum_ms);
                 }
                 ts_readback_buf_->Unmap(0, nullptr);
             }
@@ -8105,6 +8154,7 @@ PSOut aux_skin_ps(VSOut i) {
     GpuVisBufStats last_visbuf_stats_{};
     GpuIndirectStats last_indirect_stats_{};
     std::vector<PassTimingEntry> last_pass_timings_;
+    GpuFrameTimingSummary last_frame_timing_summary_{};
 
     HWND hwnd_ = nullptr;
     std::string device_name_ = "DirectX 12";

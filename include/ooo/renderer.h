@@ -68,6 +68,9 @@ public:
     std::vector<PassTimingEntry> LastPassTimings() const {
         return device_ ? device_->LastPassTimings() : std::vector<PassTimingEntry>{};
     }
+    GpuFrameTimingSummary LastFrameTimingSummary() const {
+        return device_ ? device_->LastFrameTimingSummary() : GpuFrameTimingSummary{};
+    }
     GpuRvtStats GetLastRvtStats() const;
     GpuRtStats GetLastRtStats() const;
     Uuid7 LookupActorIdByPickId(uint32_t pick_id) const;
@@ -89,6 +92,8 @@ private:
     FVioGpuSceneBuffer gpu_scene_;
     uint64_t gpu_cloth_steps_ = 0;
     uint64_t gpu_groom_steps_ = 0;
+    int last_synced_ts_cvar_ = 1;
+    int last_synced_prof_cvar_ = 0;
     int width_ = 1280;
     int height_ = 720;
 };

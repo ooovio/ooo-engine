@@ -615,8 +615,10 @@ static inline float3 EvaluatePhysicalSkyRadiance(float3 dir,
     }
 
     if (dir.z < 0.0f) {
-        float3 warm_ground = float3(0.26f, 0.26f, 0.22f) + sun_radiance * (max(sun_elev, 0.0f) * 0.16f);
-        float3 deep_ground = float3(0.11f, 0.13f, 0.12f);
+        float env_energy = clamp(max(max(frame.sky_color.r, max(frame.sky_color.g, frame.sky_color.b)),
+                                     max(sun_radiance.r, max(sun_radiance.g, sun_radiance.b))) * 4.0f, 0.0f, 1.0f);
+        float3 warm_ground = (float3(0.26f, 0.26f, 0.22f) * env_energy) + sun_radiance * (max(sun_elev, 0.0f) * 0.16f);
+        float3 deep_ground = float3(0.11f, 0.13f, 0.12f) * env_energy;
         float3 ground_col = mix(warm_ground, deep_ground, clamp(-dir.z * 2.5f, 0.0f, 1.0f));
         sky = mix(sky, ground_col, smoothstep(0.0f, -0.14f, dir.z));
     }
@@ -801,6 +803,367 @@ vertex PbrVSOut pbr_instanced_vs(device const GpuVertex* verts [[buffer(0)]],
     o.uv = float2(v.u, v.v);
     o.color = float4(v.color) * (1.0f / 255.0f);
     return o;
+}
+
+struct OpaquePbrLitOut {
+    float3 color;
+    float  amb_ratio;
+    float3 sky_irrad;
+    float  sky_diff_scale;
+};
+
+// Shared direct + Kulla-Conty GGX multi-scattering + Split-Sum IBL + Surface-Cache GI + aerial perspective
+// lighting core used by BOTH Metal graphics PBR (direct/indirect) and Metal Visibility Buffer resolve (Issue #121).
+static inline OpaquePbrLitOut EvaluateOpaquePbrLighting(
+    float3 world_pos,
+    float3 N,
+    float3 V,
+    float dist_cm,
+    float2 frag_xy,
+    float3 albedo,
+    float rough,
+    float metallic,
+    float mat_ao,
+    float wet,
+    float emissive_strength,
+    float emissive_packed_bits,
+    bool is_water,
+    bool is_hair,
+    bool is_foliage,
+    float3 T_hair,
+    constant GpuFrameConstants& frame,
+    device const GpuClusteredLight* clustered_lights,
+    device const uint2* cluster_grid,
+    device const uint* cluster_indices,
+    uint4 cluster_info,
+    device const uint* vsm_page_table,
+    constant VsmGpuUniforms& vsm_u,
+    constant PointShadowGpuUniforms& point_shadow_u,
+    constant SurfaceCacheGpuUniforms& surface_cache_u,
+    depth2d_array<float> shadow_arr,
+    depth2d_array<float> local_shadow_arr,
+    depth2d<float> vsm_atlas_tex,
+    texturecube<float> sky_ibl_cubemap,
+    texture2d<float> brdf_lut,
+    depthcube_array<float> point_shadow_arr,
+    texture3d<float> probe_sh0_tex,
+    texture3d<float> probe_sh1_tex,
+    texture3d<float> probe_sh2_tex,
+    texture3d<float> probe_sh3_tex)
+{
+    float ndv = max(dot(N, V), 0.001f);
+    half3 albedo_h = half3(albedo);
+    half rough_h = half(rough);
+    half metallic_h = half(metallic);
+    half3 F0_h = mix(half3(0.04h), albedo_h, metallic_h);
+    float3 F0 = float3(F0_h);
+
+    // Single clamped BRDF LUT fetch reused by Kulla-Conty GGX & Split-Sum IBL (Issue #65)
+    constexpr sampler brdf_samp(coord::normalized, address::clamp_to_edge, filter::linear);
+    half2 brdf = half2(brdf_lut.sample(brdf_samp, float2(clamp(ndv, 0.01f, 0.99f), clamp(rough, 0.02f, 0.99f))).rg);
+
+    // Directional Sun Light + VSM / 3-Cascade PCF soft shadows
+    float3 L = normalize(frame.sun_dir.xyz);
+    float3 H = normalize(V + L);
+    float ndl = max(dot(N, L), 0.0f);
+    float ndh = max(dot(N, H), 0.0f);
+    float vdh = max(dot(V, H), 0.0f);
+    half f_vdh = clamp(1.0h - half(vdh), 0.0h, 1.0h);
+    half f_vdh2 = f_vdh * f_vdh;
+    half3 F_h = F0_h + (1.0h - F0_h) * (f_vdh2 * f_vdh2 * f_vdh);
+    float D = D_GGX(ndh, rough);
+    float G = G_Smith(ndv, ndl, rough);
+    half3 spec_h = half3((D * G) / max(4.0f * ndv * ndl, 0.001f)) * F_h;
+    // Kulla-Conty Multi-Scattering GGX energy compensation (prevents dark rough metals)
+    half Ess = clamp(brdf.x + brdf.y, 0.05h, 1.0h);
+    half Ems = max(1.0h - Ess, 0.0h);
+    half3 Favg = F0_h + (1.0h - F0_h) * (1.0h / 21.0h);
+    half3 FmsEms = (Ems * Favg) / max(half3(1.0h) - Favg * Ems, half3(0.05h));
+    spec_h *= (1.0h + FmsEms);
+    half3 kD_h = (1.0h - F_h) * (1.0h - metallic_h);
+    // Optional energy-conserving Clear-Coat BRDF lobe driven by wet / clearcoat parameter
+    half3 coat_spec_h = half3(0.0h);
+    half coat_trans_h = 1.0h;
+    if (!is_water && !is_hair && wet > 0.02f) {
+        float coat_rough = clamp(mix(0.22f, 0.05f, wet), 0.04f, 0.35f);
+        half F_coat = (0.04h + 0.96h * (f_vdh2 * f_vdh2 * f_vdh)) * half(wet);
+        float D_coat = D_GGX(ndh, coat_rough);
+        float G_coat = G_Smith(ndv, ndl, coat_rough);
+        coat_spec_h = half3((D_coat * G_coat * float(F_coat)) / max(4.0f * ndv * ndl, 0.001f));
+        coat_trans_h = 1.0h - F_coat;
+    }
+    float sun_elev = clamp(L.z, 0.0f, 1.0f);
+    float3 rayleigh_sun = exp(-float3(0.022f, 0.115f, 0.340f) / max(sun_elev, 0.22f));
+    float3 sun_trans = frame.sun_color.rgb * rayleigh_sun;
+    float3 radiance = sun_trans * (frame.sun_dir.w * 1.24f);
+    float shadow = 1.0f;
+    bool vsm_hit = false;
+    if (vsm_u.params.x != 0u && frame.shadow_params.x > 0.5f) {
+        shadow = SampleVirtualShadowMap(vsm_atlas_tex, vsm_page_table, vsm_u, world_pos, ndl, frag_xy, vsm_hit, N, dist_cm);
+    }
+    if (!vsm_hit) {
+        uint min_csm = ((vsm_u.params.w & 1u) != 0u) ? 2u : 0u;
+        shadow = SampleCascadeShadowPCF(shadow_arr, frame, world_pos, N, dist_cm, ndl, frag_xy, min_csm);
+    }
+    float3 direct_col;
+    if (is_hair) {
+        // Kajiya-Kay / Marschner Dual-Highlight Hair Strand BSDF
+        float3 T_r = normalize(T_hair + N * 0.06f);
+        float3 T_trt = normalize(T_hair - N * 0.10f);
+        float dot_th_r = clamp(dot(T_r, H), -1.0f, 1.0f);
+        float dot_th_trt = clamp(dot(T_trt, H), -1.0f, 1.0f);
+        float sin_th_r = sqrt(max(1.0f - dot_th_r * dot_th_r, 1e-4f));
+        float sin_th_trt = sqrt(max(1.0f - dot_th_trt * dot_th_trt, 1e-4f));
+        float sin_tl = sqrt(max(1.0f - clamp(dot(T_hair, L), -1.0f, 1.0f) * clamp(dot(T_hair, L), -1.0f, 1.0f), 1e-4f));
+
+        float3 lobe_R = float3(pow(sin_th_r, mix(88.0f, 18.0f, rough)) * 0.55f);
+        float3 lobe_TRT = albedo * (pow(sin_th_trt, mix(36.0f, 8.0f, rough)) * 0.85f);
+        float back_tt = pow(clamp(dot(V, -L), 0.0f, 1.0f), 4.0f) * sin_tl;
+        float3 lobe_TT = sqrt(max(albedo, float3(0.01f))) * (back_tt * 0.35f);
+        float3 hair_diff = albedo * ((sin_tl * 0.65f + 0.15f) / 3.14159265f);
+        direct_col = (hair_diff + lobe_R + lobe_TRT + lobe_TT) * radiance * mix(0.06f, 1.0f, shadow);
+    } else {
+        half3 sun_brdf = (kD_h * albedo_h * half(1.0f / 3.14159265f) + spec_h) * coat_trans_h + coat_spec_h;
+        direct_col = float3(sun_brdf) * radiance * (ndl * shadow);
+    }
+    if (is_foliage) {
+        float back_ndl = clamp(dot(-N, L), 0.0f, 1.0f);
+        direct_col += albedo * float3(1.08f, 1.04f, 0.74f) * radiance * (back_ndl * 0.06f * shadow);
+    }
+
+    // Point Lights (inverse-square UE5 falloff + optional 512x512x6 omnidirectional shadow cubemaps)
+    uint pl_cnt = (cluster_info.x == 0u) ? min(uint(frame.post_params.w), 16u) : 0u;
+    uint pt_shadow_cnt = min(uint(point_shadow_u.near_far_cnt.z), 4u);
+    for (uint i = 0; i < pl_cnt; ++i) {
+        float3 to_l = frame.point_lights[i].pos_radius.xyz - world_pos;
+        float dist = length(to_l);
+        float radius = max(frame.point_lights[i].pos_radius.w, 1.0f);
+        if (dist < radius) {
+            float3 pl = to_l / max(dist, 1e-4f);
+            float p_ndl = max(dot(N, pl), 0.0f);
+            if (p_ndl > 0.0f) {
+                float ratio = dist / radius;
+                float r2 = ratio * ratio;
+                float win = clamp(1.0f - r2 * r2, 0.0f, 1.0f);
+                float dist_m = dist * 0.01f;
+                float att = (win * win) / (dist_m * dist_m + 0.35f * 0.35f);
+                float p_vis = 1.0f;
+                if (pt_shadow_cnt > 0u) {
+                    int4 sv = point_shadow_u.light_to_slot[i >> 2u];
+                    int pslot = (i & 3u) == 0u ? sv.x : ((i & 3u) == 1u ? sv.y : ((i & 3u) == 2u ? sv.z : sv.w));
+                    if (pslot >= 0 && uint(pslot) < pt_shadow_cnt) {
+                        p_vis = SamplePointShadowPCF(point_shadow_arr, point_shadow_u, uint(pslot),
+                                                     world_pos, frame.point_lights[i].pos_radius.xyz, radius);
+                    }
+                }
+                float3 p_rad = frame.point_lights[i].color_inten.rgb * (frame.point_lights[i].color_inten.w * 0.0005f * att);
+                float3 pH = normalize(V + pl);
+                float p_ndh = max(dot(N, pH), 0.0f);
+                float p_vdh = max(dot(V, pH), 0.0f);
+                float3 pF = F0 + (1.0f - F0) * pow(1.0f - p_vdh, 5.0f);
+                float pD = D_GGX(p_ndh, rough);
+                float pG = G_Smith(ndv, p_ndl, rough);
+                float3 pSpec = min((pD * pG * pF) / max(4.0f * ndv * p_ndl, 0.001f), float3(1.4f));
+                float3 pKd = (1.0f - pF) * (1.0f - metallic);
+                direct_col += (pKd * albedo / 3.14159265f + pSpec) * p_rad * p_ndl * p_vis;
+            }
+        }
+    }
+
+    // Spot Lights (with optional 512x512x4 PCF local shadow maps)
+    uint sl_cnt = min(uint(frame.cascade_splits.w), 8u);
+    uint local_shadow_cnt = min(uint(frame.pp_fade_sss.w), 4u);
+    for (uint i = 0; i < sl_cnt; ++i) {
+        float3 to_l = frame.spot_lights[i].pos_radius.xyz - world_pos;
+        float dist = length(to_l);
+        float radius = max(frame.spot_lights[i].pos_radius.w, 1.0f);
+        if (dist < radius) {
+            float3 sl = to_l / max(dist, 1e-4f);
+            float cos_theta = dot(-sl, normalize(frame.spot_lights[i].dir_cos_outer.xyz));
+            float cos_outer = frame.spot_lights[i].dir_cos_outer.w;
+            float cos_inner = max(frame.spot_lights[i].cos_inner_pad.x, cos_outer + 0.001f);
+            float cone = clamp((cos_theta - cos_outer) / (cos_inner - cos_outer), 0.0f, 1.0f);
+            if (cone > 0.0f) {
+                float att = clamp(1.0f - (dist / radius), 0.0f, 1.0f);
+                att = att * att * cone * cone;
+                float s_ndl = max(dot(N, sl), 0.0f);
+                float s_vis = 1.0f;
+                int shadow_slot = int(round(frame.spot_lights[i].cos_inner_pad.y));
+                if (shadow_slot >= 0 && uint(shadow_slot) < local_shadow_cnt) {
+                    s_vis = SampleLocalSpotShadowPCF(local_shadow_arr, frame, uint(shadow_slot), world_pos, s_ndl);
+                }
+                direct_col += (albedo / 3.14159265f) * frame.spot_lights[i].color_inten.rgb * (frame.spot_lights[i].color_inten.w * 0.0008f * att) * s_ndl * s_vis;
+            }
+        }
+    }
+
+    // Rect Area Lights (Analytical Horizon-Clipped Linearly Transformed Cosines — LTC)
+    uint rl_cnt = min(uint(frame.fog_color.w), 4u);
+    for (uint i = 0; i < rl_cnt; ++i) {
+        direct_col += EvaluateRectLightLTC(world_pos, N, V, rough, albedo, F0, metallic, frame.rect_lights[i]);
+    }
+
+    // 3D Clustered Forward+ Dynamic Lights (up to 1,024 lights via 16x9x24 cluster grid)
+    if (cluster_info.x > 0u) {
+        uint cx = min(15u, uint(frag_xy.x / max(float(cluster_info.y) / 16.0f, 1.0f)));
+        uint cy = min(8u,  uint(frag_xy.y / max(float(cluster_info.z) / 9.0f,  1.0f)));
+        float z_norm = clamp(log2(max(dist_cm * 0.01f, 0.5f) / 0.5f) / log2(500.0f / 0.5f), 0.0f, 0.999f);
+        uint cz = min(23u, uint(z_norm * 24.0f));
+        uint cidx = (cz * 9u + cy) * 16u + cx;
+        uint2 span = cluster_grid[cidx];
+        uint lcnt = min(span.y, 32u);
+        for (uint ci = 0u; ci < lcnt; ++ci) {
+            uint li = cluster_indices[span.x + ci];
+            if (li >= cluster_info.x) continue;
+            GpuClusteredLight cl = clustered_lights[li];
+            float3 to_l = cl.pos_radius.xyz - world_pos;
+            float dist = length(to_l);
+            float radius = max(cl.pos_radius.w, 1.0f);
+            if (dist < radius) {
+                float3 ldir = to_l / max(dist, 1e-4f);
+                float lndl = max(dot(N, ldir), 0.0f);
+                if (lndl > 0.0f) {
+                    if (cl.type_cos_inner.x < 0.5f) {
+                        float ratio = dist / radius;
+                        float r2 = ratio * ratio;
+                        float win = clamp(1.0f - r2 * r2, 0.0f, 1.0f);
+                        float dist_m = dist * 0.01f;
+                        float att = (win * win) / (dist_m * dist_m + 0.35f * 0.35f);
+                        float pvis = 1.0f;
+                        for (uint ps = 0u; ps < pt_shadow_cnt; ++ps) {
+                            float3 dpos = point_shadow_u.pos_radius[ps].xyz - cl.pos_radius.xyz;
+                            if (dot(dpos, dpos) < 1.0f) {
+                                pvis = SamplePointShadowPCF(point_shadow_arr, point_shadow_u, ps,
+                                                            world_pos, cl.pos_radius.xyz, radius);
+                                break;
+                            }
+                        }
+                        float3 p_rad = cl.color_inten.rgb * (cl.color_inten.w * 0.0005f * att);
+                        float3 pH = normalize(V + ldir);
+                        float p_ndh = max(dot(N, pH), 0.0f);
+                        float p_vdh = max(dot(V, pH), 0.0f);
+                        float3 pF = F0 + (1.0f - F0) * pow(1.0f - p_vdh, 5.0f);
+                        float pD = D_GGX(p_ndh, rough);
+                        float pG = G_Smith(ndv, lndl, rough);
+                        float3 pSpec = min((pD * pG * pF) / max(4.0f * ndv * lndl, 0.001f), float3(1.4f));
+                        float3 pKd = (1.0f - pF) * (1.0f - metallic);
+                        direct_col += (pKd * albedo / 3.14159265f + pSpec) * p_rad * lndl * pvis;
+                    } else {
+                        float ct = dot(-ldir, normalize(cl.dir_cos_outer.xyz));
+                        float cone = clamp((ct - cl.dir_cos_outer.w) / max(cl.type_cos_inner.y - cl.dir_cos_outer.w, 1e-3f), 0.0f, 1.0f);
+                        if (cone > 0.0f) {
+                            float att = clamp(1.0f - dist / radius, 0.0f, 1.0f);
+                            att = att * att * cone * cone;
+                            direct_col += (albedo / 3.14159265f) * cl.color_inten.rgb * (cl.color_inten.w * 0.0008f * att) * lndl;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // PostProcess Volume SSS
+    float sss_str = clamp(frame.pp_fade_sss.y, 0.0f, 1.0f);
+    if (sss_str > 0.001f) {
+        float back_lit = pow(clamp(dot(V, -L + N * 0.35f), 0.0f, 1.0f), 3.0f);
+        direct_col += albedo * frame.sun_color.rgb * (back_lit * 0.45f) * sss_str;
+    }
+
+    // Packed emissive radiance (emissive_strength > 0, emissive_packed_bits = 0x3FRRGGBB)
+    if (emissive_strength > 0.01f) {
+        uint em_pk = as_type<uint>(emissive_packed_bits);
+        if ((em_pk >> 24u) == 0x3Fu) {
+            float3 em_col = float3(float((em_pk >> 16u) & 0xFFu),
+                                   float((em_pk >> 8u) & 0xFFu),
+                                   float(em_pk & 0xFFu)) * (1.0f / 255.0f);
+            direct_col += em_col * emissive_strength;
+        } else {
+            direct_col += albedo * emissive_strength;
+        }
+    }
+
+    // Photometric warm daylight hemisphere Sky IBL + sunlit ground/wall bounce + 3D Surface-Cache GI
+    constexpr sampler ibl_cube_samp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float sc_sky_vis = 1.0f;
+    float3 sc_bounce = float3(0.0f);
+    if (surface_cache_u.bounds_min.w > 0.5f) {
+        float3 sc_ext = max(surface_cache_u.bounds_max.xyz - surface_cache_u.bounds_min.xyz, float3(1.0f));
+        float3 sc_sample_wp = world_pos + N * clamp(length(sc_ext) * 0.015f, 35.0f, 180.0f);
+        float3 sc_uvw = (sc_sample_wp - surface_cache_u.bounds_min.xyz) / sc_ext;
+        if (all(sc_uvw >= float3(0.0f)) && all(sc_uvw <= float3(1.0f))) {
+            float3 cuv = clamp(sc_uvw, float3(0.01f), float3(0.99f));
+            half4 sh0 = half4(probe_sh0_tex.sample(brdf_samp, cuv));
+            half4 sh1 = half4(probe_sh1_tex.sample(brdf_samp, cuv));
+            half4 sh2 = half4(probe_sh2_tex.sample(brdf_samp, cuv));
+            half4 sh3 = half4(probe_sh3_tex.sample(brdf_samp, cuv));
+            sc_sky_vis = clamp(float(sh0.a), 0.0f, 1.0f);
+            sc_bounce = float3(max(sh0.rgb + sh1.rgb * half(N.x) + sh2.rgb * half(N.y) + sh3.rgb * half(N.z), half3(0.0h)));
+        }
+    }
+    const bool rt_active = ((cluster_info.w & 1u) != 0u);
+    float sky_i = clamp(frame.sun_color.w, 0.35f, 4.0f);
+    float sky_diff_scale = rt_active
+        ? mix(0.24f, 0.34f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f))
+        : mix(0.25f, 0.35f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f));
+    float sky_spec_scale = mix(0.60f, 0.82f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f));
+    float sky_occ_floor = rt_active ? 0.78f : 0.28f;
+    float sky_occ = mix(1.0f, mix(sky_occ_floor, 1.0f, sc_sky_vis), clamp(surface_cache_u.bounds_max.w, 0.0f, 1.0f) * step(0.5f, surface_cache_u.bounds_min.w));
+    float sun_bounce_i = clamp(frame.sun_dir.w * 0.15f, 0.22f, 2.5f);
+    float hemi = N.z * 0.5f + 0.5f;
+    float3 sky_atmo_tint = mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
+    float3 sky_zenith = mix(frame.sky_color.rgb * sky_atmo_tint, sun_trans, mix(0.46f, 0.30f, sun_elev)) * mix(0.38f, 0.85f, sun_elev);
+    float3 env_ground = (sun_trans * (0.66f * sun_elev) + frame.sky_color.rgb * 0.10f) * float3(1.14f, 0.99f, 0.68f);
+    float3 ground_bounce = (sun_trans * (0.66f * sun_elev * sun_bounce_i) + frame.sky_color.rgb * 0.08f) * float3(1.16f, 0.99f, 0.64f);
+    float3 sky_irrad = mix(ground_bounce, sky_zenith, hemi);
+    float bounce_w = clamp(dot(N, normalize(float3(-L.x, -L.y, 0.30f))), 0.0f, 1.0f) * sun_elev;
+    sky_irrad += sun_trans * float3(1.10f, 1.00f, 0.74f) * (bounce_w * (rt_active ? 0.26f : 0.22f) * sun_bounce_i);
+
+    float3 R_env = reflect(-V, N);
+    float3 ibl_cubemap = min(sky_ibl_cubemap.sample(ibl_cube_samp, R_env, level(rough * 4.0f)).rgb, float3(1.25f));
+    float3 env_ground_neutral = mix(env_ground * 0.48f, sky_irrad * 0.62f, 0.55f);
+    float3 prefiltered_env = mix(env_ground_neutral, ibl_cubemap, smoothstep(-0.20f, 0.25f, R_env.z));
+    prefiltered_env = mix(prefiltered_env, sky_irrad * 0.58f, rough * rough * 0.45f);
+    if (frame.reflection_probe.w > 0.001f) {
+        prefiltered_env = mix(prefiltered_env, frame.reflection_probe.rgb * frame.pp_fade_color.w, clamp(frame.reflection_probe.w, 0.0f, 1.0f));
+    }
+    half3 F_ibl = FresnelSchlickRoughness(half(ndv), F0_h, rough_h);
+    half graze_occ = mix(0.18h, 1.0h, half(ndv));
+    half3 F90_ibl = mix(half3(saturate(50.0h * F0_h.g) * graze_occ), F0_h, metallic_h);
+    half3 env_brdf = F0_h * brdf.x + F90_ibl * brdf.y;
+    half3 kD_ibl = (1.0h - F_ibl) * (1.0h - metallic_h);
+    float3 mb_ao = float3(MultiBounceAO(half(mat_ao), albedo_h));
+    float3 ambient_col = float3(kD_ibl) * albedo * sky_irrad * mb_ao * (sky_diff_scale * sky_occ);
+    ambient_col += prefiltered_env * float3(env_brdf) * (sky_spec_scale * sky_occ * mix(1.0f, mat_ao, 0.75f));
+    if (surface_cache_u.bounds_min.w > 0.5f) {
+        float sc_w = rt_active ? 0.13f : 0.18f;
+        ambient_col += float3(kD_ibl) * albedo * sc_bounce * sc_w;
+    } else if (frame.pp_fade_sss.z > 0.001f) {
+        float3 sh_irrad = max(frame.gi_sh[0].rgb + frame.gi_sh[1].rgb * N.x + frame.gi_sh[2].rgb * N.y + frame.gi_sh[3].rgb * N.z, float3(0.0f));
+        ambient_col += float3(kD_ibl) * albedo * sh_irrad * mb_ao * (frame.pp_fade_sss.z * 0.60f);
+    }
+    float3 color = direct_col + ambient_col;
+
+    // Physical Atmospheric Aerial Perspective (only when 3D Froxel Fog is NOT active)
+    if ((uint(frame.jitter_params.w) & 16u) != 0u && (uint(frame.jitter_params.w) & 128u) == 0u) {
+        float dist_m = dist_cm * 0.01f;
+        float height_falloff = exp(-max(world_pos.z, 0.0f) * 0.00022f);
+        float fog_k = (frame.fog_params.x > 1e-6f) ? (frame.fog_params.x * 16.0f) : 0.00015f;
+        float fog = 1.0f - exp(-dist_m * (fog_k + fog_k * 0.5f * height_falloff));
+        float mie_phase = pow(max(dot(-V, L), 0.0f), 8.0f);
+        float3 base_fog = (dot(frame.fog_color.rgb, frame.fog_color.rgb) > 1e-4f)
+            ? frame.fog_color.rgb : (frame.sky_color.rgb * 0.85f);
+        float3 fog_col = mix(base_fog, frame.sun_color.rgb * 0.95f, mie_phase * 0.30f);
+        color = mix(color, fog_col, clamp(fog, 0.0f, 0.26f));
+    }
+
+    float amb_luma = dot(ambient_col, float3(0.2126f, 0.7152f, 0.0722f));
+    float tot_luma = dot(direct_col + ambient_col, float3(0.2126f, 0.7152f, 0.0722f));
+    OpaquePbrLitOut out_lit;
+    out_lit.color = color;
+    out_lit.amb_ratio = clamp(amb_luma / max(tot_luma, 1e-4f), 0.0f, 1.0f);
+    out_lit.sky_irrad = sky_irrad;
+    out_lit.sky_diff_scale = sky_diff_scale;
+    return out_lit;
 }
 
 static inline PbrMRTOut EvaluatePbrShading(
@@ -1006,301 +1369,23 @@ static inline PbrMRTOut EvaluatePbrShading(
         return dbg;
     }
     albedo *= mix(1.0f, mat_ao, 0.55f);
-    half3 albedo_h = half3(albedo);
-    half rough_h = half(rough);
-    half metallic_h = half(metallic);
-    half3 F0_h = mix(half3(0.04h), albedo_h, metallic_h);
-    float3 F0 = float3(F0_h);
-
-    // Single clamped BRDF LUT fetch reused by Kulla-Conty GGX & Split-Sum IBL (Issue #65)
-    constexpr sampler brdf_samp(coord::normalized, address::clamp_to_edge, filter::linear);
-    half2 brdf = half2(brdf_lut.sample(brdf_samp, float2(clamp(ndv, 0.01f, 0.99f), clamp(rough, 0.02f, 0.99f))).rg);
-
-    // Directional Sun Light + VSM / 3-Cascade PCF soft shadows
-    float3 L = normalize(frame.sun_dir.xyz);
-    float3 H = normalize(V + L);
-    float ndl = max(dot(N, L), 0.0f);
-    float ndh = max(dot(N, H), 0.0f);
-    float vdh = max(dot(V, H), 0.0f);
-    half f_vdh = clamp(1.0h - half(vdh), 0.0h, 1.0h);
-    half f_vdh2 = f_vdh * f_vdh;
-    half3 F_h = F0_h + (1.0h - F0_h) * (f_vdh2 * f_vdh2 * f_vdh);
-    float D = D_GGX(ndh, rough);
-    float G = G_Smith(ndv, ndl, rough);
-    half3 spec_h = half3((D * G) / max(4.0f * ndv * ndl, 0.001f)) * F_h;
-    // Kulla-Conty Multi-Scattering GGX energy compensation (prevents dark rough metals)
-    half Ess = clamp(brdf.x + brdf.y, 0.05h, 1.0h);
-    half Ems = max(1.0h - Ess, 0.0h);
-    half3 Favg = F0_h + (1.0h - F0_h) * (1.0h / 21.0h);
-    half3 FmsEms = (Ems * Favg) / max(half3(1.0h) - Favg * Ems, half3(0.05h));
-    spec_h *= (1.0h + FmsEms);
-    half3 kD_h = (1.0h - F_h) * (1.0h - metallic_h);
-    float3 kD = float3(kD_h);
-    // Optional energy-conserving Clear-Coat BRDF lobe driven by wet / clearcoat parameter
-    half3 coat_spec_h = half3(0.0h);
-    half coat_trans_h = 1.0h;
-    if (!is_water && !is_hair && wet > 0.02f) {
-        float coat_rough = clamp(mix(0.22f, 0.05f, wet), 0.04f, 0.35f);
-        half F_coat = (0.04h + 0.96h * (f_vdh2 * f_vdh2 * f_vdh)) * half(wet);
-        float D_coat = D_GGX(ndh, coat_rough);
-        float G_coat = G_Smith(ndv, ndl, coat_rough);
-        coat_spec_h = half3((D_coat * G_coat * float(F_coat)) / max(4.0f * ndv * ndl, 0.001f));
-        coat_trans_h = 1.0h - F_coat;
-    }
-    float sun_elev = clamp(L.z, 0.0f, 1.0f);
-    float3 rayleigh_sun = exp(-float3(0.022f, 0.115f, 0.340f) / max(sun_elev, 0.22f));
-    float3 sun_trans = frame.sun_color.rgb * rayleigh_sun;
-    float3 radiance = sun_trans * (frame.sun_dir.w * 1.24f);
-    float shadow = 1.0f;
-    bool vsm_hit = false;
-    if (vsm_u.params.x != 0u && frame.shadow_params.x > 0.5f) {
-        shadow = SampleVirtualShadowMap(vsm_atlas_tex, vsm_page_table, vsm_u, in.world_pos, ndl, in.position.xy, vsm_hit, N, dist_cm);
-    }
-    if (!vsm_hit) {
-        uint min_csm = ((vsm_u.params.w & 1u) != 0u) ? 2u : 0u;
-        shadow = SampleCascadeShadowPCF(shadow_arr, frame, in.world_pos, N, dist_cm, ndl, in.position.xy, min_csm);
-    }
-    float3 direct_col;
-    if (is_hair) {
-        // Kajiya-Kay / Marschner Dual-Highlight Hair Strand BSDF
-        float3 T_r = normalize(T_hair + N * 0.06f);
-        float3 T_trt = normalize(T_hair - N * 0.10f);
-        float dot_th_r = clamp(dot(T_r, H), -1.0f, 1.0f);
-        float dot_th_trt = clamp(dot(T_trt, H), -1.0f, 1.0f);
-        float sin_th_r = sqrt(max(1.0f - dot_th_r * dot_th_r, 1e-4f));
-        float sin_th_trt = sqrt(max(1.0f - dot_th_trt * dot_th_trt, 1e-4f));
-        float sin_tl = sqrt(max(1.0f - clamp(dot(T_hair, L), -1.0f, 1.0f) * clamp(dot(T_hair, L), -1.0f, 1.0f), 1e-4f));
-
-        float3 lobe_R = float3(pow(sin_th_r, mix(88.0f, 18.0f, rough)) * 0.55f);
-        float3 lobe_TRT = albedo * (pow(sin_th_trt, mix(36.0f, 8.0f, rough)) * 0.85f);
-        float back_tt = pow(clamp(dot(V, -L), 0.0f, 1.0f), 4.0f) * sin_tl;
-        float3 lobe_TT = sqrt(max(albedo, float3(0.01f))) * (back_tt * 0.35f);
-        float3 hair_diff = albedo * ((sin_tl * 0.65f + 0.15f) / 3.14159265f);
-        direct_col = (hair_diff + lobe_R + lobe_TRT + lobe_TT) * radiance * mix(0.06f, 1.0f, shadow);
-    } else {
-        half3 sun_brdf = (kD_h * albedo_h * half(1.0f / 3.14159265f) + spec_h) * coat_trans_h + coat_spec_h;
-        direct_col = float3(sun_brdf) * radiance * (ndl * shadow);
-    }
-    if (is_foliage) {
-        float back_ndl = clamp(dot(-N, L), 0.0f, 1.0f);
-        direct_col += albedo * float3(1.08f, 1.04f, 0.74f) * radiance * (back_ndl * 0.06f * shadow);
-    }
-
-    // Point Lights (inverse-square UE5 falloff + optional 512x512x6 omnidirectional shadow cubemaps)
-    uint pl_cnt = (cluster_info.x == 0u) ? min(uint(frame.post_params.w), 16u) : 0u;
-    uint pt_shadow_cnt = min(uint(point_shadow_u.near_far_cnt.z), 4u);
-    for (uint i = 0; i < pl_cnt; ++i) {
-        float3 to_l = frame.point_lights[i].pos_radius.xyz - in.world_pos;
-        float dist = length(to_l);
-        float radius = max(frame.point_lights[i].pos_radius.w, 1.0f);
-        if (dist < radius) {
-            float3 pl = to_l / max(dist, 1e-4f);
-            float p_ndl = max(dot(N, pl), 0.0f);
-            if (p_ndl > 0.0f) {
-                float ratio = dist / radius;
-                float r2 = ratio * ratio;
-                float win = clamp(1.0f - r2 * r2, 0.0f, 1.0f);
-                float dist_m = dist * 0.01f;
-                float att = (win * win) / (dist_m * dist_m + 0.35f * 0.35f);
-                float p_vis = 1.0f;
-                if (pt_shadow_cnt > 0u) {
-                    int4 sv = point_shadow_u.light_to_slot[i >> 2u];
-                    int pslot = (i & 3u) == 0u ? sv.x : ((i & 3u) == 1u ? sv.y : ((i & 3u) == 2u ? sv.z : sv.w));
-                    if (pslot >= 0 && uint(pslot) < pt_shadow_cnt) {
-                        p_vis = SamplePointShadowPCF(point_shadow_arr, point_shadow_u, uint(pslot),
-                                                     in.world_pos, frame.point_lights[i].pos_radius.xyz, radius);
-                    }
-                }
-                float3 p_rad = frame.point_lights[i].color_inten.rgb * (frame.point_lights[i].color_inten.w * 0.0005f * att);
-                float3 pH = normalize(V + pl);
-                float p_ndh = max(dot(N, pH), 0.0f);
-                float p_vdh = max(dot(V, pH), 0.0f);
-                float3 pF = F0 + (1.0f - F0) * pow(1.0f - p_vdh, 5.0f);
-                float pD = D_GGX(p_ndh, rough);
-                float pG = G_Smith(ndv, p_ndl, rough);
-                float3 pSpec = min((pD * pG * pF) / max(4.0f * ndv * p_ndl, 0.001f), float3(1.4f));
-                float3 pKd = (1.0f - pF) * (1.0f - metallic);
-                direct_col += (pKd * albedo / 3.14159265f + pSpec) * p_rad * p_ndl * p_vis;
-            }
-        }
-    }
-
-    // Spot Lights (with optional 512x512x4 PCF local shadow maps)
-    uint sl_cnt = min(uint(frame.cascade_splits.w), 8u);
-    uint local_shadow_cnt = min(uint(frame.pp_fade_sss.w), 4u);
-    for (uint i = 0; i < sl_cnt; ++i) {
-        float3 to_l = frame.spot_lights[i].pos_radius.xyz - in.world_pos;
-        float dist = length(to_l);
-        float radius = max(frame.spot_lights[i].pos_radius.w, 1.0f);
-        if (dist < radius) {
-            float3 sl = to_l / max(dist, 1e-4f);
-            float cos_theta = dot(-sl, normalize(frame.spot_lights[i].dir_cos_outer.xyz));
-            float cos_outer = frame.spot_lights[i].dir_cos_outer.w;
-            float cos_inner = max(frame.spot_lights[i].cos_inner_pad.x, cos_outer + 0.001f);
-            float cone = clamp((cos_theta - cos_outer) / (cos_inner - cos_outer), 0.0f, 1.0f);
-            if (cone > 0.0f) {
-                float att = clamp(1.0f - (dist / radius), 0.0f, 1.0f);
-                att = att * att * cone * cone;
-                float s_ndl = max(dot(N, sl), 0.0f);
-                float s_vis = 1.0f;
-                int shadow_slot = int(round(frame.spot_lights[i].cos_inner_pad.y));
-                if (shadow_slot >= 0 && uint(shadow_slot) < local_shadow_cnt) {
-                    s_vis = SampleLocalSpotShadowPCF(local_shadow_arr, frame, uint(shadow_slot), in.world_pos, s_ndl);
-                }
-                direct_col += (albedo / 3.14159265f) * frame.spot_lights[i].color_inten.rgb * (frame.spot_lights[i].color_inten.w * 0.0008f * att) * s_ndl * s_vis;
-            }
-        }
-    }
-
-    // Rect Area Lights (Analytical Horizon-Clipped Linearly Transformed Cosines — LTC)
-    uint rl_cnt = min(uint(frame.fog_color.w), 4u);
-    for (uint i = 0; i < rl_cnt; ++i) {
-        direct_col += EvaluateRectLightLTC(in.world_pos, N, V, rough, albedo, F0, metallic, frame.rect_lights[i]);
-    }
-
-    // 3D Clustered Forward+ Dynamic Lights (up to 1,024 lights via 16x9x24 cluster grid)
-    if (cluster_info.x > 0u) {
-        uint cx = min(15u, uint(in.position.x / max(float(cluster_info.y) / 16.0f, 1.0f)));
-        uint cy = min(8u,  uint(in.position.y / max(float(cluster_info.z) / 9.0f,  1.0f)));
-        float z_norm = clamp(log2(max(dist_cm * 0.01f, 0.5f) / 0.5f) / log2(500.0f / 0.5f), 0.0f, 0.999f);
-        uint cz = min(23u, uint(z_norm * 24.0f));
-        uint cidx = (cz * 9u + cy) * 16u + cx;
-        uint2 span = cluster_grid[cidx];
-        uint lcnt = min(span.y, 32u);
-        for (uint ci = 0u; ci < lcnt; ++ci) {
-            uint li = cluster_indices[span.x + ci];
-            if (li >= cluster_info.x) continue;
-            GpuClusteredLight cl = clustered_lights[li];
-            float3 to_l = cl.pos_radius.xyz - in.world_pos;
-            float dist = length(to_l);
-            float radius = max(cl.pos_radius.w, 1.0f);
-            if (dist < radius) {
-                float3 ldir = to_l / max(dist, 1e-4f);
-                float lndl = max(dot(N, ldir), 0.0f);
-                if (lndl > 0.0f) {
-                    if (cl.type_cos_inner.x < 0.5f) {
-                        float ratio = dist / radius;
-                        float r2 = ratio * ratio;
-                        float win = clamp(1.0f - r2 * r2, 0.0f, 1.0f);
-                        float dist_m = dist * 0.01f;
-                        float att = (win * win) / (dist_m * dist_m + 0.35f * 0.35f);
-                        float pvis = 1.0f;
-                        for (uint ps = 0u; ps < pt_shadow_cnt; ++ps) {
-                            float3 dpos = point_shadow_u.pos_radius[ps].xyz - cl.pos_radius.xyz;
-                            if (dot(dpos, dpos) < 1.0f) {
-                                pvis = SamplePointShadowPCF(point_shadow_arr, point_shadow_u, ps,
-                                                            in.world_pos, cl.pos_radius.xyz, radius);
-                                break;
-                            }
-                        }
-                        float3 p_rad = cl.color_inten.rgb * (cl.color_inten.w * 0.0005f * att);
-                        float3 pH = normalize(V + ldir);
-                        float p_ndh = max(dot(N, pH), 0.0f);
-                        float p_vdh = max(dot(V, pH), 0.0f);
-                        float3 pF = F0 + (1.0f - F0) * pow(1.0f - p_vdh, 5.0f);
-                        float pD = D_GGX(p_ndh, rough);
-                        float pG = G_Smith(ndv, lndl, rough);
-                        float3 pSpec = min((pD * pG * pF) / max(4.0f * ndv * lndl, 0.001f), float3(1.4f));
-                        float3 pKd = (1.0f - pF) * (1.0f - metallic);
-                        direct_col += (pKd * albedo / 3.14159265f + pSpec) * p_rad * lndl * pvis;
-                    } else {
-                        float ct = dot(-ldir, normalize(cl.dir_cos_outer.xyz));
-                        float cone = clamp((ct - cl.dir_cos_outer.w) / max(cl.type_cos_inner.y - cl.dir_cos_outer.w, 1e-3f), 0.0f, 1.0f);
-                        if (cone > 0.0f) {
-                            float att = clamp(1.0f - dist / radius, 0.0f, 1.0f);
-                            att = att * att * cone * cone;
-                            direct_col += (albedo / 3.14159265f) * cl.color_inten.rgb * (cl.color_inten.w * 0.0008f * att) * lndl;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // PostProcess Volume SSS
-    float sss_str = clamp(frame.pp_fade_sss.y, 0.0f, 1.0f);
-    if (sss_str > 0.001f) {
-        float back_lit = pow(clamp(dot(V, -L + N * 0.35f), 0.0f, 1.0f), 3.0f);
-        direct_col += albedo * frame.sun_color.rgb * (back_lit * 0.45f) * sss_str;
-    }
-
-    // Packed emissive radiance (extra_params.z = strength, extra_params.w = 0x3FRRGGBB)
-    if (draw.extra_params.z > 0.01f) {
-        uint em_pk = as_type<uint>(draw.extra_params.w);
-        if ((em_pk >> 24u) == 0x3Fu) {
-            float3 em_col = float3(float((em_pk >> 16u) & 0xFFu),
-                                   float((em_pk >> 8u) & 0xFFu),
-                                   float(em_pk & 0xFFu)) * (1.0f / 255.0f);
-            direct_col += em_col * draw.extra_params.z;
-        } else {
-            direct_col += albedo * draw.extra_params.z;
-        }
-    }
-
-    // Photometric warm daylight hemisphere Sky IBL + sunlit ground/wall bounce + 3D Surface-Cache GI
-    constexpr sampler ibl_cube_samp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
-    float sc_sky_vis = 1.0f;
-    float3 sc_bounce = float3(0.0f);
-    if (surface_cache_u.bounds_min.w > 0.5f) {
-        float3 sc_ext = max(surface_cache_u.bounds_max.xyz - surface_cache_u.bounds_min.xyz, float3(1.0f));
-        float3 sc_sample_wp = in.world_pos + N * clamp(length(sc_ext) * 0.015f, 35.0f, 180.0f);
-        float3 sc_uvw = (sc_sample_wp - surface_cache_u.bounds_min.xyz) / sc_ext;
-        if (all(sc_uvw >= float3(0.0f)) && all(sc_uvw <= float3(1.0f))) {
-            float3 cuv = clamp(sc_uvw, float3(0.01f), float3(0.99f));
-            half4 sh0 = half4(probe_sh0_tex.sample(brdf_samp, cuv));
-            half4 sh1 = half4(probe_sh1_tex.sample(brdf_samp, cuv));
-            half4 sh2 = half4(probe_sh2_tex.sample(brdf_samp, cuv));
-            half4 sh3 = half4(probe_sh3_tex.sample(brdf_samp, cuv));
-            sc_sky_vis = clamp(float(sh0.a), 0.0f, 1.0f);
-            sc_bounce = float3(max(sh0.rgb + sh1.rgb * half(N.x) + sh2.rgb * half(N.y) + sh3.rgb * half(N.z), half3(0.0h)));
-        }
-    }
-    const bool rt_active = ((cluster_info.w & 1u) != 0u);
-    float sky_i = clamp(frame.sun_color.w, 0.35f, 4.0f);
-    float sky_diff_scale = rt_active
-        ? mix(0.24f, 0.34f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f))
-        : mix(0.25f, 0.35f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f));
-    float sky_spec_scale = mix(0.60f, 0.82f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f));
-    float sky_occ_floor = rt_active ? 0.78f : 0.28f;
-    float sky_occ = mix(1.0f, mix(sky_occ_floor, 1.0f, sc_sky_vis), clamp(surface_cache_u.bounds_max.w, 0.0f, 1.0f) * step(0.5f, surface_cache_u.bounds_min.w));
-    float sun_bounce_i = clamp(frame.sun_dir.w * 0.15f, 0.22f, 2.5f);
-    float hemi = N.z * 0.5f + 0.5f;
-    float3 sky_atmo_tint = mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
-    float3 sky_zenith = mix(frame.sky_color.rgb * sky_atmo_tint, sun_trans, mix(0.46f, 0.30f, sun_elev)) * mix(0.38f, 0.85f, sun_elev);
-    float3 env_ground = (sun_trans * (0.66f * sun_elev) + frame.sky_color.rgb * 0.10f) * float3(1.14f, 0.99f, 0.68f);
-    float3 ground_bounce = (sun_trans * (0.66f * sun_elev * sun_bounce_i) + frame.sky_color.rgb * 0.08f) * float3(1.16f, 0.99f, 0.64f);
-    float3 sky_irrad = mix(ground_bounce, sky_zenith, hemi);
-    float bounce_w = clamp(dot(N, normalize(float3(-L.x, -L.y, 0.30f))), 0.0f, 1.0f) * sun_elev;
-    sky_irrad += sun_trans * float3(1.10f, 1.00f, 0.74f) * (bounce_w * (rt_active ? 0.26f : 0.22f) * sun_bounce_i);
-
-    float3 R_env = reflect(-V, N);
-    float3 ibl_cubemap = min(sky_ibl_cubemap.sample(ibl_cube_samp, R_env, level(rough * 4.0f)).rgb, float3(1.25f));
-    float3 env_ground_neutral = mix(env_ground * 0.48f, sky_irrad * 0.62f, 0.55f);
-    float3 prefiltered_env = mix(env_ground_neutral, ibl_cubemap, smoothstep(-0.20f, 0.25f, R_env.z));
-    prefiltered_env = mix(prefiltered_env, sky_irrad * 0.58f, rough * rough * 0.45f);
-    if (frame.reflection_probe.w > 0.001f) {
-        prefiltered_env = mix(prefiltered_env, frame.reflection_probe.rgb * frame.pp_fade_color.w, clamp(frame.reflection_probe.w, 0.0f, 1.0f));
-    }
-    half3 F_ibl = FresnelSchlickRoughness(half(ndv), F0_h, rough_h);
-    half graze_occ = mix(0.18h, 1.0h, half(ndv));
-    half3 F90_ibl = mix(half3(saturate(50.0h * F0_h.g) * graze_occ), F0_h, metallic_h);
-    half3 env_brdf = F0_h * brdf.x + F90_ibl * brdf.y;
-    half3 kD_ibl = (1.0h - F_ibl) * (1.0h - metallic_h);
-    float3 mb_ao = float3(MultiBounceAO(half(mat_ao), albedo_h));
-    float3 ambient_col = float3(kD_ibl) * albedo * sky_irrad * mb_ao * (sky_diff_scale * sky_occ);
-    ambient_col += prefiltered_env * float3(env_brdf) * (sky_spec_scale * sky_occ * mix(1.0f, mat_ao, 0.75f));
-    if (surface_cache_u.bounds_min.w > 0.5f) {
-        float sc_w = rt_active ? 0.13f : 0.18f;
-        ambient_col += float3(kD_ibl) * albedo * sc_bounce * sc_w;
-    } else if (frame.pp_fade_sss.z > 0.001f) {
-        float3 sh_irrad = max(frame.gi_sh[0].rgb + frame.gi_sh[1].rgb * N.x + frame.gi_sh[2].rgb * N.y + frame.gi_sh[3].rgb * N.z, float3(0.0f));
-        ambient_col += float3(kD_ibl) * albedo * sh_irrad * mb_ao * (frame.pp_fade_sss.z * 0.60f);
-    }
-    float3 color = direct_col + ambient_col;
+    OpaquePbrLitOut lit_out = EvaluateOpaquePbrLighting(
+        in.world_pos, N, V, dist_cm, in.position.xy,
+        albedo, rough, metallic, mat_ao, wet,
+        draw.extra_params.z, draw.extra_params.w,
+        is_water, is_hair, is_foliage, T_hair,
+        frame, clustered_lights, cluster_grid, cluster_indices, cluster_info,
+        vsm_page_table, vsm_u, point_shadow_u, surface_cache_u,
+        shadow_arr, local_shadow_arr, vsm_atlas_tex,
+        sky_ibl_cubemap, brdf_lut, point_shadow_arr,
+        probe_sh0_tex, probe_sh1_tex, probe_sh2_tex, probe_sh3_tex);
+    float3 color = lit_out.color;
 
     if (is_water) {
+        constexpr sampler water_cube_samp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+        float3 R_env = reflect(-V, N);
         float fresnel = 0.04f + 0.96f * pow(1.0f - ndv, 4.0f);
-        float3 sky_refl = min(sky_ibl_cubemap.sample(ibl_cube_samp, R_env, level(0.5f)).rgb, float3(2.4f));
+        float3 sky_refl = min(sky_ibl_cubemap.sample(water_cube_samp, R_env, level(0.5f)).rgb, float3(2.4f));
         color = mix(color, sky_refl * 0.85f, fresnel * 0.55f);
     }
 
@@ -1325,7 +1410,7 @@ static inline PbrMRTOut EvaluatePbrShading(
                 water_depth_m = clamp(length(bg_wp - in.world_pos) * 0.01f, 0.0f, 12.0f);
             }
             float3 beer = exp(-water_depth_m * float3(0.45f, 0.16f, 0.11f));
-            float3 deep_scatter = clamp(albedo, float3(0.04f, 0.12f, 0.15f), float3(0.35f, 0.55f, 0.62f)) * sky_irrad * sky_diff_scale;
+            float3 deep_scatter = clamp(albedo, float3(0.04f, 0.12f, 0.15f), float3(0.35f, 0.55f, 0.62f)) * lit_out.sky_irrad * lit_out.sky_diff_scale;
             float3 refr_lit = bg_refr * beer + deep_scatter * (1.0f - beer);
             float surf_w = clamp(fres * 0.78f + alpha * 0.20f, 0.08f, 0.92f);
             color = mix(refr_lit, color, surf_w);
@@ -1337,24 +1422,8 @@ static inline PbrMRTOut EvaluatePbrShading(
         }
     }
 
-    // Physical Atmospheric Aerial Perspective (only when 3D Froxel Fog is NOT active)
-    if ((uint(frame.jitter_params.w) & 16u) != 0u && (uint(frame.jitter_params.w) & 128u) == 0u) {
-        float dist_m = dist_cm * 0.01f;
-        float height_falloff = exp(-max(in.world_pos.z, 0.0f) * 0.00022f);
-        float fog_k = (frame.fog_params.x > 1e-6f) ? (frame.fog_params.x * 16.0f) : 0.00015f;
-        float fog = 1.0f - exp(-dist_m * (fog_k + fog_k * 0.5f * height_falloff));
-        float mie_phase = pow(max(dot(-V, L), 0.0f), 8.0f);
-        float3 base_fog = (dot(frame.fog_color.rgb, frame.fog_color.rgb) > 1e-4f)
-            ? frame.fog_color.rgb : (frame.sky_color.rgb * 0.85f);
-        float3 fog_col = mix(base_fog, frame.sun_color.rgb * 0.95f, mie_phase * 0.30f);
-        color = mix(color, fog_col, clamp(fog, 0.0f, 0.26f));
-    }
-
-    float amb_luma = dot(ambient_col, float3(0.2126f, 0.7152f, 0.0722f));
-    float tot_luma = dot(direct_col + ambient_col, float3(0.2126f, 0.7152f, 0.0722f));
-    float amb_ratio = clamp(amb_luma / max(tot_luma, 1e-4f), 0.0f, 1.0f);
     PbrMRTOut o;
-    o.hdr_color = float4(color, (alpha > 0.99f) ? amb_ratio : alpha);
+    o.hdr_color = float4(color, (alpha > 0.99f) ? lit_out.amb_ratio : alpha);
     o.normal_rough = float4(N * 0.5f + 0.5f, rough);
     return o;
 }
@@ -5166,7 +5235,7 @@ struct GpuVisBufParamsMsl {
     uint   max_tasks;
     float  proj_scale;
     float  sw_px_threshold;
-    uint   pad0;
+    uint   rt_flags;
 };
 
 struct VisBufHwOut {
@@ -5487,41 +5556,8 @@ kernel void visbuf_classify_tiles_kernel(
     }
 }
 
-// Issue #70: Hardware bilinear PCF sample_compare (smooth shadows with 4x hardware interpolation)
-static inline float SampleVisBufCsmShadow(depth2d_array<float, access::sample> csm_tex,
-                                          constant GpuFrameConstants& frame,
-                                          float3 world_pos,
-                                          float ndl,
-                                          float view_dist)
-{
-    if (frame.shadow_params.x < 0.5f) return 1.0f;
-    uint min_c = ((uint(frame.jitter_params.w) & 16384u) != 0u) ? 2u : 0u;
-    uint ci = (view_dist < frame.cascade_splits.x) ? 0u : ((view_dist < frame.cascade_splits.y) ? 1u : 2u);
-    ci = max(ci, min_c);
-    float4 lp = frame.cascade_view_proj[ci] * float4(world_pos, 1.0f);
-    if (abs(lp.w) < 1e-5f) return 1.0f;
-    float3 ndc = lp.xyz / lp.w;
-    float2 suv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-    if (suv.x <= 0.002f || suv.x >= 0.998f || suv.y <= 0.002f || suv.y >= 0.998f ||
-        ndc.z <= 0.0f || ndc.z >= 1.0f) {
-        return 1.0f;
-    }
-    constexpr sampler csm_s(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
-    float texel = max(frame.shadow_params.z, 1.0f / 2048.0f);
-    float bias = frame.shadow_params.y * (1.0f + float(ci) * 0.55f) + (1.0f - clamp(ndl, 0.0f, 1.0f)) * frame.shadow_params.y * 2.0f;
-    float z = ndc.z - bias;
-    float vis = 0.0f;
-    for (int oy = -1; oy <= 1; ++oy) {
-        for (int ox = -1; ox <= 1; ++ox) {
-            vis += csm_tex.sample_compare(csm_s, suv + float2(float(ox), float(oy)) * texel * 1.35f, ci, z);
-        }
-    }
-    return vis * (1.0f / 9.0f);
-}
-
-// Issues #59/#60/#65/#66/#69/#70: Uber-Material VisBuf Shade with tile-mask early-out,
-// jittered perspective-correct barycentrics + analytic UV/world gradients, normal maps,
-// ComputeNormalMatrix, fixed roughness/metallic/wet/emissive, hw sRGB, and SIMD stats
+// Issues #59/#60/#65/#66/#69/#70/#118/#121: Uber-Material VisBuf Shade sharing EvaluateOpaquePbrLighting
+// with Metal graphics PBR (identical GGX multi-scattering, Split-Sum IBL, probes, shadows, and fog; no double scene_tint)
 kernel void visbuf_shade_kernel(
     constant GpuFrameConstants& frame                 [[buffer(0)]],
     constant GpuVisBufParamsMsl& vp                   [[buffer(1)]],
@@ -5539,12 +5575,25 @@ kernel void visbuf_shade_kernel(
     device const GpuClusteredLight* clustered_lights  [[buffer(13)]],
     device const uint2* cluster_grid                  [[buffer(14)]],
     device const uint* cluster_indices                [[buffer(15)]],
+    device const uint* vsm_page_table                 [[buffer(16)]],
+    constant VsmGpuUniforms& vsm_u                    [[buffer(17)]],
+    constant PointShadowGpuUniforms& point_shadow_u   [[buffer(18)]],
+    constant SurfaceCacheGpuUniforms& surface_cache_u [[buffer(19)]],
     texture2d<uint, access::read> hw_vis_tex          [[texture(0)]],
     depth2d<float, access::read> hw_depth_tex         [[texture(1)]],
     texture2d<float, access::write> hdr_out           [[texture(2)]],
     texture2d<float, access::write> norm_out          [[texture(3)]],
     texture2d<float, access::write> resolved_depth_out [[texture(4)]],
     depth2d_array<float, access::sample> csm_tex      [[texture(5)]],
+    texturecube<float> sky_ibl_cubemap                [[texture(6)]],
+    texture2d<float> brdf_lut                         [[texture(7)]],
+    depth2d<float> vsm_atlas_tex                      [[texture(8)]],
+    depth2d_array<float> local_shadow_arr             [[texture(9)]],
+    depthcube_array<float> point_shadow_arr           [[texture(10)]],
+    texture3d<float> probe_sh0_tex                    [[texture(11)]],
+    texture3d<float> probe_sh1_tex                    [[texture(12)]],
+    texture3d<float> probe_sh2_tex                    [[texture(13)]],
+    texture3d<float> probe_sh3_tex                    [[texture(14)]],
     uint2 gid [[thread_position_in_grid]])
 {
     bool shaded = false;
@@ -5737,92 +5786,26 @@ kernel void visbuf_shade_kernel(
                         float3 vc1 = float3(gv1.color.rgb) / 255.0f;
                         float3 vc2 = float3(gv2.color.rgb) / 255.0f;
                         float3 vcol_lin = SRGBToLinear(vc0 * bary.x + vc1 * bary.y + vc2 * bary.z);
+                        float3 tint_col = clamp(d.base_color.rgb, 0.0f, 3.5f);
                         float3 albedo = (d.emissive_params.z < 0.5f)
-                            ? (d.base_color.rgb * tex_albedo)
-                            : (d.base_color.rgb * vcol_lin * tex_albedo);
+                            ? (tex_albedo * tint_col)
+                            : (vcol_lin * tex_albedo * tint_col);
                         albedo *= mix(1.0f, mat_ao, 0.55f);
 
-                        float3 L = normalize(frame.sun_dir.xyz);
-                        float3 H = normalize(V + L);
-                        float NdotL = max(dot(wn, L), 0.0f);
-                        float NdotV = max(dot(wn, V), 1e-4f);
-                        float NdotH = max(dot(wn, H), 0.0f);
-                        float VdotH = max(dot(V, H), 0.0f);
+                        uint4 cluster_info = uint4(vp.cluster_light_count, vp.width, vp.height, vp.rt_flags);
+                        float2 frag_xy = float2(gid) + 0.5f;
+                        OpaquePbrLitOut lit_out = EvaluateOpaquePbrLighting(
+                            wp, wn, V, dist_cm, frag_xy,
+                            albedo, roughness, metallic, mat_ao, wet,
+                            d.emissive_params.x, d.emissive_params.y,
+                            false, false, false, wn,
+                            frame, clustered_lights, cluster_grid, cluster_indices, cluster_info,
+                            vsm_page_table, vsm_u, point_shadow_u, surface_cache_u,
+                            csm_tex, local_shadow_arr, vsm_atlas_tex,
+                            sky_ibl_cubemap, brdf_lut, point_shadow_arr,
+                            probe_sh0_tex, probe_sh1_tex, probe_sh2_tex, probe_sh3_tex);
 
-                        half3 albedo_h = half3(albedo);
-                        half metallic_h = half(metallic);
-                        half3 F0_h = mix(half3(0.04h), albedo_h, metallic_h);
-                        half fv = clamp(1.0h - half(VdotH), 0.0h, 1.0h);
-                        half fv2 = fv * fv;
-                        half3 F_h = F0_h + (1.0h - F0_h) * (fv2 * fv2 * fv);
-                        float D = D_GGX(NdotH, roughness);
-                        float G = G_Smith(NdotV, NdotL, roughness);
-                        half3 spec_h = half3((D * G) / max(4.0f * NdotV * NdotL, 1e-4f)) * F_h;
-                        half3 kD_h = (1.0h - F_h) * (1.0h - metallic_h);
-                        half3 coat_spec_h = half3(0.0h);
-                        half coat_trans_h = 1.0h;
-                        if (wet > 0.02f) {
-                            float coat_r = clamp(mix(0.22f, 0.05f, wet), 0.04f, 0.35f);
-                            half F_coat = (0.04h + 0.96h * (fv2 * fv2 * fv)) * half(wet);
-                            coat_spec_h = half3((D_GGX(NdotH, coat_r) * G_Smith(NdotV, NdotL, coat_r) * float(F_coat)) / max(4.0f * NdotV * NdotL, 1e-4f));
-                            coat_trans_h = 1.0h - F_coat;
-                        }
-
-                        float csm_vis = SampleVisBufCsmShadow(csm_tex, frame, wp, NdotL, dist_cm);
-                        float3 direct = float3((kD_h * albedo_h * half(1.0f / 3.14159265f) + spec_h) * coat_trans_h + coat_spec_h) *
-                                        frame.sun_color.rgb * (frame.sun_dir.w * NdotL * csm_vis);
-
-                        // Evaluate clustered Forward+ dynamic lights inside Uber-Material VisBuf shade
-                        if (vp.cluster_light_count > 0u) {
-                            uint cx = min(15u, uint(float(gid.x) / max(float(vp.width) / 16.0f, 1.0f)));
-                            uint cy = min(8u,  uint(float(gid.y) / max(float(vp.height) / 9.0f, 1.0f)));
-                            float z_norm = clamp(log2(max(dist_cm * 0.01f, 0.5f) / 0.5f) / log2(500.0f / 0.5f), 0.0f, 0.999f);
-                            uint cz = min(23u, uint(z_norm * 24.0f));
-                            uint cidx = (cz * 9u + cy) * 16u + cx;
-                            uint2 span = cluster_grid[cidx];
-                            uint lcnt = min(span.y, 32u);
-                            for (uint ci = 0u; ci < lcnt; ++ci) {
-                                uint li = cluster_indices[span.x + ci];
-                                if (li >= vp.cluster_light_count) continue;
-                                GpuClusteredLight cl = clustered_lights[li];
-                                float3 to_l = cl.pos_radius.xyz - wp;
-                                float ldist = length(to_l);
-                                float rad = max(cl.pos_radius.w, 1.0f);
-                                if (ldist < rad) {
-                                    float3 ldir = to_l / max(ldist, 1e-4f);
-                                    float att = clamp(1.0f - ldist / rad, 0.0f, 1.0f);
-                                    att *= att;
-                                    float lndl = max(dot(wn, ldir), 0.0f);
-                                    if (lndl > 0.0f && att > 1e-5f) {
-                                        float3 cH = normalize(V + ldir);
-                                        float cspec = D_GGX(max(dot(wn, cH), 0.0f), max(roughness, 0.12f)) * 0.25f;
-                                        float3 crad = cl.color_inten.rgb * (cl.color_inten.w * 0.0005f * att);
-                                        direct += float3(kD_h * albedo_h * half(1.0f / 3.14159265f) + F0_h * half(cspec)) * crad * lndl;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Issue #59: Dedicated emissive_params (NEVER wet!)
-                        float3 emissive_col = float3(0.0f);
-                        float em_str = max(d.emissive_params.x, 0.0f);
-                        if (em_str > 1e-4f) {
-                            uint pk = as_type<uint>(d.emissive_params.y);
-                            if ((pk & 0xFF000000u) == 0x3F000000u) {
-                                float3 e_rgb = float3(float((pk >> 16u) & 0xFFu),
-                                                      float((pk >> 8u) & 0xFFu),
-                                                      float(pk & 0xFFu)) * (1.0f / 255.0f);
-                                emissive_col = e_rgb * em_str;
-                            } else {
-                                emissive_col = albedo * em_str;
-                            }
-                        }
-
-                        float hemi = wn.z * 0.5f + 0.5f;
-                        float3 amb = mix(float3(0.14f, 0.12f, 0.10f), frame.sky_color.rgb * frame.sun_color.w * 0.55f, hemi) * albedo;
-                        float3 lit = (direct + amb + emissive_col) * frame.scene_tint.rgb;
-
-                        hdr_out.write(float4(lit, 1.0f), gid);
+                        hdr_out.write(float4(lit_out.color, lit_out.amb_ratio), gid);
                         norm_out.write(float4(wn * 0.5f + 0.5f, roughness), gid);
                         shaded = true;
                         }

@@ -346,7 +346,7 @@ struct alignas(16) GpuVisBufParamsCpu {
     uint32_t max_tasks;
     float    proj_scale;
     float    sw_px_threshold;
-    uint32_t pad0;
+    uint32_t rt_flags;
 };
 
 struct alignas(16) IndirectCullUniformsGpu {
@@ -3446,12 +3446,13 @@ public:
             tp = beginPassTiming();
             if (sky_ibl_cubemap_ && brdf_lut_tex_ && brdf_lut_pso_ && sky_ibl_bake_pso_ && sky_ibl_prefilter_pso_) {
                 bool sun_changed = !sky_ibl_valid_;
-                const float cur_sun[8] = {
+                const float cur_sun[12] = {
                     frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2], frame.sun_dir[3],
-                    frame.sun_color[0], frame.sun_color[1], frame.sun_color[2], frame.sky_color[0]
+                    frame.sun_color[0], frame.sun_color[1], frame.sun_color[2], frame.sun_color[3],
+                    frame.sky_color[0], frame.sky_color[1], frame.sky_color[2], 0.0f
                 };
                 if (!sun_changed) {
-                    for (int k = 0; k < 8; ++k) {
+                    for (int k = 0; k < 12; ++k) {
                         if (std::fabs(cur_sun[k] - last_ibl_sun_[k]) > 1e-3f) { sun_changed = true; break; }
                     }
                 }
@@ -4099,6 +4100,9 @@ public:
                 const uint32_t rt_active_bit = (((aaa_flags & 64u) != 0u) && (rt_tlas_ != nil) && (rt_trace_pso_ != nil)) ? 1u : 0u;
                 uint32_t cluster_info_u[4] = {clustered_light_count_, static_cast<uint32_t>(render_w_), static_cast<uint32_t>(render_h_), rt_active_bit};
                 id<MTLTexture> active_vsm_atlas = (vsm_u.params[0] != 0u && vsm_atlas_tex_) ? vsm_atlas_tex_ : dummy_vsm_atlas_tex_;
+                id<MTLTexture> active_point_shadow = (point_shadow_cnt > 0u && point_shadow_cube_tex_)
+                    ? point_shadow_cube_tex_ : dummy_point_shadow_cube_tex_;
+                const bool sc_active = (surface_cache_u_.bounds_min[3] > 0.5f) && (probe_sh_tex_[0] != nil);
 
                 bool has_translucent = false;
                 for (const auto& item : draws) {
@@ -4144,11 +4148,22 @@ public:
                 const bool visbuf_ready = visbuf_enabled_ && visbuf_build_tasks_pso_ && visbuf_clear_pso_ &&
                                           visbuf_sw_raster_pso_ && visbuf_shade_pso_ && visbuf_hw_pso_ &&
                                           visbuf_hw_icb_ && visbuf_hw_icb_arg_buf_ &&
-                                          visbuf_hw_id_tex_ && visbuf_resolved_depth_tex_ && visbuf_sw_vis64_buf_;
+                                          visbuf_hw_id_tex_ && visbuf_resolved_depth_tex_ && visbuf_sw_vis64_buf_ &&
+                                          sky_ibl_cubemap_ && brdf_lut_tex_;
                 if (visbuf_ready) {
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
-                        if (item.shadow_only || item.translucent || (item.instance_models != nullptr && item.instance_count > 1)) continue;
+                        // Issue #121: Restrict VisBuf to verified standard opaque materials; route special material
+                        // families (water/hair/foliage/particles, masked, translucent/glass, custom graphs, instanced,
+                        // detail-modulator) to the full graphics path until each has its own verified response.
+                        if (item.shadow_only || item.translucent || item.masked ||
+                            item.custom_shader_id.IsValid() ||
+                            (item.instance_models != nullptr && item.instance_count > 1) ||
+                            item.uniforms.material_flags[2] > 0.5f ||
+                            item.uniforms.base_color[3] < 0.99f ||
+                            item.uniforms.material_flags[3] > 1.5f) {
+                            continue;
+                        }
                         const Uuid7& ml_id = item.meshlet_id.IsValid() ? item.meshlet_id : item.mesh_id;
                         auto mit = meshlet_cache_.find(ml_id);
                         if (mit == meshlet_cache_.end() || mit->second.meshlet_count == 0u ||
@@ -4184,10 +4199,10 @@ public:
                         dd.mat_params[1] = item.uniforms.material_params[1];
                         dd.mat_params[2] = item.uniforms.material_params[2];
                         dd.mat_params[3] = static_cast<float>(item.actor_pick_id);
-                        // Issue #59: Dedicated emissive_params (NEVER aliased to wet!)
+                        // Issue #59/#121: Dedicated emissive_params (z=vcol_mode from material_flags[3], NOT mat_type!)
                         dd.emissive_params[0] = item.uniforms.extra_params[2];
                         dd.emissive_params[1] = item.uniforms.extra_params[3];
-                        dd.emissive_params[2] = item.uniforms.material_flags[2];
+                        dd.emissive_params[2] = item.uniforms.material_flags[3];
                         dd.emissive_params[3] = 0.0f;
                         dd.mesh_offsets[0] = pa.vert_off;
                         dd.mesh_offsets[1] = pa.meshlet_off;
@@ -4798,9 +4813,6 @@ public:
                     [enc setFragmentBuffer:cluster_grid_buf_ offset:0 atIndex:3];
                     [enc setFragmentBuffer:cluster_indices_buf_ offset:0 atIndex:4];
                     [enc setFragmentBytes:cluster_info_u length:sizeof(cluster_info_u) atIndex:5];
-                    id<MTLTexture> active_point_shadow = (point_shadow_cnt > 0u && point_shadow_cube_tex_)
-                        ? point_shadow_cube_tex_ : dummy_point_shadow_cube_tex_;
-                    const bool sc_active = (surface_cache_u_.bounds_min[3] > 0.5f) && (probe_sh_tex_[0] != nil);
                     [enc setFragmentBuffer:active_vsm_pt_buf offset:0 atIndex:6];
                     [enc setFragmentBytes:&vsm_u length:sizeof(vsm_u) atIndex:7];
                     [enc setFragmentBytes:&point_shadow_info_ length:sizeof(point_shadow_info_) atIndex:8];
@@ -5223,6 +5235,7 @@ public:
                     vp.max_tasks = max_tasks;
                     vp.proj_scale = proj_y_scale;
                     vp.sw_px_threshold = 10.0f;
+                    vp.rt_flags = rt_active_bit;
 
                     if (!visbuf_tile_masks_buf_ || visbuf_tile_masks_buf_.length < static_cast<size_t>(vp.tiles_x) * vp.tiles_y * sizeof(uint32_t)) {
                         visbuf_tile_masks_buf_ = [device_ newBufferWithLength:std::max<size_t>(static_cast<size_t>(vp.tiles_x) * vp.tiles_y * sizeof(uint32_t), 256u)
@@ -5354,6 +5367,10 @@ public:
                         [ce setBuffer:clustered_lights_buf_ offset:0 atIndex:13];
                         [ce setBuffer:cluster_grid_buf_ offset:0 atIndex:14];
                         [ce setBuffer:cluster_indices_buf_ offset:0 atIndex:15];
+                        [ce setBuffer:active_vsm_pt_buf offset:0 atIndex:16];
+                        [ce setBytes:&vsm_u length:sizeof(vsm_u) atIndex:17];
+                        [ce setBytes:&point_shadow_info_ length:sizeof(point_shadow_info_) atIndex:18];
+                        [ce setBytes:&surface_cache_u_ length:sizeof(surface_cache_u_) atIndex:19];
                         for (id<MTLTexture> bt : visbuf_tex_table) {
                             if (bt) [ce useResource:bt usage:MTLResourceUsageRead];
                         }
@@ -5363,6 +5380,15 @@ public:
                         [ce setTexture:normal_rough_tex_ atIndex:3];
                         [ce setTexture:visbuf_resolved_depth_tex_ atIndex:4];
                         [ce setTexture:shadow_depth_tex_ atIndex:5];
+                        [ce setTexture:sky_ibl_cubemap_ atIndex:6];
+                        [ce setTexture:brdf_lut_tex_ atIndex:7];
+                        [ce setTexture:active_vsm_atlas atIndex:8];
+                        [ce setTexture:local_shadow_depth_tex_ atIndex:9];
+                        [ce setTexture:active_point_shadow atIndex:10];
+                        [ce setTexture:(sc_active ? probe_sh_tex_[0] : dummy_probe_sh0_tex_) atIndex:11];
+                        [ce setTexture:(sc_active ? probe_sh_tex_[1] : dummy_probe_sh_zero_tex_) atIndex:12];
+                        [ce setTexture:(sc_active ? probe_sh_tex_[2] : dummy_probe_sh_zero_tex_) atIndex:13];
+                        [ce setTexture:(sc_active ? probe_sh_tex_[3] : dummy_probe_sh_zero_tex_) atIndex:14];
                         [ce dispatchThreadgroups:MTLSizeMake((vp.width + 15u) / 16u, (vp.height + 15u) / 16u, 1)
                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                         if (transient_fence_) [ce updateFence:transient_fence_];
@@ -8494,7 +8520,7 @@ private:
     id<MTLTexture> brdf_lut_tex_ = nil;
     bool brdf_lut_baked_ = false;
     bool sky_ibl_valid_ = false;
-    float last_ibl_sun_[8] = {};
+    float last_ibl_sun_[12] = {};
     uint32_t sky_ibl_frame_ = 0;
 
     id<MTLBuffer> frame_cb_buf_ = nil;

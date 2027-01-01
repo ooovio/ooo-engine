@@ -6,10 +6,22 @@
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/HUD.h"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 
 namespace ooo {
+
+// Issue #130: Single canonical safe horizontal FOV policy shared by projection, culling, picking,
+// screen bounds, camera modifiers, and MCP reporting (supports telephoto down to 1° and wide up to 170°).
+static constexpr float kMinSafeHorizontalFovDeg = 1.0f;
+static constexpr float kMaxSafeHorizontalFovDeg = 170.0f;
+
+inline float ClampSafeHorizontalFovDeg(float fov_deg) {
+    if (!std::isfinite(fov_deg)) return 78.0f;
+    return std::clamp(fov_deg, kMinSafeHorizontalFovDeg, kMaxSafeHorizontalFovDeg);
+}
 
 struct FLightTypeCounts {
     uint32_t directional = 0u;
@@ -85,6 +97,8 @@ public:
     const std::string& LastInitError() const { return last_init_error_; }
     int Width() const { return width_; }
     int Height() const { return height_; }
+    float LastRequestedFovDeg() const { return last_requested_fov_deg_; }
+    float LastEffectiveFovDeg() const { return last_effective_fov_deg_; }
 
 private:
     std::unique_ptr<IRHIDevice> device_;
@@ -94,6 +108,8 @@ private:
     uint64_t gpu_groom_steps_ = 0;
     int last_synced_ts_cvar_ = 1;
     int last_synced_prof_cvar_ = 0;
+    float last_requested_fov_deg_ = 78.0f;
+    float last_effective_fov_deg_ = 78.0f;
     int width_ = 1280;
     int height_ = 720;
 };

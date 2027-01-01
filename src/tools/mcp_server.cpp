@@ -1774,12 +1774,17 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         }
         FVector cl = cam_actor->GetActorLocation();
         FRotator cr = cam_actor->GetActorRotation();
+        const float requested_fov = cc ? cc->FieldOfView : 78.0f;
+        const float fov_offset = (world_ && world_->CameraModifiers) ? world_->CameraModifiers->Evaluate().FovOffset : 0.0f;
+        const float effective_fov = ClampSafeHorizontalFovDeg(requested_fov + fov_offset);
         std::ostringstream ss;
         ss.imbue(std::locale::classic());
         ss << std::setprecision(std::numeric_limits<double>::max_digits10);
         ss << "{\"ok\":true,\"camera_id\":\"" << cam_actor->ObjectId.ToString()
            << "\",\"location\":[" << cl.X << "," << cl.Y << "," << cl.Z
-           << "],\"rotation\":[" << cr.Pitch << "," << cr.Yaw << "," << cr.Roll << "]}";
+           << "],\"rotation\":[" << cr.Pitch << "," << cr.Yaw << "," << cr.Roll
+           << "],\"requested_fov\":" << requested_fov
+           << ",\"effective_fov\":" << effective_fov << "}";
         return ss.str();
     }
 
@@ -2982,9 +2987,20 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         if (trauma > 0.0f) mods.AddTrauma(trauma);
         mods.Tick(0.05f);
         auto res = mods.Evaluate();
+        float requested_fov = 78.0f;
+        if (AActor* cam_actor = main_camera_
+                ? static_cast<AActor*>(main_camera_)
+                : (world_->FirstPlayerController ? world_->FirstPlayerController->GetViewTarget() : nullptr)) {
+            if (auto* ca = Cast<ACameraActor>(cam_actor); ca && ca->GetCameraComponent()) {
+                requested_fov = ca->GetCameraComponent()->FieldOfView;
+            }
+        }
+        const float effective_fov = ClampSafeHorizontalFovDeg(requested_fov + res.FovOffset);
         std::ostringstream ss;
         ss << "{\"ok\":true,\"shake_id\":\"" << sid.ToString()
-           << "\",\"offset\":[" << res.LocationOffset.X << "," << res.LocationOffset.Y << "," << res.LocationOffset.Z << "]}";
+           << "\",\"offset\":[" << res.LocationOffset.X << "," << res.LocationOffset.Y << "," << res.LocationOffset.Z
+           << "],\"requested_fov\":" << requested_fov
+           << ",\"effective_fov\":" << effective_fov << "}";
         return ss.str();
     }
 

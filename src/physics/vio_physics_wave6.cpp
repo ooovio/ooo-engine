@@ -673,6 +673,21 @@ void FVioTetSoftBody::ApplyVelocityImpulse(const FVector& dv) {
     }
 }
 
+void FVioTetSoftBody::ApplyRadialBlastImpulse(const FVector& origin, double radius, double strength, bool linear_falloff) {
+    if (radius <= 1e-6 || std::fabs(strength) <= 1e-12) return;
+    const double r2 = radius * radius;
+    for (size_t i = 0; i < positions_.size(); ++i) {
+        if (inv_masses_[i] <= 0.0) continue;
+        const FVector delta = positions_[i] - origin;
+        const double d2 = delta.SizeSquared();
+        if (d2 > r2) continue;
+        const double d = std::sqrt(std::max(d2, 0.0));
+        const double falloff = linear_falloff ? FMath::Clamp(1.0 - d / radius, 0.0, 1.0) : 1.0;
+        const FVector dir = (d > 1e-5) ? (delta / d) : FVector::UpVector;
+        velocities_[i] += dir * (strength * falloff * inv_masses_[i]);
+    }
+}
+
 void FVioTetSoftBody::SolveNeoHookeanConstraints(FVioTetElement& tet, double inv_dt2) {
     const uint32_t ids[4] = {tet.idx[0], tet.idx[1], tet.idx[2], tet.idx[3]};
 
@@ -798,8 +813,10 @@ void FVioTetSoftBody::Step(double dt, int substeps, int solver_iters, const FVec
     const double inv_h2 = inv_h * inv_h;
     const double damp_factor = std::max(0.0, 1.0 - velocity_damping * h);
 
-    std::vector<double> pre_vel_z(positions_.size(), 0.0);
-    std::vector<double> floor_penetration(positions_.size(), 0.0);
+    pre_vel_z_scratch_.resize(positions_.size());
+    floor_pen_scratch_.resize(positions_.size());
+    auto& pre_vel_z = pre_vel_z_scratch_;
+    auto& floor_penetration = floor_pen_scratch_;
 
     for (int s = 0; s < steps; ++s) {
         // 1. Predict vertex positions

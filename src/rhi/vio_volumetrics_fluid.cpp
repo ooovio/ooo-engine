@@ -154,6 +154,45 @@ void FVioFluidSim3D::InjectSphere(float cx, float cy, float cz, float radius_nor
     }
 }
 
+void FVioFluidSim3D::InjectExplosion(float cx, float cy, float cz, float radius_norm,
+                                     float blast_speed, float temp_add,
+                                     float fuel_add, float soot_add) {
+    const float r = std::max(1e-3f, radius_norm);
+    const float r2 = r * r;
+    const int nx = cfg_.nx, ny = cfg_.ny, nz = cfg_.nz;
+    const float inv_nx = 1.0f / static_cast<float>(nx);
+    const float inv_ny = 1.0f / static_cast<float>(ny);
+    const float inv_nz = 1.0f / static_cast<float>(nz);
+    for (int z = 1; z < nz - 1; ++z) {
+        const float fz = (static_cast<float>(z) + 0.5f) * inv_nz - cz;
+        for (int y = 1; y < ny - 1; ++y) {
+            const float fy = (static_cast<float>(y) + 0.5f) * inv_ny - cy;
+            for (int x = 1; x < nx - 1; ++x) {
+                const float fx = (static_cast<float>(x) + 0.5f) * inv_nx - cx;
+                const float d2 = fx * fx + fy * fy + fz * fz;
+                if (d2 >= r2) continue;
+                const float dist = std::sqrt(d2);
+                const float u = dist / r;
+                const float core_w = 1.0f - u;
+                const float shell_w = std::max(0.0f, 1.0f - std::fabs(u - 0.55f) * 2.2f);
+                const size_t i = Idx(x, y, z);
+                density_[i] = std::min(4.0f, density_[i] + soot_add * (0.45f * core_w + 0.85f * shell_w));
+                temp_[i] = std::min(5.0f, temp_[i] + temp_add * core_w * core_w);
+                fuel_[i] = std::min(3.0f, fuel_[i] + fuel_add * core_w);
+                if (dist > 1e-5f) {
+                    const float inv_d = 1.0f / dist;
+                    const float v_mag = blast_speed * (1.0f - u * u);
+                    vx_[i] += fx * inv_d * v_mag;
+                    vy_[i] += fy * inv_d * v_mag;
+                    vz_[i] += fz * inv_d * v_mag;
+                } else {
+                    vz_[i] += blast_speed * 0.5f;
+                }
+            }
+        }
+    }
+}
+
 float FVioFluidSim3D::SampleTrilinear(const std::vector<float>& field, float x, float y, float z) const {
     x = std::clamp(x, 0.5f, static_cast<float>(cfg_.nx) - 1.5001f);
     y = std::clamp(y, 0.5f, static_cast<float>(cfg_.ny) - 1.5001f);
@@ -249,8 +288,8 @@ void FVioFluidSim3D::Step(float dt) {
         }
     }
 
-    // 3. 2nd-Order RK2 Midpoint + Bounded MacCormack (BFECC) Advection with shared trilinear weights!
-    // Computes 8-corner weights ONCE per voxel for all 6 fields + clamps to local min/max (zero ringing, sharp curls).
+    // 3. True 2nd-Order RK2 Midpoint + Bounded BFECC (Kim et al. 2005) Advection using existing curl scratch buffers!
+    // Zero extra heap allocations, exact zero error on integer shifts, symmetric, and monotonically clamped to 8-corner min/max.
     const float vel_scale = dt * 10.0f;
     auto evalTrilinearWeights = [&](float px, float py, float pz, size_t& base,
                                     float& w000, float& w100, float& w010, float& w110,
@@ -275,18 +314,16 @@ void FVioFluidSim3D::Step(float dt) {
         return f[b] * w000 + f[b + sx] * w100 + f[b + sy] * w010 + f[b + sy + sx] * w110 +
                f[b + sz] * w001 + f[b + sz + sx] * w101 + f[b + sz + sy] * w011 + f[b + sz + sy + sx] * w111;
     };
-    auto dot8MinMax = [&](const std::vector<float>& f, size_t b,
-                          float w000, float w100, float w010, float w110,
-                          float w001, float w101, float w011, float w111,
-                          float& out_min, float& out_max) -> float {
+    auto minmax8 = [&](const std::vector<float>& f, size_t b, float& out_min, float& out_max) {
         const float c000 = f[b], c100 = f[b + sx], c010 = f[b + sy], c110 = f[b + sy + sx];
         const float c001 = f[b + sz], c101 = f[b + sz + sx], c011 = f[b + sz + sy], c111 = f[b + sz + sy + sx];
         out_min = std::min({c000, c100, c010, c110, c001, c101, c011, c111});
         out_max = std::max({c000, c100, c010, c110, c001, c101, c011, c111});
-        return c000 * w000 + c100 * w100 + c010 * w010 + c110 * w110 +
-               c001 * w001 + c101 * w101 + c011 * w011 + c111 * w111;
     };
 
+    // Pass 3a: Forward RK2 midpoint advection of velocity, fuel, and raw phi_hat (into curl_x_/curl_y_)
+    std::fill(curl_x_.begin(), curl_x_.end(), 0.0f);
+    std::fill(curl_y_.begin(), curl_y_.end(), 0.0f);
     for (int z = 1; z < nz - 1; ++z) {
         const size_t z_off = static_cast<size_t>(z) * sz;
         for (int y = 1; y < ny - 1; ++y) {
@@ -297,7 +334,6 @@ void FVioFluidSim3D::Step(float dt) {
                 const float fy = static_cast<float>(y);
                 const float fz = static_cast<float>(z);
 
-                // RK2 Midpoint backtrace: sample velocity at half-step for 2nd-order streamline accuracy
                 size_t mb = 0;
                 float mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111;
                 evalTrilinearWeights(fx - vx_[i] * (0.5f * vel_scale),
@@ -308,43 +344,97 @@ void FVioFluidSim3D::Step(float dt) {
                 const float mvy = dot8(vy_, mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
                 const float mvz = dot8(vz_, mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
 
-                const float px = fx - mvx * vel_scale;
-                const float py = fy - mvy * vel_scale;
-                const float pz = fz - mvz * vel_scale;
-
                 size_t b = 0;
                 float w000, w100, w010, w110, w001, w101, w011, w111;
-                evalTrilinearWeights(px, py, pz, b, w000, w100, w010, w110, w001, w101, w011, w111);
-
-                // Forward-step MacCormack anti-diffusion sharpening for density & temperature (clamped to local min/max!)
-                float d_min, d_max, t_min, t_max;
-                float phi_d = dot8MinMax(density_, b, w000, w100, w010, w110, w001, w101, w011, w111, d_min, d_max);
-                float phi_t = dot8MinMax(temp_, b, w000, w100, w010, w110, w001, w101, w011, w111, t_min, t_max);
-                const float phi_f = dot8(fuel_, b, w000, w100, w010, w110, w001, w101, w011, w111);
-
-                if (d_max > 1e-4f || t_max > 1e-4f) {
-                    // Forward error estimate along +v to cancel trilinear smoothing error
-                    size_t fb = 0;
-                    float fw000, fw100, fw010, fw110, fw001, fw101, fw011, fw111;
-                    evalTrilinearWeights(fx + mvx * vel_scale, fy + mvy * vel_scale, fz + mvz * vel_scale,
-                                         fb, fw000, fw100, fw010, fw110, fw001, fw101, fw011, fw111);
-                    const float rev_d = 0.5f * (phi_d + dot8(density_, fb, fw000, fw100, fw010, fw110, fw001, fw101, fw011, fw111));
-                    const float rev_t = 0.5f * (phi_t + dot8(temp_, fb, fw000, fw100, fw010, fw110, fw001, fw101, fw011, fw111));
-                    phi_d = std::clamp(phi_d + 0.5f * (density_[i] - rev_d), d_min, d_max);
-                    phi_t = std::clamp(phi_t + 0.5f * (temp_[i] - rev_t), t_min, t_max);
-                }
+                evalTrilinearWeights(fx - mvx * vel_scale, fy - mvy * vel_scale, fz - mvz * vel_scale,
+                                     b, w000, w100, w010, w110, w001, w101, w011, w111);
 
                 vx_tmp_[i] = dot8(vx_, b, w000, w100, w010, w110, w001, w101, w011, w111) * cfg_.velocity_dissipation;
                 vy_tmp_[i] = dot8(vy_, b, w000, w100, w010, w110, w001, w101, w011, w111) * cfg_.velocity_dissipation;
                 vz_tmp_[i] = dot8(vz_, b, w000, w100, w010, w110, w001, w101, w011, w111) * cfg_.velocity_dissipation;
-                density_tmp_[i] = phi_d * cfg_.density_dissipation;
-                temp_tmp_[i] = phi_t * cfg_.temp_dissipation;
-                fuel_tmp_[i] = phi_f * 0.99f;
+                fuel_tmp_[i] = dot8(fuel_, b, w000, w100, w010, w110, w001, w101, w011, w111) * 0.99f;
+                curl_x_[i] = dot8(density_, b, w000, w100, w010, w110, w001, w101, w011, w111);
+                curl_y_[i] = dot8(temp_, b, w000, w100, w010, w110, w001, w101, w011, w111);
+            }
+        }
+    }
+
+    // Pass 3b: Reverse RK2 trace of phi_hat along +v to build error-compensated phi_bar in density_tmp_/temp_tmp_
+    std::fill(density_tmp_.begin(), density_tmp_.end(), 0.0f);
+    std::fill(temp_tmp_.begin(), temp_tmp_.end(), 0.0f);
+    for (int z = 1; z < nz - 1; ++z) {
+        const size_t z_off = static_cast<size_t>(z) * sz;
+        for (int y = 1; y < ny - 1; ++y) {
+            const size_t row = z_off + static_cast<size_t>(y) * sy;
+            for (int x = 1; x < nx - 1; ++x) {
+                const size_t i = row + static_cast<size_t>(x);
+                const float fx = static_cast<float>(x);
+                const float fy = static_cast<float>(y);
+                const float fz = static_cast<float>(z);
+
+                size_t mb = 0;
+                float mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111;
+                evalTrilinearWeights(fx + vx_[i] * (0.5f * vel_scale),
+                                     fy + vy_[i] * (0.5f * vel_scale),
+                                     fz + vz_[i] * (0.5f * vel_scale),
+                                     mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
+                const float mvx = dot8(vx_, mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
+                const float mvy = dot8(vy_, mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
+                const float mvz = dot8(vz_, mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
+
+                size_t fb = 0;
+                float fw000, fw100, fw010, fw110, fw001, fw101, fw011, fw111;
+                evalTrilinearWeights(fx + mvx * vel_scale, fy + mvy * vel_scale, fz + mvz * vel_scale,
+                                     fb, fw000, fw100, fw010, fw110, fw001, fw101, fw011, fw111);
+
+                const float phi_hh_d = dot8(curl_x_, fb, fw000, fw100, fw010, fw110, fw001, fw101, fw011, fw111);
+                const float phi_hh_t = dot8(curl_y_, fb, fw000, fw100, fw010, fw110, fw001, fw101, fw011, fw111);
+                density_tmp_[i] = density_[i] + 0.5f * (density_[i] - phi_hh_d);
+                temp_tmp_[i]    = temp_[i]    + 0.5f * (temp_[i]    - phi_hh_t);
+            }
+        }
+    }
+
+    // Pass 3c: Advect phi_bar along -v with strict 8-corner local min/max clamping (monotone, ringing-free!)
+    std::fill(curl_x_.begin(), curl_x_.end(), 0.0f);
+    std::fill(curl_y_.begin(), curl_y_.end(), 0.0f);
+    for (int z = 1; z < nz - 1; ++z) {
+        const size_t z_off = static_cast<size_t>(z) * sz;
+        for (int y = 1; y < ny - 1; ++y) {
+            const size_t row = z_off + static_cast<size_t>(y) * sy;
+            for (int x = 1; x < nx - 1; ++x) {
+                const size_t i = row + static_cast<size_t>(x);
+                const float fx = static_cast<float>(x);
+                const float fy = static_cast<float>(y);
+                const float fz = static_cast<float>(z);
+
+                size_t mb = 0;
+                float mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111;
+                evalTrilinearWeights(fx - vx_[i] * (0.5f * vel_scale),
+                                     fy - vy_[i] * (0.5f * vel_scale),
+                                     fz - vz_[i] * (0.5f * vel_scale),
+                                     mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
+                const float mvx = dot8(vx_, mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
+                const float mvy = dot8(vy_, mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
+                const float mvz = dot8(vz_, mb, mw000, mw100, mw010, mw110, mw001, mw101, mw011, mw111);
+
+                size_t b = 0;
+                float w000, w100, w010, w110, w001, w101, w011, w111;
+                evalTrilinearWeights(fx - mvx * vel_scale, fy - mvy * vel_scale, fz - mvz * vel_scale,
+                                     b, w000, w100, w010, w110, w001, w101, w011, w111);
+
+                float d_min, d_max, t_min, t_max;
+                minmax8(density_, b, d_min, d_max);
+                minmax8(temp_, b, t_min, t_max);
+                const float phi_d = std::clamp(dot8(density_tmp_, b, w000, w100, w010, w110, w001, w101, w011, w111), d_min, d_max);
+                const float phi_t = std::clamp(dot8(temp_tmp_, b, w000, w100, w010, w110, w001, w101, w011, w111), t_min, t_max);
+                curl_x_[i] = phi_d * cfg_.density_dissipation;
+                curl_y_[i] = phi_t * cfg_.temp_dissipation;
             }
         }
     }
     vx_.swap(vx_tmp_); vy_.swap(vy_tmp_); vz_.swap(vz_tmp_);
-    density_.swap(density_tmp_); temp_.swap(temp_tmp_); fuel_.swap(fuel_tmp_);
+    density_.swap(curl_x_); temp_.swap(curl_y_); fuel_.swap(fuel_tmp_);
 
     // 4. Divergence calculation + Warm-Started Red-Black Gauss-Seidel SOR (omega=1.62) Poisson projection
     // Converges ~6x faster per iteration than cold-started Jacobi with zero pressure buffer swap!
@@ -619,12 +709,14 @@ void FVioOceanFftSim::Step(float time_s) {
     }
 
     // Complex-pair spectrum packing: pack real spatial fields (dx, dy) into dx_hat + i*dy_hat
-    // and (sx, sy) into sx_hat + i*sy_hat, reducing 5x 2D FFTs to 3x 2D FFTs (exact to machine precision!).
+    // and (sx, sy) into sx_hat + i*sy_hat, reducing 5x 2D FFTs to 3x 2D FFTs.
+    // Zeroing the anti-Hermitian Nyquist derivative row (m==0 for ky) and col (n==0 for kx)
+    // guarantees strict Hermitian symmetry (exact discrete derivative d/dx cos(pi*x) = 0, zero imaginary cross-talk!).
     for (int m = 0; m < N; ++m) {
-        const float ky = k_scale * static_cast<float>(m - N / 2);
+        const float ky = (m == 0) ? 0.0f : (k_scale * static_cast<float>(m - N / 2));
         const size_t row = static_cast<size_t>(m) * static_cast<size_t>(N);
         for (int n = 0; n < N; ++n) {
-            const float kx = k_scale * static_cast<float>(n - N / 2);
+            const float kx = (n == 0) ? 0.0f : (k_scale * static_cast<float>(n - N / 2));
             const size_t i = row + static_cast<size_t>(n);
             const float wt = omega_[i] * time_s;
             const float c = std::cos(wt);

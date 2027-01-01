@@ -2097,6 +2097,7 @@ public:
                             if (want_translucent && translucent_pipeline_ != VIO_VK_NULL_HANDLE) {
                                 target_pipe = translucent_pipeline_;
                             } else if (!want_translucent && !d->masked && d->uniforms.extra_params[0] <= 0.001f &&
+                                       d->uniforms.material_flags[2] <= 3.5f &&
                                        d->uniforms.base_color[3] >= 0.30f &&
                                        graphics_opaque_pipeline_ != VIO_VK_NULL_HANDLE) {
                                 target_pipe = graphics_opaque_pipeline_;

@@ -642,7 +642,7 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                 sap[i] = {c - r, c + r, i};
             }
             std::sort(sap.begin(), sap.end(), [](const SapBox& a, const SapBox& b) {
-                return a.min_v < b.min_v;
+                return (a.min_v != b.min_v) ? (a.min_v < b.min_v) : (a.idx < b.idx);
             });
             for (size_t si = 0; si < n_bodies; ++si) {
                 const size_t i = sap[si].idx;
@@ -1131,7 +1131,7 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                         FVector v_rel = vb - va;
                         double vn = FVector::DotProduct(v_rel, n);
 
-                        double e = std::min(A->restitution, B->restitution);
+                        double e = std::max(A->restitution, B->restitution);
                         double target_vn = (vn_pre < -50.0) ? (-e * vn_pre) : 0.0;
                         double dvn = target_vn - vn;
                         FVector rna = FVector::CrossProduct(ra, n);

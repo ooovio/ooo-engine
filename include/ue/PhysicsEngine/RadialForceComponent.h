@@ -136,5 +136,10 @@ private:
                 }
             }
         }
+
+        // Propagate blast wave into Voronoi destructibles, articulated rigid bodies/debris, and XPBD cloth
+        World->ApplyRadialExplosionEffects(Origin, Radius, Strength, DestructibleDamage,
+                                           bAsImpulse, Falloff == RIF_Linear, bImpulseVelChange,
+                                           bIgnoreOwningActor ? OwnerActor : nullptr);
     }
 };

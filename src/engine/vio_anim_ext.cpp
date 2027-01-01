@@ -1617,8 +1617,9 @@ void FVioAnimGraphRuntime::Evaluate(float DeltaSeconds,
         OrientationWarp.Evaluate(RefSkel, OutLocalPose);
     }
 
-    // Stage 4: Component-Space Stride Warping, Foot-Lock, Two-Bone IK, FABRIK & Full-Body IK
+    // Stage 4: Component-Space Stride Warping, Foot-Lock, Two-Bone IK, FABRIK, Full-Body IK & Spring-Bone Secondary Motion
     const bool bNeedCSPass = !TwoBoneIKNodes.IsEmpty() || !FabrikNodes.IsEmpty() ||
+                             !SpringBoneNodes.IsEmpty() ||
                              bEnableStrideWarp || bEnableFootLock ||
                              (bEnableFullBodyIK && !FullBodyIKEffectors.empty());
     if (bNeedCSPass) {
@@ -1671,6 +1672,120 @@ void FVioAnimGraphRuntime::Evaluate(float DeltaSeconds,
             LastFullBodyIKResult = FullBodyIK.Solve(RefSkel, csPose, FullBodyIKEffectors,
                                                     FullBodyIKPelvisBone, FullBodyIKMaxIterations,
                                                     FullBodyIKDamping, FullBodyIKToleranceCm);
+        }
+
+        // Stage 4.6: Physically Simulated Spring-Bone / Jiggle Secondary Motion Chains
+        if (!SpringBoneNodes.IsEmpty()) {
+            const double dt = std::clamp(static_cast<double>(DeltaSeconds), 0.0, 0.05);
+            const int substeps = 3;
+            const double h = (dt > 1e-6) ? (dt / static_cast<double>(substeps)) : 0.0;
+            for (auto& sb : SpringBoneNodes) {
+                const int32 chainLen = sb.BoneChain.Num();
+                if (sb.Weight <= 1e-4f || chainLen < 2) continue;
+                bool valid = true;
+                for (int32 bi : sb.BoneChain) {
+                    if (!csPose.IsValidIndex(bi)) { valid = false; break; }
+                }
+                if (!valid) continue;
+
+                const size_t n = static_cast<size_t>(chainLen);
+                if (!sb.bInitialized || sb.SimPositions.size() != n) {
+                    sb.SimPositions.resize(n);
+                    sb.SimVelocities.assign(n, FVector::ZeroVector);
+                    sb.RestLengths.assign(n, 0.0);
+                    for (size_t k = 0; k < n; ++k) {
+                        sb.SimPositions[k] = csPose[sb.BoneChain[static_cast<int32>(k)]].Translation;
+                        if (k > 0) {
+                            sb.RestLengths[k] = std::max(1e-3, (sb.SimPositions[k] - sb.SimPositions[k - 1]).Size());
+                        }
+                    }
+                    sb.bInitialized = true;
+                }
+
+                // Store animated target positions before updating
+                std::vector<FVector> animPos(n);
+                for (size_t k = 0; k < n; ++k) {
+                    animPos[k] = csPose[sb.BoneChain[static_cast<int32>(k)]].Translation;
+                }
+                sb.SimPositions[0] = animPos[0];
+                sb.SimVelocities[0] = FVector::ZeroVector;
+
+                if (h > 1e-6) {
+                    const double stiffness = std::max(0.0, static_cast<double>(sb.Stiffness));
+                    const double damp = std::exp(-std::max(0.0, static_cast<double>(sb.Damping)) * h);
+                    const double maxRad = static_cast<double>(std::clamp(sb.MaxConeAngleDeg, 1.0f, 175.0f)) * (3.14159265358979323846 / 180.0);
+                    const double cosMax = std::cos(maxRad);
+                    const FVector extAccel = sb.Gravity + sb.ExternalWind;
+
+                    for (int sub = 0; sub < substeps; ++sub) {
+                        sb.SimPositions[0] = animPos[0];
+                        for (size_t k = 1; k < n; ++k) {
+                            const FVector prevP = sb.SimPositions[k];
+                            // Spring restoring force toward animated bone position + gravity + wind
+                            const FVector springAccel = (animPos[k] - prevP) * stiffness;
+                            sb.SimVelocities[k] = (sb.SimVelocities[k] + (springAccel + extAccel) * h) * damp;
+                            FVector p = prevP + sb.SimVelocities[k] * h;
+
+                            // Angular cone limit relative to animated bone direction
+                            const FVector parentSim = sb.SimPositions[k - 1];
+                            const FVector animDir = (animPos[k] - animPos[k - 1]).GetSafeNormal(1e-8, FVector::DownVector);
+                            FVector seg = p - parentSim;
+                            double segLen = seg.Size();
+                            FVector dir = (segLen > 1e-6) ? (seg / segLen) : animDir;
+                            const double cosAng = FVector::DotProduct(dir, animDir);
+                            if (cosAng < cosMax) {
+                                FVector perp = dir - animDir * cosAng;
+                                const double perpLen = perp.Size();
+                                if (perpLen > 1e-6) {
+                                    dir = (animDir * cosMax + (perp / perpLen) * std::sin(maxRad)).GetSafeNormal();
+                                } else {
+                                    dir = animDir;
+                                }
+                            }
+                            // Exact XPBD bone-length inextensibility constraint
+                            p = parentSim + dir * sb.RestLengths[k];
+
+                            // Optional sphere collider push-out (head/torso/limb avoidance)
+                            if (sb.bEnableSphereCollider && sb.SphereRadiusCm > 0.0f) {
+                                const FVector toP = p - sb.SphereCenterComponentSpace;
+                                const double dist = toP.Size();
+                                const double r = static_cast<double>(sb.SphereRadiusCm);
+                                if (dist < r) {
+                                    const FVector pushDir = (dist > 1e-5) ? (toP / dist) : FVector::UpVector;
+                                    p = sb.SphereCenterComponentSpace + pushDir * r;
+                                    // Re-project bone length after sphere collision
+                                    const FVector d2 = (p - parentSim).GetSafeNormal(1e-8, animDir);
+                                    p = parentSim + d2 * sb.RestLengths[k];
+                                }
+                            }
+
+                            // Velocity update consistent with constrained position (FTL / XPBD velocity derivation)
+                            sb.SimVelocities[k] = (p - prevP) * (1.0 / h);
+                            sb.SimPositions[k] = p;
+                        }
+                    }
+                }
+
+                // Write blended secondary-motion positions and consistent bone swing rotations back to csPose
+                const double w = FMath::Clamp(static_cast<double>(sb.Weight), 0.0, 1.0);
+                for (size_t k = 1; k < n; ++k) {
+                    const int32 bi = sb.BoneChain[static_cast<int32>(k)];
+                    const int32 pi = sb.BoneChain[static_cast<int32>(k - 1)];
+                    const FVector blendedPos = FMath::Lerp(animPos[k], sb.SimPositions[k], w);
+                    csPose[bi].Translation = blendedPos;
+                    const FVector animDir = (animPos[k] - animPos[k - 1]).GetSafeNormal(1e-8, FVector::ForwardVector);
+                    const FVector simDir = (blendedPos - csPose[pi].Translation).GetSafeNormal(1e-8, animDir);
+                    const double dotDir = FMath::Clamp(FVector::DotProduct(animDir, simDir), -1.0, 1.0);
+                    if (dotDir < 0.99999) {
+                        const FVector axis = FVector::CrossProduct(animDir, simDir);
+                        const double axisLen = axis.Size();
+                        if (axisLen > 1e-6) {
+                            const FQuat swing(axis / axisLen, std::acos(dotDir));
+                            csPose[pi].Rotation = (swing * csPose[pi].Rotation).GetNormalized();
+                        }
+                    }
+                }
+            }
         }
 
         // Convert modified component-space transforms back to bone-local transforms

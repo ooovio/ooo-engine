@@ -181,7 +181,7 @@ void VioPhysicsWorld::Step(double dt, const CollisionWorld* static_world, int su
             sap[i] = {c - r, c + r, r, static_cast<uint32_t>(i)};
         }
         std::sort(sap.begin(), sap.end(), [](const SapEntry& a, const SapEntry& b) {
-            return a.min_v < b.min_v;
+            return (a.min_v != b.min_v) ? (a.min_v < b.min_v) : (a.idx < b.idx);
         });
 
         for (size_t i = 0; i < n_bodies; ++i) {
@@ -207,7 +207,7 @@ void VioPhysicsWorld::Step(double dt, const CollisionWorld* static_world, int su
                     const FVector rv = B.linear_velocity - A.linear_velocity;
                     const double velAlongNormal = FVector::DotProduct(rv, n);
                     if (velAlongNormal < 0.0) {
-                        const double e = std::min(A.restitution, B.restitution);
+                        const double e = std::max(A.restitution, B.restitution);
                         const double imp = -(1.0 + e) * velAlongNormal / invSum;
                         A.linear_velocity -= n * (imp * A.inv_mass);
                         B.linear_velocity += n * (imp * B.inv_mass);

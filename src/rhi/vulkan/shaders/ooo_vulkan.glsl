@@ -1875,7 +1875,8 @@ void main() {
                 accum += c;
             }
             float avg_luma = exp2((w_sum > 0.0) ? (l_sum / w_sum) : -1.5);
-            float target_exp = clamp(u_aea.params.y / max(avg_luma, 0.026), u_aea.params.z, u_aea.params.w);
+            // Stevens psychophysical partial eye adaptation (0.72 exponent, synced across Metal 3 / DX12 / Vulkan 1.3)
+            float target_exp = clamp(pow((u_aea.params.y * 1.18) / max(avg_luma, 0.026), 0.72), u_aea.params.z, u_aea.params.w);
             float adapted = (u_aea.params.x > 0.5) ? target_exp : mix(prev_exp, target_exp, 0.35);
             b_ae_state.state[0] = vec4(adapted, avg_luma, target_exp, float(total));
         }
@@ -2705,12 +2706,17 @@ void main() {
     float dens_scale = max(u_fu.bounds_max.w, 0.1);
     float fire_int = max(u_fu.params.x, 0.1);
     float time_s = u_frame.camera_pos.w;
+    float jitter = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+    float cos_th = dot(rd, L);
+    float hg_g = 0.42;
+    float hg_denom = max(1.0 + hg_g * hg_g - 2.0 * hg_g * cos_th, 0.15);
+    float hg_phase = clamp((1.0 - hg_g * hg_g) / (hg_denom * sqrt(hg_denom)), 0.55, 2.25);
 
     float trans = 1.0;
     vec3 accum = vec3(0.0);
     for (int i = 0; i < 56; ++i) {
         if (trans < 0.015) break;
-        float t = t_enter + (float(i) + 0.5) * step_len;
+        float t = t_enter + (float(i) + jitter) * step_len;
         vec3 uvw = (ro + rd * t - bmin) * inv_span;
         if (any(lessThan(uvw, vec3(0.01))) || any(greaterThan(uvw, vec3(0.99)))) continue;
         // Smooth 3D box-edge + top-cap attenuation completely eliminates any boundary or wrap ring
@@ -2727,9 +2733,12 @@ void main() {
         float temp = max(cell.g, 0.0) * mask * mix(0.85, 1.25, turb_detail);
         if (dens > 0.004 || temp > 0.04) {
             vec3 s_uvw = clamp(sample_uvw + L * 0.12, vec3(0.02), vec3(0.98));
-            float s_dens = max(texture(u_fluid_vol_3d, s_uvw).r, 0.0) * dens_scale * top_fade;
+            vec4 s_cell = texture(u_fluid_vol_3d, s_uvw);
+            float s_dens = max(s_cell.r, 0.0) * dens_scale * top_fade;
             float smoke_shadow = exp(-s_dens * 1.6);
-            vec3 smoke_col = (u_frame.sun_color.rgb * (0.95 * smoke_shadow) + u_frame.sky_color.rgb * 0.32) * vec3(0.45, 0.43, 0.42);
+            float near_fire = max(temp, max(s_cell.g * top_fade, texture(u_fluid_vol_3d, clamp(sample_uvw - vec3(0.0, 0.0, 0.08), vec3(0.02), vec3(0.98))).g * mask));
+            vec3 fire_scatter = VkFireBlackbody(near_fire * 0.72) * (fire_int * 0.14);
+            vec3 smoke_col = (u_frame.sun_color.rgb * (0.90 * smoke_shadow * hg_phase) + u_frame.sky_color.rgb * 0.32 + fire_scatter) * vec3(0.45, 0.43, 0.42);
             vec3 fire_emit = VkFireBlackbody(temp) * fire_int;
             float step_t = exp(-(dens * 0.018 + temp * 0.006) * step_len);
             accum += trans * (smoke_col * (1.0 - step_t) + fire_emit * (step_len * 0.0055));
@@ -3146,18 +3155,26 @@ void main() {
     vec3 vort_f = cross(N, curl_in[idx].xyz) * (u_fp.sim_params.z * dt);
 
     vec3 vel = vel_in[idx].xyz + vort_f;
-    // 2nd-Order RK2 Midpoint + Bounded MacCormack Advection (sharp turbulent smoke/fire curls!)
+    // 2nd-Order RK2 Midpoint + Exact Sub-Voxel Taylor Trilinear-Diffusion Cancellation (O(h^3), 0 error on integer shifts!)
     vec3 mid_p = vec3(gid) - vel * (dt * 3.0);
     vec3 mid_v = TrilerpVel(mid_p, d).xyz;
     vec3 back = vec3(gid) - mid_v * (dt * 6.0);
-    vec3 fwd  = vec3(gid) + mid_v * (dt * 6.0);
     vec3 adv_v = TrilerpVel(back, d).xyz * 0.992;
     vec4 adv_s = TrilerpSca(back, d);
-    vec4 cur_s = sca_in[idx];
-    vec4 fwd_s = TrilerpSca(fwd, d);
-    vec4 s_min = min(min(adv_s, cur_s), fwd_s);
-    vec4 s_max = max(max(adv_s, cur_s), fwd_s);
-    adv_s = clamp(adv_s + 0.5 * (cur_s - 0.5 * (adv_s + fwd_s)), s_min, s_max);
+    vec3 bf = fract(clamp(back, vec3(0.0), vec3(d - ivec3(1))));
+    vec3 wt = 0.5 * bf * (1.0 - bf);
+    vec4 s_xm = TrilerpSca(back - vec3(1.0, 0.0, 0.0), d);
+    vec4 s_xp = TrilerpSca(back + vec3(1.0, 0.0, 0.0), d);
+    vec4 s_ym = TrilerpSca(back - vec3(0.0, 1.0, 0.0), d);
+    vec4 s_yp = TrilerpSca(back + vec3(0.0, 1.0, 0.0), d);
+    vec4 s_zm = TrilerpSca(back - vec3(0.0, 0.0, 1.0), d);
+    vec4 s_zp = TrilerpSca(back + vec3(0.0, 0.0, 1.0), d);
+    vec4 d2 = wt.x * (s_xp + s_xm - 2.0 * adv_s)
+            + wt.y * (s_yp + s_ym - 2.0 * adv_s)
+            + wt.z * (s_zp + s_zm - 2.0 * adv_s);
+    vec4 s_min = min(adv_s, min(min(min(s_xm, s_xp), min(s_ym, s_yp)), min(s_zm, s_zp)));
+    vec4 s_max = max(adv_s, max(max(max(s_xm, s_xp), max(s_ym, s_yp)), max(s_zm, s_zp)));
+    adv_s = clamp(adv_s - d2, s_min, s_max);
     adv_s.x *= diss;
     adv_s.y *= max(diss - 0.015, 0.80);
 
@@ -3695,7 +3712,8 @@ void main() {
                 d = mix(d, rd, bend_alpha * (1.0 - 0.5 * float(j) * inv_pps));
             }
             float len = length(d);
-            vec3 p_cur = (len > 1e-5) ? (p_prev + d * (rlen / len)) : (p_prev + vec3(0.0, 0.0, -rlen));
+            vec3 p_ftl = (len > 1e-5) ? (p_prev + d * (rlen / len)) : (p_prev + vec3(0.0, 0.0, -rlen));
+            vec3 p_cur = p_ftl;
             if (u_hp.sphere_col.w > 0.0) {
                 vec3 to_p = p_cur - u_hp.sphere_col.xyz;
                 float dist = length(to_p);
@@ -3707,7 +3725,7 @@ void main() {
             }
             pts[base + j].pos_invmass.xyz = p_cur;
             if (pass == 0u && j > 1u) {
-                pts[base + j - 1u].prev_pos_restlen.xyz += (p_cur - p_old) * 0.70;
+                pts[base + j - 1u].prev_pos_restlen.xyz += (p_ftl - p_old) * 0.70;
             }
         }
     }

@@ -476,10 +476,21 @@ struct FVector2f {
     FVector2f& operator/=(float S) { X /= S; Y /= S; return *this; }
     bool operator==(const FVector2f& O) const { return X == O.X && Y == O.Y; }
     bool operator!=(const FVector2f& O) const { return !(*this == O); }
+    static const FVector2f ZeroVector;
+
     float SizeSquared() const { return X * X + Y * Y; }
     float Size() const { return std::sqrt(SizeSquared()); }
+    FVector2f GetSafeNormal(float Tolerance = static_cast<float>(SMALL_NUMBER),
+                            const FVector2f& ResultIfZero = ZeroVector) const {
+        const float Sq = SizeSquared();
+        if (Sq == 1.f) return *this;
+        if (Sq <= Tolerance) return ResultIfZero;
+        const float Inv = 1.f / std::sqrt(Sq);
+        return {X * Inv, Y * Inv};
+    }
     static float DotProduct(const FVector2f& A, const FVector2f& B) { return A.X * B.X + A.Y * B.Y; }
 };
+inline const FVector2f FVector2f::ZeroVector{0.f, 0.f};
 inline FVector2f operator*(float S, const FVector2f& V) { return {V.X * S, V.Y * S}; }
 static_assert(sizeof(FVector2f) == 8, "FVector2f must remain tightly packed (8 bytes)");
 
@@ -501,19 +512,33 @@ struct FVector3f {
     FVector3f& operator/=(float S) { X /= S; Y /= S; Z /= S; return *this; }
     bool operator==(const FVector3f& O) const { return X == O.X && Y == O.Y && Z == O.Z; }
     bool operator!=(const FVector3f& O) const { return !(*this == O); }
+    static const FVector3f ZeroVector;
+
     float SizeSquared() const { return X * X + Y * Y + Z * Z; }
     float Size() const { return std::sqrt(SizeSquared()); }
-    FVector3f GetSafeNormal(float Tolerance = 1e-6f) const {
-        const float sq = SizeSquared();
-        if (sq <= Tolerance * Tolerance) return {0.f, 0.f, 0.f};
-        const float inv = 1.f / std::sqrt(sq);
-        return {X * inv, Y * inv, Z * inv};
+    FVector3f GetSafeNormal(float Tolerance = static_cast<float>(SMALL_NUMBER),
+                            const FVector3f& ResultIfZero = ZeroVector) const {
+        const float Sq = SizeSquared();
+        if (Sq == 1.f) return *this;
+        if (Sq <= Tolerance) return ResultIfZero;
+        const float Inv = 1.f / std::sqrt(Sq);
+        return {X * Inv, Y * Inv, Z * Inv};
+    }
+    bool Normalize(float Tolerance = static_cast<float>(SMALL_NUMBER)) {
+        const float Sq = SizeSquared();
+        if (Sq > Tolerance) {
+            const float Inv = 1.f / std::sqrt(Sq);
+            X *= Inv; Y *= Inv; Z *= Inv;
+            return true;
+        }
+        return false;
     }
     static float DotProduct(const FVector3f& A, const FVector3f& B) { return A.X * B.X + A.Y * B.Y + A.Z * B.Z; }
     static FVector3f CrossProduct(const FVector3f& A, const FVector3f& B) {
         return {A.Y * B.Z - A.Z * B.Y, A.Z * B.X - A.X * B.Z, A.X * B.Y - A.Y * B.X};
     }
 };
+inline const FVector3f FVector3f::ZeroVector{0.f, 0.f, 0.f};
 inline FVector3f operator*(float S, const FVector3f& V) { return {V.X * S, V.Y * S, V.Z * S}; }
 static_assert(sizeof(FVector3f) == 12, "FVector3f must remain tightly packed (12 bytes)");
 

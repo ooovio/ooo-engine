@@ -14,5 +14,5 @@ if [[ -z "$FF" ]]; then
 fi
 "$PY" render.py --audio-only
 "$PY" render.py | "$FF" -y -loglevel warning -nostats -f rawvideo -pix_fmt rgb24 -s 1920x1080 -r 60 -i - \
-  -i build/audio.wav -c:v libx264 -preset fast -crf 17 -pix_fmt yuv420p -c:a aac -b:a 192k out/ooo_vs_ue5_bistro.mp4
+  -i build/audio.wav -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k out/ooo_vs_ue5_bistro.mp4
 rm -rf build

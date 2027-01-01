@@ -620,6 +620,14 @@ public:
     virtual ~UWorld() override;
 
     ooo::VioArticulatedWorld& GetArticulatedPhysics();
+    void ApplyRadialExplosionEffects(const FVector& Origin,
+                                     float RadiusCm,
+                                     float Strength,
+                                     float DestructibleDamage,
+                                     bool bAsImpulse,
+                                     bool bLinearFalloff,
+                                     bool bVelChange,
+                                     AActor* IgnoreOwner);
     FVioAIPerceptionSystem& GetAIPerception();
     UVioCameraModifierStack& GetCameraModifiers();
     FVioDataLayerManager& GetDataLayerManager();

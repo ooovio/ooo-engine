@@ -101,6 +101,22 @@ void FVioClothSim::SetWind(const FVector& wind) {
     wind_ = wind;
 }
 
+void FVioClothSim::ApplyRadialImpulse(const FVector& origin, double radius, double strength, bool linear_falloff) {
+    if (radius <= 1e-6 || std::fabs(strength) <= 1e-12 || positions_.empty()) return;
+    FlushPendingGpuRead();
+    const double r2 = radius * radius;
+    for (size_t i = 0; i < positions_.size(); ++i) {
+        if (inv_masses_[i] <= 0.0) continue;
+        const FVector delta = positions_[i] - origin;
+        const double d2 = delta.SizeSquared();
+        if (d2 > r2) continue;
+        const double d = std::sqrt(std::max(d2, 0.0));
+        const double falloff = linear_falloff ? FMath::Clamp(1.0 - d / radius, 0.0, 1.0) : 1.0;
+        const FVector dir = (d > 1e-5) ? (delta / d) : FVector::UpVector;
+        velocities_[i] += dir * (strength * falloff * inv_masses_[i]);
+    }
+}
+
 Uuid7 FVioClothSim::AddSphereCollider(const FVector& center, double radius) {
     FVioClothSphereCollider sc;
     sc.center = center;
@@ -184,10 +200,10 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
             double vn = FVector::DotProduct(v_rel, normal);
             double cos_a = vn / v_rel_len;
 
-            // Normal aerodynamic pressure + tangential viscous drag + oblique lift (creates realistic billowing ripples)
+            // Normal aerodynamic pressure + tangential viscous drag + exact orthogonal cross-flow lift
             FVector f_aero = (normal * vn + v_rel * 0.15) * (DragCoefficient * area * v_rel_len);
             if (LiftCoefficient > 1e-12) {
-                FVector lift_dir = normal * (v_rel_len * v_rel_len) - v_rel * (vn * v_rel_len);
+                FVector lift_dir = normal * (v_rel_len * v_rel_len) - v_rel * vn;
                 double lift_len = lift_dir.Size();
                 if (lift_len > 1e-6) {
                     f_aero += (lift_dir / lift_len) * (LiftCoefficient * area * v_rel_len * v_rel_len * std::fabs(cos_a));
@@ -288,27 +304,31 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
             }
         }
 
-        // 5b. O(N) Spatial-Hash Cloth Self-Collision Repulsion (non-adjacent cloth folds never clip through themselves!)
+        // 5b. Zero-Allocation O(N) Spatial-Hash Cloth Self-Collision Repulsion (including against pinned top-row anchors!)
         if (EnableSelfCollision && ClothThickness > 1e-3 && n >= 16u && grid_nx_ >= 2 && grid_ny_ >= 2) {
             const double min_sep = ClothThickness * 1.85;
             const double min_sep2 = min_sep * min_sep;
             const double inv_cell = 1.0 / std::max(min_sep, 0.5);
-            auto cellHash = [](int cx, int cy, int cz) -> uint64_t {
+            size_t table_size = 64u;
+            while (table_size < n * 2u) table_size <<= 1u;
+            const size_t table_mask = table_size - 1u;
+            auto bucketOf = [table_mask](int cx, int cy, int cz) -> size_t {
                 uint64_t h0 = static_cast<uint64_t>(static_cast<uint32_t>(cx)) * 73856093ULL;
                 uint64_t h1 = static_cast<uint64_t>(static_cast<uint32_t>(cy)) * 19349663ULL;
                 uint64_t h2 = static_cast<uint64_t>(static_cast<uint32_t>(cz)) * 83492791ULL;
-                return h0 ^ h1 ^ h2;
+                return static_cast<size_t>((h0 ^ h1 ^ h2) & table_mask);
             };
-            std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
-            grid.reserve(n);
+            self_col_head_.assign(table_size, -1);
+            self_col_next_.assign(n, -1);
             for (size_t i = 0; i < n; ++i) {
                 const int cx = static_cast<int>(std::floor(positions_[i].X * inv_cell));
                 const int cy = static_cast<int>(std::floor(positions_[i].Y * inv_cell));
                 const int cz = static_cast<int>(std::floor(positions_[i].Z * inv_cell));
-                grid[cellHash(cx, cy, cz)].push_back(static_cast<uint32_t>(i));
+                const size_t b = bucketOf(cx, cy, cz);
+                self_col_next_[i] = self_col_head_[b];
+                self_col_head_[b] = static_cast<int32_t>(i);
             }
             for (size_t i = 0; i < n; ++i) {
-                if (inv_masses_[i] <= 0.0) continue;
                 const int ix = static_cast<int>(i) % grid_nx_;
                 const int iy = static_cast<int>(i) / grid_nx_;
                 const int cx = static_cast<int>(std::floor(positions_[i].X * inv_cell));
@@ -317,9 +337,9 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
                 for (int dz = -1; dz <= 1; ++dz) {
                     for (int dy = -1; dy <= 1; ++dy) {
                         for (int dx = -1; dx <= 1; ++dx) {
-                            auto it = grid.find(cellHash(cx + dx, cy + dy, cz + dz));
-                            if (it == grid.end()) continue;
-                            for (uint32_t j : it->second) {
+                            const size_t b = bucketOf(cx + dx, cy + dy, cz + dz);
+                            for (int32_t ji = self_col_head_[b]; ji >= 0; ji = self_col_next_[static_cast<size_t>(ji)]) {
+                                const size_t j = static_cast<size_t>(ji);
                                 if (j <= i) continue;
                                 const int jx = static_cast<int>(j) % grid_nx_;
                                 const int jy = static_cast<int>(j) / grid_nx_;

@@ -1307,13 +1307,10 @@ static inline OpaquePbrLitOut EvaluateOpaquePbrLighting(
         }
     }
     const bool rt_active = ((cluster_info.w & 1u) != 0u);
-    const bool rt_decoupled_pbr = ((cluster_info.w & 2u) != 0u);
     float sky_i = clamp(frame.sun_color.w, 0.35f, 4.0f);
-    float sky_diff_scale = rt_decoupled_pbr
-        ? mix(0.22f, 0.31f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f))
-        : (rt_active
-            ? mix(0.245f, 0.345f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f))
-            : mix(0.25f, 0.35f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f)));
+    float sky_diff_scale = rt_active
+        ? mix(0.24f, 0.34f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f))
+        : mix(0.25f, 0.35f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f));
     float sky_spec_scale = mix(0.60f, 0.82f, clamp((sky_i - 1.0f) * (1.0f / 3.0f), 0.0f, 1.0f));
     float sky_occ_floor = rt_active ? 0.78f : 0.28f;
     float sky_occ = mix(1.0f, mix(sky_occ_floor, 1.0f, sc_sky_vis), clamp(surface_cache_u.bounds_max.w, 0.0f, 1.0f) * step(0.5f, surface_cache_u.bounds_min.w));
@@ -2172,7 +2169,7 @@ static inline float4 EvaluateVioGiCompositeCore(
     float4 rt_legacy = (rt_on && !rt_decoupled) ? rt_tex.sample(linear_samp, uv) : float4(0.0f, 0.0f, 0.0f, 1.0f);
     float4 ra = (rt_on && rt_decoupled) ? rt_refl_ao_tex.sample(linear_samp, uv) : float4(0.0f, 0.0f, 0.0f, 1.0f);
     float rt_ao_raw = rt_decoupled ? ra.a : rt_legacy.a;
-    float sky_occ_rt = rt_on ? mix(0.46f, 1.0f, clamp(rt_ao_raw, 0.0f, 1.0f)) : 1.0f;
+    float sky_occ_rt = rt_on ? mix(0.42f, 1.0f, clamp(rt_ao_raw, 0.0f, 1.0f)) : 1.0f;
     float direct_cav = rt_on ? smoothstep(0.0f, 0.45f, clamp(rt_ao_raw, 0.0f, 1.0f)) : 1.0f;
 
     // 8-Step Jittered Linear-Depth Screen-Space Contact Shadows toward Sun (skip when pixel is already shadowed!)
@@ -2316,23 +2313,30 @@ static inline float4 EvaluateVioGiCompositeCore(
         if (rt_decoupled) {
             if ((flags & 512u) != 0u) {
                 float3 rt_gi_rad = max(rt_tex.sample(linear_samp, uv).rgb, float3(0.0f));
-                // Hue-preserving luminance-weighted energy-conserving multi-bounce GI (#93):
+                // Strictly physical linear multi-bounce GI + energy-conserving rough-dielectric local specular (#93):
                 // - Conductors have ZERO Lambertian diffuse bounce: only rough conductors (rough >= 0.35) receive
                 //   energy-conserving rough-specular RT reflection (exact 0 for black metal, zero double-count on glossy metal!).
-                // - Dielectrics use scalar luma-only normalization preserving exact R:G:B chromaticity (zero hue shift!).
+                // - Dielectrics use pure linear Lambertian reflectance rt_recv (L_o = rho * E_i, zero chroma distortion!)
+                //   plus Karis GGX hemisphere rough-dielectric Fresnel reflection of local bounce radiance (complementary
+                //   to sky_occ_rt so occluded shaded surfaces replace missing sky IBL with local bounced reflections!).
                 if (is_conductor) {
-                    float cond_rough_w = smoothstep(0.06f, 0.35f, rough) * 0.34f * mix(0.55f, 1.0f, ao) * mix(0.65f, 1.0f, clamp(rt_ao_raw, 0.0f, 1.0f));
+                    float cond_rough_w = smoothstep(0.06f, 0.35f, rough) * 0.17f * mix(0.55f, 1.0f, ao) * mix(0.65f, 1.0f, clamp(rt_ao_raw, 0.0f, 1.0f));
                     col += rt_gi_rad * rt_recv * cond_rough_w;
                 } else {
-                    float recv_luma = dot(rt_recv, float3(0.2126f, 0.7152f, 0.0722f));
-                    float3 gi_recv = rt_recv / (1.0f + 4.65f * recv_luma);
-                    float bounce_gain = 0.86f * mix(0.60f, 1.0f, ao) * mix(0.75f, 1.0f, clamp(rt_ao_raw, 0.0f, 1.0f));
-                    col += rt_gi_rad * gi_recv * bounce_gain;
-                    // Physical achromatic rough-dielectric Fresnel microfacet reflection of local bounced irradiance
-                    // with microfacet grazing self-occlusion (prevents rough grazing overhang/cornice blowup)
-                    float rough_graze = mix(0.25f, 1.0f, ndv) * (1.0f - rough * 0.45f);
-                    float rough_spec_w = smoothstep(0.18f, 0.55f, rough) * rough_graze * 0.38f
-                                       * mix(0.58f, 1.0f, ao) * mix(0.72f, 1.0f, clamp(rt_ao_raw, 0.0f, 1.0f));
+                    float rt_ao_c = clamp(rt_ao_raw, 0.0f, 1.0f);
+                    // Multi-bounce visibility: sideways bounce under awnings/archways while keeping tight crevices grounded
+                    float cavity_vis = smoothstep(0.0f, 0.48f, rt_ao_c);
+                    float occ_local = clamp(1.0f - sky_occ_rt, 0.0f, 1.0f);
+                    // Physical GGX rough-dielectric specular handoff (exact complement to gloss_w=1-smoothstep(0.06,0.35,rough)):
+                    // satin/painted surfaces reflect warm local bounce; dead-matte plaster/stone decays smoothly with roughness!
+                    float rough_handoff = smoothstep(0.06f, 0.35f, rough);
+                    float matte_atten = clamp(1.0f - 0.55f * rough, 0.35f, 1.0f);
+                    // Energy-conserving linear Lambertian diffuse GI: refracted fraction (1 - F) * rho * E_i (zero chroma shift!)
+                    float bounce_gain = 0.23f * mix(0.62f, 1.0f, ao) * mix(0.42f, 1.0f, cavity_vis);
+                    col += rt_gi_rad * rt_recv * ((float3(1.0f) - diel_fresnel) * bounce_gain);
+                    // Microfacet grazing self-occlusion G1(v) prevents bright grazing cornice streaks while keeping shaded contrast crisp
+                    float rough_spec_w = rough_handoff * matte_atten * mix(0.24f, 1.0f, ndv)
+                                       * mix(0.26f, 1.0f, cavity_vis) * (0.15f + 2.15f * occ_local) * mix(0.58f, 1.0f, ao);
                     col += rt_gi_rad * diel_fresnel * rough_spec_w;
                 }
             }
@@ -2569,8 +2573,10 @@ kernel void auto_exposure_adapt_kernel(
             }
             float avg_log2 = (w_sum > 0.0f) ? (l_sum / w_sum) : -1.5f;
             float avg_luma = exp2(avg_log2);
-            const float target_key = 0.194f;
-            float target_exp = clamp(target_key / max(avg_luma, 0.031f), 0.40f, 3.38f);
+            const float target_key = 0.233f;
+            // Stevens psychophysical partial eye adaptation (0.72 exponent): sunlit vistas remain naturally brighter
+            // than shaded alleys instead of flattening every scene to an identical mean grey.
+            float target_exp = clamp(pow(target_key / max(avg_luma, 0.031f), 0.72f), 0.45f, 3.20f);
             bool snap = (frame.jitter_params.z < 0.01f);
             float adapted = snap ? target_exp : mix(prev_exp, target_exp, 0.35f);
             exposure_state[0] = float4(adapted, avg_luma, target_exp, float(total));
@@ -4211,8 +4217,8 @@ kernel void rt_diffuse_gi_kernel(
     float sky_s = clamp(frame.sun_color.w * 0.38f, 0.0f, 2.0f);
     float3 sky_atmo = frame.sky_color.rgb * mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
     float3 warm_bounce_sky = mix(sky_atmo * sky_s,
-                                 sun_trans * clamp(frame.sun_dir.w * 0.28f, 0.0f, 2.2f) * float3(1.14f, 0.98f, 0.68f), 0.42f);
-    float3 open_sky_rad = mix(sky_atmo, sun_trans * float3(1.08f, 0.98f, 0.78f), 0.28f) * (sky_s * 0.16f);
+                                 sun_trans * clamp(frame.sun_dir.w * 0.34f, 0.0f, 2.5f) * float3(1.16f, 0.98f, 0.65f), 0.58f);
+    float3 open_sky_rad = mix(sky_atmo, sun_trans * float3(1.14f, 1.00f, 0.72f), 0.44f) * (sky_s * 0.24f);
 
     raytracing::intersector<raytracing::triangle_data, raytracing::instancing> isect;
     isect.assume_geometry_type(raytracing::geometry_type::triangle);
@@ -4262,7 +4268,7 @@ kernel void rt_diffuse_gi_kernel(
                 if (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f) {
                     float scene_d = depth_tex.sample(nearest_samp, huv);
                     if (abs(hit_ndc_z - scene_d) < 0.010f) {
-                        gi_col = FireflySoftClamp(max(hdr_tex.sample(nearest_samp, huv).rgb, float3(0.0f)) * 0.92f + hit_emissive * 0.95f, 1.65f, 3.30f);
+                        gi_col = FireflySoftClamp(max(hdr_tex.sample(nearest_samp, huv).rgb, float3(0.0f)) * 1.00f + hit_emissive * 1.00f, 1.95f, 3.60f);
                         used_screen = true;
                     }
                 }
@@ -4293,15 +4299,15 @@ kernel void rt_diffuse_gi_kernel(
                         sc_irrad = max(sh0 + sh1 * hit_n_approx.x + sh2 * hit_n_approx.y + sh3 * hit_n_approx.z, float3(0.0f));
                     }
                 }
-                float3 direct_hit = sun_trans * (frame.sun_dir.w * (0.36f * hit_sun + 0.045f * sun_elev));
-                float3 indirect_hit = warm_bounce_sky * ((hit_sun > 0.5f) ? 0.95f : 1.22f) + sc_irrad * 0.40f;
+                float3 direct_hit = sun_trans * (frame.sun_dir.w * (0.42f * hit_sun + 0.060f * sun_elev));
+                float3 indirect_hit = warm_bounce_sky * ((hit_sun > 0.5f) ? 1.06f : 1.34f) + sc_irrad * 0.50f;
                 gi_col = hit_albedo * (direct_hit + indirect_hit) + hit_emissive * 1.05f;
             }
         } else {
             // Open sky miss: physical daylight atmosphere hemisphere radiance (unbiased ReSTIR!)
             gi_col = open_sky_rad;
         }
-        gi_col = FireflySoftClamp(gi_col, 1.60f, 3.30f);
+        gi_col = FireflySoftClamp(gi_col, 1.75f, 3.45f);
 
         float p_hat = RestirTargetPdf(gi_col);
         wsum += p_hat;
@@ -5623,23 +5629,33 @@ fragment float4 fluid3d_raymarch_fs(
     float3 L = normalize(frame.sun_dir.xyz);
     float dens_scale = max(fu.bounds_max.w, 0.1f);
     float fire_int = max(fu.params.x, 0.1f);
+    // IGN ray-start jitter eliminates 48-step volumetric slice banding on fireballs & explosions
+    float jitter = fract(52.9829189f * fract(dot(floor(in.position.xy), float2(0.06711056f, 0.00583715f))));
+    // Henyey-Greenstein forward scattering phase (g = 0.42) for realistic sunlit smoke silver-lining
+    float cos_th = dot(rd, L);
+    float hg_g = 0.42f;
+    float hg_denom = max(1.0f + hg_g * hg_g - 2.0f * hg_g * cos_th, 0.15f);
+    float hg_phase = clamp((1.0f - hg_g * hg_g) / (hg_denom * sqrt(hg_denom)), 0.55f, 2.25f);
 
     float trans = 1.0f;
     float3 accum = float3(0.0f);
     for (int i = 0; i < kSteps; ++i) {
         if (trans < 0.015f) break;
-        float t = t_enter + (float(i) + 0.5f) * step_len;
+        float t = t_enter + (float(i) + jitter) * step_len;
         float3 wp = ro + rd * t;
         float3 uvw = (wp - bmin) * inv_span;
         float4 cell = fluid_vol_tex.sample(clamp_samp, uvw);
         float dens = max(cell.r, 0.0f) * dens_scale;
         float temp = max(cell.g, 0.0f);
         if (dens > 0.004f || temp > 0.04f) {
-            // Directional smoke self-shadowing
+            // Directional smoke self-shadowing + internal fire-core glow illuminating nearby billowing smoke
             float3 suvw = clamp(uvw + L * 0.12f, float3(0.0f), float3(1.0f));
-            float s_dens = max(fluid_vol_tex.sample(clamp_samp, suvw).r, 0.0f) * dens_scale;
+            float4 s_cell = fluid_vol_tex.sample(clamp_samp, suvw);
+            float s_dens = max(s_cell.r, 0.0f) * dens_scale;
             float smoke_shadow = exp(-s_dens * 1.6f);
-            float3 smoke_col = (frame.sun_color.rgb * (0.95f * smoke_shadow) + frame.sky_color.rgb * 0.32f) * float3(0.45f, 0.43f, 0.42f);
+            float near_fire = max(temp, max(s_cell.g, fluid_vol_tex.sample(clamp_samp, clamp(uvw - float3(0.0f, 0.0f, 0.08f), float3(0.0f), float3(1.0f))).g));
+            float3 fire_scatter = FireBlackbodyRamp(near_fire * 0.72f) * (fire_int * 0.14f);
+            float3 smoke_col = (frame.sun_color.rgb * (0.90f * smoke_shadow * hg_phase) + frame.sky_color.rgb * 0.32f + fire_scatter) * float3(0.45f, 0.43f, 0.42f);
             float3 fire_emit = FireBlackbodyRamp(temp) * fire_int;
             float sigma = (dens * 0.018f + temp * 0.006f) * step_len;
             float step_t = exp(-sigma);
@@ -5796,20 +5812,29 @@ kernel void fluid3d_vorticity_advect_kernel(
     float3 vort_f = (glen > 1e-5f) ? cross(grad_m / glen, omega) * fp.sim_params.z : float3(0.0f);
 
     float3 cur_v = vel_mid.sample(clamp_samp, uvw).xyz + vort_f * dt;
-    // 2nd-Order RK2 Midpoint + Bounded MacCormack Advection (sharp turbulent smoke/fire curls with zero ringing!)
+    // 2nd-Order RK2 Midpoint + Exact Sub-Voxel Taylor Trilinear-Diffusion Cancellation (O(h^3), 0 error on integer shifts!)
     float3 step_uvw = (cur_v * dt) / fdim * 6.0f;
     float3 mid_uvw = clamp(uvw - 0.5f * step_uvw, float3(0.001f), float3(0.999f));
     float3 mid_v = vel_mid.sample(clamp_samp, mid_uvw).xyz + vort_f * dt;
     float3 back_uvw = clamp(uvw - (mid_v * dt) / fdim * 6.0f, float3(0.001f), float3(0.999f));
-    float3 fwd_uvw  = clamp(uvw + (mid_v * dt) / fdim * 6.0f, float3(0.001f), float3(0.999f));
+    float3 inv_fdim = 1.0f / max(fdim, float3(1.0f));
 
     float3 adv_v = vel_mid.sample(clamp_samp, back_uvw).xyz + vort_f * dt;
     float4 adv_s = scalar_mid.sample(clamp_samp, back_uvw);
-    float4 cur_s = scalar_mid.sample(clamp_samp, uvw);
-    float4 fwd_s = scalar_mid.sample(clamp_samp, fwd_uvw);
-    float4 s_min = min(min(adv_s, cur_s), fwd_s);
-    float4 s_max = max(max(adv_s, cur_s), fwd_s);
-    adv_s = clamp(adv_s + 0.5f * (cur_s - 0.5f * (adv_s + fwd_s)), s_min, s_max);
+    float3 bf = fract(max(back_uvw * fdim - 0.5f, float3(0.0f)));
+    float3 wt = 0.5f * bf * (1.0f - bf);
+    float4 s_xm = scalar_mid.sample(clamp_samp, clamp(back_uvw - float3(inv_fdim.x, 0.0f, 0.0f), float3(0.001f), float3(0.999f)));
+    float4 s_xp = scalar_mid.sample(clamp_samp, clamp(back_uvw + float3(inv_fdim.x, 0.0f, 0.0f), float3(0.001f), float3(0.999f)));
+    float4 s_ym = scalar_mid.sample(clamp_samp, clamp(back_uvw - float3(0.0f, inv_fdim.y, 0.0f), float3(0.001f), float3(0.999f)));
+    float4 s_yp = scalar_mid.sample(clamp_samp, clamp(back_uvw + float3(0.0f, inv_fdim.y, 0.0f), float3(0.001f), float3(0.999f)));
+    float4 s_zm = scalar_mid.sample(clamp_samp, clamp(back_uvw - float3(0.0f, 0.0f, inv_fdim.z), float3(0.001f), float3(0.999f)));
+    float4 s_zp = scalar_mid.sample(clamp_samp, clamp(back_uvw + float3(0.0f, 0.0f, inv_fdim.z), float3(0.001f), float3(0.999f)));
+    float4 d2 = wt.x * (s_xp + s_xm - 2.0f * adv_s)
+              + wt.y * (s_yp + s_ym - 2.0f * adv_s)
+              + wt.z * (s_zp + s_zm - 2.0f * adv_s);
+    float4 s_min = min(adv_s, min(min(min(s_xm, s_xp), min(s_ym, s_yp)), min(s_zm, s_zp)));
+    float4 s_max = max(adv_s, max(max(max(s_xm, s_xp), max(s_ym, s_yp)), max(s_zm, s_zp)));
+    adv_s = clamp(adv_s - d2, s_min, s_max);
     float diss = clamp(fp.sim_params.w, 0.85f, 0.999f);
     adv_v *= clamp(diss, 0.92f, 0.998f);
     adv_s.x *= diss;
@@ -7324,7 +7349,8 @@ kernel void groom_hair_sim_kernel(
                 d = mix(d, rd, bend_alpha * (1.0f - 0.5f * float(j) * inv_pps));
             }
             float len = length(d);
-            float3 p_cur = (len > 1e-5f) ? (p_prev + d * (rest_len / len)) : (p_prev + float3(0.0f, 0.0f, -rest_len));
+            float3 p_ftl = (len > 1e-5f) ? (p_prev + d * (rest_len / len)) : (p_prev + float3(0.0f, 0.0f, -rest_len));
+            float3 p_cur = p_ftl;
             if (hp.sphere_col.w > 0.0f) {
                 float3 to_p = p_cur - hp.sphere_col.xyz;
                 float dist = length(to_p);
@@ -7336,7 +7362,7 @@ kernel void groom_hair_sim_kernel(
             }
             points[base + j].pos_invmass.xyz = p_cur;
             if (pass == 0u && j > 1u) {
-                points[base + j - 1u].prev_pos_restlen.xyz += (p_cur - p_old) * 0.70f;
+                points[base + j - 1u].prev_pos_restlen.xyz += (p_ftl - p_old) * 0.70f;
             }
         }
     }

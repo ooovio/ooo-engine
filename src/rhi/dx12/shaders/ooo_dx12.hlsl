@@ -2267,7 +2267,8 @@ void auto_exposure_adapt_cs(uint tid : SV_GroupIndex) {
                 accum += c;
             }
             float avg_luma = exp2((w_sum > 0.0) ? (l_sum / w_sum) : -1.5);
-            float target_exp = clamp(0.194 / max(avg_luma, 0.031), 0.40, 3.38);
+            // Stevens psychophysical partial eye adaptation (0.72 exponent, synced across Metal 3 / DX12 / Vulkan 1.3)
+            float target_exp = clamp(pow(0.233 / max(avg_luma, 0.031), 0.72), 0.45, 3.20);
             bool snap = (g_frame.jitter_params.z < 0.01);
             float adapted = snap ? target_exp : lerp(prev_exp, target_exp, 0.35);
             g_ae_state_uav[0] = float4(adapted, avg_luma, target_exp, (float)total);
@@ -2977,29 +2978,40 @@ PbrMRTOut pbr_substrate_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
         color = lerp(refr_rgb * beer * albedo, spec_env, F_refr) + direct_spec;
         out_alpha = saturate(max(g_refract_params.w, F_refr));
     } else if (mode > 0.5) {
-        // Kajiya-Kay / Marschner Dual-Lobe Hair Strand Shading (R + TT + TRT)
-        float3 ref_up = (abs(N.z) < 0.95) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
-        float3 T_base = normalize(cross(N, cross(ref_up, N)));
-        float shift_r = g_hair_params.x;
-        float shift_trt = (abs(g_hair_params.y) > 1e-4) ? g_hair_params.y : -0.12;
-        float scatter_k = (g_hair_params.z > 1e-4) ? g_hair_params.z : 0.45;
+        // Marschner + Dual-Scattering Physical Hair/Fur BSDF (keratin IOR=1.55, F0=0.046, R/TT/TRT cuticle lobes)
+        float3 T_hair = normalize(input.world_normal);
+        float3 n_perp = V - T_hair * dot(V, T_hair);
+        float n_len2 = dot(n_perp, n_perp);
+        float3 N_h = (n_len2 > 1e-6) ? (n_perp * rsqrt(n_len2)) : N;
         float rough_l = clamp((g_hair_params.w > 1e-4) ? g_hair_params.w : base_rough, 0.08, 0.85);
-        float exp_r = lerp(240.0, 24.0, rough_l);
-        float exp_trt = exp_r * 0.42;
-
-        float3 T_r = ShiftHairTangent(T_base, N, shift_r + 0.06);
-        float3 T_trt = ShiftHairTangent(T_base, N, shift_trt);
-        float lobe_r = StrandSpecularKK(T_r, V, L, exp_r);
-        float lobe_trt = StrandSpecularKK(T_trt, V, L, exp_trt);
-        float lobe_tt = pow(saturate(dot(V, -L + N * 0.25)), 4.0) * scatter_k;
-        float wrap_diff = saturate((dot(N, L) + 0.35) / 1.35);
-
-        float3 spec_r = float3(1.0, 1.0, 1.0) * (lobe_r * 0.32);
-        float3 spec_trt = albedo * (lobe_trt * 0.48);
-        float3 trans_tt = (albedo * albedo) * lobe_tt;
-        float3 hair_direct = (albedo * (wrap_diff / 3.14159265) + spec_r + spec_trt + trans_tt)
-                           * radiance * lerp(0.12, 1.0, shadow);
-        float3 hair_amb = albedo * g_frame.sky_color.rgb * (0.18 + 0.14 * (N.z * 0.5 + 0.5));
+        float sin_th_l = clamp(dot(T_hair, L), -0.999, 0.999);
+        float sin_th_v = clamp(dot(T_hair, V), -0.999, 0.999);
+        float cos_th_l = sqrt(max(1.0 - sin_th_l * sin_th_l, 1e-4));
+        float th_l = asin(sin_th_l);
+        float th_v = asin(sin_th_v);
+        float th_h = 0.5 * (th_l + th_v);
+        float th_d = 0.5 * (th_l - th_v);
+        float cos_th_d = max(cos(th_d), 0.05);
+        float3 L_perp = L - T_hair * sin_th_l;
+        float3 V_perp = V - T_hair * sin_th_v;
+        float cos_phi = clamp(dot(L_perp, V_perp) * rsqrt(max(dot(L_perp, L_perp) * dot(V_perp, V_perp), 1e-6)), -1.0, 1.0);
+        float half_cos_phi = sqrt(max(0.5 + 0.5 * cos_phi, 0.0));
+        float alpha_r = (abs(g_hair_params.x) > 1e-4) ? g_hair_params.x : 0.061;
+        float scatter_k = (g_hair_params.z > 1e-4) ? g_hair_params.z : 1.20;
+        float beta_r = clamp(lerp(0.14, 0.42, rough_l), 0.10, 0.50);
+        float beta_tt = beta_r * 0.55;
+        float beta_trt = beta_r * 1.95;
+        float M_R   = exp(-((th_h - alpha_r) * (th_h - alpha_r)) / (2.0 * beta_r * beta_r));
+        float M_TT  = exp(-((th_h + 0.5 * alpha_r) * (th_h + 0.5 * alpha_r)) / (2.0 * beta_tt * beta_tt));
+        float M_TRT = exp(-((th_h + 1.5 * alpha_r) * (th_h + 1.5 * alpha_r)) / (2.0 * beta_trt * beta_trt));
+        float F_hair = 0.046 + 0.954 * pow(1.0 - saturate(cos_th_d * half_cos_phi), 5.0);
+        float3 A_tt = pow(max(albedo, float3(0.01, 0.01, 0.01)), float3(0.55, 0.55, 0.55));
+        float3 spec_r   = float3(1.0, 1.0, 1.0) * (M_R * F_hair * (0.45 + 0.85 * half_cos_phi) * 1.65);
+        float3 trans_tt = A_tt * (M_TT * pow(max(0.5 - 0.5 * cos_phi, 0.0), 3.0) * (1.0 - F_hair) * scatter_k);
+        float3 spec_trt = max(albedo, float3(0.01, 0.01, 0.01)) * (M_TRT * (0.35 + 0.65 * pow(max(cos_phi, 0.0), 4.0)) * (1.0 - F_hair) * 0.95);
+        float3 hair_diff = albedo * ((cos_th_l * 0.62 + 0.22) / 3.14159265);
+        float3 hair_direct = (hair_diff + spec_r + spec_trt + trans_tt) * radiance * lerp(0.08, 1.0, shadow);
+        float3 hair_amb = albedo * g_frame.sky_color.rgb * (0.18 + 0.14 * (N_h.z * 0.5 + 0.5));
         color = hair_direct + hair_amb;
     } else {
         // Multi-Slab Layered Substrate BSDF (Base Slab + Energy-Conserving Clearcoat Top Slab)
@@ -3802,17 +3814,26 @@ void fluid3d_advect_cs(uint3 gid : SV_DispatchThreadID) {
     float3 uvw = (float3(gid) + 0.5) / dim;
     float4 vel = g_fluid_vel_src.Load(int4(gid, 0));
     float dt = max(g_fs_params.x, 1e-4);
-    // 2nd-Order RK2 Midpoint + Bounded MacCormack Advection (sharp turbulent smoke/fire curls!)
+    // 2nd-Order RK2 Midpoint + Exact Sub-Voxel Taylor Trilinear-Diffusion Cancellation (O(h^3), 0 error on integer shifts!)
     float3 mid_uvw = saturate(uvw - vel.xyz * (dt * 0.04));
     float3 mid_vel = g_fluid_vel_src.SampleLevel(g_clamp_linear_samp, mid_uvw, 0.0).xyz;
     float3 prev_uvw = saturate(uvw - mid_vel * (dt * 0.08));
-    float3 fwd_uvw  = saturate(uvw + mid_vel * (dt * 0.08));
+    float3 inv_dim = 1.0 / max(dim, float3(1.0, 1.0, 1.0));
     float4 adv_dens = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, prev_uvw, 0.0);
-    float4 cur_dens = g_fluid_dens_src.Load(int4(gid, 0));
-    float4 fwd_dens = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, fwd_uvw, 0.0);
-    float4 d_min = min(min(adv_dens, cur_dens), fwd_dens);
-    float4 d_max = max(max(adv_dens, cur_dens), fwd_dens);
-    adv_dens = clamp(adv_dens + 0.5 * (cur_dens - 0.5 * (adv_dens + fwd_dens)), d_min, d_max) * g_fs_params.w;
+    float3 bf = frac(max(prev_uvw * dim - 0.5, float3(0.0, 0.0, 0.0)));
+    float3 wt = 0.5 * bf * (1.0 - bf);
+    float4 s_xm = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(prev_uvw - float3(inv_dim.x, 0.0, 0.0)), 0.0);
+    float4 s_xp = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(prev_uvw + float3(inv_dim.x, 0.0, 0.0)), 0.0);
+    float4 s_ym = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(prev_uvw - float3(0.0, inv_dim.y, 0.0)), 0.0);
+    float4 s_yp = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(prev_uvw + float3(0.0, inv_dim.y, 0.0)), 0.0);
+    float4 s_zm = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(prev_uvw - float3(0.0, 0.0, inv_dim.z)), 0.0);
+    float4 s_zp = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(prev_uvw + float3(0.0, 0.0, inv_dim.z)), 0.0);
+    float4 d2 = wt.x * (s_xp + s_xm - 2.0 * adv_dens)
+              + wt.y * (s_yp + s_ym - 2.0 * adv_dens)
+              + wt.z * (s_zp + s_zm - 2.0 * adv_dens);
+    float4 d_min = min(adv_dens, min(min(min(s_xm, s_xp), min(s_ym, s_yp)), min(s_zm, s_zp)));
+    float4 d_max = max(adv_dens, max(max(max(s_xm, s_xp), max(s_ym, s_yp)), max(s_zm, s_zp)));
+    adv_dens = clamp(adv_dens - d2, d_min, d_max) * g_fs_params.w;
     float4 adv_vel = g_fluid_vel_src.SampleLevel(g_clamp_linear_samp, prev_uvw, 0.0) * 0.992;
     adv_vel.z += adv_dens.y * g_fs_params.y * dt * 0.25;
     adv_dens.y = max(0.0, adv_dens.y - dt * 0.45);
@@ -3865,6 +3886,17 @@ void fluid3d_project_cs(uint3 gid : SV_DispatchThreadID) {
     g_fluid_vel_dst[gid] = vel;
 }
 
+static float3 DxFireBlackbodyRamp(float temp) {
+    float t = clamp(temp, 0.0, 3.0);
+    float3 c0 = float3(0.0, 0.0, 0.0);
+    float3 c1 = float3(1.1, 0.12, 0.01);
+    float3 c2 = float3(2.4, 0.82, 0.08);
+    float3 c3 = float3(4.2, 3.4, 1.9);
+    if (t < 0.6) return lerp(c0, c1, t / 0.6);
+    if (t < 1.5) return lerp(c1, c2, (t - 0.6) / 0.9);
+    return lerp(c2, c3, saturate((t - 1.5) / 1.5));
+}
+
 float4 fluid3d_composite_ps(SkyVSOut input) : SV_Target {
     if (g_fv_bounds_min.w < 0.5) return float4(0, 0, 0, 0);
     float3 ro = g_frame.camera_pos.xyz;
@@ -3879,21 +3911,35 @@ float4 fluid3d_composite_ps(SkyVSOut input) : SV_Target {
     float t_exit = min(min(tmax.x, tmax.y), tmax.z);
     if (t_exit <= t_enter) return float4(0, 0, 0, 0);
     float3 ext = max(g_fv_bounds_max.xyz - g_fv_bounds_min.xyz, float3(1, 1, 1));
-    float dt = (t_exit - t_enter) / 24.0;
+    float3 L = normalize(g_frame.sun_dir.xyz);
+    float dt = (t_exit - t_enter) / 40.0;
+    float jitter = frac(52.9829189 * frac(dot(floor(input.position.xy), float2(0.06711056, 0.00583715))));
+    float cos_th = dot(rd, L);
+    float hg_g = 0.42;
+    float hg_denom = max(1.0 + hg_g * hg_g - 2.0 * hg_g * cos_th, 0.15);
+    float hg_phase = clamp((1.0 - hg_g * hg_g) / (hg_denom * sqrt(hg_denom)), 0.55, 2.25);
+    float dens_scale = max(g_fv_bounds_max.w, 0.1);
+    float fire_int = max(g_fv_params.x, 0.1);
     float trans = 1.0;
     float3 scatter = float3(0, 0, 0);
-    for (int i = 0; i < 24; ++i) {
-        float t = t_enter + (float(i) + 0.5) * dt;
+    for (int i = 0; i < 40; ++i) {
+        if (trans < 0.015) break;
+        float t = t_enter + (float(i) + jitter) * dt;
         float3 uvw = (ro + rd * t - g_fv_bounds_min.xyz) / ext;
         float4 fv = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(uvw), 0.0);
-        float dens = max(fv.x, 0.0) * g_fv_bounds_max.w;
-        float fire = max(fv.y, 0.0) * g_fv_params.x;
-        float step_alpha = 1.0 - exp(-dens * dt * 0.008);
-        float3 fire_col = lerp(float3(1.0, 0.25, 0.04), float3(1.0, 0.85, 0.45), saturate(fire * 0.5));
-        float3 smoke_col = g_frame.sun_color.rgb * 0.55 + g_frame.sky_color.rgb * 0.25;
-        scatter += trans * (smoke_col * step_alpha + fire_col * fire * dt * 0.004);
-        trans *= (1.0 - step_alpha);
-        if (trans < 0.02) break;
+        float dens = max(fv.x, 0.0) * dens_scale;
+        float temp = max(fv.y, 0.0);
+        if (dens > 0.004 || temp > 0.04) {
+            float4 s_fv = g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(uvw + L * 0.12), 0.0);
+            float smoke_shadow = exp(-max(s_fv.x, 0.0) * dens_scale * 1.6);
+            float near_fire = max(temp, max(s_fv.y, g_fluid_dens_src.SampleLevel(g_clamp_linear_samp, saturate(uvw - float3(0.0, 0.0, 0.08)), 0.0).y));
+            float3 fire_scatter = DxFireBlackbodyRamp(near_fire * 0.72) * (fire_int * 0.14);
+            float3 fire_emit = DxFireBlackbodyRamp(temp) * fire_int;
+            float3 smoke_col = (g_frame.sun_color.rgb * (0.90 * smoke_shadow * hg_phase) + g_frame.sky_color.rgb * 0.32 + fire_scatter) * float3(0.45, 0.43, 0.42);
+            float step_t = exp(-(dens * 0.018 + temp * 0.006) * dt);
+            scatter += trans * (smoke_col * (1.0 - step_t) + fire_emit * (dt * 0.0055));
+            trans *= step_t;
+        }
     }
     return float4(scatter, saturate(1.0 - trans));
 }
@@ -4889,7 +4935,8 @@ void hair_sim_cs(uint3 gid : SV_DispatchThreadID) {
                 d = lerp(d, rd, bend_alpha * (1.0 - 0.5 * float(j) * inv_pps));
             }
             float len = length(d);
-            float3 p_cur = (len > 1e-5) ? (p_prev + d * (rlen / len)) : (p_prev + float3(0, 0, -rlen));
+            float3 p_ftl = (len > 1e-5) ? (p_prev + d * (rlen / len)) : (p_prev + float3(0, 0, -rlen));
+            float3 p_cur = p_ftl;
             if (g_ch_sphere_col.w > 0.0) {
                 float3 to_p = p_cur - g_ch_sphere_col.xyz;
                 float dist = length(to_p);
@@ -4901,7 +4948,7 @@ void hair_sim_cs(uint3 gid : SV_DispatchThreadID) {
             }
             g_hair_pts[base + j].pos_invmass.xyz = p_cur;
             if (pass == 0u && j > 1u) {
-                g_hair_pts[base + j - 1u].prev_pos_restlen.xyz += (p_cur - p_old) * 0.70;
+                g_hair_pts[base + j - 1u].prev_pos_restlen.xyz += (p_ftl - p_old) * 0.70;
             }
         }
     }

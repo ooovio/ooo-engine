@@ -4062,6 +4062,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     item.uniforms.model = model;
                     item.geometry_revision = rev;
                     item.use_meshlet_shader = use_proc_meshlet;
+                    item.shadow_only = cloth_offscreen_caster;
                     bindMaterial(pmc->GetMaterial(s), item);
                     computeDistAndShadowBounds(sec_bounds, pc->bCastShadow, item);
                     total_tris += item.index_count / 3;
@@ -5084,7 +5085,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     gc->LastMeshSyncRevision = gc->SimStepRevision;
                 }
                 const bool in_view_exact = !(pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, pc->Bounds));
-                if (!in_view_exact && !isOffscreenSimCasterNeeded(pc->Bounds, pc->bCastShadow)) {
+                const bool groom_offscreen_caster = !in_view_exact && isOffscreenSimCasterNeeded(pc->Bounds, pc->bCastShadow);
+                if (!in_view_exact && !groom_offscreen_caster) {
                     draws_culled++;
                     break;
                 }
@@ -5132,6 +5134,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 item.uniforms.material_flags[2] = 2.0f; // Hair strand shading (Marschner/Kajiya-Kay)
                 item.uniforms.material_flags[3] = 1.0f; // Vertex color root-to-tip melanin gradient
                 item.translucent = false;
+                item.shadow_only = groom_offscreen_caster;
                 computeDistAndShadow(pc, item);
                 total_tris += item.index_count / 3;
                 draws.push_back(item);
@@ -5421,7 +5424,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 }
             }
             const bool is_deforming = (pc->PrimitiveKind == EPrimitiveKind::SkinnedMesh) ||
-                                      (pc->PrimitiveKind == EPrimitiveKind::Groom);
+                                      (pc->PrimitiveKind == EPrimitiveKind::Groom) ||
+                                      (pc->PrimitiveKind == EPrimitiveKind::ProceduralMesh && Cast<UVioClothComponent>(pc) != nullptr);
             const bool has_object_motion = transform_moved || is_deforming;
             for (size_t di = draw_start_idx; di < draws.size(); ++di) {
                 draws[di].actor_pick_id = actor_pick;

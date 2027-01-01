@@ -437,6 +437,27 @@ struct FVioAnimGraphFabrikNode {
     int32 MaxIterations = 12;
 };
 
+// Physically simulated spring-damper / XPBD secondary-motion jiggle-bone chain (ponytails, ears, pouches, capes)
+struct FVioAnimGraphSpringBoneNode {
+    ooo::Uuid7 NodeId = ooo::Uuid7::New();
+    TArray<int32> BoneChain;                        // Ordered parent->child bone indices; BoneChain[0] is animated anchor
+    float Stiffness = 180.0f;                       // Spring stiffness toward animated pose (1/s^2)
+    float Damping = 10.0f;                          // Velocity damping (1/s)
+    FVector Gravity = FVector(0.0, 0.0, -980.0);    // Component-space gravity (cm/s^2)
+    FVector ExternalWind = FVector::ZeroVector;     // Component-space wind acceleration (cm/s^2)
+    float MaxConeAngleDeg = 55.0f;                  // Maximum angular deflection from animated bone direction
+    float Weight = 1.0f;                            // Blend weight [0, 1]
+    bool bEnableSphereCollider = false;
+    FVector SphereCenterComponentSpace = FVector::ZeroVector;
+    float SphereRadiusCm = 0.0f;
+
+    // Persistent simulation state (zero per-frame heap churn once initialized)
+    bool bInitialized = false;
+    std::vector<FVector> SimPositions;
+    std::vector<FVector> SimVelocities;
+    std::vector<double> RestLengths;
+};
+
 class FVioAnimGraphRuntime {
 public:
     ooo::Uuid7 GraphId = ooo::Uuid7::New();
@@ -467,6 +488,9 @@ public:
     // Stage 4: Optional Two-Bone & FABRIK IK effectors
     TArray<FVioAnimGraphTwoBoneIKNode> TwoBoneIKNodes;
     TArray<FVioAnimGraphFabrikNode> FabrikNodes;
+
+    // Stage 4.6: Physically simulated Spring-Bone / Jiggle secondary motion chains (component space)
+    TArray<FVioAnimGraphSpringBoneNode> SpringBoneNodes;
 
     // Stage 4.5: Optional Stride Warping, Predictive Terrain Foot-Lock & Full-Body IK (component space)
     bool bEnableStrideWarp = false;

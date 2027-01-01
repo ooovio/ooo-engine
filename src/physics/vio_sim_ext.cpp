@@ -1155,3 +1155,63 @@ void UVioBuoyancyComponent::TickBuoyancy(float Dt,
         owner->SetActorLocationAndRotation(pos, rot);
     }
 }
+
+void UWorld::ApplyRadialExplosionEffects(const FVector& Origin,
+                                         float RadiusCm,
+                                         float Strength,
+                                         float DestructibleDamage,
+                                         bool bAsImpulse,
+                                         bool bLinearFalloff,
+                                         bool bVelChange,
+                                         AActor* IgnoreOwner) {
+    if (RadiusCm <= 0.0f) return;
+    const double radius = static_cast<double>(RadiusCm);
+    const double radiusSq = radius * radius;
+
+    // 1. Blast pre-existing dynamic articulated bodies (debris, crates, physics hulls, ragdolls)
+    if (!FMath::IsNearlyZero(static_cast<double>(Strength))) {
+        auto& phys = GetArticulatedPhysics();
+        std::vector<ooo::Uuid7> bodyIds;
+        bodyIds.reserve(phys.BodyCount());
+        for (const auto& [bid, body] : phys.Bodies()) {
+            if (body.type == ooo::VioBodyType::Dynamic) {
+                bodyIds.push_back(bid);
+            }
+        }
+        for (const ooo::Uuid7& bid : bodyIds) {
+            const ooo::FVioArticulatedBody* body = phys.FindBody(bid);
+            if (!body || body->type != ooo::VioBodyType::Dynamic) continue;
+            const FVector delta = body->position - Origin;
+            const double d2 = delta.SizeSquared();
+            if (d2 > radiusSq) continue;
+            const double d = std::sqrt(std::max(d2, 0.0));
+            const double scale = bLinearFalloff ? FMath::Clamp(1.0 - d / radius, 0.0, 1.0) : 1.0;
+            const FVector dir = (d > 1e-5) ? (delta / d) : FVector::UpVector;
+            double mag = static_cast<double>(Strength) * scale;
+            if (bAsImpulse && bVelChange) mag *= body->mass;
+            if (bAsImpulse) {
+                phys.ApplyImpulse(bid, dir * mag, body->position, true);
+            } else {
+                phys.ApplyForce(bid, dir * mag);
+            }
+        }
+    }
+
+    // 2. Fracture intact Voronoi destructibles and blast cloth meshes within radius
+    for (UPrimitiveComponent* prim : PrimitiveComponents) {
+        if (!IsValid(prim)) continue;
+        if (IgnoreOwner && prim->GetOwner() == IgnoreOwner) continue;
+
+        if (bAsImpulse && DestructibleDamage > 0.0f) {
+            if (auto* dest = Cast<UVioDestructibleComponent>(prim)) {
+                dest->ApplyRadialDamage(Origin, RadiusCm, DestructibleDamage, Strength, this);
+            }
+        }
+        if (bAsImpulse && !FMath::IsNearlyZero(static_cast<double>(Strength))) {
+            if (auto* cloth = Cast<UVioClothComponent>(prim)) {
+                const FVector localOrigin = cloth->GetComponentTransform().InverseTransformPosition(Origin);
+                cloth->Sim.ApplyRadialImpulse(localOrigin, radius, static_cast<double>(Strength), bLinearFalloff);
+            }
+        }
+    }
+}

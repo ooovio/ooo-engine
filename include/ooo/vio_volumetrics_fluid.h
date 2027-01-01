@@ -52,6 +52,11 @@ public:
                       float density_add, float temp_add, float fuel_add,
                       float vx = 0.0f, float vy = 0.0f, float vz = 0.0f);
 
+    // Inject radial blast explosion shockwave + hot fireball core + unburned fuel + outer soot shell
+    void InjectExplosion(float cx, float cy, float cz, float radius_norm,
+                         float blast_speed = 42.0f, float temp_add = 4.2f,
+                         float fuel_add = 2.6f, float soot_add = 1.6f);
+
     // Advance one Navier-Stokes timestep (buoyancy + vorticity confinement + advection + Jacobi projection)
     void Step(float dt);
 

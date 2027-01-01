@@ -345,6 +345,7 @@ public:
 
     void SetFloor(double z, double friction = 0.5, double restitution = 0.25, bool enabled = true);
     void ApplyVelocityImpulse(const FVector& dv);
+    void ApplyRadialBlastImpulse(const FVector& origin, double radius, double strength, bool linear_falloff = true);
 
     void Step(double dt,
               int substeps = 6,
@@ -382,6 +383,8 @@ private:
     std::vector<FVector> velocities_;
     std::vector<double> masses_;
     std::vector<double> inv_masses_;
+    std::vector<double> pre_vel_z_scratch_;
+    std::vector<double> floor_pen_scratch_;
     std::vector<uint8_t> pinned_;
     std::vector<FVioTetElement> tets_;
     std::vector<FVioSurfaceTri> surface_tris_;

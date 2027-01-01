@@ -644,19 +644,28 @@ inline uint32_t HashProbeCell3D(int32_t cx, int32_t cy, int32_t cz, uint32_t mas
 
 // Wave 7/8 Track 3: Hardware Visibility Buffer, Tile Classification & Compute Micro-Triangle Rasterizer Stats
 struct GpuVisBufStats {
-    uint32_t visbuf_passes           = 0;
-    uint32_t meshlets_hw             = 0;
-    uint32_t meshlets_sw             = 0;
-    uint32_t sw_tris_rasterized      = 0;
-    uint32_t visbuf_pixels_shaded    = 0;
-    uint32_t tiles_classified        = 0;
-    uint32_t material_buckets_active = 0;
-    uint32_t sw_depth_resolved       = 0;
-    uint32_t tasks_culled            = 0;
-    uint32_t persistent_pool_meshes  = 0;
+    uint32_t visbuf_passes               = 0;
+    uint32_t meshlets_hw                 = 0;
+    uint32_t meshlets_sw                 = 0;
+    uint32_t sw_tris_rasterized          = 0;
+    uint32_t visbuf_pixels_shaded        = 0;
+    uint32_t tiles_classified            = 0;
+    uint32_t material_buckets_active     = 0;
+    uint32_t sw_depth_resolved           = 0;
+    uint32_t tasks_culled                = 0;
+    uint32_t tasks_capacity              = 0;
+    uint32_t tasks_accepted_meshlets     = 0;
+    uint32_t tasks_hw_requested          = 0;
+    uint32_t tasks_sw_requested          = 0;
+    uint32_t tasks_hw_emitted            = 0;
+    uint32_t tasks_sw_emitted            = 0;
+    uint32_t tasks_dropped_overflow      = 0;
+    uint32_t draws_rerouted_overflow     = 0;
+    uint32_t meshlets_rerouted_overflow  = 0;
+    uint32_t persistent_pool_meshes      = 0;
     uint32_t transient_allocs_last_frame = 0;
-    bool     sm66_bindless_active    = false;
-    bool     gpu_indirect_tasks      = false;
+    bool     sm66_bindless_active        = false;
+    bool     gpu_indirect_tasks          = false;
 };
 
 struct GpuSceneRingStats {

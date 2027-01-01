@@ -5435,7 +5435,7 @@ kernel void visbuf_build_tasks_kernel(
     device const GpuVertex*             all_verts          [[buffer(6)]],
     device GpuVisBufTaskMsl*            hw_tasks_out       [[buffer(7)]],
     device GpuVisBufTaskMsl*            sw_tasks_out       [[buffer(8)]],
-    device atomic_uint*                 task_counters      [[buffer(9)]],  // [0]=hw_cnt, [1]=sw_cnt
+    device atomic_uint*                 task_counters      [[buffer(9)]],  // [0]=hw_req, [1]=sw_req, [2]=hw_emitted, [3]=sw_emitted
     device atomic_uint*                 sw_dispatch_args   [[buffer(10)]], // MTLDispatchThreadgroupsIndirectArguments
     constant IndirectArgBuf&            hw_icb_arg         [[buffer(11)]],
     uint gid [[thread_position_in_grid]])
@@ -5501,9 +5501,17 @@ kernel void visbuf_build_tasks_kernel(
     if (simd_is_first()) {
         if (hw_simd > 0u) {
             hw_base = atomic_fetch_add_explicit(&task_counters[0], hw_simd, memory_order_relaxed);
+            uint hw_emit = (hw_base < vp.max_tasks) ? min(hw_simd, vp.max_tasks - hw_base) : 0u;
+            if (hw_emit > 0u) {
+                atomic_fetch_add_explicit(&task_counters[2], hw_emit, memory_order_relaxed);
+            }
         }
         if (sw_simd > 0u) {
             sw_base = atomic_fetch_add_explicit(&task_counters[1], sw_simd, memory_order_relaxed);
+            uint sw_emit = (sw_base < vp.max_tasks) ? min(sw_simd, vp.max_tasks - sw_base) : 0u;
+            if (sw_emit > 0u) {
+                atomic_fetch_add_explicit(&task_counters[3], sw_emit, memory_order_relaxed);
+            }
             uint sw_end = min(sw_base + sw_simd, vp.max_tasks);
             atomic_fetch_max_explicit(&sw_dispatch_args[0], sw_end, memory_order_relaxed);
             atomic_store_explicit(&sw_dispatch_args[1], 1u, memory_order_relaxed);
@@ -5599,7 +5607,7 @@ kernel void visbuf_sw_raster_kernel(
     uint tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    uint sw_total = min(task_counters[1], vp.max_tasks);
+    uint sw_total = min(task_counters[3], vp.max_tasks);
     if (tg_id >= sw_total) return;
     GpuVisBufTaskMsl task = sw_tasks[tg_id];
     GpuVisBufDrawDescMsl d = draws[task.draw_idx];
@@ -5662,7 +5670,10 @@ kernel void visbuf_sw_raster_kernel(
                 if (w0 >= -1e-4f && w1 >= -1e-4f && w2 >= -1e-4f) {
                     float z = w0 * ndc0.z + w1 * ndc1.z + w2 * ndc2.z;
                     if (z >= 0.0f && z <= 1.0f) {
-                        uint depth_u = uint(clamp(z, 0.0f, 1.0f) * 16777215.0f);
+                        // Issue #125: Exact IEEE-754 float32 order-preserving bit packing in upper 32 bits
+                        // eliminates 24-bit truncation drift against Depth32Float scene depth at boundaries.
+                        float z_canon = (z == 0.0f) ? 0.0f : z;
+                        uint depth_u = as_type<uint>(z_canon);
                         ulong packed = (ulong(depth_u) << 32) | ulong(vis_id);
                         uint pix = uint(py) * vp.width + uint(px);
                         atomic_min_explicit(&sw_vis64_buf[pix], packed, memory_order_relaxed);
@@ -5679,7 +5690,35 @@ kernel void visbuf_sw_raster_kernel(
     }
 }
 
-// Issues #60 & #69: depth2d<float, access::read> + 64-bit SW unpack + SIMD-aggregated tile mask
+struct VisBufDepthWinner {
+    uint  vis_id;
+    float depth;
+    bool  sw_won;
+};
+
+// Issue #125: Single authoritative depth-winner decision shared by visbuf_classify_tiles_kernel and visbuf_shade_kernel.
+// Always compares SW candidate depth against actual shared scene depth_tex (hw_d), even when hw_vis == 0u
+// (conventional opaque draws write scene depth < 1.0 without writing visbuf_hw_id_tex_).
+// Uses exact float32 SW depth bits: SW wins when strictly nearer (sw_d < hw_d) or against clear depth
+// (hw_vis == 0u && hw_d >= 1.0f && sw_d <= 1.0f); exact ties against rendered opaque surfaces preserve the foreground.
+static inline VisBufDepthWinner ResolveVisBufPixelWinner(uint hw_vis, float hw_d, ulong sw_packed) {
+    VisBufDepthWinner w;
+    w.vis_id = hw_vis;
+    w.depth  = hw_d;
+    w.sw_won = false;
+    uint sw_vis = uint(sw_packed & 0xFFFFFFFFUL);
+    if (sw_vis != 0u) {
+        float sw_d = as_type<float>(uint(sw_packed >> 32));
+        if ((sw_d < hw_d) || (hw_vis == 0u && hw_d >= 1.0f && sw_d <= 1.0f)) {
+            w.vis_id = sw_vis;
+            w.depth  = sw_d;
+            w.sw_won = true;
+        }
+    }
+    return w;
+}
+
+// Issues #60, #69 & #125: depth2d<float, access::read> + exact float32 SW unpack + shared depth-winner + SIMD tile mask
 kernel void visbuf_classify_tiles_kernel(
     constant GpuVisBufParamsMsl& vp             [[buffer(0)]],
     device const GpuVisBufDrawDescMsl* draws    [[buffer(1)]],
@@ -5706,9 +5745,8 @@ kernel void visbuf_classify_tiles_kernel(
         uint hw_vis = hw_vis_tex.read(gid).r;
         float hw_d = hw_depth_tex.read(gid);
         ulong packed = sw_vis64_buf[pix];
-        uint sw_vis = uint(packed & 0xFFFFFFFFUL);
-        float sw_d = (sw_vis != 0u) ? (float(uint(packed >> 32)) / 16777215.0f) : 2.0f;
-        uint vis_id = (sw_vis != 0u && (hw_vis == 0u || sw_d <= hw_d)) ? sw_vis : hw_vis;
+        VisBufDepthWinner winner = ResolveVisBufPixelWinner(hw_vis, hw_d, packed);
+        uint vis_id = winner.vis_id;
         if (vis_id != 0u) {
             bool is_sw = ((vis_id & 0x80000000u) != 0u);
             uint task_idx = ((vis_id & 0x7FFFFFFFu) >> 7u) - 1u;
@@ -5796,19 +5834,12 @@ kernel void visbuf_shade_kernel(
         uint hw_vis = hw_vis_tex.read(gid).r;
         float hw_d = hw_depth_tex.read(gid);
         ulong packed = sw_vis64_buf[pix];
-        uint sw_vis = uint(packed & 0xFFFFFFFFUL);
-        float sw_d = (sw_vis != 0u) ? (float(uint(packed >> 32)) / 16777215.0f) : 2.0f;
-
-        uint vis_id = 0u;
-        float final_d = hw_d;
-        if (sw_vis != 0u && (hw_vis == 0u || sw_d <= hw_d)) {
-            vis_id = sw_vis;
-            final_d = sw_d;
-        } else if (hw_vis != 0u) {
-            vis_id = hw_vis;
-            final_d = hw_d;
-        }
-        resolved_depth_out.write(float4(final_d, 0.0f, 0.0f, 1.0f), gid);
+        VisBufDepthWinner winner = ResolveVisBufPixelWinner(hw_vis, hw_d, packed);
+        uint vis_id = winner.vis_id;
+        float final_d = winner.depth;
+        // Write winning SW depth only when SW actually beat scene depth; otherwise write 1.0f so Pass 7 (LessEqual)
+        // never disturbs conventional or HW VisBuf depth.
+        resolved_depth_out.write(float4(winner.sw_won ? winner.depth : 1.0f, 0.0f, 0.0f, 1.0f), gid);
 
         if (vis_id != 0u) {
             bool is_sw = ((vis_id & 0x80000000u) != 0u);

@@ -1635,7 +1635,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
                     fs::remove(ent.path(), rm_ec);
                 }
             }
-            unique_pdb = bin_dir / (mod_name + "_" + Uuid7::New().ToString().substr(0, 13) + ".pdb");
+            unique_pdb = bin_dir / (mod_name + "_" + Uuid7::New().ToString() + ".pdb");
             fs::path rsp_path = obj_dir / (mod_name + "_link.rsp");
             std::string lib_path = lspec.engine_lib_dir.empty()
                 ? "ooo.lib"

@@ -58,15 +58,18 @@ namespace {
 #ifdef _WIN32
 static HMODULE CopyDllAndPdbToShadowAndLoad(const fs::path& src_lib, fs::path& out_copy_path, std::string& out_err) {
     std::error_code ec;
-    const std::string hr_tag = Uuid7::New().ToString().substr(0, 13);
+    const std::string hr_tag = Uuid7::New().ToString();
     fs::path tmp_dir = src_lib.parent_path() / ".ooo_shadow";
     fs::create_directories(tmp_dir, ec);
     if (ec) {
+        ec.clear();
         tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
+        ec.clear();
         fs::create_directories(tmp_dir, ec);
     }
+    ec.clear();
     fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hot_" + hr_tag + src_lib.extension().string());
-    fs::copy_file(src_lib, copy_path, fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(src_lib, copy_path, fs::copy_options::none, ec);
     if (ec) {
         out_err = "Failed to stage shadow DLL copy: " + ec.message();
         return nullptr;
@@ -78,7 +81,7 @@ static HMODULE CopyDllAndPdbToShadowAndLoad(const fs::path& src_lib, fs::path& o
         fs::path dst_pdb = copy_path;
         dst_pdb.replace_extension(".pdb");
         std::error_code pdb_ec;
-        fs::copy_file(src_pdb, dst_pdb, fs::copy_options::overwrite_existing, pdb_ec);
+        fs::copy_file(src_pdb, dst_pdb, fs::copy_options::none, pdb_ec);
     }
     out_copy_path = copy_path;
     const std::string copy_utf8 = copy_path.string();
@@ -88,6 +91,31 @@ static HMODULE CopyDllAndPdbToShadowAndLoad(const fs::path& src_lib, fs::path& o
     HMODULE h = LoadLibraryW(copy_w.c_str());
     if (!h) {
         out_err = "LoadLibraryW failed on " + copy_utf8 + " (Win32 error " + std::to_string(GetLastError()) + ")";
+    }
+    return h;
+}
+#else
+static void* CopySharedLibToShadowAndLoad(const fs::path& src_lib,
+                                          int dlopen_flags,
+                                          fs::path& out_copy_path,
+                                          std::string& out_err) {
+    std::error_code ec;
+    const std::string hr_tag = Uuid7::New().ToString();
+    fs::path tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
+    ec.clear();
+    fs::create_directories(tmp_dir, ec);
+    ec.clear();
+    fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hr_" + hr_tag + src_lib.extension().string());
+    fs::copy_file(src_lib, copy_path, fs::copy_options::none, ec);
+    if (ec) {
+        out_err = "Failed to stage shadow library copy: " + ec.message();
+        return nullptr;
+    }
+    out_copy_path = copy_path;
+    void* h = dlopen(copy_path.c_str(), dlopen_flags);
+    if (!h) {
+        const char* derr = dlerror();
+        out_err = "dlopen failed on " + copy_path.string() + ": " + (derr ? derr : "unknown");
     }
     return h;
 }
@@ -350,10 +378,11 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
             if (IModuleInterface* mi = fn()) mi->StartupModule();
         }
 #else
-        void* h = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        fs::path shadow_path;
+        std::string load_err;
+        void* h = CopySharedLibToShadowAndLoad(lib_path, RTLD_NOW | RTLD_GLOBAL, shadow_path, load_err);
         if (!h) {
-            const char* derr = dlerror();
-            out.error = "Failed to load module " + lib_path.string() + ": " + (derr ? derr : "unknown");
+            out.error = "Failed to load module " + lib_path.string() + ": " + load_err;
             return false;
         }
         if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooo_module_abi_signature"))) {
@@ -1219,26 +1248,18 @@ HotReloadResult ReloadGameModule(UWorld* world,
         if (IModuleInterface* mi = fn()) mi->StartupModule();
     }
 #else
-    const std::string hr_tag = Uuid7::New().ToString().substr(0, 13);
-    fs::path tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
-    fs::create_directories(tmp_dir, ec);
-    fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hr_" + hr_tag + src_lib.extension().string());
-    fs::copy_file(src_lib, copy_path, fs::copy_options::overwrite_existing, ec);
-    if (ec) {
-        res.error = "Failed to stage hot-reload copy: " + ec.message();
-        return res;
-    }
-    res.loaded_copy_path = copy_path.string();
-    void* h = dlopen(copy_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    fs::path shadow_copy;
+    std::string load_err;
+    void* h = CopySharedLibToShadowAndLoad(src_lib, RTLD_NOW | RTLD_LOCAL, shadow_copy, load_err);
     if (!h) {
-        const char* derr = dlerror();
-        res.error = "dlopen failed on " + copy_path.string() + ": " + (derr ? derr : "unknown");
+        res.error = load_err;
         return res;
     }
+    res.loaded_copy_path = shadow_copy.string();
     if (auto abi_fn = reinterpret_cast<AbiSigFn>(dlsym(h, "ooo_module_abi_signature"))) {
         const char* got = abi_fn();
         if (!got || expected_abi != got) {
-            res.error = "ABI signature mismatch during hot-reload of " + copy_path.string();
+            res.error = "ABI signature mismatch during hot-reload of " + res.loaded_copy_path;
             return res;
         }
     }

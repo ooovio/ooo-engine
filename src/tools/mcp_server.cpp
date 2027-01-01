@@ -215,6 +215,123 @@ static TSharedPtr<FJsonValue> FindJsonField(const TSharedPtr<FJsonObject>& obj, 
     return (v && *v) ? *v : nullptr;
 }
 
+static void AppendNullableDouble(std::ostringstream& ss, bool has_val, double val) {
+    if (has_val && std::isfinite(val)) ss << val;
+    else ss << "null";
+}
+
+static void AppendNullableUint64(std::ostringstream& ss, bool has_val, uint64_t val) {
+    if (has_val) ss << val;
+    else ss << "null";
+}
+
+static void AppendPassEncoderTimingJson(std::ostringstream& ss, const PassEncoderTiming& e) {
+    ss << "{\"kind\":\"" << GpuEncoderKindName(e.kind)
+       << "\",\"encoder_index\":" << e.encoder_index
+       << ",\"coverage\":\"" << GpuPassTimingCoverageName(e.coverage)
+       << "\",\"missing_samples\":" << e.missing_samples
+       << ",\"vertex_start_ms\":"; AppendNullableDouble(ss, e.has_vertex, e.vertex_start_ms);
+    ss << ",\"vertex_end_ms\":"; AppendNullableDouble(ss, e.has_vertex, e.vertex_end_ms);
+    ss << ",\"vertex_ms\":"; AppendNullableDouble(ss, e.has_vertex, e.vertex_ms);
+    ss << ",\"fragment_start_ms\":"; AppendNullableDouble(ss, e.has_fragment, e.fragment_start_ms);
+    ss << ",\"fragment_end_ms\":"; AppendNullableDouble(ss, e.has_fragment, e.fragment_end_ms);
+    ss << ",\"fragment_ms\":"; AppendNullableDouble(ss, e.has_fragment, e.fragment_ms);
+    ss << ",\"stage_gap_ms\":"; AppendNullableDouble(ss, e.has_stage_gap, e.stage_gap_ms);
+    ss << ",\"stage_overlap_ms\":"; AppendNullableDouble(ss, e.has_stage_gap, e.stage_overlap_ms);
+    ss << ",\"compute_start_ms\":"; AppendNullableDouble(ss, e.has_compute, e.compute_start_ms);
+    ss << ",\"compute_end_ms\":"; AppendNullableDouble(ss, e.has_compute, e.compute_end_ms);
+    ss << ",\"compute_ms\":"; AppendNullableDouble(ss, e.has_compute, e.compute_ms);
+    ss << ",\"span_start_ms\":"; AppendNullableDouble(ss, e.has_span, e.span_start_ms);
+    ss << ",\"span_end_ms\":"; AppendNullableDouble(ss, e.has_span, e.span_end_ms);
+    ss << ",\"span_ms\":"; AppendNullableDouble(ss, e.has_span, e.span_ms);
+    ss << ",\"active_ms\":"; AppendNullableDouble(ss, e.has_active, e.active_ms);
+    ss << "}";
+}
+
+static void AppendPassTimingJson(std::ostringstream& ss, const PassTimingEntry& p, bool include_encoders) {
+    ss << "{\"name\":\"" << EscapeJsonStr(p.name)
+       << "\",\"cpu_ms\":" << p.cpu_ms
+       << ",\"gpu_ms\":"; AppendNullableDouble(ss, p.has_measured_gpu, p.gpu_ms);
+    ss << ",\"estimated_gpu_ms\":"; AppendNullableDouble(ss, p.has_estimated_gpu, p.estimated_gpu_ms);
+    ss << ",\"timing_source\":\"" << GpuPassTimingSourceName(p.source)
+       << "\",\"timing_coverage\":\"" << GpuPassTimingCoverageName(p.coverage)
+       << "\",\"has_measured_gpu\":" << (p.has_measured_gpu ? "true" : "false")
+       << ",\"has_stage_breakdown\":" << (p.has_stage_breakdown ? "true" : "false")
+       << ",\"gpu_active_ms\":"; AppendNullableDouble(ss, p.has_measured_gpu, p.gpu_active_ms);
+    ss << ",\"gpu_span_ms\":"; AppendNullableDouble(ss, p.has_span, p.gpu_span_ms);
+    ss << ",\"span_start_ms\":"; AppendNullableDouble(ss, p.has_span, p.span_start_ms);
+    ss << ",\"span_end_ms\":"; AppendNullableDouble(ss, p.has_span, p.span_end_ms);
+    ss << ",\"vertex_ms\":"; AppendNullableDouble(ss, p.has_vertex_ms, p.vertex_ms);
+    ss << ",\"fragment_ms\":"; AppendNullableDouble(ss, p.has_fragment_ms, p.fragment_ms);
+    ss << ",\"compute_ms\":"; AppendNullableDouble(ss, p.has_compute_ms, p.compute_ms);
+    ss << ",\"stage_gap_ms\":"; AppendNullableDouble(ss, p.has_stage_gap_ms, p.stage_gap_ms);
+    ss << ",\"intra_pass_overlap_ms\":"; AppendNullableDouble(ss, p.has_measured_gpu, p.intra_pass_overlap_ms);
+    ss << ",\"overlap_with_other_passes_ms\":"; AppendNullableDouble(ss, p.has_overlap_metrics, p.overlap_with_other_passes_ms);
+    ss << ",\"span_overlap_with_other_passes_ms\":"; AppendNullableDouble(ss, p.has_overlap_metrics && p.has_span, p.span_overlap_with_other_passes_ms);
+    ss << ",\"encoders_total\":" << p.encoders_total
+       << ",\"encoders_sampled\":" << p.encoders_sampled
+       << ",\"encoders_complete\":" << p.encoders_complete
+       << ",\"render_encoders\":" << p.render_encoders
+       << ",\"compute_encoders\":" << p.compute_encoders
+       << ",\"missing_sample_count\":" << p.missing_sample_count;
+    if (include_encoders) {
+        ss << ",\"encoders\":[";
+        for (size_t i = 0u; i < p.encoders.size(); ++i) {
+            if (i > 0u) ss << ",";
+            AppendPassEncoderTimingJson(ss, p.encoders[i]);
+        }
+        ss << "]";
+    }
+    ss << "}";
+}
+
+static void AppendFrameTimingSummaryJson(std::ostringstream& ss, const GpuFrameTimingSummary& s) {
+    ss << "{\"frame_sequence\":" << s.frame_sequence
+       << ",\"timing_source\":\"" << GpuPassTimingSourceName(s.source)
+       << "\",\"timing_coverage\":\"" << GpuPassTimingCoverageName(s.coverage)
+       << "\",\"explicit_profiling_active\":" << (s.explicit_profiling_active ? "true" : "false")
+       << ",\"stage_boundary_counters_supported\":" << (s.stage_boundary_counters_supported ? "true" : "false")
+       << ",\"stage_boundary_counters_enabled\":" << (s.stage_boundary_counters_enabled ? "true" : "false")
+       << ",\"pending_gpu_completion\":" << (s.pending_gpu_completion ? "true" : "false")
+       << ",\"command_buffer_gpu_ms\":"; AppendNullableDouble(ss, s.has_command_buffer_gpu_ms, s.command_buffer_gpu_ms);
+    ss << ",\"sampled_timeline_span_ms\":"; AppendNullableDouble(ss, s.has_timeline_metrics, s.sampled_timeline_span_ms);
+    ss << ",\"sampled_active_union_ms\":"; AppendNullableDouble(ss, s.has_timeline_metrics, s.sampled_active_union_ms);
+    ss << ",\"sum_pass_active_ms\":"; AppendNullableDouble(ss, s.has_timeline_metrics, s.sum_pass_active_ms);
+    ss << ",\"sum_pass_span_ms\":"; AppendNullableDouble(ss, s.has_timeline_metrics, s.sum_pass_span_ms);
+    ss << ",\"total_inter_pass_overlap_ms\":"; AppendNullableDouble(ss, s.has_timeline_metrics, s.total_inter_pass_overlap_ms);
+    ss << ",\"total_timeline_gap_ms\":"; AppendNullableDouble(ss, s.has_timeline_metrics, s.total_timeline_gap_ms);
+    ss << ",\"encoders_total\":" << s.encoders_total
+       << ",\"encoders_sampled\":" << s.encoders_sampled
+       << ",\"encoders_complete\":" << s.encoders_complete
+       << ",\"missing_sample_count\":" << s.missing_sample_count
+       << ",\"clock_calibration\":{\"method\":\"" << EscapeJsonStr(s.clock_calibration.method)
+       << "\",\"valid\":" << (s.clock_calibration.valid ? "true" : "false")
+       << ",\"ns_per_gpu_tick\":"; AppendNullableDouble(ss, s.clock_calibration.valid, s.clock_calibration.ns_per_gpu_tick);
+    ss << ",\"cpu_start_ns\":"; AppendNullableUint64(ss, s.clock_calibration.valid && s.clock_calibration.cpu_end_ns > s.clock_calibration.cpu_start_ns, s.clock_calibration.cpu_start_ns);
+    ss << ",\"cpu_end_ns\":"; AppendNullableUint64(ss, s.clock_calibration.valid && s.clock_calibration.cpu_end_ns > s.clock_calibration.cpu_start_ns, s.clock_calibration.cpu_end_ns);
+    ss << ",\"gpu_start_ticks\":"; AppendNullableUint64(ss, s.clock_calibration.valid && s.clock_calibration.gpu_end_ticks > s.clock_calibration.gpu_start_ticks, s.clock_calibration.gpu_start_ticks);
+    ss << ",\"gpu_end_ticks\":"; AppendNullableUint64(ss, s.clock_calibration.valid && s.clock_calibration.gpu_end_ticks > s.clock_calibration.gpu_start_ticks, s.clock_calibration.gpu_end_ticks);
+    ss << "}}";
+}
+
+struct ScopedExplicitGpuProfiling {
+    IRHIDevice* dev = nullptr;
+    bool prev = false;
+    bool active = false;
+    ScopedExplicitGpuProfiling(IRHIDevice* d, bool enable) : dev(d) {
+        if (dev && enable) {
+            prev = dev->IsExplicitGpuProfilingEnabled();
+            dev->SetExplicitGpuProfiling(true);
+            active = true;
+        }
+    }
+    ~ScopedExplicitGpuProfiling() {
+        if (dev && active) {
+            dev->SetExplicitGpuProfiling(prev);
+        }
+    }
+};
+
 static std::string SerializeJsonValueRaw(const TSharedPtr<FJsonValue>& v) {
     if (!v.IsValid()) return "null";
     switch (v->Type) {
@@ -3869,7 +3986,11 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         }
         int frames = std::clamp(static_cast<int>(GetNum(args, "frames", 30)), 1, 300);
         int warmup = std::clamp(static_cast<int>(GetNum(args, "warmup_frames", 2)), 0, 20);
+        const bool explicit_prof = GetBool(args, "explicit_profiling", false);
+        const bool include_encoders = GetBool(args, "include_encoders", true);
         void* layer = window_ ? window_->GetNativeHandle() : nullptr;
+
+        ScopedExplicitGpuProfiling prof_guard(renderer_->Device(), explicit_prof);
 
         for (int i = 0; i < warmup; ++i) {
             FrameMetrics fm{};
@@ -3922,6 +4043,8 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         statsOf(gpu_ms_list, avg_gpu, min_gpu, p95_gpu, p99_gpu, max_gpu);
         double fps = (avg_cpu > 1e-4) ? (1000.0 / avg_cpu) : 0.0;
 
+        const GpuFrameTimingSummary timing_sum = renderer_->Device() ? renderer_->Device()->LastFrameTimingSummary() : GpuFrameTimingSummary{};
+        auto passes = renderer_->Device() ? renderer_->Device()->LastPassTimings() : std::vector<PassTimingEntry>{};
         std::ostringstream ss;
         ss << "{\"ok\":true,\"frames\":" << frames
            << ",\"avg_cpu_ms\":" << avg_cpu
@@ -3954,13 +4077,15 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"triangles\":" << last.triangles
            << ",\"rss_mb\":" << last.rss_mb
            << ",\"gpu_mb\":" << last.gpu_mb
-           << ",\"passes\":[";
-        auto passes = renderer_->Device() ? renderer_->Device()->LastPassTimings() : std::vector<PassTimingEntry>{};
+           << ",\"timing_source\":\"" << GpuPassTimingSourceName(timing_sum.source)
+           << "\",\"timing_coverage\":\"" << GpuPassTimingCoverageName(timing_sum.coverage)
+           << "\",\"explicit_profiling_active\":" << (timing_sum.explicit_profiling_active ? "true" : "false")
+           << ",\"timing_summary\":";
+        AppendFrameTimingSummaryJson(ss, timing_sum);
+        ss << ",\"passes\":[";
         for (size_t i = 0; i < passes.size(); ++i) {
             if (i > 0) ss << ",";
-            ss << "{\"name\":\"" << EscapeJsonStr(passes[i].name)
-               << "\",\"cpu_ms\":" << passes[i].cpu_ms
-               << ",\"gpu_ms\":" << passes[i].gpu_ms << "}";
+            AppendPassTimingJson(ss, passes[i], include_encoders);
         }
         ss << "]}";
         return ss.str();
@@ -3996,13 +4121,18 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
 
     // 78. profiler_pass_breakdown
     if (tool_name == "profiler_pass_breakdown") {
-        const bool render_fresh = GetBool(args, "render_fresh_frame", false);
+        const bool explicit_prof = GetBool(args, "explicit_profiling", false);
+        const bool render_fresh = GetBool(args, "render_fresh_frame", false) || explicit_prof;
+        const bool include_encoders = GetBool(args, "include_encoders", explicit_prof);
         if (render_fresh && renderer_ready_ && renderer_ && world_) {
+            ScopedExplicitGpuProfiling prof_guard(renderer_->Device(), explicit_prof);
             FrameMetrics fm{};
             renderer_->RenderWorld(world_, hud_, window_ ? window_->GetNativeHandle() : nullptr, fm);
+            if (renderer_->Device()) renderer_->Device()->WaitForGpuPassTimings();
             last_metrics_ = fm;
         }
         auto passes = (renderer_ && renderer_->Device()) ? renderer_->Device()->LastPassTimings() : std::vector<PassTimingEntry>{};
+        const GpuFrameTimingSummary timing_sum = (renderer_ && renderer_->Device()) ? renderer_->Device()->LastFrameTimingSummary() : GpuFrameTimingSummary{};
         const auto anim_hist = GetSkinnedAnimThrottleHistogram();
         const GpuIndirectStats gpu_ind = (renderer_ && renderer_->Device()) ? renderer_->Device()->LastGpuDrivenStats() : GpuIndirectStats{};
         const GpuRvtStats rvt_st = renderer_ ? renderer_->GetLastRvtStats() : GpuRvtStats{};
@@ -4056,12 +4186,15 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"tiles_baked\":" << rvt_st.tiles_baked
            << ",\"tiles_resident\":" << rvt_st.tiles_resident
            << ",\"tiles_evicted\":" << rvt_st.tiles_evicted << "}"
-           << ",\"passes\":[";
+           << ",\"timing_source\":\"" << GpuPassTimingSourceName(timing_sum.source)
+           << "\",\"timing_coverage\":\"" << GpuPassTimingCoverageName(timing_sum.coverage)
+           << "\",\"explicit_profiling_active\":" << (timing_sum.explicit_profiling_active ? "true" : "false")
+           << ",\"timing_summary\":";
+        AppendFrameTimingSummaryJson(ss, timing_sum);
+        ss << ",\"passes\":[";
         for (size_t i = 0; i < passes.size(); ++i) {
             if (i > 0) ss << ",";
-            ss << "{\"name\":\"" << EscapeJsonStr(passes[i].name)
-               << "\",\"cpu_ms\":" << passes[i].cpu_ms
-               << ",\"gpu_ms\":" << passes[i].gpu_ms << "}";
+            AppendPassTimingJson(ss, passes[i], include_encoders);
         }
         ss << "],\"audio\":{\"active_voices\":" << AudioEngine::Get().ActiveVoiceCount()
            << ",\"realtime_running\":" << (AudioEngine::Get().IsOutputDeviceRunning() ? "true" : "false") << "}"
@@ -4508,22 +4641,31 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
     // 77. profile_gpu_passes
     if (tool_name == "profile_gpu_passes") {
         if (!renderer_ready_ || !renderer_ || !renderer_->Device()) return fail("Renderer not initialized");
-        if (GetBool(args, "render_fresh_frame", false)) {
+        const bool explicit_prof = GetBool(args, "explicit_profiling", false);
+        const bool render_fresh = GetBool(args, "render_fresh_frame", false) || explicit_prof;
+        const bool include_encoders = GetBool(args, "include_encoders", true);
+        if (render_fresh) {
+            ScopedExplicitGpuProfiling prof_guard(renderer_->Device(), explicit_prof);
             void* layer = window_ ? window_->GetNativeHandle() : nullptr;
             FrameMetrics fm{};
             renderer_->RenderWorld(world_, hud_, layer, fm);
+            renderer_->Device()->WaitForGpuPassTimings();
             last_metrics_ = fm;
         }
         auto timings = renderer_->Device()->LastPassTimings();
+        const GpuFrameTimingSummary timing_sum = renderer_->Device()->LastFrameTimingSummary();
         std::ostringstream ss;
         ss << "{\"ok\":true,\"last_frame_gpu_ms\":" << renderer_->Device()->LastFrameGpuMs()
            << ",\"render_ms\":" << last_metrics_.render_ms
-           << ",\"passes\":[";
+           << ",\"timing_source\":\"" << GpuPassTimingSourceName(timing_sum.source)
+           << "\",\"timing_coverage\":\"" << GpuPassTimingCoverageName(timing_sum.coverage)
+           << "\",\"explicit_profiling_active\":" << (timing_sum.explicit_profiling_active ? "true" : "false")
+           << ",\"timing_summary\":";
+        AppendFrameTimingSummaryJson(ss, timing_sum);
+        ss << ",\"passes\":[";
         for (size_t i = 0; i < timings.size(); ++i) {
             if (i > 0) ss << ",";
-            ss << "{\"name\":\"" << EscapeJsonStr(timings[i].name)
-               << "\",\"cpu_ms\":" << timings[i].cpu_ms
-               << ",\"gpu_ms\":" << timings[i].gpu_ms << "}";
+            AppendPassTimingJson(ss, timings[i], include_encoders);
         }
         ss << "]}";
         return ss.str();
@@ -7665,10 +7807,10 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"hot_reload_poll","description":"Poll watched files/directories via mtime + BLAKE3 content hash and hot-reload changed GPU shaders live.","inputSchema":{"type":"object","properties":{"watch_path":{"type":"string"},"force_reload_shaders":{"type":"boolean"}}}},
     {"name":"project_package","description":"Resolve fresh runtime modules and bundle a project into a standalone package directory with launcher, runtime binaries, full shader dependencies, IoStore (.utoc/.ucas) archive, and verified BLAKE3 manifest.","inputSchema":{"type":"object","required":["uproject_path","output_dir"],"properties":{"uproject_path":{"type":"string"},"output_dir":{"type":"string"},"module_dir":{"type":"string"},"build_iostore":{"type":"boolean"},"compress_iostore":{"type":"boolean"},"create_app_bundle":{"type":"boolean"},"max_content_files":{"type":"integer"},"max_content_file_bytes":{"type":"integer"}}}},
     {"name":"introspect_runtime","description":"Inspect live world actors/components, world light inventory (directional, point, spot, rect, sky, total) and visibility/limit-filtered active_render_lights, Blueprint runtimes, VioScript natives, and RHI hardware capabilities (MetalFX, Hardware RT, Indirect Draw, Mesh Shaders, PSO cache).","inputSchema":{"type":"object","properties":{}}},
-    {"name":"render_hardware_benchmark","description":"Render N frames and report avg/min/p95 CPU ms, hardware GPU ms, FPS, draw/triangle counts, VRAM/RSS, and per-pass timings.","inputSchema":{"type":"object","properties":{"frames":{"type":"integer"},"warmup_frames":{"type":"integer"}}}},
+    {"name":"render_hardware_benchmark","description":"Render N frames and report avg/min/p95 CPU ms, hardware GPU ms, FPS, draw/triangle counts, VRAM/RSS, and source/coverage-annotated per-pass GPU stage timings.","inputSchema":{"type":"object","properties":{"frames":{"type":"integer"},"warmup_frames":{"type":"integer"},"explicit_profiling":{"type":"boolean"},"include_encoders":{"type":"boolean"}}}},
     {"name":"hot_reload_module","description":"Live C++ game-module hot-reload: stage UUIDv7 copy, refresh UClass factories, and migrate live actors preserving UUIDv7 ObjectIds.","inputSchema":{"type":"object","required":["module_lib_path"],"properties":{"module_lib_path":{"type":"string"},"migrate_actors":{"type":"boolean"}}}},
     {"name":"profiler_export_trace","description":"Export Perfetto / chrome://tracing JSON flamegraph with CPU spans, GPU pass spans, and RSS/VRAM memory counters.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},
-    {"name":"profiler_pass_breakdown","description":"Return structured per-RDG-pass CPU/GPU ms, audio voice/CoreAudio state, rigid/articulated physics counts, skeletal animation throttle histogram, and UDP net packet stats.","inputSchema":{"type":"object","properties":{"render_fresh_frame":{"type":"boolean"}}}},
+    {"name":"profiler_pass_breakdown","description":"Return structured per-RDG-pass CPU/GPU stage timings with timing source, coverage, spans, gaps, overlaps, and separate CPU-derived estimates when hardware counters are unavailable, plus audio/physics/anim/net stats.","inputSchema":{"type":"object","properties":{"render_fresh_frame":{"type":"boolean"},"explicit_profiling":{"type":"boolean"},"include_encoders":{"type":"boolean"}}}},
     {"name":"playtest_run","description":"Execute a deterministic JSON sequence of timed playtest actions (world_tick, input_key, mouse_move, actor_spawn, console_command, capture) and assertions (assert_actor, assert_visual_diff, assert_perf).","inputSchema":{"type":"object","required":["steps"],"properties":{"steps":{"type":"array"}}}},
     {"name":"project_rebuild_and_hot_reload","description":"Run incremental out-of-tree UHT + C++ module build for a .uproject and hot-reload the resulting module into the live world preserving actor UUIDv7 ObjectIds.","inputSchema":{"type":"object","properties":{"uproject_path":{"type":"string"},"migrate_actors":{"type":"boolean"}}}},
     {"name":"material_live_update_and_diff","description":"Apply scalar/vector/static-switch overrides to an actor's material (recompiling its GPU PSO live when static switches change), capture before/after PNGs, and return SSIM/PSNR visual diff metrics.","inputSchema":{"type":"object","required":["actor_id"],"properties":{"actor_id":{"type":"string"},"material_slot":{"type":"integer"},"scalars":{"type":"object"},"vectors":{"type":"object"},"static_switches":{"type":"object"},"before_path":{"type":"string"},"after_path":{"type":"string"}}}},
@@ -7677,7 +7819,7 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"replay_play","description":"Load, play, seek, or step a recorded .vioreplay stream against the live world.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"seek_time_s":{"type":"number"},"step_dt":{"type":"number"}}}},
 )",
         R"(    {"name":"replay_assert_visual","description":"Render the current live frame, compare against a reference PNG via SSIM/PSNR, and assert SSIM, frame-time, and RSS memory budgets.","inputSchema":{"type":"object","required":["reference_png_path"],"properties":{"reference_png_path":{"type":"string"},"min_ssim":{"type":"number"},"max_frame_ms":{"type":"number"},"max_rss_mb":{"type":"number"}}}},
-    {"name":"profile_gpu_passes","description":"Return live per-pass GPU/CPU timings from LastPassTimings() and hardware frame GPU ms.","inputSchema":{"type":"object","properties":{"render_fresh_frame":{"type":"boolean"}}}},
+    {"name":"profile_gpu_passes","description":"Return live per-pass GPU stage timings (vertex, fragment, compute, active union, elapsed span, gaps, overlaps), timing source, coverage, paired CPU/GPU clock calibration, and separately labeled estimates when hardware counters are unavailable.","inputSchema":{"type":"object","properties":{"render_fresh_frame":{"type":"boolean"},"explicit_profiling":{"type":"boolean"},"include_encoders":{"type":"boolean"}}}},
     {"name":"profile_memory_breakdown","description":"Return aggregated GPU VRAM memory breakdown by resource category plus process RSS MB.","inputSchema":{"type":"object","properties":{}}},
     {"name":"audio_capture_wav","description":"Capture stereo 48kHz audio from live/recent voices into a 16-bit WAV file and return RMS, peak, dominant Hz, and recent sound events.","inputSchema":{"type":"object","properties":{"duration_ms":{"type":"integer"},"out_path":{"type":"string"}}}},
     {"name":"asset_create_material","description":"Create a persistent .viomat.json PBR material asset on disk and register it in AssetRegistry.","inputSchema":{"type":"object","required":["asset_path"],"properties":{"asset_path":{"type":"string"},"base_color":{"type":"array","items":{"type":"number"}},"roughness":{"type":"number"},"metallic":{"type":"number"},"emissive":{"type":"array","items":{"type":"number"}}}}},

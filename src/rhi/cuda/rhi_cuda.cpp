@@ -478,7 +478,14 @@ public:
         }
         double skin_ms = (FPlatformTime::Seconds() - t_skin) * 1000.0;
         if (!skin_dispatches.empty()) {
-            last_pass_timings_.push_back({"CudaSkinningCompute", skin_ms, skin_ms});
+            PassTimingEntry pe{};
+            pe.name = "CudaSkinningCompute";
+            pe.cpu_ms = skin_ms;
+            pe.gpu_ms = 0.0;
+            pe.source = EGpuPassTimingSource::Unavailable;
+            pe.coverage = EGpuPassTimingCoverage::None;
+            pe.has_measured_gpu = false;
+            last_pass_timings_.push_back(std::move(pe));
         }
 
         // 2. Build flat GPU draw descriptors referencing resident device mesh & texture pointers
@@ -639,13 +646,43 @@ public:
         cudaStreamSynchronize(stream_);
 
         float gpu_ms = 0.0f;
-        if (ev_start_ && ev_end_) cudaEventElapsedTime(&gpu_ms, ev_start_, ev_end_);
+        const bool has_cuda_ev = (ev_start_ && ev_end_);
+        if (has_cuda_ev) cudaEventElapsedTime(&gpu_ms, ev_start_, ev_end_);
         last_frame_gpu_ms_ = static_cast<double>(gpu_ms);
         double cpu_ms = (FPlatformTime::Seconds() - t_all) * 1000.0;
-        last_pass_timings_.push_back({"CudaDirectVisBufPbr", cpu_ms, last_frame_gpu_ms_});
-        if (!hud_quads.empty()) {
-            last_pass_timings_.push_back({"CudaDirectHud", 0.0, 0.0});
+        {
+            PassTimingEntry pe{};
+            pe.name = "CudaDirectVisBufPbr";
+            pe.cpu_ms = cpu_ms;
+            pe.gpu_ms = has_cuda_ev ? last_frame_gpu_ms_ : 0.0;
+            pe.source = has_cuda_ev ? EGpuPassTimingSource::HardwarePassTimestamps : EGpuPassTimingSource::Unavailable;
+            pe.coverage = has_cuda_ev ? EGpuPassTimingCoverage::Full : EGpuPassTimingCoverage::None;
+            pe.has_measured_gpu = has_cuda_ev;
+            pe.has_span = has_cuda_ev;
+            pe.gpu_active_ms = pe.gpu_ms;
+            pe.gpu_span_ms = pe.gpu_ms;
+            pe.encoders_total = 1u;
+            pe.encoders_sampled = has_cuda_ev ? 1u : 0u;
+            pe.encoders_complete = has_cuda_ev ? 1u : 0u;
+            last_pass_timings_.push_back(std::move(pe));
         }
+        if (!hud_quads.empty()) {
+            PassTimingEntry pe{};
+            pe.name = "CudaDirectHud";
+            pe.source = EGpuPassTimingSource::NoGpuWork;
+            pe.coverage = EGpuPassTimingCoverage::None;
+            last_pass_timings_.push_back(std::move(pe));
+        }
+        last_frame_timing_summary_ = GpuFrameTimingSummary{};
+        last_frame_timing_summary_.source = has_cuda_ev ? EGpuPassTimingSource::HardwarePassTimestamps : EGpuPassTimingSource::Unavailable;
+        last_frame_timing_summary_.coverage = has_cuda_ev ? EGpuPassTimingCoverage::Full : EGpuPassTimingCoverage::None;
+        last_frame_timing_summary_.has_command_buffer_gpu_ms = has_cuda_ev && (last_frame_gpu_ms_ > 0.0);
+        last_frame_timing_summary_.command_buffer_gpu_ms = last_frame_gpu_ms_;
+        last_frame_timing_summary_.clock_calibration.method = has_cuda_ev ? "cuda_events" : "none";
+        last_frame_timing_summary_.clock_calibration.valid = has_cuda_ev;
+        last_frame_timing_summary_.encoders_total = 1u;
+        last_frame_timing_summary_.encoders_sampled = has_cuda_ev ? 1u : 0u;
+        last_frame_timing_summary_.encoders_complete = has_cuda_ev ? 1u : 0u;
 
 #ifdef _WIN32
         if (!headless_ && drawable_layer && rc == 0) {
@@ -659,6 +696,10 @@ public:
 
     std::vector<PassTimingEntry> LastPassTimings() const override {
         return last_pass_timings_;
+    }
+
+    GpuFrameTimingSummary LastFrameTimingSummary() const override {
+        return last_frame_timing_summary_;
     }
 
     double LastFrameGpuMs() const override { return last_frame_gpu_ms_; }
@@ -850,6 +891,7 @@ private:
     std::unordered_map<Uuid7, CudaSkinBuf> skinned_assets_;
     std::unordered_map<Uuid7, CudaTexBuf> textures_;
     std::vector<PassTimingEntry> last_pass_timings_;
+    GpuFrameTimingSummary last_frame_timing_summary_{};
     uint64_t allocated_gpu_bytes_ = 0;
     double last_frame_gpu_ms_ = 0.0;
     int width_ = 1280;

@@ -138,6 +138,8 @@ struct ConsoleManagerState {
         regInt("r.VolumetricClouds", 1);
         regInt("r.ScreenPercentage", 100);
         regInt("r.MetalFX", 1);
+        regInt("r.GpuTimestampCounters", 1);
+        regInt("r.GpuPassProfiling", 0);
         regInt("r.ShaderPrewarmAsync", 1);
         regInt("r.VioVisBuf", 0);
         regInt("r.VioGI.SparseBricks", 1);

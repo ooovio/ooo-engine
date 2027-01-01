@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -688,9 +690,27 @@ public:
             submitted_frame_seq_ = 0u;
             completed_frame_seq_.store(0u, std::memory_order_relaxed);
 
-            // Issue #65: Probe hardware GPU timestamp counter set for real per-pass GPU timings
+            // Issue #65/#112: Probe hardware GPU timestamp counter set & baseline paired CPU/GPU clocks
             timestamp_counter_set_ = nil;
             supports_stage_timestamps_ = false;
+            gpu_timestamp_counters_enabled_ = true;
+            explicit_gpu_profiling_ = false;
+            init_cal_cpu0_ = 0u;
+            init_cal_gpu0_ = 0u;
+            cached_cal_cpu0_ = 0u;
+            cached_cal_cpu1_ = 0u;
+            cached_cal_gpu0_ = 0u;
+            cached_cal_gpu1_ = 0u;
+            has_clock_calibration_ = false;
+            last_clock_cal_time_s_ = 0.0;
+            last_resolved_timing_seq_ = 0u;
+            last_frame_timing_summary_ = GpuFrameTimingSummary{};
+            if (@available(macOS 10.15, *)) {
+                MTLTimestamp c0 = 0, g0 = 0;
+                [device_ sampleTimestamps:&c0 gpuTimestamp:&g0];
+                init_cal_cpu0_ = static_cast<uint64_t>(c0);
+                init_cal_gpu0_ = static_cast<uint64_t>(g0);
+            }
             if (@available(macOS 11.0, *)) {
                 if ([device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
                     for (id<MTLCounterSet> cs in [device_ counterSets]) {
@@ -1086,6 +1106,16 @@ public:
             dummy_rvt_pt_tex_ = nil;
             mpc_uniforms_buf_ = nil;
             last_pass_timings_.clear();
+            last_frame_timing_summary_ = GpuFrameTimingSummary{};
+            last_resolved_timing_seq_ = 0u;
+            init_cal_cpu0_ = 0u;
+            init_cal_gpu0_ = 0u;
+            cached_cal_cpu0_ = 0u;
+            cached_cal_cpu1_ = 0u;
+            cached_cal_gpu0_ = 0u;
+            cached_cal_gpu1_ = 0u;
+            has_clock_calibration_ = false;
+            last_clock_cal_time_s_ = 0.0;
             for (uint32_t s = 0u; s < kMaxFramesInFlight; ++s) {
                 frame_slots_[s] = FrameRingSlot{};
             }
@@ -1703,6 +1733,32 @@ public:
         EnsureFrame0Synced();
         std::lock_guard<std::mutex> lk(stats_mutex_);
         return last_pass_timings_;
+    }
+
+    GpuFrameTimingSummary LastFrameTimingSummary() const override {
+        EnsureFrame0Synced();
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        return last_frame_timing_summary_;
+    }
+
+    void SetGpuTimestampCountersEnabled(bool enabled) override {
+        gpu_timestamp_counters_enabled_ = enabled;
+    }
+
+    bool AreGpuTimestampCountersEnabled() const override {
+        return supports_stage_timestamps_ && gpu_timestamp_counters_enabled_;
+    }
+
+    void SetExplicitGpuProfiling(bool enabled) override {
+        explicit_gpu_profiling_ = enabled;
+    }
+
+    bool IsExplicitGpuProfilingEnabled() const override {
+        return explicit_gpu_profiling_;
+    }
+
+    void WaitForGpuPassTimings() override {
+        DrainInFlightFrames();
     }
 
     uint64_t AllocatedGpuBytes() const override { return allocated_gpu_bytes_; }
@@ -3177,58 +3233,67 @@ public:
             }
             std::memcpy([frame_cb contents], &frame, sizeof(frame));
 
-            // Issue #65: Hardware MTLCounterSampleBuffer pass timestamp recording
-            struct PassSampleRec {
-                std::string name;
-                double cpu_ms = 0.0;
-                uint32_t first_sample = 0xFFFFFFFFu;
-                uint32_t last_sample = 0xFFFFFFFFu;
-            };
-            auto pass_recs = std::make_shared<std::vector<PassSampleRec>>();
+            // Issue #65/#112: Hardware MTLCounterSampleBuffer 4-boundary render + compute pass timestamp recording
+            auto pass_recs = std::make_shared<std::vector<GpuRawPassTimingSpec>>();
             pass_recs->reserve(24);
             uint32_t next_sample_idx = 0u;
-            uint32_t cur_pass_first = 0xFFFFFFFFu;
-            uint32_t cur_pass_last = 0xFFFFFFFFu;
+            std::vector<GpuRawEncoderSampleSpec> cur_pass_encoders;
+            cur_pass_encoders.reserve(8);
+            const bool collect_counters = supports_stage_timestamps_ && gpu_timestamp_counters_enabled_ && (slot.counter_buf != nil);
+            const bool explicit_prof = explicit_gpu_profiling_;
             auto beginPassTiming = [&]() {
-                cur_pass_first = 0xFFFFFFFFu;
-                cur_pass_last = 0xFFFFFFFFu;
+                cur_pass_encoders.clear();
                 return FPlatformTime::Seconds();
             };
             auto attachRenderTimestamps = [&](MTLRenderPassDescriptor* rpd) {
+                GpuRawEncoderSampleSpec spec{};
+                spec.kind = EGpuEncoderKind::Render;
                 if (@available(macOS 11.0, *)) {
-                    if (supports_stage_timestamps_ && slot.counter_buf && next_sample_idx + 2u <= kMaxCounterSamples) {
-                        uint32_t s0 = next_sample_idx++;
-                        uint32_t s1 = next_sample_idx++;
+                    if (collect_counters && next_sample_idx + 4u <= kMaxCounterSamples) {
+                        const uint32_t s0 = next_sample_idx++;
+                        const uint32_t s1 = next_sample_idx++;
+                        const uint32_t s2 = next_sample_idx++;
+                        const uint32_t s3 = next_sample_idx++;
                         rpd.sampleBufferAttachments[0].sampleBuffer = slot.counter_buf;
                         rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = s0;
-                        rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
-                        rpd.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
-                        rpd.sampleBufferAttachments[0].endOfFragmentSampleIndex = s1;
-                        if (cur_pass_first == 0xFFFFFFFFu) cur_pass_first = s0;
-                        cur_pass_last = s1;
+                        rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = s1;
+                        rpd.sampleBufferAttachments[0].startOfFragmentSampleIndex = s2;
+                        rpd.sampleBufferAttachments[0].endOfFragmentSampleIndex = s3;
+                        spec.s0 = s0;
+                        spec.s1 = s1;
+                        spec.s2 = s2;
+                        spec.s3 = s3;
                     }
                 }
+                cur_pass_encoders.push_back(spec);
             };
             auto newComputeEncoder = [&](id<MTLCommandBuffer> cmd) -> id<MTLComputeCommandEncoder> {
+                GpuRawEncoderSampleSpec spec{};
+                spec.kind = EGpuEncoderKind::Compute;
                 if (@available(macOS 11.0, *)) {
-                    if (supports_stage_timestamps_ && slot.counter_buf && next_sample_idx + 2u <= kMaxCounterSamples) {
-                        uint32_t s0 = next_sample_idx++;
-                        uint32_t s1 = next_sample_idx++;
+                    if (collect_counters && next_sample_idx + 2u <= kMaxCounterSamples) {
+                        const uint32_t s0 = next_sample_idx++;
+                        const uint32_t s1 = next_sample_idx++;
                         MTLComputePassDescriptor* cpd = [MTLComputePassDescriptor computePassDescriptor];
                         cpd.sampleBufferAttachments[0].sampleBuffer = slot.counter_buf;
                         cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = s0;
                         cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = s1;
-                        if (cur_pass_first == 0xFFFFFFFFu) cur_pass_first = s0;
-                        cur_pass_last = s1;
+                        spec.s0 = s0;
+                        spec.s1 = s1;
+                        cur_pass_encoders.push_back(spec);
                         return [cmd computeCommandEncoderWithDescriptor:cpd];
                     }
                 }
+                cur_pass_encoders.push_back(spec);
                 return [cmd computeCommandEncoder];
             };
             auto markPass = [&](const char* name, double t_start) {
-                pass_recs->push_back({name, (FPlatformTime::Seconds() - t_start) * 1000.0, cur_pass_first, cur_pass_last});
-                cur_pass_first = 0xFFFFFFFFu;
-                cur_pass_last = 0xFFFFFFFFu;
+                GpuRawPassTimingSpec rec{};
+                rec.name = name ? name : "";
+                rec.cpu_ms = (FPlatformTime::Seconds() - t_start) * 1000.0;
+                rec.encoders = cur_pass_encoders;
+                pass_recs->push_back(std::move(rec));
+                cur_pass_encoders.clear();
             };
 
             GpuIndirectStats frame_gpu_driven_stats{};
@@ -3832,7 +3897,7 @@ public:
                         ppd.depthAttachment.loadAction = MTLLoadActionClear;
                         ppd.depthAttachment.storeAction = MTLStoreActionStore;
                         ppd.depthAttachment.clearDepth = 1.0;
-                        if (face == 0u || face == 5u) attachRenderTimestamps(ppd);
+                        attachRenderTimestamps(ppd);
 
                         id<MTLRenderCommandEncoder> penc = [cb renderCommandEncoderWithDescriptor:ppd];
                         id<MTLRenderPipelineState> curPPSO = nil;
@@ -6101,25 +6166,75 @@ public:
                 [cb presentDrawable:drawable];
             }
 
-            // Publish provisional pass list immediately so callers see active pass names before async GPU completion
+            // Publish pending placeholder ONLY before the first GPU frame completes (never splice stale GPU times onto new CPU times)
             {
                 std::lock_guard<std::mutex> lk(stats_mutex_);
-                std::unordered_map<std::string, double> prev_gpu_by_name;
-                for (const auto& pt : last_pass_timings_) prev_gpu_by_name[pt.name] = pt.gpu_ms;
-                last_pass_timings_.clear();
-                last_pass_timings_.reserve(pass_recs->size());
-                for (const auto& r : *pass_recs) {
-                    auto it = prev_gpu_by_name.find(r.name);
-                    last_pass_timings_.push_back({r.name, r.cpu_ms, (it != prev_gpu_by_name.end()) ? it->second : 0.0});
+                if (last_resolved_timing_seq_ == 0u) {
+                    last_pass_timings_.clear();
+                    last_pass_timings_.reserve(pass_recs->size());
+                    uint32_t total_encs = 0u;
+                    for (const auto& r : *pass_recs) {
+                        PassTimingEntry pe{};
+                        pe.name = r.name;
+                        pe.cpu_ms = r.cpu_ms;
+                        pe.gpu_ms = 0.0;
+                        pe.encoders_total = static_cast<uint32_t>(r.encoders.size());
+                        for (const auto& e : r.encoders) {
+                            if (e.kind == EGpuEncoderKind::Render) pe.render_encoders++;
+                            else pe.compute_encoders++;
+                        }
+                        pe.source = pe.encoders_total == 0u ? EGpuPassTimingSource::NoGpuWork : EGpuPassTimingSource::Unavailable;
+                        pe.coverage = EGpuPassTimingCoverage::None;
+                        total_encs += pe.encoders_total;
+                        last_pass_timings_.push_back(std::move(pe));
+                    }
+                    last_frame_timing_summary_ = GpuFrameTimingSummary{};
+                    last_frame_timing_summary_.frame_sequence = this_frame_seq;
+                    last_frame_timing_summary_.source = EGpuPassTimingSource::Unavailable;
+                    last_frame_timing_summary_.coverage = EGpuPassTimingCoverage::None;
+                    last_frame_timing_summary_.explicit_profiling_active = explicit_prof;
+                    last_frame_timing_summary_.stage_boundary_counters_supported = supports_stage_timestamps_;
+                    last_frame_timing_summary_.stage_boundary_counters_enabled = collect_counters;
+                    last_frame_timing_summary_.pending_gpu_completion = true;
+                    last_frame_timing_summary_.encoders_total = total_encs;
+                }
+            }
+
+            // Paired CPU/GPU clock calibration: always bracket on explicit profiling, frame 0, or >=50ms cadence
+            bool sampled_pre_cal = false;
+            uint64_t cb_cpu0 = 0u;
+            uint64_t cb_gpu0 = 0u;
+            if (collect_counters) {
+                bool need_cal = explicit_prof;
+                if (!need_cal) {
+                    std::lock_guard<std::mutex> lk(stats_mutex_);
+                    const double now_s = FPlatformTime::Seconds();
+                    need_cal = !has_clock_calibration_ || ((now_s - last_clock_cal_time_s_) >= 0.05);
+                }
+                if (need_cal) {
+                    if (@available(macOS 10.15, *)) {
+                        MTLTimestamp c0 = 0, g0 = 0;
+                        [device_ sampleTimestamps:&c0 gpuTimestamp:&g0];
+                        cb_cpu0 = static_cast<uint64_t>(c0);
+                        cb_gpu0 = static_cast<uint64_t>(g0);
+                        sampled_pre_cal = (cb_cpu0 > 0u && cb_gpu0 > 0u);
+                    }
                 }
             }
 
             // Capture per-slot handles for async GPU completion handler (zero CPU/GPU stall!)
+            id<MTLDevice> cap_device = device_;
             id<MTLBuffer> cap_ind_counts = (frame_gpu_driven_stats.indirect_submitted > 0u) ? slot.indirect_counts_buf : nil;
             id<MTLBuffer> cap_vb_counters = visbuf_ran ? slot.visbuf_task_counters_buf : nil;
             id<MTLBuffer> cap_vb_stats = visbuf_ran ? slot.visbuf_stats_buf : nil;
-            id<MTLCounterSampleBuffer> cap_counter_buf = (supports_stage_timestamps_ && next_sample_idx > 0u) ? slot.counter_buf : nil;
+            id<MTLCounterSampleBuffer> cap_counter_buf = (collect_counters && next_sample_idx > 0u) ? slot.counter_buf : nil;
             const uint32_t cap_sample_count = next_sample_idx;
+            const bool cap_supports_stage_ts = supports_stage_timestamps_;
+            const bool cap_counters_enabled = collect_counters;
+            const bool cap_explicit_prof = explicit_prof;
+            const bool cap_sampled_pre_cal = sampled_pre_cal;
+            const uint64_t cap_cb_cpu0 = cb_cpu0;
+            const uint64_t cap_cb_gpu0 = cb_gpu0;
             const uint32_t cap_vb_total_meshlets = frame_vb_total_meshlets;
             dispatch_semaphore_t cap_sem = in_flight_sem_;
             MetalRHIDevice* self_ptr = this;
@@ -6167,49 +6282,78 @@ public:
                     if (g1 > g0) total_gpu_ms = (g1 - g0) * 1000.0;
                 }
 
-                std::vector<PassTimingEntry> resolved_timings;
-                resolved_timings.reserve(pass_recs->size());
-                bool used_hw_counters = false;
+                uint64_t cal_cpu0 = 0u, cal_cpu1 = 0u, cal_gpu0 = 0u, cal_gpu1 = 0u;
+                if (cap_counters_enabled) {
+                    if (cap_sampled_pre_cal && cap_device) {
+                        if (@available(macOS 10.15, *)) {
+                            MTLTimestamp c1 = 0, g1 = 0;
+                            [cap_device sampleTimestamps:&c1 gpuTimestamp:&g1];
+                            const uint64_t cb_cpu1 = static_cast<uint64_t>(c1);
+                            const uint64_t cb_gpu1 = static_cast<uint64_t>(g1);
+                            if (cb_gpu1 > cap_cb_gpu0 && cb_cpu1 > cap_cb_cpu0 && (cb_cpu1 - cap_cb_cpu0) >= 1000000ULL) {
+                                cal_cpu0 = cap_cb_cpu0; cal_cpu1 = cb_cpu1;
+                                cal_gpu0 = cap_cb_gpu0; cal_gpu1 = cb_gpu1;
+                            } else if (self_ptr->init_cal_gpu0_ > 0u && self_ptr->init_cal_cpu0_ > 0u &&
+                                       cb_gpu1 > self_ptr->init_cal_gpu0_ && cb_cpu1 > self_ptr->init_cal_cpu0_) {
+                                cal_cpu0 = self_ptr->init_cal_cpu0_; cal_cpu1 = cb_cpu1;
+                                cal_gpu0 = self_ptr->init_cal_gpu0_; cal_gpu1 = cb_gpu1;
+                            } else if (cb_gpu1 > cap_cb_gpu0 && cb_cpu1 > cap_cb_cpu0) {
+                                cal_cpu0 = cap_cb_cpu0; cal_cpu1 = cb_cpu1;
+                                cal_gpu0 = cap_cb_gpu0; cal_gpu1 = cb_gpu1;
+                            }
+                        }
+                        if (cal_gpu1 > cal_gpu0 && cal_cpu1 > cal_cpu0) {
+                            std::lock_guard<std::mutex> lk(self_ptr->stats_mutex_);
+                            self_ptr->cached_cal_cpu0_ = cal_cpu0;
+                            self_ptr->cached_cal_cpu1_ = cal_cpu1;
+                            self_ptr->cached_cal_gpu0_ = cal_gpu0;
+                            self_ptr->cached_cal_gpu1_ = cal_gpu1;
+                            self_ptr->has_clock_calibration_ = true;
+                            self_ptr->last_clock_cal_time_s_ = FPlatformTime::Seconds();
+                        }
+                    } else {
+                        std::lock_guard<std::mutex> lk(self_ptr->stats_mutex_);
+                        if (self_ptr->has_clock_calibration_) {
+                            cal_cpu0 = self_ptr->cached_cal_cpu0_;
+                            cal_cpu1 = self_ptr->cached_cal_cpu1_;
+                            cal_gpu0 = self_ptr->cached_cal_gpu0_;
+                            cal_gpu1 = self_ptr->cached_cal_gpu1_;
+                        }
+                    }
+                }
+
+                std::vector<uint64_t> raw_ts;
                 if (@available(macOS 11.0, *)) {
-                    if (cap_counter_buf && cap_sample_count >= 2u && total_gpu_ms > 0.0) {
+                    if (cap_counter_buf && cap_sample_count > 0u) {
                         NSData* raw = [cap_counter_buf resolveCounterRange:NSMakeRange(0, cap_sample_count)];
                         if (raw && raw.length >= cap_sample_count * sizeof(MTLCounterResultTimestamp)) {
                             const auto* ts = reinterpret_cast<const MTLCounterResultTimestamp*>(raw.bytes);
-                            uint64_t min_ts = UINT64_MAX;
-                            uint64_t max_ts = 0ULL;
+                            raw_ts.resize(cap_sample_count, kGpuCounterErrorValue);
                             for (uint32_t i = 0u; i < cap_sample_count; ++i) {
-                                if (ts[i].timestamp != MTLCounterErrorValue && ts[i].timestamp > 0ULL) {
-                                    min_ts = std::min(min_ts, ts[i].timestamp);
-                                    max_ts = std::max(max_ts, ts[i].timestamp);
-                                }
-                            }
-                            if (max_ts > min_ts) {
-                                const double ms_per_tick = total_gpu_ms / static_cast<double>(max_ts - min_ts);
-                                for (const auto& r : *pass_recs) {
-                                    double p_gpu_ms = 0.0;
-                                    if (r.first_sample < cap_sample_count && r.last_sample < cap_sample_count) {
-                                        uint64_t t0 = ts[r.first_sample].timestamp;
-                                        uint64_t t1 = ts[r.last_sample].timestamp;
-                                        if (t0 != MTLCounterErrorValue && t1 != MTLCounterErrorValue && t1 >= t0) {
-                                            p_gpu_ms = static_cast<double>(t1 - t0) * ms_per_tick;
-                                        }
-                                    }
-                                    resolved_timings.push_back({r.name, r.cpu_ms, p_gpu_ms});
-                                }
-                                used_hw_counters = true;
+                                raw_ts[i] = (ts[i].timestamp == MTLCounterErrorValue) ? kGpuCounterErrorValue : static_cast<uint64_t>(ts[i].timestamp);
                             }
                         }
                     }
                 }
-                if (!used_hw_counters) {
-                    double cpu_total = 0.0;
-                    for (const auto& r : *pass_recs) cpu_total += r.cpu_ms;
-                    for (const auto& r : *pass_recs) {
-                        double p_gpu_ms = (cpu_total > 1e-6 && total_gpu_ms > 0.0)
-                            ? (total_gpu_ms * (r.cpu_ms / cpu_total)) : 0.0;
-                        resolved_timings.push_back({r.name, r.cpu_ms, p_gpu_ms});
-                    }
-                }
+
+                GpuStageTimingResolveInput resolve_in{};
+                resolve_in.frame_sequence = this_frame_seq;
+                resolve_in.stage_counters_supported = cap_supports_stage_ts;
+                resolve_in.stage_counters_enabled = cap_counters_enabled;
+                resolve_in.explicit_profiling_active = cap_explicit_prof;
+                resolve_in.has_command_buffer_gpu_ms = (total_gpu_ms > 0.0);
+                resolve_in.command_buffer_gpu_ms = total_gpu_ms;
+                resolve_in.cpu_start_ns = cal_cpu0;
+                resolve_in.cpu_end_ns = cal_cpu1;
+                resolve_in.gpu_start_ticks = cal_gpu0;
+                resolve_in.gpu_end_ticks = cal_gpu1;
+                resolve_in.raw_timestamps = raw_ts.empty() ? nullptr : raw_ts.data();
+                resolve_in.raw_timestamp_count = static_cast<uint32_t>(raw_ts.size());
+                resolve_in.passes = *pass_recs;
+
+                std::vector<PassTimingEntry> resolved_timings;
+                GpuFrameTimingSummary resolved_summary{};
+                ResolveGpuStagePassTimings(resolve_in, resolved_timings, resolved_summary);
 
                 {
                     std::lock_guard<std::mutex> lk(self_ptr->stats_mutex_);
@@ -6218,14 +6362,18 @@ public:
                     while (self_ptr->completed_gpu_frames_.size() > 512u) {
                         self_ptr->completed_gpu_frames_.pop_front();
                     }
-                    self_ptr->last_pass_timings_ = std::move(resolved_timings);
+                    if (this_frame_seq >= self_ptr->last_resolved_timing_seq_) {
+                        self_ptr->last_resolved_timing_seq_ = this_frame_seq;
+                        self_ptr->last_pass_timings_ = std::move(resolved_timings);
+                        self_ptr->last_frame_timing_summary_ = std::move(resolved_summary);
+                    }
                     self_ptr->last_gpu_driven_stats_ = done_ind;
                     self_ptr->last_visbuf_stats_ = done_vb;
+                    uint64_t cur_seq = self_ptr->completed_frame_seq_.load(std::memory_order_relaxed);
+                    while (cur_seq < this_frame_seq &&
+                           !self_ptr->completed_frame_seq_.compare_exchange_weak(cur_seq, this_frame_seq, std::memory_order_release)) {}
                 }
-                // Advance completed_frame_seq_ monotonically
-                uint64_t cur_seq = self_ptr->completed_frame_seq_.load(std::memory_order_relaxed);
-                while (cur_seq < this_frame_seq &&
-                       !self_ptr->completed_frame_seq_.compare_exchange_weak(cur_seq, this_frame_seq, std::memory_order_release)) {}
+                self_ptr->frame_complete_cv_.notify_all();
                 if (cap_sem) dispatch_semaphore_signal(cap_sem);
             }];
 
@@ -7050,9 +7198,14 @@ private:
 
     // Waits ONLY on frame 0 (first submitted frame before any completion handler has fired) so steady-state stays 100% stall-free
     void EnsureFrame0Synced() const {
-        if (completed_frame_seq_.load(std::memory_order_acquire) == 0u &&
-            submitted_frame_seq_ > 0u && last_submitted_cb_) {
-            [last_submitted_cb_ waitUntilCompleted];
+        if (completed_frame_seq_.load(std::memory_order_acquire) == 0u && submitted_frame_seq_ > 0u) {
+            if (last_submitted_cb_) {
+                [last_submitted_cb_ waitUntilCompleted];
+            }
+            std::unique_lock<std::mutex> lk(stats_mutex_);
+            frame_complete_cv_.wait_for(lk, std::chrono::milliseconds(2000), [&]() {
+                return completed_frame_seq_.load(std::memory_order_acquire) > 0u;
+            });
         }
     }
 
@@ -7833,7 +7986,7 @@ private:
     }
 
     static constexpr uint32_t kMaxFramesInFlight = 3u;
-    static constexpr uint32_t kMaxCounterSamples = 128u;
+    static constexpr uint32_t kMaxCounterSamples = 512u;
 
     struct FrameRingSlot {
         id<MTLBuffer> frame_cb_buf = nil;
@@ -7887,8 +8040,21 @@ private:
     uint64_t submitted_frame_seq_ = 0u;
     std::atomic<uint64_t> completed_frame_seq_{0u};
     mutable std::mutex stats_mutex_;
+    mutable std::condition_variable frame_complete_cv_;
     id<MTLCounterSet> timestamp_counter_set_ = nil;
     bool supports_stage_timestamps_ = false;
+    bool gpu_timestamp_counters_enabled_ = true;
+    bool explicit_gpu_profiling_ = false;
+    uint64_t init_cal_cpu0_ = 0u;
+    uint64_t init_cal_gpu0_ = 0u;
+    uint64_t cached_cal_cpu0_ = 0u;
+    uint64_t cached_cal_cpu1_ = 0u;
+    uint64_t cached_cal_gpu0_ = 0u;
+    uint64_t cached_cal_gpu1_ = 0u;
+    bool has_clock_calibration_ = false;
+    double last_clock_cal_time_s_ = 0.0;
+    uint64_t last_resolved_timing_seq_ = 0u;
+    GpuFrameTimingSummary last_frame_timing_summary_{};
 
     // Issue #68: Batched async staging upload encoder
     id<MTLCommandBuffer> pending_upload_cb_ = nil;

@@ -1259,6 +1259,8 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.rt_stats = {};
     cs.smoothed_gpu_ms = 0.0;
     cs.has_rendered_frame = false;
+    last_synced_ts_cvar_ = 1;
+    last_synced_prof_cvar_ = 0;
     cs.streaming_pool.Clear();
     cs.uploaded_sdf_id = Uuid7::Nil();
     cs.uploaded_probe_grid_id = Uuid7::Nil();
@@ -1268,6 +1270,8 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.frame_counter = 0;
     cs.prev_frame_tris = 0;
     cs.has_prev_vp = false;
+    last_synced_ts_cvar_ = 1;
+    last_synced_prof_cvar_ = 0;
 
     if (!device_->Initialize(width, height, headless, native_handle)) {
         last_init_error_ = device_->LastInitError();
@@ -1307,6 +1311,8 @@ void Renderer::Shutdown() {
     cs.rt_stats = {};
     cs.smoothed_gpu_ms = 0.0;
     cs.has_rendered_frame = false;
+    last_synced_ts_cvar_ = 1;
+    last_synced_prof_cvar_ = 0;
     cs.streaming_pool.Clear();
     cs.uploaded_sdf_id = Uuid7::Nil();
     cs.uploaded_probe_grid_id = Uuid7::Nil();
@@ -1547,6 +1553,376 @@ GpuRtBudget SelectRayTracingBudget(const GpuRtBudgetInput& in) {
     return b;
 }
 
+void ResolveGpuStagePassTimings(const GpuStageTimingResolveInput& in,
+                                std::vector<PassTimingEntry>& out_passes,
+                                GpuFrameTimingSummary& out_summary) {
+    out_passes.clear();
+    out_passes.reserve(in.passes.size());
+    out_summary = GpuFrameTimingSummary{};
+    out_summary.frame_sequence = in.frame_sequence;
+    out_summary.explicit_profiling_active = in.explicit_profiling_active;
+    out_summary.stage_boundary_counters_supported = in.stage_counters_supported;
+    out_summary.stage_boundary_counters_enabled = in.stage_counters_enabled;
+    out_summary.pending_gpu_completion = false;
+    out_summary.has_command_buffer_gpu_ms = in.has_command_buffer_gpu_ms && (in.command_buffer_gpu_ms > 0.0);
+    out_summary.command_buffer_gpu_ms = out_summary.has_command_buffer_gpu_ms ? in.command_buffer_gpu_ms : 0.0;
+
+    GpuClockCalibration cal{};
+    if (in.gpu_end_ticks > in.gpu_start_ticks && in.cpu_end_ns > in.cpu_start_ns) {
+        cal.valid = true;
+        cal.method = "paired_cpu_gpu_timestamps";
+        cal.cpu_start_ns = in.cpu_start_ns;
+        cal.cpu_end_ns = in.cpu_end_ns;
+        cal.gpu_start_ticks = in.gpu_start_ticks;
+        cal.gpu_end_ticks = in.gpu_end_ticks;
+        cal.ns_per_gpu_tick = static_cast<double>(in.cpu_end_ns - in.cpu_start_ns) /
+                              static_cast<double>(in.gpu_end_ticks - in.gpu_start_ticks);
+    }
+    out_summary.clock_calibration = cal;
+    const double ms_per_tick = cal.valid ? (cal.ns_per_gpu_tick * 1e-6) : 0.0;
+
+    const bool counters_usable = in.stage_counters_supported && in.stage_counters_enabled &&
+                                 cal.valid && in.raw_timestamps != nullptr && in.raw_timestamp_count > 0u;
+
+    auto readValidTs = [&](uint32_t idx, uint64_t& out_ts) -> bool {
+        if (!counters_usable || idx == kInvalidCounterSampleIndex || idx >= in.raw_timestamp_count) {
+            return false;
+        }
+        const uint64_t v = in.raw_timestamps[idx];
+        if (v == kGpuCounterErrorValue || v == 0ULL) return false;
+        out_ts = v;
+        return true;
+    };
+
+    uint64_t frame_origin_ticks = UINT64_MAX;
+    if (counters_usable) {
+        for (const auto& p : in.passes) {
+            for (const auto& e : p.encoders) {
+                const uint32_t slots[4] = {e.s0, e.s1, e.s2, e.s3};
+                const uint32_t nslots = (e.kind == EGpuEncoderKind::Render) ? 4u : 2u;
+                for (uint32_t k = 0u; k < nslots; ++k) {
+                    uint64_t ts = 0ULL;
+                    if (readValidTs(slots[k], ts)) {
+                        frame_origin_ticks = std::min(frame_origin_ticks, ts);
+                    }
+                }
+            }
+        }
+    }
+
+    auto toFrameMs = [&](uint64_t ts) -> double {
+        if (frame_origin_ticks == UINT64_MAX || ts < frame_origin_ticks) return 0.0;
+        return static_cast<double>(ts - frame_origin_ticks) * ms_per_tick;
+    };
+
+    struct TimeInterval {
+        double a = 0.0;
+        double b = 0.0;
+    };
+    auto mergeIntervals = [](std::vector<TimeInterval> ivs) -> std::vector<TimeInterval> {
+        if (ivs.empty()) return {};
+        std::sort(ivs.begin(), ivs.end(), [](const TimeInterval& x, const TimeInterval& y) {
+            return (x.a != y.a) ? (x.a < y.a) : (x.b < y.b);
+        });
+        std::vector<TimeInterval> out;
+        out.reserve(ivs.size());
+        for (const auto& iv : ivs) {
+            if (iv.b < iv.a) continue;
+            if (out.empty() || iv.a > out.back().b) {
+                out.push_back(iv);
+            } else {
+                out.back().b = std::max(out.back().b, iv.b);
+            }
+        }
+        return out;
+    };
+    auto totalLength = [](const std::vector<TimeInterval>& merged) -> double {
+        double sum = 0.0;
+        for (const auto& iv : merged) sum += std::max(0.0, iv.b - iv.a);
+        return sum;
+    };
+    auto intersectLength = [](const std::vector<TimeInterval>& a, const std::vector<TimeInterval>& b) -> double {
+        size_t i = 0u, j = 0u;
+        double overlap = 0.0;
+        while (i < a.size() && j < b.size()) {
+            const double lo = std::max(a[i].a, b[j].a);
+            const double hi = std::min(a[i].b, b[j].b);
+            if (hi > lo) overlap += (hi - lo);
+            if (a[i].b < b[j].b) ++i;
+            else ++j;
+        }
+        return overlap;
+    };
+
+    double gpu_active_passes_cpu_total = 0.0;
+    for (const auto& p : in.passes) {
+        if (!p.encoders.empty() && p.cpu_ms > 0.0) {
+            gpu_active_passes_cpu_total += p.cpu_ms;
+        }
+    }
+
+    std::vector<std::vector<TimeInterval>> pass_active_merged(in.passes.size());
+    bool global_has_span = false;
+    double global_min_ms = std::numeric_limits<double>::max();
+    double global_max_ms = 0.0;
+    bool any_cpu_estimate = false;
+
+    for (size_t pi = 0u; pi < in.passes.size(); ++pi) {
+        const auto& raw = in.passes[pi];
+        PassTimingEntry pe{};
+        pe.name = raw.name;
+        pe.cpu_ms = raw.cpu_ms;
+        pe.gpu_ms = 0.0;
+        pe.encoders_total = static_cast<uint32_t>(raw.encoders.size());
+        pe.encoders.reserve(raw.encoders.size());
+
+        std::vector<TimeInterval> pass_active_raw;
+        double sum_stage_durations = 0.0;
+        bool pass_has_span = false;
+        double pass_min_ms = std::numeric_limits<double>::max();
+        double pass_max_ms = 0.0;
+
+        for (uint32_t ei = 0u; ei < static_cast<uint32_t>(raw.encoders.size()); ++ei) {
+            const auto& re = raw.encoders[ei];
+            PassEncoderTiming et{};
+            et.kind = re.kind;
+            et.encoder_index = ei;
+
+            if (re.kind == EGpuEncoderKind::Render) {
+                pe.render_encoders++;
+                uint64_t vs = 0ULL, ve = 0ULL, fs = 0ULL, fe = 0ULL;
+                const bool has_vs = readValidTs(re.s0, vs);
+                const bool has_ve = readValidTs(re.s1, ve);
+                const bool has_fs = readValidTs(re.s2, fs);
+                const bool has_fe = readValidTs(re.s3, fe);
+
+                const bool v_reversed = has_vs && has_ve && (ve < vs);
+                const bool f_reversed = has_fs && has_fe && (fe < fs);
+                const bool v_valid = has_vs && has_ve && !v_reversed;
+                const bool f_valid = has_fs && has_fe && !f_reversed;
+
+                uint32_t missing = 0u;
+                if (!has_vs) missing++;
+                if (!has_ve) missing++;
+                if (!has_fs) missing++;
+                if (!has_fe) missing++;
+                if (v_reversed) missing += 2u;
+                if (f_reversed) missing += 2u;
+                et.missing_samples = missing;
+
+                std::vector<TimeInterval> enc_active;
+                std::vector<double> valid_points;
+                valid_points.reserve(4);
+                if (has_vs && !v_reversed) valid_points.push_back(toFrameMs(vs));
+                if (has_ve && !v_reversed) valid_points.push_back(toFrameMs(ve));
+                if (has_fs && !f_reversed) valid_points.push_back(toFrameMs(fs));
+                if (has_fe && !f_reversed) valid_points.push_back(toFrameMs(fe));
+
+                if (v_valid) {
+                    et.has_vertex = true;
+                    et.vertex_start_ms = toFrameMs(vs);
+                    et.vertex_end_ms = toFrameMs(ve);
+                    et.vertex_ms = std::max(0.0, et.vertex_end_ms - et.vertex_start_ms);
+                    enc_active.push_back({et.vertex_start_ms, et.vertex_end_ms});
+                    pass_active_raw.push_back({et.vertex_start_ms, et.vertex_end_ms});
+                    sum_stage_durations += et.vertex_ms;
+                    pe.has_vertex_ms = true;
+                    pe.vertex_ms += et.vertex_ms;
+                }
+                if (f_valid) {
+                    et.has_fragment = true;
+                    et.fragment_start_ms = toFrameMs(fs);
+                    et.fragment_end_ms = toFrameMs(fe);
+                    et.fragment_ms = std::max(0.0, et.fragment_end_ms - et.fragment_start_ms);
+                    enc_active.push_back({et.fragment_start_ms, et.fragment_end_ms});
+                    pass_active_raw.push_back({et.fragment_start_ms, et.fragment_end_ms});
+                    sum_stage_durations += et.fragment_ms;
+                    pe.has_fragment_ms = true;
+                    pe.fragment_ms += et.fragment_ms;
+                }
+
+                if (valid_points.size() >= 2u) {
+                    const double lo = *std::min_element(valid_points.begin(), valid_points.end());
+                    const double hi = *std::max_element(valid_points.begin(), valid_points.end());
+                    et.has_span = true;
+                    et.span_start_ms = lo;
+                    et.span_end_ms = hi;
+                    et.span_ms = std::max(0.0, hi - lo);
+                    pass_has_span = true;
+                    pass_min_ms = std::min(pass_min_ms, lo);
+                    pass_max_ms = std::max(pass_max_ms, hi);
+                }
+
+                if (v_valid && f_valid) {
+                    et.coverage = EGpuPassTimingCoverage::Full;
+                    et.has_stage_gap = true;
+                    et.stage_gap_ms = std::max(0.0, et.fragment_start_ms - et.vertex_end_ms);
+                    const double ov_lo = std::max(et.vertex_start_ms, et.fragment_start_ms);
+                    const double ov_hi = std::min(et.vertex_end_ms, et.fragment_end_ms);
+                    et.stage_overlap_ms = std::max(0.0, ov_hi - ov_lo);
+                    et.has_active = true;
+                    et.active_ms = totalLength(mergeIntervals(enc_active));
+                    pe.encoders_sampled++;
+                    pe.encoders_complete++;
+                } else if (!valid_points.empty()) {
+                    et.coverage = EGpuPassTimingCoverage::Partial;
+                    pe.encoders_sampled++;
+                } else {
+                    et.coverage = EGpuPassTimingCoverage::None;
+                }
+            } else {
+                pe.compute_encoders++;
+                uint64_t cs = 0ULL, ce = 0ULL;
+                const bool has_cs = readValidTs(re.s0, cs);
+                const bool has_ce = readValidTs(re.s1, ce);
+                const bool reversed = has_cs && has_ce && (ce < cs);
+                const bool c_valid = has_cs && has_ce && !reversed;
+                if (c_valid) {
+                    et.coverage = EGpuPassTimingCoverage::Full;
+                    et.missing_samples = 0u;
+                    et.has_compute = true;
+                    et.compute_start_ms = toFrameMs(cs);
+                    et.compute_end_ms = toFrameMs(ce);
+                    et.compute_ms = std::max(0.0, et.compute_end_ms - et.compute_start_ms);
+                    et.has_span = true;
+                    et.span_start_ms = et.compute_start_ms;
+                    et.span_end_ms = et.compute_end_ms;
+                    et.span_ms = et.compute_ms;
+                    et.has_active = true;
+                    et.active_ms = et.compute_ms;
+                    pass_active_raw.push_back({et.compute_start_ms, et.compute_end_ms});
+                    sum_stage_durations += et.compute_ms;
+                    pe.has_compute_ms = true;
+                    pe.compute_ms += et.compute_ms;
+                    pass_has_span = true;
+                    pass_min_ms = std::min(pass_min_ms, et.span_start_ms);
+                    pass_max_ms = std::max(pass_max_ms, et.span_end_ms);
+                    pe.encoders_sampled++;
+                    pe.encoders_complete++;
+                } else {
+                    et.coverage = EGpuPassTimingCoverage::None;
+                    et.missing_samples = reversed ? 2u : (static_cast<uint32_t>(!has_cs) + static_cast<uint32_t>(!has_ce));
+                }
+            }
+
+            pe.missing_sample_count += et.missing_samples;
+            pe.encoders.push_back(std::move(et));
+        }
+
+        pass_active_merged[pi] = mergeIntervals(std::move(pass_active_raw));
+        const double active_union = totalLength(pass_active_merged[pi]);
+
+        if (pass_has_span && pass_max_ms >= pass_min_ms) {
+            pe.has_span = true;
+            pe.span_start_ms = pass_min_ms;
+            pe.span_end_ms = pass_max_ms;
+            pe.gpu_span_ms = std::max(0.0, pass_max_ms - pass_min_ms);
+            global_has_span = true;
+            global_min_ms = std::min(global_min_ms, pass_min_ms);
+            global_max_ms = std::max(global_max_ms, pass_max_ms);
+        }
+
+        if (pe.encoders_total == 0u) {
+            pe.source = EGpuPassTimingSource::NoGpuWork;
+            pe.coverage = EGpuPassTimingCoverage::None;
+            pe.has_measured_gpu = false;
+            pe.has_estimated_gpu = false;
+        } else if (pe.encoders_complete == pe.encoders_total) {
+            pe.source = EGpuPassTimingSource::HardwareStageCounters;
+            pe.coverage = EGpuPassTimingCoverage::Full;
+            pe.has_measured_gpu = true;
+            pe.has_stage_breakdown = true;
+            pe.gpu_active_ms = active_union;
+            pe.gpu_ms = active_union;
+            pe.has_stage_gap_ms = pe.has_span;
+            pe.stage_gap_ms = pe.has_span ? std::max(0.0, pe.gpu_span_ms - active_union) : 0.0;
+            pe.intra_pass_overlap_ms = std::max(0.0, sum_stage_durations - active_union);
+        } else if (pe.encoders_sampled > 0u) {
+            pe.source = EGpuPassTimingSource::HardwareStageCounters;
+            pe.coverage = EGpuPassTimingCoverage::Partial;
+            pe.has_measured_gpu = false;
+            pe.gpu_ms = 0.0;
+            pe.gpu_active_ms = active_union;
+            pe.has_stage_breakdown = (pe.has_vertex_ms || pe.has_fragment_ms || pe.has_compute_ms);
+            pe.has_stage_gap_ms = false;
+            pe.intra_pass_overlap_ms = std::max(0.0, sum_stage_durations - active_union);
+        } else {
+            pe.coverage = EGpuPassTimingCoverage::None;
+            pe.has_measured_gpu = false;
+            pe.gpu_ms = 0.0;
+            if (out_summary.has_command_buffer_gpu_ms && gpu_active_passes_cpu_total > 1e-6 && raw.cpu_ms >= 0.0) {
+                pe.source = EGpuPassTimingSource::CpuDerivedEstimate;
+                pe.has_estimated_gpu = true;
+                pe.estimated_gpu_ms = out_summary.command_buffer_gpu_ms * (raw.cpu_ms / gpu_active_passes_cpu_total);
+                any_cpu_estimate = true;
+            } else {
+                pe.source = EGpuPassTimingSource::Unavailable;
+                pe.has_estimated_gpu = false;
+            }
+        }
+
+        out_summary.encoders_total += pe.encoders_total;
+        out_summary.encoders_sampled += pe.encoders_sampled;
+        out_summary.encoders_complete += pe.encoders_complete;
+        out_summary.missing_sample_count += pe.missing_sample_count;
+        out_passes.push_back(std::move(pe));
+    }
+
+    // Inter-pass overlap and global frame GPU timeline summary
+    std::vector<TimeInterval> all_active_raw;
+    double sum_pass_active_all = 0.0;
+    double sum_pass_span_all = 0.0;
+    for (size_t i = 0u; i < out_passes.size(); ++i) {
+        for (const auto& iv : pass_active_merged[i]) all_active_raw.push_back(iv);
+        sum_pass_active_all += totalLength(pass_active_merged[i]);
+        if (out_passes[i].has_span) sum_pass_span_all += out_passes[i].gpu_span_ms;
+
+        if (!pass_active_merged[i].empty() || out_passes[i].has_span) {
+            std::vector<TimeInterval> others_raw;
+            for (size_t j = 0u; j < out_passes.size(); ++j) {
+                if (j == i) continue;
+                for (const auto& iv : pass_active_merged[j]) others_raw.push_back(iv);
+            }
+            const auto others_merged = mergeIntervals(std::move(others_raw));
+            out_passes[i].overlap_with_other_passes_ms = intersectLength(pass_active_merged[i], others_merged);
+            if (out_passes[i].has_span) {
+                std::vector<TimeInterval> span_iv = {{out_passes[i].span_start_ms, out_passes[i].span_end_ms}};
+                out_passes[i].span_overlap_with_other_passes_ms = intersectLength(span_iv, others_merged);
+            }
+            out_passes[i].has_overlap_metrics = true;
+        }
+    }
+
+    const auto all_active_merged = mergeIntervals(std::move(all_active_raw));
+    if (global_has_span || !all_active_merged.empty()) {
+        out_summary.has_timeline_metrics = true;
+        out_summary.sampled_timeline_span_ms = global_has_span ? std::max(0.0, global_max_ms - global_min_ms) : 0.0;
+        out_summary.sampled_active_union_ms = totalLength(all_active_merged);
+        out_summary.sum_pass_active_ms = sum_pass_active_all;
+        out_summary.sum_pass_span_ms = sum_pass_span_all;
+        out_summary.total_inter_pass_overlap_ms = std::max(0.0, sum_pass_active_all - out_summary.sampled_active_union_ms);
+        out_summary.total_timeline_gap_ms = std::max(0.0, out_summary.sampled_timeline_span_ms - out_summary.sampled_active_union_ms);
+    }
+
+    if (out_summary.encoders_total > 0u && out_summary.encoders_complete == out_summary.encoders_total) {
+        out_summary.coverage = EGpuPassTimingCoverage::Full;
+    } else if (out_summary.encoders_sampled > 0u) {
+        out_summary.coverage = EGpuPassTimingCoverage::Partial;
+    } else {
+        out_summary.coverage = EGpuPassTimingCoverage::None;
+    }
+
+    if (out_summary.encoders_sampled > 0u) {
+        out_summary.source = EGpuPassTimingSource::HardwareStageCounters;
+    } else if (any_cpu_estimate) {
+        out_summary.source = EGpuPassTimingSource::CpuDerivedEstimate;
+    } else if (out_summary.encoders_total == 0u && !out_passes.empty()) {
+        out_summary.source = EGpuPassTimingSource::NoGpuWork;
+    } else {
+        out_summary.source = EGpuPassTimingSource::Unavailable;
+    }
+}
+
 bool Renderer::ShouldUseClusteredLights(int cluster_mode, uint32_t clustered_light_count) {
     return (cluster_mode >= 2 && clustered_light_count > 0u) ||
            (cluster_mode == 1 && clustered_light_count > kMaxRenderDirectPointLights);
@@ -1762,6 +2138,17 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
 
         int pool_mb = std::max(64, cvarInt(TEXT("r.Streaming.PoolSizeMB"), 1024));
         cs.streaming_pool.SetBudgetMB(static_cast<uint64_t>(pool_mb));
+
+        const int ts_cvar = cvarInt(TEXT("r.GpuTimestampCounters"), 1);
+        if (ts_cvar != last_synced_ts_cvar_) {
+            device_->SetGpuTimestampCountersEnabled(ts_cvar != 0);
+            last_synced_ts_cvar_ = ts_cvar;
+        }
+        const int prof_cvar = cvarInt(TEXT("r.GpuPassProfiling"), 0);
+        if (prof_cvar != last_synced_prof_cvar_) {
+            device_->SetExplicitGpuProfiling(prof_cvar != 0);
+            last_synced_prof_cvar_ = prof_cvar;
+        }
     }
 
     const int rt_mode = cvarInt(TEXT("r.RayTracing"), 1);
@@ -5096,13 +5483,18 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         tel.RecordTraceCounter("GPU_MB", out_metrics.gpu_mb);
         uint64_t gpu_cursor_us = tel.TraceNowUs();
         const auto passes = device_->LastPassTimings();
+        auto passDurMs = [](const PassTimingEntry& pt) -> double {
+            if (pt.has_measured_gpu) return pt.gpu_ms;
+            if (pt.has_estimated_gpu) return pt.estimated_gpu_ms;
+            return pt.cpu_ms;
+        };
         uint64_t total_pass_us = 0;
         for (const auto& pt : passes) {
-            total_pass_us += static_cast<uint64_t>(std::max(0.0, pt.gpu_ms > 0.0 ? pt.gpu_ms : pt.cpu_ms) * 1000.0);
+            total_pass_us += static_cast<uint64_t>(std::max(0.0, passDurMs(pt)) * 1000.0);
         }
         uint64_t start_cursor = (gpu_cursor_us > total_pass_us) ? (gpu_cursor_us - total_pass_us) : 0ULL;
         for (const auto& pt : passes) {
-            uint64_t dur = static_cast<uint64_t>(std::max(1.0, (pt.gpu_ms > 0.0 ? pt.gpu_ms : pt.cpu_ms) * 1000.0));
+            uint64_t dur = static_cast<uint64_t>(std::max(1.0, passDurMs(pt) * 1000.0));
             tel.RecordTraceSpan(pt.name.c_str(), "gpu_pass", start_cursor, dur, 2u);
             start_cursor += dur;
         }

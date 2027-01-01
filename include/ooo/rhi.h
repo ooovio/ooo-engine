@@ -205,11 +205,211 @@ struct GpuDecalItem {
     Uuid7            texture_id;
 };
 
+enum class EGpuPassTimingSource : uint8_t {
+    Unavailable = 0,
+    HardwareStageCounters = 1,
+    HardwarePassTimestamps = 2,
+    CpuDerivedEstimate = 3,
+    NoGpuWork = 4
+};
+
+inline const char* GpuPassTimingSourceName(EGpuPassTimingSource src) {
+    switch (src) {
+        case EGpuPassTimingSource::HardwareStageCounters:  return "hardware_stage_counters";
+        case EGpuPassTimingSource::HardwarePassTimestamps: return "hardware_pass_timestamps";
+        case EGpuPassTimingSource::CpuDerivedEstimate:     return "cpu_derived_estimate";
+        case EGpuPassTimingSource::NoGpuWork:              return "no_gpu_work";
+        case EGpuPassTimingSource::Unavailable:
+        default:                                           return "unavailable";
+    }
+}
+
+enum class EGpuPassTimingCoverage : uint8_t {
+    None = 0,
+    Partial = 1,
+    Full = 2
+};
+
+inline const char* GpuPassTimingCoverageName(EGpuPassTimingCoverage cov) {
+    switch (cov) {
+        case EGpuPassTimingCoverage::Full:    return "full";
+        case EGpuPassTimingCoverage::Partial: return "partial";
+        case EGpuPassTimingCoverage::None:
+        default:                              return "none";
+    }
+}
+
+enum class EGpuEncoderKind : uint8_t {
+    Render = 0,
+    Compute = 1,
+    Blit = 2
+};
+
+inline const char* GpuEncoderKindName(EGpuEncoderKind kind) {
+    switch (kind) {
+        case EGpuEncoderKind::Render:  return "render";
+        case EGpuEncoderKind::Compute: return "compute";
+        case EGpuEncoderKind::Blit:    return "blit";
+        default:                       return "unknown";
+    }
+}
+
+struct GpuClockCalibration {
+    std::string method = "none";
+    bool        valid = false;
+    double      ns_per_gpu_tick = 0.0;
+    uint64_t    cpu_start_ns = 0u;
+    uint64_t    cpu_end_ns = 0u;
+    uint64_t    gpu_start_ticks = 0u;
+    uint64_t    gpu_end_ticks = 0u;
+};
+
+struct PassEncoderTiming {
+    EGpuEncoderKind        kind = EGpuEncoderKind::Render;
+    uint32_t               encoder_index = 0u;
+    EGpuPassTimingCoverage coverage = EGpuPassTimingCoverage::None;
+    uint32_t               missing_samples = 0u;
+
+    bool   has_vertex = false;
+    double vertex_start_ms = 0.0;
+    double vertex_end_ms = 0.0;
+    double vertex_ms = 0.0;
+
+    bool   has_fragment = false;
+    double fragment_start_ms = 0.0;
+    double fragment_end_ms = 0.0;
+    double fragment_ms = 0.0;
+
+    bool   has_stage_gap = false;
+    double stage_gap_ms = 0.0;
+    double stage_overlap_ms = 0.0;
+
+    bool   has_compute = false;
+    double compute_start_ms = 0.0;
+    double compute_end_ms = 0.0;
+    double compute_ms = 0.0;
+
+    bool   has_span = false;
+    double span_start_ms = 0.0;
+    double span_end_ms = 0.0;
+    double span_ms = 0.0;
+
+    bool   has_active = false;
+    double active_ms = 0.0;
+};
+
 struct PassTimingEntry {
     std::string name;
     double      cpu_ms = 0.0;
-    double      gpu_ms = 0.0;
+    double      gpu_ms = 0.0; // Measured active GPU ms when has_measured_gpu==true; serialized as JSON null otherwise
+
+    EGpuPassTimingSource   source = EGpuPassTimingSource::Unavailable;
+    EGpuPassTimingCoverage coverage = EGpuPassTimingCoverage::None;
+
+    bool   has_measured_gpu = false;
+    bool   has_span = false;
+    bool   has_stage_breakdown = false;
+    bool   has_estimated_gpu = false;
+
+    double gpu_active_ms = 0.0;
+    double gpu_span_ms = 0.0;
+    double span_start_ms = 0.0;
+    double span_end_ms = 0.0;
+
+    bool   has_vertex_ms = false;
+    double vertex_ms = 0.0;
+    bool   has_fragment_ms = false;
+    double fragment_ms = 0.0;
+    bool   has_compute_ms = false;
+    double compute_ms = 0.0;
+
+    bool   has_stage_gap_ms = false;
+    double stage_gap_ms = 0.0;
+    double intra_pass_overlap_ms = 0.0;
+
+    bool   has_overlap_metrics = false;
+    double overlap_with_other_passes_ms = 0.0;
+    double span_overlap_with_other_passes_ms = 0.0;
+
+    double estimated_gpu_ms = 0.0;
+
+    uint32_t encoders_total = 0u;
+    uint32_t encoders_sampled = 0u;
+    uint32_t encoders_complete = 0u;
+    uint32_t render_encoders = 0u;
+    uint32_t compute_encoders = 0u;
+    uint32_t missing_sample_count = 0u;
+
+    std::vector<PassEncoderTiming> encoders;
 };
+
+struct GpuFrameTimingSummary {
+    uint64_t               frame_sequence = 0u;
+    EGpuPassTimingSource   source = EGpuPassTimingSource::Unavailable;
+    EGpuPassTimingCoverage coverage = EGpuPassTimingCoverage::None;
+    bool                   explicit_profiling_active = false;
+    bool                   stage_boundary_counters_supported = false;
+    bool                   stage_boundary_counters_enabled = false;
+    bool                   pending_gpu_completion = false;
+
+    bool   has_command_buffer_gpu_ms = false;
+    double command_buffer_gpu_ms = 0.0;
+
+    bool   has_timeline_metrics = false;
+    double sampled_timeline_span_ms = 0.0;
+    double sampled_active_union_ms = 0.0;
+    double sum_pass_active_ms = 0.0;
+    double sum_pass_span_ms = 0.0;
+    double total_inter_pass_overlap_ms = 0.0;
+    double total_timeline_gap_ms = 0.0;
+
+    uint32_t encoders_total = 0u;
+    uint32_t encoders_sampled = 0u;
+    uint32_t encoders_complete = 0u;
+    uint32_t missing_sample_count = 0u;
+
+    GpuClockCalibration clock_calibration{};
+};
+
+static constexpr uint32_t kInvalidCounterSampleIndex = 0xFFFFFFFFu;
+static constexpr uint64_t kGpuCounterErrorValue = ~0ULL;
+
+struct GpuRawEncoderSampleSpec {
+    EGpuEncoderKind kind = EGpuEncoderKind::Render;
+    uint32_t s0 = kInvalidCounterSampleIndex;
+    uint32_t s1 = kInvalidCounterSampleIndex;
+    uint32_t s2 = kInvalidCounterSampleIndex;
+    uint32_t s3 = kInvalidCounterSampleIndex;
+};
+
+struct GpuRawPassTimingSpec {
+    std::string name;
+    double      cpu_ms = 0.0;
+    std::vector<GpuRawEncoderSampleSpec> encoders;
+};
+
+struct GpuStageTimingResolveInput {
+    uint64_t frame_sequence = 0u;
+    bool     stage_counters_supported = false;
+    bool     stage_counters_enabled = false;
+    bool     explicit_profiling_active = false;
+    bool     has_command_buffer_gpu_ms = false;
+    double   command_buffer_gpu_ms = 0.0;
+
+    uint64_t cpu_start_ns = 0u;
+    uint64_t cpu_end_ns = 0u;
+    uint64_t gpu_start_ticks = 0u;
+    uint64_t gpu_end_ticks = 0u;
+
+    const uint64_t* raw_timestamps = nullptr;
+    uint32_t        raw_timestamp_count = 0u;
+
+    std::vector<GpuRawPassTimingSpec> passes;
+};
+
+void ResolveGpuStagePassTimings(const GpuStageTimingResolveInput& in,
+                                std::vector<PassTimingEntry>& out_passes,
+                                GpuFrameTimingSummary& out_summary);
 
 struct GpuMemoryEntry {
     Uuid7       id;
@@ -812,6 +1012,12 @@ public:
     }
 
     virtual std::vector<PassTimingEntry> LastPassTimings() const { return {}; }
+    virtual GpuFrameTimingSummary LastFrameTimingSummary() const { return GpuFrameTimingSummary{}; }
+    virtual void SetGpuTimestampCountersEnabled(bool enabled) { (void)enabled; }
+    virtual bool AreGpuTimestampCountersEnabled() const { return false; }
+    virtual void SetExplicitGpuProfiling(bool enabled) { (void)enabled; }
+    virtual bool IsExplicitGpuProfilingEnabled() const { return false; }
+    virtual void WaitForGpuPassTimings() {}
 
     virtual uint64_t AllocatedGpuBytes() const { return 0; }
 

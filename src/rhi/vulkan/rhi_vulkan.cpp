@@ -3048,9 +3048,22 @@ public:
         }
 
         const double ms = (FPlatformTime::Seconds() - t0) * 1000.0;
-        last_pass_timings_.push_back({"VulkanComputeIndirectCull", ms * 0.25});
-        last_pass_timings_.push_back({"VulkanDynamicRenderingPBR", ms * 0.65});
-        last_pass_timings_.push_back({"VulkanReadbackTransfer", ms * 0.10});
+        auto pushUnmeasured = [&](const char* name, double cpu_part) {
+            PassTimingEntry pe{};
+            pe.name = name;
+            pe.cpu_ms = cpu_part;
+            pe.gpu_ms = 0.0;
+            pe.source = EGpuPassTimingSource::Unavailable;
+            pe.coverage = EGpuPassTimingCoverage::None;
+            pe.has_measured_gpu = false;
+            last_pass_timings_.push_back(std::move(pe));
+        };
+        pushUnmeasured("VulkanComputeIndirectCull", ms * 0.25);
+        pushUnmeasured("VulkanDynamicRenderingPBR", ms * 0.65);
+        pushUnmeasured("VulkanReadbackTransfer", ms * 0.10);
+        last_frame_timing_summary_ = GpuFrameTimingSummary{};
+        last_frame_timing_summary_.source = EGpuPassTimingSource::Unavailable;
+        last_frame_timing_summary_.coverage = EGpuPassTimingCoverage::None;
         return true;
     }
 
@@ -3268,6 +3281,7 @@ public:
     }
 
     std::vector<PassTimingEntry> LastPassTimings() const override { return last_pass_timings_; }
+    GpuFrameTimingSummary LastFrameTimingSummary() const override { return last_frame_timing_summary_; }
 
     std::vector<GpuMemoryEntry> GetGpuMemoryBreakdown() const override {
         std::vector<GpuMemoryEntry> out;
@@ -6850,6 +6864,7 @@ private:
     std::unordered_map<Uuid7, uint64_t> rt_blas_bytes_;
     std::vector<RtInstanceDesc> rt_tlas_instances_;
     std::vector<PassTimingEntry> last_pass_timings_;
+    GpuFrameTimingSummary last_frame_timing_summary_{};
 };
 
 } // namespace

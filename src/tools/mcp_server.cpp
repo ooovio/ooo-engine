@@ -3956,6 +3956,11 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"restir_enabled\":" << (rt_st.restir_enabled ? "true" : "false")
                << ",\"denoise_enabled\":" << (rt_st.denoise_enabled ? "true" : "false")
                << ",\"measured_gpu_ms\":" << rt_st.measured_gpu_ms
+               << ",\"quality_transition_count\":" << rt_st.quality_transition_count
+               << ",\"auto_transition_count\":" << rt_st.auto_transition_count
+               << ",\"grid_resize_count\":" << rt_st.grid_resize_count
+               << ",\"last_transition_reason\":\"" << EscapeJsonStr(rt_st.last_transition_reason) << "\""
+               << ",\"rejected_higher_tier_cost_ms\":" << rt_st.rejected_higher_tier_cost_ms
                << ",\"blas_built_total\":" << rt_st.blas_built_total
                << ",\"blas_built_this_frame\":" << rt_st.blas_built_this_frame
                << ",\"tlas_instances\":" << rt_st.tlas_instances << "}"
@@ -4177,6 +4182,11 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"internal_width\":" << rt_st.internal_width
            << ",\"internal_height\":" << rt_st.internal_height
            << ",\"max_rays_per_pixel\":" << rt_st.max_rays_per_pixel
+           << ",\"quality_transition_count\":" << rt_st.quality_transition_count
+           << ",\"auto_transition_count\":" << rt_st.auto_transition_count
+           << ",\"grid_resize_count\":" << rt_st.grid_resize_count
+           << ",\"last_transition_reason\":\"" << EscapeJsonStr(rt_st.last_transition_reason) << "\""
+           << ",\"rejected_higher_tier_cost_ms\":" << rt_st.rejected_higher_tier_cost_ms
            << ",\"blas_built_total\":" << rt_st.blas_built_total
            << ",\"blas_built_this_frame\":" << rt_st.blas_built_this_frame
            << ",\"tlas_instances\":" << rt_st.tlas_instances

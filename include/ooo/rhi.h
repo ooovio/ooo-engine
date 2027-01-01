@@ -653,6 +653,7 @@ struct GpuSkinDispatchItem {
     uint32_t             bone_count = 0;
     const GpuMorphDelta* morph_deltas = nullptr;
     uint32_t             morph_delta_count = 0;
+    bool                 reset_motion_history = false;
 };
 
 struct RenderDrawItem {

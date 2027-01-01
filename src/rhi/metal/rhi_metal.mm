@@ -4106,10 +4106,7 @@ public:
                 }
 
                 // Pass 1d: GPU-Driven Indirect Draw Culling & PSO-Bucketed MTLIndirectCommandBuffer Encoding (r.GpuDriven.IndirectDraw)
-                static std::once_flag reg_gpu_indirect_cv;
-                std::call_once(reg_gpu_indirect_cv, []() {
-                    IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.GpuDriven.IndirectDraw"), 1);
-                });
+                // Central default (1) is registered once in ConsoleManagerState (src/engine/world.cpp); read live value.
                 bool enable_gpu_indirect = true;
                 if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GpuDriven.IndirectDraw"))) {
                     enable_gpu_indirect = (cv->GetInt() != 0);
@@ -4211,9 +4208,20 @@ public:
                             if (nit != texture_cache_.end() && nit->second) norm_slot = registerVisBufTex(nit->second);
                         }
                         uint32_t mra_slot = 0u;
+                        uint32_t rough_pack_mode = 0u;
                         if (item.roughness_texture_id.IsValid()) {
                             auto rtit = texture_cache_.find(item.roughness_texture_id);
-                            if (rtit != texture_cache_.end() && rtit->second) mra_slot = registerVisBufTex(rtit->second);
+                            if (rtit != texture_cache_.end() && rtit->second) {
+                                mra_slot = registerVisBufTex(rtit->second);
+                                if (mra_slot > 0u) {
+                                    const float mf = item.uniforms.material_flags[1];
+                                    if (mf > 4.5f)      rough_pack_mode = 5u;
+                                    else if (mf > 3.5f) rough_pack_mode = 4u;
+                                    else if (mf > 2.5f) rough_pack_mode = 3u;
+                                    else if (mf > 1.5f) rough_pack_mode = 2u;
+                                    else                rough_pack_mode = 1u;
+                                }
+                            }
                         }
                         uint32_t mat_class = 0u;
                         if (dd.emissive_params[0] > 0.05f) mat_class = 2u;
@@ -4225,7 +4233,7 @@ public:
                         dd.tex_indices[3] = mat_class;
                         dd.meshlet_range[0] = cm.meshlet_count;
                         dd.meshlet_range[1] = vb_total_meshlets;
-                        dd.meshlet_range[2] = 0u;
+                        dd.meshlet_range[2] = rough_pack_mode;
                         dd.meshlet_range[3] = 0u;
                         vb_total_meshlets += cm.meshlet_count;
                         visbuf_draws_cpu.push_back(dd);
@@ -5095,6 +5103,7 @@ public:
                         [enc setFragmentTexture:norm_tex atIndex:2];
                         [enc setFragmentTexture:rough_tex atIndex:3];
 
+                        frame_gpu_driven_stats.direct_submitted++;
                         if (isInst) {
                             [enc setVertexBuffer:slot.instance_ring_buf
                                           offset:sizeof(GpuMat4) * draw_inst_offsets[di]
@@ -6868,6 +6877,63 @@ public:
             for (size_t i = 0; i < npix; ++i) {
                 out_rg[i * 2u + 0u] = halfToFloat(raw[i * 4u + 0u]);
                 out_rg[i * 2u + 1u] = halfToFloat(raw[i * 4u + 1u]);
+            }
+            return true;
+        }
+    }
+
+    // Issue #118: On-demand pre-tonemap linear HDR color readback (RGBA16Float -> float4 RGBA)
+    bool ReadbackHdrColorRGBA16F(std::vector<float>& out_rgba, int& out_w, int& out_h) override {
+        if (!initialized_ || !device_ || !queue_ || !hdr_color_tex_) return false;
+        @autoreleasepool {
+            DrainInFlightFrames();
+            out_w = static_cast<int>(hdr_color_tex_.width);
+            out_h = static_cast<int>(hdr_color_tex_.height);
+            const size_t npix = static_cast<size_t>(out_w) * static_cast<size_t>(out_h);
+            const NSUInteger bpr = static_cast<NSUInteger>(out_w) * 8u; // RGBA16Float = 8 bytes/pixel
+            const size_t bytes = static_cast<size_t>(bpr) * static_cast<size_t>(out_h);
+            id<MTLBuffer> staging = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if (!staging) return false;
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:hdr_color_tex_ sourceSlice:0 sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(static_cast<NSUInteger>(out_w), static_cast<NSUInteger>(out_h), 1)
+                         toBuffer:staging destinationOffset:0
+           destinationBytesPerRow:bpr destinationBytesPerImage:bytes];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const uint16_t* raw = reinterpret_cast<const uint16_t*>([staging contents]);
+            auto halfToFloat = [](uint16_t h) -> float {
+                uint32_t s = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+                uint32_t e = (h >> 10) & 0x1Fu;
+                uint32_t m = h & 0x03FFu;
+                uint32_t f = 0u;
+                if (e == 0u) {
+                    if (m != 0u) {
+                        int exp = -14;
+                        while ((m & 0x0400u) == 0u) { m <<= 1; --exp; }
+                        m &= 0x03FFu;
+                        f = s | (static_cast<uint32_t>(exp + 127) << 23) | (m << 13);
+                    } else {
+                        f = s;
+                    }
+                } else if (e == 31u) {
+                    f = s | 0x7F800000u | (m << 13);
+                } else {
+                    f = s | ((e + 112u) << 23) | (m << 13);
+                }
+                float res = 0.0f;
+                std::memcpy(&res, &f, sizeof(float));
+                return res;
+            };
+            out_rgba.resize(npix * 4u);
+            for (size_t i = 0; i < npix; ++i) {
+                out_rgba[i * 4u + 0u] = halfToFloat(raw[i * 4u + 0u]);
+                out_rgba[i * 4u + 1u] = halfToFloat(raw[i * 4u + 1u]);
+                out_rgba[i * 4u + 2u] = halfToFloat(raw[i * 4u + 2u]);
+                out_rgba[i * 4u + 3u] = halfToFloat(raw[i * 4u + 3u]);
             }
             return true;
         }

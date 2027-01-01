@@ -4156,7 +4156,8 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"triangles\":" << last_metrics_.triangles
            << ",\"rss_mb\":" << GetProcessRSSMB()
            << ",\"gpu_mb\":" << ((renderer_ && renderer_->Device()) ? (static_cast<double>(renderer_->Device()->AllocatedGpuBytes()) / (1024.0 * 1024.0)) : 0.0)
-           << ",\"gpu_driven\":{\"indirect_submitted\":" << gpu_ind.indirect_submitted
+           << ",\"gpu_driven\":{\"direct_submitted\":" << gpu_ind.direct_submitted
+           << ",\"indirect_submitted\":" << gpu_ind.indirect_submitted
            << ",\"indirect_visible\":" << gpu_ind.indirect_visible
            << ",\"indirect_culled\":" << gpu_ind.indirect_culled
            << ",\"indirect_buckets\":" << gpu_ind.indirect_buckets

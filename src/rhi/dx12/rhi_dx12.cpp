@@ -243,9 +243,23 @@ bool ValidateDX12ShaderParity(std::string* out_report) {
         "coat_spec",
         "flags & 4096u"
     };
+    static const char* kPhase1RtSymbols[] = {
+        "GpuRtInstanceGeom",
+        "SampleRtHitAlbedoDX12",
+        "rt_soft_sun_shadow_cs",
+        "rt_soft_sun_shadow_denoise_cs",
+        "rt_restir_di_temporal_cs",
+        "rt_restir_di_spatial_shade_cs",
+        "rt_restir_di_denoise_cs",
+        "rt_direct_resolve_cs"
+    };
     std::vector<std::string> missing_stages;
     for (const char* sym : kRequiredSymbols) {
         if (stripped.find(sym) == std::string::npos) missing_stages.emplace_back(sym);
+    }
+    std::vector<std::string> missing_phase1_rt;
+    for (const char* sym : kPhase1RtSymbols) {
+        if (stripped.find(sym) == std::string::npos) missing_phase1_rt.emplace_back(sym);
     }
 
     // 3. Verify FrameConstants bound to register(b0) contains all 6 required fields
@@ -323,7 +337,8 @@ bool ValidateDX12ShaderParity(std::string* out_report) {
                 regs_ok = false; reg_err = "invalid register class: " + spec; break;
             }
             int slot = std::atoi(spec.c_str() + 1);
-            if (slot < 0 || slot > 64) {
+            const int max_slot = (spec[0] == 't') ? 127 : 64;
+            if (slot < 0 || slot > max_slot) {
                 regs_ok = false; reg_err = "register slot out of bounds: " + spec; break;
             }
             if (spec[0] == 'b' && slot >= 1) {
@@ -378,13 +393,16 @@ bool ValidateDX12ShaderParity(std::string* out_report) {
 
     const size_t total_stages = std::size(kRequiredSymbols);
     const size_t found_stages = total_stages - missing_stages.size();
-    const bool all_ok = missing_stages.empty() && braces_ok && frame_cb_ok && msl_clean &&
+    const size_t total_p1 = std::size(kPhase1RtSymbols);
+    const size_t found_p1 = total_p1 - missing_phase1_rt.size();
+    const bool all_ok = missing_stages.empty() && missing_phase1_rt.empty() && braces_ok && frame_cb_ok && msl_clean &&
                         regs_ok && numthreads_ok && semantics_ok && mpc_cb_ok && layout_ok;
 
     if (out_report) {
         std::ostringstream rep;
         rep << "DX12 HLSL SM 6.x parity " << (all_ok ? "VERIFIED" : "FAILED")
             << " (" << found_stages << "/" << total_stages << " shader stages; "
+            << "phase1_rt=" << found_p1 << "/" << total_p1 << "; "
             << "braces=" << (braces_ok ? "OK" : ("FAIL:" + brace_err)) << "; "
             << "frame_b0=" << (frame_cb_ok ? "OK" : "FAIL") << "; "
             << "regs=" << (regs_ok ? "OK" : ("FAIL:" + reg_err)) << "; "

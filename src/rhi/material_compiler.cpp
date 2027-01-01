@@ -2869,6 +2869,7 @@ static inline PbrMRTOut CustomShadeFullPbr(PbrVSOut in,
     }
     ss << R"(    o.hdr_color = float4(color, clamp(mo.opacity * draw.base_color.a, 0.0f, 1.0f));
     o.normal_rough = float4(N * 0.5f + 0.5f, rough);
+    o.sun_direct = float4(0.0f);
     return o;
 }
 
@@ -3372,6 +3373,7 @@ struct CustomPbrMRTOut {
     float4 hdr_color    : SV_Target0;
     float4 normal_rough : SV_Target1;
     float4 albedo_metal : SV_Target2;
+    float4 sun_direct   : SV_Target3;
 };
 
 static CustomPbrMRTOut EvaluateCustomMaterialHDR(PbrVSOut input, bool is_front) {
@@ -3458,6 +3460,7 @@ static CustomPbrMRTOut EvaluateCustomMaterialHDR(PbrVSOut input, bool is_front) 
     o.hdr_color = float4(color, saturate(mo.opacity * g_draw.base_color.a));
     o.normal_rough = float4(N * 0.5 + 0.5, rough);
     o.albedo_metal = float4(sqrt(saturate(albedo)), metallic);
+    o.sun_direct = float4(0.0, 0.0, 0.0, 0.0);
     return o;
 }
 

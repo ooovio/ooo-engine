@@ -134,6 +134,9 @@ struct ConsoleManagerState {
         regInt("r.RayTracing.Denoise", 1);
         regInt("r.RayTracing.MultiBounce", 1);
         regInt("r.RayTracing.ReSTIR", 1);
+        regInt("r.RayTracing.SoftShadows", 1);
+        regFloat("r.RayTracing.SoftShadows.SunAngleDeg", 0.55f);
+        regInt("r.RayTracing.ReSTIR.DI", 1);
         regInt("r.Shadow.Virtual", 1);
         regInt("r.Shadow.Virtual.MaxPagesPerFrame", 12);
         regInt("r.GpuDriven.IndirectDraw", 1);

@@ -5,6 +5,9 @@
 
 #version 460 core
 #extension GL_EXT_nonuniform_qualifier : enable
+#if defined(OOO_STAGE_LIVE_RT_HIT_SHADE_CS) || defined(OOO_STAGE_LIVE_RT_SOFT_SHADOW_CS) || defined(OOO_STAGE_LIVE_RT_RESTIR_DI_CS)
+#extension GL_EXT_ray_query : enable
+#endif
 
 // 32-byte compact vertex (std430)
 struct GpuVertex {
@@ -61,6 +64,19 @@ struct GpuRtInstanceMeta {
     vec4 emissive_flags; // rgb = linear emissive radiance, w = flags
 };
 
+// 48-byte Phase 1 Bindless Per-Texel Hardware RT geometry + texture descriptor
+struct GpuRtInstanceGeom {
+    uint vb_offset_verts; // base vertex offset in bindless vertex pool
+    uint ib_offset_idx;   // base index offset in bindless index pool
+    uint tex_index;       // bindless albedo texture slot
+    uint flags;           // bit0: has_tex, bit1: use_16bit, bit2: is_hw_srgb, bit3: valid_geom
+    uint first_index;
+    uint index_end;
+    uint vertex_count;
+    uint pad0;
+    vec4 tint_scale;      // rgb = linear base tint, w = max world instance scale
+};
+
 // 64-byte Meshlet bounds + LOD error
 struct GpuMeshlet {
     vec4  center_radius;
@@ -114,6 +130,13 @@ layout(std140, set = 0, binding = 0) uniform FrameConstantsUBO {
 
 vec3 ReconstructWorldPos(vec2 uv, float depth) {
     vec2 ndc_xy = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 clip = g_frame.inv_view_proj * vec4(ndc_xy, depth, 1.0);
+    return clip.xyz / max(abs(clip.w), 1e-6);
+}
+
+// Exact world-space surface reconstruction from a TAA-jittered depth buffer (syncs Metal 3 / DX12).
+vec3 ReconstructWorldPosUnjittered(vec2 uv, float depth) {
+    vec2 ndc_xy = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0) - g_frame.jitter_params.xy;
     vec4 clip = g_frame.inv_view_proj * vec4(ndc_xy, depth, 1.0);
     return clip.xyz / max(abs(clip.w), 1e-6);
 }
@@ -4020,5 +4043,397 @@ void main() {
 
     imageStore(u_hdr_out, ivec2(gid), vec4(lit, 1.0));
     atomicAdd(vis_stats[1], 1u);
+}
+#endif
+
+// ============================================================================
+// Phase 1 Vulkan 1.3 Hardware RT Stages:
+//   1. OOO_STAGE_LIVE_RT_HIT_SHADE_CS   (Bindless Per-Texel RT Hit Shading)
+//   2. OOO_STAGE_LIVE_RT_SOFT_SHADOW_CS (Hardware RT Soft Area Sun Shadows)
+//   3. OOO_STAGE_LIVE_RT_RESTIR_DI_CS   (ReSTIR Direct Illumination + Unlimited Local RT Shadows)
+// ============================================================================
+#if defined(OOO_STAGE_LIVE_RT_HIT_SHADE_CS) || defined(OOO_STAGE_LIVE_RT_SOFT_SHADOW_CS) || defined(OOO_STAGE_LIVE_RT_RESTIR_DI_CS)
+struct VkRtRestirLight {
+    vec4 pos_radius;
+    vec4 color_inten;
+    vec4 dir_cos_outer;
+    vec4 type_cos_inner; // x=type(0=pt,1=spot,2=rect,3=emissive), y=cos_inner, z=cast_shadow, w=src_radius_cm
+};
+
+vec3 VkRtSrgbToLinear(vec3 c) {
+    vec3 lo = c * (1.0 / 12.92);
+    vec3 hi = pow(max((c + vec3(0.055)) * (1.0 / 1.055), vec3(0.0)), vec3(2.4));
+    return mix(lo, hi, greaterThan(c, vec3(0.04045)));
+}
+
+float VkRtIgn(vec2 p, uint frame_idx) {
+    vec2 j = p + float(frame_idx & 63u) * vec2(5.588238, 5.588238);
+    return fract(52.9829189 * fract(0.06711056 * j.x + 0.00583715 * j.y));
+}
+
+uint VkRtHash(uint s) {
+    s ^= 2747636419u; s *= 2654435769u;
+    s ^= s >> 16u;    s *= 2654435769u;
+    s ^= s >> 16u;    s *= 2654435769u;
+    return s;
+}
+
+float VkRtRand01(inout uint rng) {
+    rng = VkRtHash(rng);
+    return float(rng & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+void VkRtBuildBasis(vec3 n, out vec3 t, out vec3 b) {
+    vec3 up = (abs(n.z) < 0.999) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    t = normalize(cross(up, n));
+    b = cross(n, t);
+}
+#endif
+
+#ifdef OOO_STAGE_LIVE_RT_HIT_SHADE_CS
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT u_rt_tlas;
+layout(set = 0, binding = 2) uniform sampler2D u_rt_depth;
+layout(set = 0, binding = 3) uniform sampler2D u_rt_normal_rough;
+layout(std430, set = 0, binding = 4) readonly buffer RtInstMetaBuf { GpuRtInstanceMeta rt_meta[]; };
+layout(std430, set = 0, binding = 5) readonly buffer RtInstGeomBuf { GpuRtInstanceGeom rt_geom[]; };
+layout(std430, set = 0, binding = 6) readonly buffer RtVertPoolBuf { GpuVertex rt_verts[]; };
+layout(std430, set = 0, binding = 7) readonly buffer RtIdxPoolBuf  { uint rt_indices[]; };
+layout(set = 0, binding = 8) uniform sampler2D u_bindless_albedo[];
+layout(rgba16f, set = 0, binding = 9) writeonly uniform image2D u_rt_refl_out;
+
+vec3 SampleRtHitAlbedoVk(uint inst_id, uint prim_id, vec2 bary, float hit_dist_cm, float cone_rough, vec3 fallback_albedo) {
+    vec3 base_col = (inst_id < rt_meta.length()) ? rt_meta[inst_id].albedo_rough.rgb : fallback_albedo;
+    if (inst_id >= rt_geom.length()) return base_col;
+    GpuRtInstanceGeom gd = rt_geom[inst_id];
+    if ((gd.flags & 1u) == 0u || (gd.flags & 8u) == 0u) return base_col;
+    uint i_base = gd.first_index + prim_id * 3u;
+    if (i_base + 2u >= gd.index_end) return base_col;
+    uint i0 = rt_indices[gd.ib_offset_idx + i_base + 0u];
+    uint i1 = rt_indices[gd.ib_offset_idx + i_base + 1u];
+    uint i2 = rt_indices[gd.ib_offset_idx + i_base + 2u];
+    if (i0 >= gd.vertex_count || i1 >= gd.vertex_count || i2 >= gd.vertex_count) return base_col;
+
+    GpuVertex v0 = rt_verts[gd.vb_offset_verts + i0];
+    GpuVertex v1 = rt_verts[gd.vb_offset_verts + i1];
+    GpuVertex v2 = rt_verts[gd.vb_offset_verts + i2];
+    float b0 = max(1.0 - bary.x - bary.y, 0.0);
+    vec2 uv0 = vec2(v0.u, v0.v);
+    vec2 uv1 = vec2(v1.u, v1.v);
+    vec2 uv2 = vec2(v2.u, v2.v);
+    vec2 uv = uv0 * b0 + uv1 * bary.x + uv2 * bary.y;
+
+    vec3 p0 = vec3(v0.pos_x, v0.pos_y, v0.pos_z);
+    vec3 p1 = vec3(v1.pos_x, v1.pos_y, v1.pos_z);
+    vec3 p2 = vec3(v2.pos_x, v2.pos_y, v2.pos_z);
+    float world_area = length(cross(p1 - p0, p2 - p0)) * gd.tint_scale.w * gd.tint_scale.w;
+    vec2 duv1 = uv1 - uv0;
+    vec2 duv2 = uv2 - uv0;
+    float uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x);
+    float tex_density = sqrt(max(uv_area, 1e-8) / max(world_area, 1e-4));
+    float cone_w = max(hit_dist_cm, 8.0) * (0.0022 + cone_rough * 0.085);
+    ivec2 tsz = textureSize(u_bindless_albedo[nonuniformEXT(gd.tex_index)], 0);
+    float mip = clamp(log2(max(cone_w * tex_density * float(max(tsz.x, tsz.y)), 1.0)), 0.0, 6.0);
+
+    vec3 tex_rgb = textureLod(u_bindless_albedo[nonuniformEXT(gd.tex_index)], uv, mip).rgb;
+    if ((gd.flags & 4u) == 0u) tex_rgb = VkRtSrgbToLinear(clamp(tex_rgb, vec3(0.0), vec3(1.0)));
+    return max(tex_rgb * gd.tint_scale.rgb, vec3(0.0));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(u_rt_refl_out);
+    if (gid.x >= sz.x || gid.y >= sz.y) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(sz);
+    float d = textureLod(u_rt_depth, uv, 0.0).r;
+    vec4 nr = textureLod(u_rt_normal_rough, uv, 0.0);
+    if (d >= 0.9998 || nr.a <= 0.001) {
+        imageStore(u_rt_refl_out, gid, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 P = ReconstructWorldPosUnjittered(uv, d);
+    vec3 N = normalize(nr.xyz * 2.0 - 1.0);
+    vec3 to_cam = g_frame.camera_pos.xyz - P;
+    float cam_d = length(to_cam);
+    vec3 V = to_cam / max(cam_d, 1e-4);
+    vec3 R = reflect(-V, N);
+    float rough = clamp(nr.a, 0.02, 0.98);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_rt_tlas, gl_RayFlagsOpaqueEXT, 0x01u, P + N * 2.0, 1.5, R, 12000.0);
+    while (rayQueryProceedEXT(rq)) {}
+
+    vec3 refl_col = g_frame.sky_color.rgb * clamp(g_frame.sun_color.w * 0.35, 0.0, 2.0);
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        uint iid = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+        uint pid = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        float hit_t = rayQueryGetIntersectionTEXT(rq, true);
+        vec3 hit_albedo = SampleRtHitAlbedoVk(iid, pid, bary, hit_t, rough, vec3(0.45, 0.42, 0.38));
+        vec3 hit_emissive = (iid < rt_meta.length()) ? rt_meta[iid].emissive_flags.rgb : vec3(0.0);
+        vec3 L = normalize(g_frame.sun_dir.xyz);
+        vec3 hp = (P + N * 2.0) + R * hit_t;
+        rayQueryEXT sq;
+        rayQueryInitializeEXT(sq, u_rt_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0x01u, hp - R * 3.0, 3.0, L, 12000.0);
+        while (rayQueryProceedEXT(sq)) {}
+        float sun_vis = (rayQueryGetIntersectionTypeEXT(sq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+        refl_col = hit_albedo * (g_frame.sun_color.rgb * (g_frame.sun_dir.w * (0.28 * sun_vis + 0.06)) + g_frame.sky_color.rgb * 0.25) + hit_emissive;
+    }
+    imageStore(u_rt_refl_out, gid, vec4(clamp(refl_col, vec3(0.0), vec3(16.0)), 1.0));
+}
+#endif
+
+#ifdef OOO_STAGE_LIVE_RT_SOFT_SHADOW_CS
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant) uniform VkRtShadowPC {
+    uvec4 u0; // x=width, y=height, z=has_masked, w=frame_idx
+    vec4  f0; // x=tan_half_angle, y=fade_start_cm, z=fade_end_cm, w=max_dist_cm
+} u_pc;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT u_rt_tlas;
+layout(set = 0, binding = 2) uniform sampler2D u_rt_depth;
+layout(set = 0, binding = 3) uniform sampler2D u_rt_normal_rough;
+layout(rg16f, set = 0, binding = 4) writeonly uniform image2D u_rt_sun_shadow_out;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(u_pc.u0.x) || gid.y >= int(u_pc.u0.y)) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(u_pc.u0.xy);
+    float d = textureLod(u_rt_depth, uv, 0.0).r;
+    vec4 nr = textureLod(u_rt_normal_rough, uv, 0.0);
+    if (d >= 0.9998 || nr.a <= 0.001) {
+        imageStore(u_rt_sun_shadow_out, gid, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 P = ReconstructWorldPosUnjittered(uv, d);
+    vec3 N = normalize(nr.xyz * 2.0 - 1.0);
+    vec3 L = normalize(g_frame.sun_dir.xyz);
+    float ndl = dot(N, L);
+    if (ndl <= 0.0005) {
+        imageStore(u_rt_sun_shadow_out, gid, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float cam_d = length(g_frame.camera_pos.xyz - P);
+    if (cam_d > u_pc.f0.z) {
+        imageStore(u_rt_sun_shadow_out, gid, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 t_sun, b_sun;
+    VkRtBuildBasis(L, t_sun, b_sun);
+    float u1 = VkRtIgn(vec2(gid), u_pc.u0.w);
+    float u2 = VkRtIgn(vec2(gid) + vec2(37.0, 17.0), u_pc.u0.w + 11u);
+    float r_disc = sqrt(clamp(u1, 0.0, 1.0)) * clamp(u_pc.f0.x, 0.0, 0.08);
+    float phi = u2 * 6.28318530718;
+    vec3 ray_dir = normalize(L + (t_sun * cos(phi) + b_sun * sin(phi)) * r_disc);
+    if (dot(ray_dir, N) <= 0.002) ray_dir = L;
+
+    float normal_bias = clamp(0.85 + cam_d * 0.0016 + (1.0 - clamp(ndl, 0.0, 1.0)) * 2.2, 0.85, 8.0);
+    float sun_bias = clamp(0.35 + cam_d * 0.0005, 0.35, 3.0);
+    vec3 ray_org = P + N * normal_bias + L * sun_bias;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_rt_tlas, gl_RayFlagsOpaqueEXT, 0x09u, ray_org, 0.25, ray_dir, max(u_pc.f0.w, 8000.0));
+    while (rayQueryProceedEXT(rq)) {}
+
+    float vis = 1.0;
+    float blocker_dist = 0.0;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        vis = 0.0;
+        blocker_dist = rayQueryGetIntersectionTEXT(rq, true);
+    }
+    imageStore(u_rt_sun_shadow_out, gid, vec4(vis, blocker_dist, 0.0, 0.0));
+}
+#endif
+
+#ifdef OOO_STAGE_LIVE_RT_RESTIR_DI_CS
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant) uniform VkRestirDiPC {
+    uvec4 u0; // x=width, y=height, z=reset_hist, w=frame_idx
+    uvec4 u1; // x=light_count, y=full_w, z=full_h, w=pad
+} u_pc;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT u_rt_tlas;
+layout(set = 0, binding = 2) uniform sampler2D u_rt_depth;
+layout(set = 0, binding = 3) uniform sampler2D u_rt_normal_rough;
+layout(set = 0, binding = 4) uniform sampler2D u_rt_albedo_metal;
+layout(std430, set = 0, binding = 5) readonly buffer RestirLightsBuf { VkRtRestirLight rt_lights[]; };
+layout(set = 0, binding = 6) uniform sampler2D u_prev_reservoir;
+layout(rgba32f, set = 0, binding = 7) writeonly uniform image2D u_cur_reservoir;
+layout(rgba16f, set = 0, binding = 8) writeonly uniform image2D u_restir_di_out;
+
+bool VkRestirTraceVis(vec3 P, vec3 N, vec3 V, float cam_d, vec3 target_pos, float clearance_cm) {
+    vec3 to_l = target_pos - P;
+    float dist = length(to_l);
+    if (dist <= clearance_cm + 1.5) return true;
+    vec3 dir = to_l / dist;
+    float ndl = max(dot(N, dir), 0.0);
+    float normal_bias = clamp(0.55 + dist * 0.0008 + (1.0 - ndl) * 1.50, 0.55, 3.5);
+    float view_bias = clamp(0.65 + cam_d * 0.0010, 0.65, 3.0);
+    float tmin = 1.6;
+    float tmax = max(dist - clearance_cm, tmin + 0.5);
+    if (tmax <= tmin + 0.5) return true;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_rt_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0x01u, P + N * normal_bias + V * view_bias, tmin, dir, tmax);
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+vec3 VkEvalLocalLight(vec3 P, vec3 N, vec3 V, float rough, vec3 albedo, float metallic,
+                      VkRtRestirLight l, out vec3 sample_pos, out float clearance_cm) {
+    sample_pos = l.pos_radius.xyz;
+    float ltype = l.type_cos_inner.x;
+    float radius = max(l.pos_radius.w, 1.0);
+    clearance_cm = max(l.type_cos_inner.w + 8.0, 20.0);
+    vec3 to_l = sample_pos - P;
+    float dist = length(to_l);
+    if (dist >= radius || dist < 1e-3) return vec3(0.0);
+    vec3 pl = to_l / dist;
+    float ndl = max(dot(N, pl), 0.0);
+    if (ndl <= 0.0) return vec3(0.0);
+
+    vec3 rad = vec3(0.0);
+    if (ltype < 0.5 || ltype >= 2.5) {
+        float ratio = dist / radius;
+        float r2 = ratio * ratio;
+        float win = clamp(1.0 - r2 * r2, 0.0, 1.0);
+        float dist_m = dist * 0.01;
+        float att = (win * win) / (dist_m * dist_m + 0.35 * 0.35);
+        rad = l.color_inten.rgb * (l.color_inten.w * 0.0005 * att);
+    } else if (ltype < 1.5) {
+        float cos_t = dot(-pl, normalize(l.dir_cos_outer.xyz));
+        float cos_o = l.dir_cos_outer.w;
+        float cos_i = max(l.type_cos_inner.y, cos_o + 0.001);
+        float cone = clamp((cos_t - cos_o) / (cos_i - cos_o), 0.0, 1.0);
+        if (cone <= 0.0) return vec3(0.0);
+        float att = clamp(1.0 - dist / radius, 0.0, 1.0);
+        att = att * att * cone * cone;
+        rad = l.color_inten.rgb * (l.color_inten.w * 0.0008 * att);
+    } else {
+        float ratio = dist / radius;
+        float win = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+        float dist_m = dist * 0.01;
+        float att = (win * win) / (dist_m * dist_m + 0.50);
+        rad = l.color_inten.rgb * (l.color_inten.w * 0.0006 * att);
+    }
+
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 H = normalize(V + pl);
+    float ndv = max(dot(N, V), 1e-4);
+    float ndh = max(dot(N, H), 0.0);
+    float vdh = max(dot(V, H), 0.0);
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+    float a2 = rough * rough * rough * rough;
+    float den = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(3.14159265 * den * den, 1e-5);
+    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+    vec3 spec = min((D * G * F) / max(4.0 * ndv * ndl, 0.001), vec3(1.4));
+    vec3 kD = (1.0 - F) * (1.0 - metallic);
+    return (kD * albedo / 3.14159265 + spec) * rad * ndl;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(u_pc.u0.x) || gid.y >= int(u_pc.u0.y)) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(u_pc.u0.xy);
+    float d = textureLod(u_rt_depth, uv, 0.0).r;
+    vec4 nr = textureLod(u_rt_normal_rough, uv, 0.0);
+    uint lcnt = min(u_pc.u1.x, uint(rt_lights.length()));
+    if (d >= 0.9998 || nr.a <= 0.001 || lcnt == 0u) {
+        imageStore(u_cur_reservoir, gid, vec4(uintBitsToFloat(0xFFFFFFFFu), 0.0, 0.0, 0.0));
+        imageStore(u_restir_di_out, gid, vec4(0.0));
+        return;
+    }
+
+    vec3 P = ReconstructWorldPosUnjittered(uv, d);
+    vec3 N = normalize(nr.xyz * 2.0 - 1.0);
+    vec3 to_cam = g_frame.camera_pos.xyz - P;
+    float cam_d = length(to_cam);
+    vec3 V = to_cam / max(cam_d, 1e-4);
+    float rough = clamp(nr.a, 0.04, 0.98);
+    vec4 am = textureLod(u_rt_albedo_metal, uv, 0.0);
+    vec3 albedo = am.rgb * am.rgb;
+    float metallic = clamp(am.a, 0.0, 1.0);
+
+    uint rng = uint(gid.x) * 1973u + uint(gid.y) * 9277u + u_pc.u0.w * 26699u + 911u;
+    uint win_idx = 0xFFFFFFFFu;
+    float w_sum = 0.0;
+    float win_pdf = 0.0;
+    vec3 win_rad = vec3(0.0);
+    vec3 win_pos = vec3(0.0);
+    float win_clear = 15.0;
+    float M = 0.0;
+
+    uint cand_n = (lcnt <= 16u) ? lcnt : 16u;
+    float inv_p = float(lcnt) / float(cand_n);
+    for (uint c = 0u; c < cand_n; ++c) {
+        uint li = (lcnt <= 16u) ? c : min(uint(VkRtRand01(rng) * float(lcnt)), lcnt - 1u);
+        vec3 sp; float clr;
+        vec3 rad = VkEvalLocalLight(P, N, V, rough, albedo, metallic, rt_lights[li], sp, clr);
+        float p_hat = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+        M += 1.0;
+        if (p_hat > 1e-6) {
+            float w = p_hat * inv_p;
+            w_sum += w;
+            if (VkRtRand01(rng) * w_sum < w) {
+                win_idx = li; win_pdf = p_hat; win_rad = rad; win_pos = sp; win_clear = clr;
+            }
+        }
+    }
+
+    float W_cur = (win_idx != 0xFFFFFFFFu && win_pdf > 1e-6) ? clamp((w_sum / max(M, 1.0)) / win_pdf, 0.0, 32.0) : 0.0;
+    if (win_idx != 0xFFFFFFFFu && rt_lights[win_idx].type_cos_inner.z > 0.5) {
+        if (!VkRestirTraceVis(P, N, V, cam_d, win_pos, win_clear)) {
+            W_cur = 0.0;
+            win_idx = 0xFFFFFFFFu;
+        }
+    }
+
+    // Temporal reservoir reuse
+    float M_out = 1.0;
+    float W_out = W_cur;
+    if (u_pc.u0.z == 0u) {
+        vec4 prev_clip = g_frame.prev_view_proj * vec4(P, 1.0);
+        if (prev_clip.w > 0.01) {
+            vec2 puv = vec2(prev_clip.x / prev_clip.w * 0.5 + 0.5, 0.5 - prev_clip.y / prev_clip.w * 0.5);
+            if (puv.x >= 0.001 && puv.x <= 0.999 && puv.y >= 0.001 && puv.y <= 0.999) {
+                vec4 pr = textureLod(u_prev_reservoir, puv, 0.0);
+                uint pidx = floatBitsToUint(pr.x);
+                float pW = pr.y;
+                float pM = min(pr.z, 12.0);
+                if (pidx < lcnt && pW > 1e-6 && pM > 0.5) {
+                    vec3 psp; float pclr;
+                    vec3 prad = VkEvalLocalLight(P, N, V, rough, albedo, metallic, rt_lights[pidx], psp, pclr);
+                    float ppdf = dot(prad, vec3(0.2126, 0.7152, 0.0722));
+                    if (ppdf > 1e-6) {
+                        float cw = (win_idx != 0xFFFFFFFFu) ? (win_pdf * W_cur) : 0.0;
+                        float tw = ppdf * pW * pM;
+                        float tot_w = cw + tw;
+                        M_out = 1.0 + pM;
+                        if (VkRtRand01(rng) * tot_w < tw) {
+                            win_idx = pidx; win_pdf = ppdf; win_rad = prad; win_pos = psp; win_clear = pclr;
+                        }
+                        W_out = (win_idx != 0xFFFFFFFFu && win_pdf > 1e-6) ? clamp((tot_w / max(M_out, 1.0)) / win_pdf, 0.0, 32.0) : 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    vec3 out_di = vec3(0.0);
+    if (win_idx != 0xFFFFFFFFu && W_out > 1e-6) {
+        bool vis = (rt_lights[win_idx].type_cos_inner.z <= 0.5) || VkRestirTraceVis(P, N, V, cam_d, win_pos, win_clear);
+        if (vis) out_di = win_rad * W_out;
+        else { W_out = 0.0; win_idx = 0xFFFFFFFFu; }
+    }
+
+    imageStore(u_cur_reservoir, gid, vec4(uintBitsToFloat(win_idx), W_out, min(M_out, 16.0), win_pdf));
+    imageStore(u_restir_di_out, gid, vec4(clamp(out_di, vec3(0.0), vec3(18.0)), 1.0));
 }
 #endif

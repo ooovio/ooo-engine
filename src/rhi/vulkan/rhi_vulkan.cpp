@@ -752,7 +752,12 @@ bool ValidateVulkanShaderParity(std::string* out_report) {
         "flags & 4096u",
         "v_is_text == 3u",
         "abs(hist.a - d) <= 0.0020",
-        "depth_fade"
+        "depth_fade",
+        "struct GpuRtInstanceGeom",
+        "SampleRtHitAlbedoVk",
+        "OOO_STAGE_LIVE_RT_HIT_SHADE_CS",
+        "OOO_STAGE_LIVE_RT_SOFT_SHADOW_CS",
+        "OOO_STAGE_LIVE_RT_RESTIR_DI_CS"
     };
     for (const char* sym : required_symbols) {
         if (src.find(sym) == std::string::npos) {
@@ -845,6 +850,9 @@ public:
         textures_.clear();
         rt_blas_bytes_.clear();
         rt_tlas_instances_.clear();
+        rt_inst_geoms_.clear();
+        restir_lights_.clear();
+        rt_tlas_has_masked_ = false;
         framebuffer_.clear();
         last_pass_timings_.clear();
         initialized_ = false;
@@ -3225,11 +3233,74 @@ public:
         return BuildRayTracingBLAS(mesh_id);
     }
 
+    void SetRayTracingSunAngularRadius(float tan_half_angle) override {
+        rt_sun_tan_half_angle_ = std::clamp(tan_half_angle, 0.0f, 0.10f);
+    }
+
+    bool UploadRestirLights(const std::vector<GpuClusteredLight>& lights) override {
+        restir_lights_ = lights;
+        if (stats_.hardware_active && !lights.empty()) {
+            const size_t bytes = lights.size() * sizeof(GpuClusteredLight);
+            DestroyBuffer(restir_lights_buf_);
+            const VioVkFlags host_flags = kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit;
+            if (CreateBuffer(bytes, kVkBufferUsageStorage, host_flags, restir_lights_buf_) &&
+                vk_.fn.vkMapMemory && vk_.fn.vkUnmapMemory) {
+                void* p = nullptr;
+                if (vk_.fn.vkMapMemory(device_, restir_lights_buf_.memory, 0, bytes, 0, &p) == VIO_VK_SUCCESS && p) {
+                    std::memcpy(p, lights.data(), bytes);
+                    vk_.fn.vkUnmapMemory(device_, restir_lights_buf_.memory);
+                }
+            }
+        }
+        return true;
+    }
+
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
         if (!initialized_ || instances.empty()) return false;
         rt_tlas_instances_ = instances;
+        rt_inst_geoms_.clear();
+        rt_inst_geoms_.reserve(instances.size());
+        rt_tlas_has_masked_ = false;
         for (const auto& inst : instances) {
             if (rt_blas_bytes_.find(inst.mesh_id) == rt_blas_bytes_.end()) BuildRayTracingBLAS(inst.mesh_id);
+            if ((inst.mask & 0x02u) != 0u && inst.mask != 0xFFu) rt_tlas_has_masked_ = true;
+            GpuRtInstanceGeomVk gd{};
+            gd.tint_scale[0] = inst.tint_color[0];
+            gd.tint_scale[1] = inst.tint_color[1];
+            gd.tint_scale[2] = inst.tint_color[2];
+            const float sx = std::sqrt(inst.transform.m[0]*inst.transform.m[0] + inst.transform.m[1]*inst.transform.m[1] + inst.transform.m[2]*inst.transform.m[2]);
+            const float sy = std::sqrt(inst.transform.m[4]*inst.transform.m[4] + inst.transform.m[5]*inst.transform.m[5] + inst.transform.m[6]*inst.transform.m[6]);
+            const float sz = std::sqrt(inst.transform.m[8]*inst.transform.m[8] + inst.transform.m[9]*inst.transform.m[9] + inst.transform.m[10]*inst.transform.m[10]);
+            gd.tint_scale[3] = std::max(0.01f, std::max(sx, std::max(sy, sz)));
+            auto mit = meshes_.find(inst.mesh_id);
+            if (mit != meshes_.end() && !mit->second.verts.empty()) {
+                const uint32_t m_vcnt = static_cast<uint32_t>(mit->second.verts.size());
+                const uint32_t m_icnt = static_cast<uint32_t>(mit->second.indices.size());
+                gd.first_index = (inst.first_index < m_icnt) ? inst.first_index : 0u;
+                const uint32_t icnt = (inst.index_count > 0u && gd.first_index + inst.index_count <= m_icnt)
+                    ? inst.index_count : (m_icnt - gd.first_index);
+                gd.index_end = gd.first_index + icnt;
+                gd.vertex_count = m_vcnt;
+                gd.flags |= 8u; // valid_geom
+                if (inst.texture_id.IsValid() && textures_.find(inst.texture_id) != textures_.end()) {
+                    gd.flags |= 1u; // has_tex
+                    if (inst.tex_is_srgb) gd.flags |= 4u;
+                }
+            }
+            rt_inst_geoms_.push_back(gd);
+        }
+        if (stats_.hardware_active && !rt_inst_geoms_.empty()) {
+            const size_t gbytes = rt_inst_geoms_.size() * sizeof(GpuRtInstanceGeomVk);
+            DestroyBuffer(rt_inst_geom_buf_);
+            const VioVkFlags host_flags = kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit;
+            if (CreateBuffer(gbytes, kVkBufferUsageStorage, host_flags, rt_inst_geom_buf_) &&
+                vk_.fn.vkMapMemory && vk_.fn.vkUnmapMemory) {
+                void* p = nullptr;
+                if (vk_.fn.vkMapMemory(device_, rt_inst_geom_buf_.memory, 0, gbytes, 0, &p) == VIO_VK_SUCCESS && p) {
+                    std::memcpy(p, rt_inst_geoms_.data(), gbytes);
+                    vk_.fn.vkUnmapMemory(device_, rt_inst_geom_buf_.memory);
+                }
+            }
         }
         if (stats_.hardware_active && vk_.fn.vkCreateAccelerationStructureKHR) {
             if (rt_tlas_.as != VIO_VK_NULL_HANDLE && vk_.fn.vkDestroyAccelerationStructureKHR) {
@@ -6408,6 +6479,8 @@ private:
             }
             rt_tlas_.as = VIO_VK_NULL_HANDLE;
             DestroyBuffer(rt_tlas_.backing);
+            DestroyBuffer(rt_inst_geom_buf_);
+            DestroyBuffer(restir_lights_buf_);
             for (auto& [id, ar] : rt_blas_handles_) {
                 if (ar.as != VIO_VK_NULL_HANDLE && fn.vkDestroyAccelerationStructureKHR) {
                     fn.vkDestroyAccelerationStructureKHR(device_, ar.as, nullptr);
@@ -6965,7 +7038,20 @@ private:
     VkGpuBuf decal_cube_vb_{};
     VkGpuBuf decal_cube_ib_{};
     VkGpuBuf hud_vb_{};
+    struct alignas(16) GpuRtInstanceGeomVk {
+        uint32_t vb_offset_verts = 0;
+        uint32_t ib_offset_idx = 0;
+        uint32_t tex_index = 0;
+        uint32_t flags = 0;
+        uint32_t first_index = 0;
+        uint32_t index_end = 0;
+        uint32_t vertex_count = 0;
+        uint32_t pad0 = 0;
+        float tint_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    };
     AccelRec rt_tlas_{};
+    VkGpuBuf rt_inst_geom_buf_{};
+    VkGpuBuf restir_lights_buf_{};
     std::unordered_map<Uuid7, AccelRec> rt_blas_handles_;
 
     std::vector<uint8_t> framebuffer_;
@@ -6974,6 +7060,10 @@ private:
     std::unordered_map<Uuid7, TexRec> textures_;
     std::unordered_map<Uuid7, uint64_t> rt_blas_bytes_;
     std::vector<RtInstanceDesc> rt_tlas_instances_;
+    std::vector<GpuRtInstanceGeomVk> rt_inst_geoms_;
+    std::vector<GpuClusteredLight> restir_lights_;
+    float rt_sun_tan_half_angle_ = 0.00480f;
+    bool rt_tlas_has_masked_ = false;
     std::vector<PassTimingEntry> last_pass_timings_;
     GpuFrameTimingSummary last_frame_timing_summary_{};
 };

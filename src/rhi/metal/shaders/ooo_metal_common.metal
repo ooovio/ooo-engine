@@ -227,6 +227,7 @@ struct PbrMRTOut {
     float4 hdr_color     [[color(0)]];
     float4 normal_rough  [[color(1)]];
     float2 rt_recv       [[color(2)]];
+    float4 sun_direct    [[color(3)]];
 };
 
 // Issue #93: Compact 16-bit (2 B/px RG8Unorm) sqrt-encoded RGB565 packing for intrinsic linear

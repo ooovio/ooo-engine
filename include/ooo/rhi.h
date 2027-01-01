@@ -326,6 +326,8 @@ inline void FinalizeFrameCameraRelativeProjection(GpuFrameConstants& frame) {
 // When set, PBR graphics (direct/indirect) and VisBuf resolve output pre-lighting decoded material
 // values directly to hdr_color as linear float4(roughness, metallic, mat_ao, 1.0) without lighting.
 static constexpr uint32_t kRhiAaaFlagDebugMaterialDecode = 32768u;
+static constexpr uint32_t kRhiAaaFlagRtSoftShadows       = 65536u;
+static constexpr uint32_t kRhiAaaFlagRtRestirDI          = 131072u;
 
 struct alignas(16) GpuDecalUniforms {
     GpuMat4 inv_model;     // world -> decal unit box [-1,1]^3
@@ -599,9 +601,15 @@ struct RtInstanceDesc {
     Uuid7    mesh_id;
     GpuMat4  transform;
     uint32_t mask = 0xFF;
-    float    albedo[3]   = {0.8f, 0.8f, 0.8f};
-    float    roughness   = 0.5f;
-    float    emissive[3] = {0.0f, 0.0f, 0.0f};
+    float    albedo[3]     = {0.8f, 0.8f, 0.8f};
+    float    roughness     = 0.5f;
+    float    emissive[3]   = {0.0f, 0.0f, 0.0f};
+    // Optional bindless per-texel RT hit-shading descriptor (nil texture_id gracefully falls back to albedo[])
+    Uuid7    texture_id;
+    float    tint_color[3] = {1.0f, 1.0f, 1.0f};
+    uint32_t first_index   = 0u;
+    uint32_t index_count   = 0u;
+    bool     tex_is_srgb   = false;
 };
 
 struct alignas(16) GpuPointShadowInfo {
@@ -1285,6 +1293,7 @@ public:
     virtual bool RefitRayTracingBLAS(const Uuid7& mesh_id) { (void)mesh_id; return false; }
     virtual bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) { (void)instances; return false; }
     virtual bool HasRayTracingTLAS() const { return false; }
+    virtual void SetRayTracingSunAngularRadius(float tan_half_angle) { (void)tan_half_angle; }
 
     // Persistent Disk Shader/PSO Binary Cache, Live Shader Reload & Hardware GPU Timestamps
     virtual void SetShaderCachePath(const std::string& path) { (void)path; }
@@ -1303,6 +1312,7 @@ public:
 
     // 3D Clustered Forward+ Dynamic Lights (up to 1024 lights) & GPU-Driven Indirect Culling
     virtual bool UploadClusteredLights(const std::vector<GpuClusteredLight>& lights) { (void)lights; return false; }
+    virtual bool UploadRestirLights(const std::vector<GpuClusteredLight>& lights) { (void)lights; return false; }
     virtual bool SupportsIndirectDraw() const { return false; }
     virtual bool ExecuteIndirectCullAndCount(const GpuFrameConstants& frame,
                                              const std::vector<GpuIndirectDrawRecord>& records,

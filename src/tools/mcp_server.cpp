@@ -605,12 +605,6 @@ bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
                                        std::string& out_error,
                                        const std::string& map_override,
                                        const std::string& module_dir_override) {
-    snapshots_.clear();
-    cloth_sims_.clear();
-    actor_custom_shaders_.clear();
-    hud_ = nullptr;
-    main_camera_ = nullptr;
-
     const int vw = (renderer_ready_ && renderer_ && renderer_->Width() > 0) ? renderer_->Width() : config_.width;
     const int vh = (renderer_ready_ && renderer_ && renderer_->Height() > 0) ? renderer_->Height() : config_.height;
 
@@ -621,6 +615,9 @@ bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
         return false;
     }
 
+    snapshots_.clear();
+    cloth_sims_.clear();
+    actor_custom_shaders_.clear();
     world_ = boot.world;
     hud_ = boot.hud;
     main_camera_ = boot.main_camera;
@@ -4042,36 +4039,108 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         const double t0 = FPlatformTime::Seconds();
         std::string build_err;
         bool rebuilt = false;
-        std::string mod_dir = ResolveOrBuildProjectModules(uproj, "", &build_err, &rebuilt);
+        std::vector<FBuildUnitFailure> build_failures;
+        std::string mod_dir = ResolveOrBuildProjectModules(uproj, "", &build_err, &rebuilt, &build_failures);
         const double build_s = FPlatformTime::Seconds() - t0;
         if (mod_dir.empty()) {
-            return fail(build_err.empty() ? "Out-of-tree project build failed" : build_err);
+            out_is_error = true;
+            std::ostringstream ef;
+            ef << "{\"ok\":false,\"error\":\""
+               << EscapeJsonStr(build_err.empty() ? "Out-of-tree project build failed" : build_err) << "\"";
+            if (!build_failures.empty()) {
+                ef << ",\"failures\":[";
+                for (size_t fi = 0; fi < build_failures.size(); ++fi) {
+                    if (fi > 0) ef << ",";
+                    const auto& f = build_failures[fi];
+                    const char* st = (f.status_kind == EBuildProcessStatusKind::Exited) ? "exited"
+                        : (f.status_kind == EBuildProcessStatusKind::Signaled ? "signaled" : "launch_failed");
+                    ef << "{\"source\":\"" << EscapeJsonStr(f.source_path)
+                       << "\",\"phase\":\"" << EscapeJsonStr(f.phase)
+                       << "\",\"status\":\"" << st
+                       << "\",\"exit_code\":" << f.exit_code
+                       << ",\"signal\":" << f.signal_number
+                       << ",\"diagnostic\":\"" << EscapeJsonStr(f.diagnostic) << "\"}";
+                }
+                ef << "]";
+            }
+            ef << "}";
+            return ef.str();
         }
 
-        // Locate compiled game module .dylib/.so/.dll in mod_dir
-        std::string lib_path;
-        std::error_code ec;
-        for (const auto& de : fs::directory_iterator(mod_dir, ec)) {
-            if (!de.is_regular_file()) continue;
-            const std::string ext = de.path().extension().string();
-            if (ext == ".dylib" || ext == ".so" || ext == ".dll") {
-                lib_path = de.path().string();
-                break;
+        // Deterministically resolve runtime modules listed in .uproject (instead of arbitrary directory order)
+#if defined(__APPLE__)
+        const std::string shlib_prefix = "lib";
+        const std::string shlib_ext = ".dylib";
+#elif defined(_WIN32)
+        const std::string shlib_prefix = "";
+        const std::string shlib_ext = ".dll";
+#else
+        const std::string shlib_prefix = "lib";
+        const std::string shlib_ext = ".so";
+#endif
+        std::vector<std::string> lib_paths;
+        {
+            FString uproj_json;
+            TSharedPtr<FJsonObject> uproj_root;
+            if (FFileHelper::LoadFileToString(uproj_json, uproj.c_str()) &&
+                FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(uproj_json), uproj_root) && uproj_root) {
+                const auto& mods = uproj_root->GetArrayField(TEXT("Modules"));
+                std::error_code ec;
+                for (int32 mi = 0; mi < mods.Num(); ++mi) {
+                    if (!mods[mi] || mods[mi]->Type != EJson::Object) continue;
+                    auto mo = mods[mi]->AsObject();
+                    const std::string mname = mo->GetStringField(TEXT("Name")).Std();
+                    const std::string mtype = mo->GetStringField(TEXT("Type")).Std();
+                    if (mname.empty()) continue;
+                    if (!mtype.empty() && mtype != "Runtime" && mtype != "RuntimeNoCommandlet" &&
+                        mtype != "RuntimeAndProgram" && mtype != "ClientOnly" && mtype != "ClientOnlyNoCommandlet" &&
+                        mtype != "ServerOnly") {
+                        continue;
+                    }
+                    fs::path lp = fs::path(mod_dir) / (shlib_prefix + mname + shlib_ext);
+                    if (fs::is_regular_file(lp, ec)) lib_paths.push_back(lp.string());
+                }
             }
         }
-        if (lib_path.empty()) return fail("No compiled module library found in " + mod_dir);
+        if (lib_paths.empty()) {
+            std::error_code ec;
+            for (const auto& de : fs::directory_iterator(mod_dir, ec)) {
+                if (!de.is_regular_file()) continue;
+                const std::string ext = de.path().extension().string();
+                if (ext == ".dylib" || ext == ".so" || ext == ".dll") {
+                    lib_paths.push_back(de.path().string());
+                    break;
+                }
+            }
+        }
+        if (lib_paths.empty()) return fail("No compiled module library found in " + mod_dir);
 
-        HotReloadResult hr = ReloadGameModule(world_, lib_path, migrate);
-        if (!hr.ok) return fail(hr.error);
+        int total_classes = 0;
+        int total_migrated = 0;
+        std::string last_loaded_copy;
+        std::vector<std::string> reloaded_modules;
+        for (const auto& lp : lib_paths) {
+            HotReloadResult hr = ReloadGameModule(world_, lp, migrate);
+            if (!hr.ok) return fail(hr.error);
+            total_classes += hr.classes_refreshed;
+            total_migrated += hr.actors_migrated;
+            last_loaded_copy = hr.loaded_copy_path;
+            reloaded_modules.push_back(hr.loaded_copy_path);
+        }
 
         std::ostringstream ss;
         ss << "{\"ok\":true"
            << ",\"rebuilt\":" << (rebuilt ? "true" : "false")
            << ",\"build_s\":" << build_s
            << ",\"module_dir\":\"" << EscapeJsonStr(mod_dir) << "\""
-           << ",\"reloaded_module\":\"" << EscapeJsonStr(hr.loaded_copy_path) << "\""
-           << ",\"classes_refreshed\":" << hr.classes_refreshed
-           << ",\"migrated_actors\":" << hr.actors_migrated << "}";
+           << ",\"reloaded_module\":\"" << EscapeJsonStr(last_loaded_copy) << "\""
+           << ",\"reloaded_modules\":[";
+        for (size_t ri = 0; ri < reloaded_modules.size(); ++ri) {
+            if (ri > 0) ss << ",";
+            ss << "\"" << EscapeJsonStr(reloaded_modules[ri]) << "\"";
+        }
+        ss << "],\"classes_refreshed\":" << total_classes
+           << ",\"migrated_actors\":" << total_migrated << "}";
         return ss.str();
     }
 

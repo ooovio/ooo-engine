@@ -11,13 +11,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <regex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -29,14 +32,20 @@
 #endif
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <crt_externs.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <spawn.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #else
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 namespace fs = std::filesystem;
@@ -80,6 +89,7 @@ std::string FormatModuleCompileCommand(const FModuleCompileCommandSpec& spec) {
             << " /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS";
         if (!spec.api_macro.empty()) cmd << " /D" << spec.api_macro;
         if (spec.standalone_gen_cpp) cmd << " /DOOO_STANDALONE_GEN_CPP=1";
+        if (spec.emit_show_includes) cmd << " /showIncludes";
         for (const auto& inc : spec.include_dirs) {
             if (!inc.empty()) cmd << " /I" << WinQuote(inc);
         }
@@ -96,6 +106,9 @@ std::string FormatModuleCompileCommand(const FModuleCompileCommandSpec& spec) {
     if (spec.standalone_gen_cpp) cmd << " -DOOO_STANDALONE_GEN_CPP=1";
     for (const auto& inc : spec.include_dirs) {
         if (!inc.empty()) cmd << " -I" << ShellQuote(inc);
+    }
+    if (!spec.depfile_path.empty()) {
+        cmd << " -MMD -MF " << ShellQuote(spec.depfile_path);
     }
     cmd << " -c " << ShellQuote(spec.src_path)
         << " -o " << ShellQuote(spec.obj_path);
@@ -152,6 +165,427 @@ static std::string BytesToHex(const uint8_t* bytes, size_t len) {
         out[i * 2u + 1u] = kHex[bytes[i] & 0xF];
     }
     return out;
+}
+
+static std::string StringBlake3Hex(const std::string& data) {
+    OooBlake3Hasher h;
+    ooo_blake3_init(&h);
+    if (!data.empty()) ooo_blake3_update(&h, data.data(), data.size());
+    uint8_t digest[32];
+    ooo_blake3_finalize(&h, digest, 32);
+    return BytesToHex(digest, 32);
+}
+
+static std::string FileBlake3Hex(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    OooBlake3Hasher h;
+    ooo_blake3_init(&h);
+    char buf[16384];
+    while (f) {
+        f.read(buf, sizeof(buf));
+        std::streamsize n = f.gcount();
+        if (n > 0) ooo_blake3_update(&h, buf, static_cast<size_t>(n));
+    }
+    uint8_t digest[32];
+    ooo_blake3_finalize(&h, digest, 32);
+    return BytesToHex(digest, 32);
+}
+
+static std::string TrimCopy(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+static std::string StripAnsiEscapes(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '\x1b' && i + 1 < in.size() && in[i + 1] == '[') {
+            i += 2;
+            while (i < in.size() && !(in[i] >= '@' && in[i] <= '~')) ++i;
+            continue;
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+static std::string SanitizeDiagnosticText(const std::string& in, size_t max_chars) {
+    std::string out;
+    out.reserve(std::min(in.size(), max_chars + 4u));
+    bool prev_space = true;
+    for (unsigned char c : in) {
+        if (c < 0x20u || c == 0x7Fu) {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else if (c == ' ') {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+            prev_space = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (max_chars > 3u && out.size() > max_chars) {
+        out.resize(max_chars - 3u);
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        out += "...";
+    }
+    return out;
+}
+
+FBuildProcessResult DecodeSubprocessWaitStatus(int raw_status, bool launch_failed) {
+    FBuildProcessResult res;
+#ifdef _WIN32
+    if (launch_failed) {
+        res.kind = EBuildProcessStatusKind::LaunchFailed;
+        res.exit_code = -1;
+        return res;
+    }
+    res.kind = EBuildProcessStatusKind::Exited;
+    res.exit_code = raw_status;
+    return res;
+#else
+    if (launch_failed || raw_status == -1) {
+        res.kind = EBuildProcessStatusKind::LaunchFailed;
+        res.exit_code = -1;
+        return res;
+    }
+    if (WIFEXITED(raw_status)) {
+        res.kind = EBuildProcessStatusKind::Exited;
+        res.exit_code = WEXITSTATUS(raw_status);
+        return res;
+    }
+    if (WIFSIGNALED(raw_status)) {
+        res.kind = EBuildProcessStatusKind::Signaled;
+        res.signal_number = WTERMSIG(raw_status);
+        res.exit_code = -1;
+        return res;
+    }
+    res.kind = EBuildProcessStatusKind::LaunchFailed;
+    res.exit_code = -1;
+    return res;
+#endif
+}
+
+std::string FormatBuildProcessStatus(const FBuildProcessResult& status) {
+    switch (status.kind) {
+        case EBuildProcessStatusKind::Exited:
+            return "exit " + std::to_string(status.exit_code);
+        case EBuildProcessStatusKind::Signaled:
+            return "signal " + std::to_string(status.signal_number);
+        case EBuildProcessStatusKind::LaunchFailed:
+            return "launch failed";
+    }
+    return "launch failed";
+}
+
+std::string ExtractFirstCompilerDiagnostic(const std::string& raw_output, size_t max_chars) {
+    const std::string clean = StripAnsiEscapes(raw_output);
+    std::vector<std::string> lines;
+    {
+        std::string cur;
+        for (size_t i = 0; i < clean.size(); ++i) {
+            char c = clean[i];
+            if (c == '\r') {
+                if (i + 1 < clean.size() && clean[i + 1] == '\n') ++i;
+                std::string t = TrimCopy(cur);
+                if (!t.empty()) lines.push_back(std::move(t));
+                cur.clear();
+            } else if (c == '\n') {
+                std::string t = TrimCopy(cur);
+                if (!t.empty()) lines.push_back(std::move(t));
+                cur.clear();
+            } else {
+                cur.push_back(c);
+            }
+        }
+        std::string t = TrimCopy(cur);
+        if (!t.empty()) lines.push_back(std::move(t));
+    }
+
+    auto isCaretOrNoteInclude = [](const std::string& line) -> bool {
+        if (line.rfind("Note: including file:", 0) == 0) return true;
+        bool only_markers = true;
+        for (char c : line) {
+            if (c != '^' && c != '~' && c != '|' && c != ' ' && c != '\t') {
+                only_markers = false;
+                break;
+            }
+        }
+        return only_markers;
+    };
+
+    auto isErrorDiagnostic = [](const std::string& line) -> bool {
+        return line.find(": fatal error:") != std::string::npos ||
+               line.find(": error:") != std::string::npos ||
+               line.find(": fatal error ") != std::string::npos ||
+               line.find(": error C") != std::string::npos ||
+               line.find(": error LNK") != std::string::npos ||
+               line.find("fatal error LNK") != std::string::npos ||
+               line.rfind("ld:", 0) == 0 ||
+               line.rfind("ld64.lld:", 0) == 0 ||
+               line.rfind("lld-link:", 0) == 0 ||
+               line.rfind("clang:", 0) == 0 ||
+               line.rfind("clang++:", 0) == 0 ||
+               line.rfind("Undefined symbols", 0) == 0 ||
+               line.find("undefined reference to") != std::string::npos ||
+               line.find("unresolved external symbol") != std::string::npos;
+    };
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
+        if (isCaretOrNoteInclude(line)) continue;
+        if (isErrorDiagnostic(line)) {
+            if (line.rfind("Undefined symbols", 0) == 0 && i + 1 < lines.size() && !isCaretOrNoteInclude(lines[i + 1])) {
+                return SanitizeDiagnosticText(line + " | " + lines[i + 1], max_chars);
+            }
+            return SanitizeDiagnosticText(line, max_chars);
+        }
+    }
+
+    // Fallback: first informative non-include-stack line, else first non-empty line
+    std::string fallback_include;
+    for (const auto& line : lines) {
+        if (isCaretOrNoteInclude(line)) continue;
+        if (line.rfind("In file included from ", 0) == 0) {
+            if (fallback_include.empty()) fallback_include = line;
+            continue;
+        }
+        return SanitizeDiagnosticText(line, max_chars);
+    }
+    if (!fallback_include.empty()) return SanitizeDiagnosticText(fallback_include, max_chars);
+    return {};
+}
+
+static FBuildProcessResult RunBuildSubprocess(const std::string& cmd_str,
+                                              const std::string& expected_exe = "",
+                                              size_t max_capture_bytes = 65536u) {
+    FBuildProcessResult res;
+    if (!expected_exe.empty() &&
+        (expected_exe.find('/') != std::string::npos || expected_exe.find('\\') != std::string::npos)) {
+        std::error_code ec;
+        if (!fs::is_regular_file(expected_exe, ec)) {
+            res.kind = EBuildProcessStatusKind::LaunchFailed;
+            res.exit_code = -1;
+            res.output = "Executable not found: " + expected_exe;
+            return res;
+        }
+    }
+
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = nullptr;
+
+    HANDLE hRead = nullptr;
+    HANDLE hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+        res.kind = EBuildProcessStatusKind::LaunchFailed;
+        res.exit_code = -1;
+        res.output = "CreatePipe failed";
+        return res;
+    }
+
+    PROCESS_INFORMATION pi{};
+    BOOL launched = FALSE;
+    DWORD last_err = 0;
+    {
+        // Serialize inheritable pipe creation + CreateProcessA so sibling worker threads
+        // never inherit another thread's pipe write handle (which would stall EOF).
+        static std::mutex s_win_spawn_mu;
+        std::lock_guard<std::mutex> lk(s_win_spawn_mu);
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hWrite;
+        si.hStdError = hWrite;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+        std::vector<char> mutable_cmd(cmd_str.begin(), cmd_str.end());
+        mutable_cmd.push_back('\0');
+        launched = CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE,
+                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        if (!launched) last_err = GetLastError();
+        CloseHandle(hWrite);
+        hWrite = nullptr;
+    }
+
+    if (!launched) {
+        CloseHandle(hRead);
+        res.kind = EBuildProcessStatusKind::LaunchFailed;
+        res.exit_code = -1;
+        res.output = "CreateProcessA failed (Win32 error " + std::to_string(last_err) + ")";
+        return res;
+    }
+
+    char buf[4096];
+    DWORD bytes_read = 0;
+    while (ReadFile(hRead, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
+        if (res.output.size() < max_capture_bytes) {
+            const size_t avail = max_capture_bytes - res.output.size();
+            res.output.append(buf, std::min<size_t>(avail, bytes_read));
+        }
+    }
+    CloseHandle(hRead);
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    BOOL got_code = GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    FBuildProcessResult decoded = DecodeSubprocessWaitStatus(static_cast<int>(exit_code), !got_code);
+    decoded.output = std::move(res.output);
+    return decoded;
+#else
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) != 0) {
+        res.kind = EBuildProcessStatusKind::LaunchFailed;
+        res.exit_code = -1;
+        res.output = std::string("pipe failed: ") + std::strerror(errno);
+        return res;
+    }
+    (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, fds[0]);
+    posix_spawn_file_actions_addclose(&actions, fds[1]);
+
+    std::string sh_bin = "/bin/sh";
+    std::string dash_c = "-c";
+    std::string cmd_copy = cmd_str;
+    char* argv[] = {sh_bin.data(), dash_c.data(), cmd_copy.data(), nullptr};
+#ifdef __APPLE__
+    char** envp = *_NSGetEnviron();
+#else
+    char** envp = environ;
+#endif
+
+    pid_t pid = -1;
+    const int spawn_err = ::posix_spawn(&pid, "/bin/sh", &actions, nullptr, argv, envp);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(fds[1]);
+
+    if (spawn_err != 0) {
+        ::close(fds[0]);
+        res.kind = EBuildProcessStatusKind::LaunchFailed;
+        res.exit_code = -1;
+        res.output = std::string("posix_spawn failed: ") + std::strerror(spawn_err);
+        return res;
+    }
+
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::read(fds[0], buf, sizeof(buf));
+        if (n > 0) {
+            if (res.output.size() < max_capture_bytes) {
+                const size_t avail = max_capture_bytes - res.output.size();
+                res.output.append(buf, std::min<size_t>(avail, static_cast<size_t>(n)));
+            }
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    ::close(fds[0]);
+
+    int raw_status = 0;
+    pid_t wpid = -1;
+    do {
+        wpid = ::waitpid(pid, &raw_status, 0);
+    } while (wpid < 0 && errno == EINTR);
+
+    FBuildProcessResult decoded = DecodeSubprocessWaitStatus(raw_status, wpid < 0);
+    // /bin/sh returns 127 (command not found) or 126 (cannot execute) when exec fails
+    if (decoded.kind == EBuildProcessStatusKind::Exited && (decoded.exit_code == 126 || decoded.exit_code == 127)) {
+        decoded.kind = EBuildProcessStatusKind::LaunchFailed;
+    }
+    decoded.output = std::move(res.output);
+    return decoded;
+#endif
+}
+
+struct FResolvedBuildToolchain {
+    EToolchainKind kind = EToolchainKind::ClangMacOS;
+    std::string kind_name;
+    std::string cxx;
+    std::string linker;
+    std::string sdk;
+    std::string vcvars_bat;
+    std::string compiler_identity;
+    std::string shlib_prefix;
+    std::string shlib_ext;
+    std::string obj_ext;
+};
+
+static const char* ToolchainKindName(EToolchainKind k) {
+    switch (k) {
+        case EToolchainKind::ClangMacOS: return "ClangMacOS";
+        case EToolchainKind::ClangLinux: return "ClangLinux";
+        case EToolchainKind::MsvcWindows: return "MsvcWindows";
+        case EToolchainKind::ClangClWindows: return "ClangClWindows";
+    }
+    return "Unknown";
+}
+
+static std::string QueryCompilerIdentityCached(const FResolvedBuildToolchain& tc) {
+    const std::string cache_key = tc.kind_name + "|" + tc.cxx + "|" + tc.vcvars_bat;
+    static std::mutex s_id_mu;
+    static std::unordered_map<std::string, std::string> s_id_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_id_mu);
+        auto it = s_id_cache.find(cache_key);
+        if (it != s_id_cache.end()) return it->second;
+    }
+
+    std::string probe_cmd;
+    if (tc.kind == EToolchainKind::MsvcWindows) {
+        probe_cmd = WinQuote(tc.cxx);
+#ifdef _WIN32
+        if (!tc.vcvars_bat.empty()) {
+            // WrapWithVsEnv is declared below; simple inline call works here
+            probe_cmd = "cmd.exe /d /s /c \"call \"" + tc.vcvars_bat + "\" >NUL 2>&1 && " + probe_cmd + "\"";
+        }
+#endif
+    } else if (tc.kind == EToolchainKind::ClangClWindows) {
+        probe_cmd = WinQuote(tc.cxx) + " --version";
+    } else {
+        probe_cmd = ShellQuote(tc.cxx) + " --version";
+    }
+
+    FBuildProcessResult pr = RunBuildSubprocess(probe_cmd, "", 4096u);
+    std::string identity = tc.cxx;
+    std::istringstream iss(StripAnsiEscapes(pr.output));
+    std::string line;
+    while (std::getline(iss, line)) {
+        line = TrimCopy(line);
+        if (!line.empty()) {
+            identity = SanitizeDiagnosticText(line, 200u);
+            break;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(s_id_mu);
+        s_id_cache[cache_key] = identity;
+    }
+    return identity;
 }
 
 static fs::path ResolveEngineRootDir(const std::string& engine_root) {
@@ -316,11 +750,398 @@ std::string ComputeEngineAbiSignature(const std::string& engine_root) {
     return sig;
 }
 
+static FResolvedBuildToolchain ResolveBuildToolchain() {
+    FResolvedBuildToolchain tc;
+#if defined(__APPLE__)
+    auto resolveMacTool = [](const char* env_name, const char* xcrun_cmd, const char* fallback_abs, bool want_dir) -> std::string {
+        std::error_code tec;
+        if (const char* ev = std::getenv(env_name); ev && ev[0] != '\0') {
+            return std::string(ev);
+        }
+        FBuildProcessResult pr = RunBuildSubprocess(xcrun_cmd, "", 4096u);
+        std::string line;
+        {
+            std::istringstream iss(pr.output);
+            if (std::getline(iss, line)) line = TrimCopy(line);
+        }
+        if (pr.Succeeded() && !line.empty() && (want_dir ? fs::is_directory(line, tec) : fs::is_regular_file(line, tec))) {
+            return line;
+        }
+        if (fallback_abs && (want_dir ? fs::is_directory(fallback_abs, tec) : fs::is_regular_file(fallback_abs, tec))) {
+            return std::string(fallback_abs);
+        }
+        return want_dir ? std::string() : std::string("clang++");
+    };
+    tc.kind = EToolchainKind::ClangMacOS;
+    tc.cxx = resolveMacTool("CXX", "xcrun --find clang++",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++", false);
+    tc.linker = tc.cxx;
+    tc.sdk = resolveMacTool("SDKROOT", "xcrun --show-sdk-path",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", true);
+    tc.shlib_prefix = "lib";
+    tc.shlib_ext = ".dylib";
+    tc.obj_ext = ".o";
+#elif defined(_WIN32)
+    bool has_msvc = RunBuildSubprocess("where cl.exe", "", 2048u).Succeeded();
+    if (!has_msvc) {
+        tc.vcvars_bat = FindVsDevVars64Bat();
+        if (!tc.vcvars_bat.empty()) has_msvc = true;
+    }
+    const bool has_clang_cl = !has_msvc && RunBuildSubprocess("where clang-cl.exe", "", 2048u).Succeeded();
+    tc.kind = has_msvc ? EToolchainKind::MsvcWindows
+        : (has_clang_cl ? EToolchainKind::ClangClWindows : EToolchainKind::ClangLinux);
+    tc.cxx = has_msvc ? "cl.exe" : (has_clang_cl ? "clang-cl.exe" : "clang++");
+    tc.linker = has_msvc ? "link.exe" : (has_clang_cl ? "lld-link.exe" : "clang++");
+    tc.sdk = "";
+    tc.shlib_prefix = "";
+    tc.shlib_ext = ".dll";
+    tc.obj_ext = (has_msvc || has_clang_cl) ? ".obj" : ".o";
+#else
+    tc.kind = EToolchainKind::ClangLinux;
+    if (const char* ev = std::getenv("CXX"); ev && ev[0] != '\0') {
+        tc.cxx = ev;
+    } else {
+        tc.cxx = "clang++";
+    }
+    tc.linker = tc.cxx;
+    tc.sdk = "";
+    tc.shlib_prefix = "lib";
+    tc.shlib_ext = ".so";
+    tc.obj_ext = ".o";
+#endif
+    tc.kind_name = ToolchainKindName(tc.kind);
+    tc.compiler_identity = QueryCompilerIdentityCached(tc);
+    return tc;
+}
+
+static std::vector<std::string> CollectModuleIncludeDirs(const fs::path& engine_dir,
+                                                         const fs::path& proj_dir,
+                                                         const fs::path& mod_src,
+                                                         const std::string& gen_dir_str) {
+    std::error_code ec;
+    std::vector<std::string> include_dirs = {
+        (engine_dir / "include").string(),
+        (engine_dir / "include" / "ue").string(),
+        gen_dir_str,
+        (proj_dir / "Source").string(),
+        mod_src.string()
+    };
+    if (fs::is_directory(mod_src / "Public", ec)) {
+        include_dirs.push_back((mod_src / "Public").string());
+    }
+    if (fs::is_directory(mod_src / "Private", ec)) {
+        include_dirs.push_back((mod_src / "Private").string());
+    }
+    return include_dirs;
+}
+
+static std::string ComputeToolchainFlagsHash(const FResolvedBuildToolchain& tc,
+                                             const std::string& mod_name,
+                                             const fs::path& engine_dir,
+                                             const fs::path& proj_dir,
+                                             const fs::path& mod_src) {
+    FModuleCompileCommandSpec cspec;
+    cspec.toolchain = tc.kind;
+    cspec.compiler_path = tc.cxx;
+    cspec.sdk_path = tc.sdk;
+    cspec.api_macro = UpperStr(mod_name) + "_API=DLLEXPORT";
+    cspec.include_dirs = CollectModuleIncludeDirs(engine_dir, proj_dir, mod_src, "<GEN_DIR>");
+    cspec.src_path = "<SRC>";
+    cspec.obj_path = "<OBJ>";
+
+    FModuleLinkCommandSpec lspec;
+    lspec.toolchain = tc.kind;
+    lspec.linker_path = tc.linker;
+    lspec.sdk_path = tc.sdk;
+    lspec.module_name = mod_name;
+    lspec.obj_paths = {"<OBJ>"};
+    lspec.engine_lib_dir = ResolveEngineLibDir(engine_dir).string();
+    lspec.out_lib_path = "<OUT_LIB>";
+
+    const std::string payload = "ooo-flags-v1\n" + tc.kind_name + "\n" + tc.compiler_identity + "\n" +
+        FormatModuleCompileCommand(cspec) + "\n" + FormatModuleLinkCommand(lspec);
+    return StringBlake3Hex(payload);
+}
+
+static std::string ComputeProjectSourceTreeBlake3(const fs::path& proj_dir) {
+    std::error_code ec;
+    fs::path src_root = proj_dir / "Source";
+    std::vector<fs::path> files;
+    if (fs::is_directory(src_root, ec)) {
+        for (const auto& ent : fs::recursive_directory_iterator(src_root, fs::directory_options::skip_permission_denied, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            files.push_back(ent.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+
+    OooBlake3Hasher h;
+    ooo_blake3_init(&h);
+    const char kBanner[] = "ooo-src-tree-v1\n";
+    ooo_blake3_update(&h, kBanner, sizeof(kBanner) - 1);
+    char buf[16384];
+    for (const auto& p : files) {
+        std::string rel = fs::relative(p, proj_dir, ec).generic_string();
+        ooo_blake3_update(&h, rel.data(), rel.size());
+        ooo_blake3_update(&h, "\0", 1);
+        std::ifstream f(p, std::ios::binary);
+        while (f) {
+            f.read(buf, sizeof(buf));
+            std::streamsize n = f.gcount();
+            if (n > 0) ooo_blake3_update(&h, buf, static_cast<size_t>(n));
+        }
+        ooo_blake3_update(&h, "\0", 1);
+    }
+    uint8_t digest[32];
+    ooo_blake3_finalize(&h, digest, 32);
+    return BytesToHex(digest, 32);
+}
+
+static std::vector<std::string> ParseMakeDepfile(const fs::path& depfile) {
+    std::vector<std::string> deps;
+    std::ifstream f(depfile, std::ios::binary);
+    if (!f) return deps;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    std::string raw = ss.str();
+
+    // Join Makefile line continuations ("\\\n" / "\\\r\n")
+    std::string joined;
+    joined.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            if (raw[i + 1] == '\n') { ++i; joined.push_back(' '); continue; }
+            if (raw[i + 1] == '\r' && i + 2 < raw.size() && raw[i + 2] == '\n') { i += 2; joined.push_back(' '); continue; }
+        }
+        joined.push_back(raw[i]);
+    }
+
+    // Skip target up to first unescaped ": " or ":\n" or ":\t"
+    size_t pos = 0;
+    while (pos < joined.size()) {
+        if (joined[pos] == '\\' && pos + 1 < joined.size()) { pos += 2; continue; }
+        if (joined[pos] == ':' && (pos + 1 == joined.size() || std::isspace(static_cast<unsigned char>(joined[pos + 1])))) {
+            ++pos;
+            break;
+        }
+        ++pos;
+    }
+
+    std::string cur;
+    for (size_t i = pos; i < joined.size(); ++i) {
+        char c = joined[i];
+        if (c == '\\' && i + 1 < joined.size() && (joined[i + 1] == ' ' || joined[i + 1] == '#' || joined[i + 1] == '\\')) {
+            cur.push_back(joined[i + 1]);
+            ++i;
+        } else if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!cur.empty()) {
+                deps.push_back(std::move(cur));
+                cur.clear();
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) deps.push_back(std::move(cur));
+    return deps;
+}
+
+static std::vector<std::string> ParseMsvcShowIncludes(const std::string& output) {
+    std::vector<std::string> deps;
+    std::istringstream iss(StripAnsiEscapes(output));
+    std::string line;
+    const std::string prefix = "Note: including file:";
+    while (std::getline(iss, line)) {
+        std::string t = TrimCopy(line);
+        if (t.rfind(prefix, 0) == 0) {
+            std::string p = TrimCopy(t.substr(prefix.size()));
+            if (!p.empty()) deps.push_back(std::move(p));
+        }
+    }
+    return deps;
+}
+
+static bool PathStartsWithDir(const std::string& norm_path, const std::string& norm_dir) {
+    if (norm_dir.empty() || norm_path.size() < norm_dir.size()) return false;
+#ifdef _WIN32
+    auto lowerStr = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    const std::string a = lowerStr(norm_path);
+    const std::string b = lowerStr(norm_dir);
+#else
+    const std::string& a = norm_path;
+    const std::string& b = norm_dir;
+#endif
+    if (a.compare(0, b.size(), b) != 0) return false;
+    return a.size() == b.size() || a[b.size()] == '/';
+}
+
+static bool IsTrackedExternalDependency(const fs::path& dep_path,
+                                        const fs::path& engine_dir,
+                                        const fs::path& gen_dir,
+                                        const std::string& sdk_path,
+                                        std::string& out_norm_path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(dep_path, ec)) return false;
+    fs::path abs_p = fs::weakly_canonical(dep_path, ec);
+    if (ec) abs_p = fs::absolute(dep_path, ec).lexically_normal();
+    const std::string norm = abs_p.generic_string();
+
+    // Engine headers are covered by engine_abi; generated files are covered by generated_files
+    const std::string eng_inc = (engine_dir / "include").lexically_normal().generic_string();
+    const std::string gen_norm = gen_dir.lexically_normal().generic_string();
+    if (PathStartsWithDir(norm, eng_inc) || PathStartsWithDir(norm, gen_norm)) return false;
+
+    // System / SDK headers are covered by toolchain.sdk_path + compiler_identity
+    if (!sdk_path.empty()) {
+        fs::path sdk_c = fs::weakly_canonical(fs::path(sdk_path), ec);
+        const std::string sdk_norm = (ec ? fs::path(sdk_path).lexically_normal() : sdk_c).generic_string();
+        if (PathStartsWithDir(norm, sdk_norm)) return false;
+    }
+    static const char* kSystemRoots[] = {
+        "/Applications/Xcode.app",
+        "/Library/Developer",
+        "/usr/include",
+        "/usr/lib",
+        "/usr/local/include",
+        "C:/Program Files",
+        "C:/Program Files (x86)",
+        "C:/Windows"
+    };
+    for (const char* sr : kSystemRoots) {
+        if (PathStartsWithDir(norm, sr)) return false;
+    }
+
+    out_norm_path = norm;
+    return true;
+}
+
+static bool WriteModuleBuildManifest(const fs::path& manifest_path,
+                                     const std::string& mod_name,
+                                     const std::string& engine_abi,
+                                     const std::string& uproj_blake3,
+                                     const std::vector<std::string>& runtime_mods,
+                                     const FResolvedBuildToolchain& tc,
+                                     const std::string& flags_blake3,
+                                     const std::string& src_tree_blake3,
+                                     const std::vector<std::pair<std::string, std::string>>& deps,
+                                     const std::vector<std::pair<std::string, std::string>>& gen_files,
+                                     const std::string& out_lib_blake3) {
+    std::ofstream mf(manifest_path, std::ios::binary | std::ios::trunc);
+    if (!mf) return false;
+    mf << "{\n"
+       << "  \"manifest_version\": 1,\n"
+       << "  \"module_name\": \"" << Telemetry::EscapeJson(mod_name) << "\",\n"
+       << "  \"engine_abi\": \"" << Telemetry::EscapeJson(engine_abi) << "\",\n"
+       << "  \"uproject_blake3\": \"" << Telemetry::EscapeJson(uproj_blake3) << "\",\n"
+       << "  \"runtime_modules\": [";
+    for (size_t i = 0; i < runtime_mods.size(); ++i) {
+        if (i > 0) mf << ",";
+        mf << "\"" << Telemetry::EscapeJson(runtime_mods[i]) << "\"";
+    }
+    mf << "],\n"
+       << "  \"toolchain\": {\n"
+       << "    \"kind\": \"" << Telemetry::EscapeJson(tc.kind_name) << "\",\n"
+       << "    \"compiler_path\": \"" << Telemetry::EscapeJson(tc.cxx) << "\",\n"
+       << "    \"compiler_identity\": \"" << Telemetry::EscapeJson(tc.compiler_identity) << "\",\n"
+       << "    \"linker_path\": \"" << Telemetry::EscapeJson(tc.linker) << "\",\n"
+       << "    \"sdk_path\": \"" << Telemetry::EscapeJson(tc.sdk) << "\",\n"
+       << "    \"flags_blake3\": \"" << Telemetry::EscapeJson(flags_blake3) << "\"\n"
+       << "  },\n"
+       << "  \"module_source_tree_blake3\": \"" << Telemetry::EscapeJson(src_tree_blake3) << "\",\n"
+       << "  \"dependencies\": [\n";
+    for (size_t i = 0; i < deps.size(); ++i) {
+        mf << "    {\"path\":\"" << Telemetry::EscapeJson(deps[i].first)
+           << "\",\"blake3\":\"" << Telemetry::EscapeJson(deps[i].second) << "\"}"
+           << (i + 1 < deps.size() ? "," : "") << "\n";
+    }
+    mf << "  ],\n"
+       << "  \"generated_files\": [\n";
+    for (size_t i = 0; i < gen_files.size(); ++i) {
+        mf << "    {\"path\":\"" << Telemetry::EscapeJson(gen_files[i].first)
+           << "\",\"blake3\":\"" << Telemetry::EscapeJson(gen_files[i].second) << "\"}"
+           << (i + 1 < gen_files.size() ? "," : "") << "\n";
+    }
+    mf << "  ],\n"
+       << "  \"output_lib_blake3\": \"" << Telemetry::EscapeJson(out_lib_blake3) << "\"\n"
+       << "}\n";
+    return static_cast<bool>(mf);
+}
+
+static bool VerifyModuleBuildManifest(const fs::path& manifest_path,
+                                      const fs::path& out_lib_path,
+                                      const std::string& expected_mod_name,
+                                      const std::string& expected_engine_abi,
+                                      const std::string& expected_uproj_blake3,
+                                      const std::vector<std::string>& expected_runtime_mods,
+                                      const FResolvedBuildToolchain& expected_tc,
+                                      const std::string& expected_flags_blake3,
+                                      const std::string& expected_src_tree_blake3) {
+    std::error_code ec;
+    if (!fs::is_regular_file(manifest_path, ec)) return false;
+    FString txt;
+    if (!FFileHelper::LoadFileToString(txt, manifest_path.string().c_str())) return false;
+    TSharedPtr<FJsonObject> root;
+    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(txt), root) || !root.IsValid()) return false;
+
+    int32 ver = 0;
+    if (!root->TryGetNumberField(TEXT("manifest_version"), ver) || ver != 1) return false;
+    if (root->GetStringField(TEXT("module_name")).Std() != expected_mod_name) return false;
+    if (root->GetStringField(TEXT("engine_abi")).Std() != expected_engine_abi) return false;
+    if (root->GetStringField(TEXT("uproject_blake3")).Std() != expected_uproj_blake3) return false;
+    if (root->GetStringField(TEXT("module_source_tree_blake3")).Std() != expected_src_tree_blake3) return false;
+
+    const TArray<TSharedPtr<FJsonValue>>* mods_arr = nullptr;
+    if (!root->TryGetArrayField(TEXT("runtime_modules"), mods_arr) || !mods_arr) return false;
+    if (static_cast<size_t>(mods_arr->Num()) != expected_runtime_mods.size()) return false;
+    for (size_t i = 0; i < expected_runtime_mods.size(); ++i) {
+        if (!(*mods_arr)[static_cast<int32>(i)].IsValid() ||
+            (*mods_arr)[static_cast<int32>(i)]->AsString().Std() != expected_runtime_mods[i]) {
+            return false;
+        }
+    }
+
+    const TSharedPtr<FJsonObject>* tc_obj = nullptr;
+    if (!root->TryGetObjectField(TEXT("toolchain"), tc_obj) || !tc_obj || !tc_obj->IsValid()) return false;
+    if ((*tc_obj)->GetStringField(TEXT("kind")).Std() != expected_tc.kind_name) return false;
+    if ((*tc_obj)->GetStringField(TEXT("compiler_path")).Std() != expected_tc.cxx) return false;
+    if ((*tc_obj)->GetStringField(TEXT("compiler_identity")).Std() != expected_tc.compiler_identity) return false;
+    if ((*tc_obj)->GetStringField(TEXT("linker_path")).Std() != expected_tc.linker) return false;
+    if ((*tc_obj)->GetStringField(TEXT("sdk_path")).Std() != expected_tc.sdk) return false;
+    if ((*tc_obj)->GetStringField(TEXT("flags_blake3")).Std() != expected_flags_blake3) return false;
+
+    const std::string recorded_lib_hash = root->GetStringField(TEXT("output_lib_blake3")).Std();
+    if (recorded_lib_hash.empty() || FileBlake3Hex(out_lib_path) != recorded_lib_hash) return false;
+
+    auto verifyHashArray = [&](const char* field_name) -> bool {
+        const TArray<TSharedPtr<FJsonValue>>* arr = nullptr;
+        if (!root->TryGetArrayField(field_name, arr) || !arr) return false;
+        for (int32 i = 0; i < arr->Num(); ++i) {
+            if (!(*arr)[i].IsValid() || (*arr)[i]->Type != EJson::Object) return false;
+            auto eo = (*arr)[i]->AsObject();
+            const std::string p = eo->GetStringField(TEXT("path")).Std();
+            const std::string expected_h = eo->GetStringField(TEXT("blake3")).Std();
+            if (p.empty() || expected_h.empty()) return false;
+            if (!fs::is_regular_file(fs::path(p), ec)) return false;
+            if (FileBlake3Hex(fs::path(p)) != expected_h) return false;
+        }
+        return true;
+    };
+
+    if (!verifyHashArray("dependencies")) return false;
+    if (!verifyHashArray("generated_files")) return false;
+    return true;
+}
+
 std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
                                          const std::string& explicit_module_dir,
                                          std::string* out_error,
-                                         bool* out_rebuilt) {
+                                         bool* out_rebuilt,
+                                         std::vector<FBuildUnitFailure>* out_failures) {
     if (out_rebuilt) *out_rebuilt = false;
+    if (out_failures) out_failures->clear();
     std::error_code ec;
     fs::path uproj = fs::absolute(uproject_path).lexically_normal();
     fs::path proj_dir = uproj.parent_path();
@@ -351,6 +1172,14 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
         return explicit_module_dir.empty() ? (proj_dir / "Binaries" / "Ooo").string() : explicit_module_dir;
     }
 
+    bool has_sources = true;
+    for (const auto& m : runtime_mods) {
+        if (!fs::is_directory(proj_dir / "Source" / m, ec)) { has_sources = false; break; }
+    }
+
+    const fs::path engine_dir = ResolveEngineRootPath();
+    const std::string expected_sig = ComputeEngineAbiSignature(engine_dir.string());
+    const FResolvedBuildToolchain tc = has_sources ? ResolveBuildToolchain() : FResolvedBuildToolchain{};
 #if defined(__APPLE__)
     const std::string shlib_prefix = "lib";
     const std::string shlib_ext = ".dylib";
@@ -361,9 +1190,16 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
     const std::string shlib_prefix = "lib";
     const std::string shlib_ext = ".so";
 #endif
+    const std::string current_uproj_blake3 = has_sources ? FileBlake3Hex(uproj) : std::string();
+    const std::string current_src_tree_blake3 = has_sources ? ComputeProjectSourceTreeBlake3(proj_dir) : std::string();
+    std::unordered_map<std::string, std::string> mod_flags_hashes;
+    if (has_sources) {
+        for (const auto& m : runtime_mods) {
+            mod_flags_hashes[m] = ComputeToolchainFlagsHash(tc, m, engine_dir, proj_dir, proj_dir / "Source" / m);
+        }
+    }
 
-    const std::string expected_sig = ComputeEngineAbiSignature();
-    auto dirMatchesAbi = [&](const fs::path& bin_dir) -> bool {
+    auto dirMatchesBuildFreshness = [&](const fs::path& bin_dir) -> bool {
         if (!fs::is_directory(bin_dir, ec)) return false;
         for (const auto& m : runtime_mods) {
             fs::path lp = bin_dir / (shlib_prefix + m + shlib_ext);
@@ -376,35 +1212,44 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
             std::getline(af, got);
             while (!got.empty() && (got.back() == '\r' || got.back() == '\n' || got.back() == ' ')) got.pop_back();
             if (got != expected_sig) return false;
+            if (has_sources) {
+                fs::path manifest_p = lp;
+                manifest_p += ".manifest.json";
+                if (!VerifyModuleBuildManifest(manifest_p, lp, m, expected_sig, current_uproj_blake3,
+                                               runtime_mods, tc, mod_flags_hashes[m], current_src_tree_blake3)) {
+                    return false;
+                }
+            }
         }
         return true;
     };
 
     if (!explicit_module_dir.empty()) {
         fs::path exp_dir = fs::absolute(explicit_module_dir).lexically_normal();
-        if (dirMatchesAbi(exp_dir)) return exp_dir.string();
-        // If explicit_module_dir contains the dylibs without a mismatched sidecar, let caller load & verify exported symbol
-        bool all_present = true;
-        bool sidecar_mismatch = false;
-        for (const auto& m : runtime_mods) {
-            fs::path lp = exp_dir / (shlib_prefix + m + shlib_ext);
-            if (!fs::is_regular_file(lp, ec)) { all_present = false; break; }
-            fs::path abi_p = lp;
-            abi_p += ".abi";
-            if (fs::is_regular_file(abi_p, ec)) {
-                std::ifstream af(abi_p);
-                std::string got;
-                std::getline(af, got);
-                while (!got.empty() && (got.back() == '\r' || got.back() == '\n' || got.back() == ' ')) got.pop_back();
-                if (got != expected_sig) sidecar_mismatch = true;
+        if (dirMatchesBuildFreshness(exp_dir)) return exp_dir.string();
+        if (!has_sources) {
+            bool all_present = true;
+            bool sidecar_mismatch = false;
+            for (const auto& m : runtime_mods) {
+                fs::path lp = exp_dir / (shlib_prefix + m + shlib_ext);
+                if (!fs::is_regular_file(lp, ec)) { all_present = false; break; }
+                fs::path abi_p = lp;
+                abi_p += ".abi";
+                if (fs::is_regular_file(abi_p, ec)) {
+                    std::ifstream af(abi_p);
+                    std::string got;
+                    std::getline(af, got);
+                    while (!got.empty() && (got.back() == '\r' || got.back() == '\n' || got.back() == ' ')) got.pop_back();
+                    if (got != expected_sig) sidecar_mismatch = true;
+                }
             }
+            if (all_present && !sidecar_mismatch) return exp_dir.string();
         }
-        if (all_present && !sidecar_mismatch) return exp_dir.string();
     }
 
     // Check in-tree project binaries first (read-only)
     fs::path proj_bins = proj_dir / "Binaries" / "Ooo";
-    if (dirMatchesAbi(proj_bins)) return proj_bins.string();
+    if (dirMatchesBuildFreshness(proj_bins)) return proj_bins.string();
 
     // Check deterministic out-of-tree cache dir keyed by BLAKE3(uproject_path)
     uint8_t phash[32];
@@ -456,16 +1301,12 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
     } cache_lock(cache_root / ".build.lock");
 #endif
 
-    if (dirMatchesAbi(cache_bins)) return cache_bins.string();
+    if (dirMatchesBuildFreshness(cache_bins)) return cache_bins.string();
 
     // Auto-rebuild out-of-tree into cache_root whenever Source/<Mod> exists (never modifies source project!)
-    bool has_sources = true;
-    for (const auto& m : runtime_mods) {
-        if (!fs::is_directory(proj_dir / "Source" / m, ec)) { has_sources = false; break; }
-    }
     if (has_sources) {
         Telemetry::Get().EmitLog("LogOooBuild", LogSeverity::Display,
-            "Module ABI mismatch or missing binaries for " + uproj.filename().string() +
+            "Module inputs changed, ABI mismatch, or missing binaries for " + uproj.filename().string() +
             "; auto-rebuilding out-of-tree into " + cache_root.string());
         BuildOptions bo;
         bo.uproject_path = uproj.string();
@@ -474,6 +1315,7 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
         BuildResult br = BuildProject(bo);
         if (!br.ok) {
             if (out_error) *out_error = "Auto out-of-tree rebuild failed: " + br.error;
+            if (out_failures) *out_failures = std::move(br.failures);
             return {};
         }
         if (out_rebuilt) *out_rebuilt = true;
@@ -511,63 +1353,32 @@ BuildResult BuildProject(const BuildOptions& opts) {
         return res;
     }
 
-#if defined(__APPLE__)
-    auto resolveMacTool = [](const char* env_name, const char* xcrun_cmd, const char* fallback_abs, bool want_dir) -> std::string {
-        std::error_code tec;
-        if (const char* ev = std::getenv(env_name); ev && ev[0] != '\0') {
-            return std::string(ev);
+    std::vector<std::string> runtime_mods;
+    for (const auto& modVal : modules) {
+        if (!modVal || modVal->Type != EJson::Object) continue;
+        auto mod_obj = modVal->AsObject();
+        std::string mname = mod_obj->GetStringField(TEXT("Name")).Std();
+        std::string mtype = mod_obj->GetStringField(TEXT("Type")).Std();
+        if (!mname.empty() && IsRuntimeModuleType(mtype)) {
+            runtime_mods.push_back(std::move(mname));
         }
-        if (FILE* pipe = ::popen(xcrun_cmd, "r")) {
-            char buf[2048]{};
-            std::string line;
-            if (std::fgets(buf, sizeof(buf), pipe)) {
-                line = buf;
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
-            }
-            const int rc = ::pclose(pipe);
-            if (rc == 0 && !line.empty() && (want_dir ? fs::is_directory(line, tec) : fs::is_regular_file(line, tec))) {
-                return line;
-            }
-        }
-        if (fallback_abs && (want_dir ? fs::is_directory(fallback_abs, tec) : fs::is_regular_file(fallback_abs, tec))) {
-            return std::string(fallback_abs);
-        }
-        return want_dir ? std::string() : std::string("clang++");
-    };
-    const EToolchainKind toolchain = EToolchainKind::ClangMacOS;
-    const std::string cxx = resolveMacTool("CXX", "xcrun --find clang++ 2>/dev/null",
-        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++", false);
-    const std::string linker = cxx;
-    const std::string sdk = resolveMacTool("SDKROOT", "xcrun --show-sdk-path 2>/dev/null",
-        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", true);
-    const std::string shlib_prefix = "lib";
-    const std::string shlib_ext = ".dylib";
-    const std::string obj_ext = ".o";
-#elif defined(_WIN32)
-    bool has_msvc = (std::system("where cl.exe >NUL 2>&1") == 0);
-    std::string vcvars_bat;
-    if (!has_msvc) {
-        vcvars_bat = FindVsDevVars64Bat();
-        if (!vcvars_bat.empty()) has_msvc = true;
     }
-    const bool has_clang_cl = !has_msvc && (std::system("where clang-cl.exe >NUL 2>&1") == 0);
-    const EToolchainKind toolchain = has_msvc ? EToolchainKind::MsvcWindows
-        : (has_clang_cl ? EToolchainKind::ClangClWindows : EToolchainKind::ClangLinux);
-    const std::string cxx = has_msvc ? "cl.exe" : (has_clang_cl ? "clang-cl.exe" : "clang++");
-    const std::string linker = has_msvc ? "link.exe" : (has_clang_cl ? "lld-link.exe" : "clang++");
-    const std::string sdk = "";
-    const std::string shlib_prefix = "";
-    const std::string shlib_ext = ".dll";
-    const std::string obj_ext = (has_msvc || has_clang_cl) ? ".obj" : ".o";
-#else
-    const EToolchainKind toolchain = EToolchainKind::ClangLinux;
-    const std::string cxx = "clang++";
-    const std::string linker = cxx;
-    const std::string sdk = "";
-    const std::string shlib_prefix = "lib";
-    const std::string shlib_ext = ".so";
-    const std::string obj_ext = ".o";
+
+    const FResolvedBuildToolchain tc = ResolveBuildToolchain();
+    const EToolchainKind toolchain = tc.kind;
+    const std::string& cxx = tc.cxx;
+    const std::string& linker = tc.linker;
+    const std::string& sdk = tc.sdk;
+    const std::string& shlib_prefix = tc.shlib_prefix;
+    const std::string& shlib_ext = tc.shlib_ext;
+    const std::string& obj_ext = tc.obj_ext;
+#ifdef _WIN32
+    const std::string& vcvars_bat = tc.vcvars_bat;
 #endif
+
+    const std::string uproj_blake3 = FileBlake3Hex(uproj);
+    const std::string src_tree_blake3 = ComputeProjectSourceTreeBlake3(proj_dir);
+    fs::path last_bin_dir;
 
     for (const auto& modVal : modules) {
         if (!modVal || modVal->Type != EJson::Object) continue;
@@ -593,6 +1404,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
         fs::path gen_dir = out_base / "Intermediate" / "Ooo" / "Generated" / mod_name;
         fs::path obj_dir = out_base / "Intermediate" / "Ooo" / "Obj" / mod_name;
         fs::path bin_dir = out_base / "Binaries" / "Ooo";
+        last_bin_dir = bin_dir;
         std::error_code ec;
         if (opts.clean) {
             fs::remove_all(obj_dir, ec);
@@ -606,6 +1418,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
         struct CompileUnit {
             fs::path src;
             fs::path obj;
+            fs::path depfile;
             bool standalone_gen_cpp = false;
         };
         std::vector<fs::path> cpp_files;
@@ -633,6 +1446,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
                 cpp_files.push_back(entry.path());
             }
         }
+        std::sort(cpp_files.begin(), cpp_files.end());
 
         // Detect which <Stem>.gen.cpp files are already inline-included via UE_INLINE_GENERATED_CPP_BY_NAME
         std::unordered_set<std::string> inline_included_stems;
@@ -649,18 +1463,20 @@ BuildResult BuildProject(const BuildOptions& opts) {
         }
 
         std::vector<CompileUnit> units;
-        units.reserve(cpp_files.size() + gen_cpps_with_body.size());
+        units.reserve(cpp_files.size() + gen_cpps_with_body.size() + 1u);
         for (const auto& cpp : cpp_files) {
             fs::path rel = fs::relative(cpp, mod_src);
             fs::path obj = obj_dir / (rel.string() + obj_ext);
+            fs::path dep = obj_dir / (rel.string() + ".d");
             fs::create_directories(obj.parent_path(), ec);
-            units.push_back({cpp, obj, false});
+            units.push_back({cpp, obj, dep, false});
         }
         for (const auto& kv : gen_cpps_with_body) {
             if (inline_included_stems.count(kv.first)) continue;
             fs::path obj = obj_dir / "Gen" / (kv.first + ".gen.cpp" + obj_ext);
+            fs::path dep = obj_dir / "Gen" / (kv.first + ".gen.cpp.d");
             fs::create_directories(obj.parent_path(), ec);
-            units.push_back({kv.second, obj, true});
+            units.push_back({kv.second, obj, dep, true});
         }
 
         // Embed deterministic engine header-hash ABI signature symbol into every built module
@@ -672,32 +1488,25 @@ BuildResult BuildProject(const BuildOptions& opts) {
                << "extern \"C\" OOO_ABI_EXPORT const char* ooo_module_abi_signature() { return \"" << abi_sig << "\"; }\n";
         }
         fs::path abi_obj = obj_dir / ("_ooo_abi_stamp.cpp" + obj_ext);
-        units.push_back({abi_cpp, abi_obj, false});
+        fs::path abi_dep = obj_dir / "_ooo_abi_stamp.cpp.d";
+        units.push_back({abi_cpp, abi_obj, abi_dep, false});
 
         Telemetry::Get().EmitLog("LogOooBuild", LogSeverity::Display,
             "Module " + mod_name + ": UHT generated " + std::to_string(uht_count) +
             " headers, compiling " + std::to_string(units.size()) + " translation units");
 
-        // 2. Compile each translation unit in parallel
+        // 2. Compile each translation unit in parallel with isolated per-TU output capture
         std::string api_macro = UpperStr(mod_name) + "_API=DLLEXPORT";
-        std::vector<std::string> include_dirs = {
-            (engine_dir / "include").string(),
-            (engine_dir / "include" / "ue").string(),
-            gen_dir.string(),
-            (proj_dir / "Source").string(),
-            mod_src.string()
-        };
-        if (fs::is_directory(mod_src / "Public")) {
-            include_dirs.push_back((mod_src / "Public").string());
-        }
-        if (fs::is_directory(mod_src / "Private")) {
-            include_dirs.push_back((mod_src / "Private").string());
-        }
+        std::vector<std::string> include_dirs = CollectModuleIncludeDirs(engine_dir, proj_dir, mod_src, gen_dir.string());
 
         std::atomic<size_t> next_idx{0};
         std::atomic<size_t> fail_count{0};
-        std::mutex err_mu;
-        std::string first_error;
+        std::mutex log_mu;
+        std::vector<uint8_t> unit_failed(units.size(), 0u);
+        std::vector<FBuildUnitFailure> unit_failures(units.size());
+        std::vector<std::vector<std::string>> unit_discovered_deps(units.size());
+
+        const bool use_show_includes = (toolchain == EToolchainKind::MsvcWindows || toolchain == EToolchainKind::ClangClWindows);
 
         const size_t num_threads = std::min<size_t>(
             units.size(),
@@ -718,6 +1527,11 @@ BuildResult BuildProject(const BuildOptions& opts) {
                 cspec.include_dirs = include_dirs;
                 cspec.src_path = u.src.string();
                 cspec.obj_path = u.obj.string();
+                if (use_show_includes) {
+                    cspec.emit_show_includes = true;
+                } else {
+                    cspec.depfile_path = u.depfile.string();
+                }
                 std::string cmd_str = FormatModuleCompileCommand(cspec);
 #ifdef _WIN32
                 if (toolchain == EToolchainKind::MsvcWindows && !vcvars_bat.empty()) {
@@ -726,15 +1540,30 @@ BuildResult BuildProject(const BuildOptions& opts) {
 #endif
 
                 if (opts.verbose) {
-                    std::lock_guard<std::mutex> lk(err_mu);
+                    std::lock_guard<std::mutex> lk(log_mu);
                     Telemetry::Get().EmitLog("LogOooBuild", LogSeverity::Log, cmd_str);
                 }
-                int rc = std::system(cmd_str.c_str());
-                if (rc != 0) {
+
+                FBuildProcessResult pr = RunBuildSubprocess(cmd_str, cxx, 65536u);
+                if (!pr.Succeeded()) {
                     fail_count.fetch_add(1);
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (first_error.empty()) {
-                        first_error = "Compilation failed for " + u.src.string() + " (exit " + std::to_string(rc) + ")";
+                    unit_failed[idx] = 1u;
+                    FBuildUnitFailure uf;
+                    uf.source_path = u.src.string();
+                    uf.phase = "compile";
+                    uf.status_kind = pr.kind;
+                    uf.exit_code = pr.exit_code;
+                    uf.signal_number = pr.signal_number;
+                    uf.diagnostic = ExtractFirstCompilerDiagnostic(pr.output, 320u);
+                    if (uf.diagnostic.empty()) {
+                        uf.diagnostic = "Compiler failed without diagnostic output (" + FormatBuildProcessStatus(pr) + ")";
+                    }
+                    unit_failures[idx] = std::move(uf);
+                } else {
+                    if (use_show_includes) {
+                        unit_discovered_deps[idx] = ParseMsvcShowIncludes(pr.output);
+                    } else {
+                        unit_discovered_deps[idx] = ParseMakeDepfile(u.depfile);
                     }
                 }
             }
@@ -746,8 +1575,38 @@ BuildResult BuildProject(const BuildOptions& opts) {
         for (auto& th : threads) th.join();
 
         if (fail_count.load() > 0) {
-            res.error = first_error + " [" + std::to_string(fail_count.load()) + "/" +
-                        std::to_string(units.size()) + " translation units failed]";
+            for (size_t idx = 0; idx < units.size(); ++idx) {
+                if (unit_failed[idx]) {
+                    res.failures.push_back(std::move(unit_failures[idx]));
+                }
+            }
+            const size_t total_failed = res.failures.size();
+            if (total_failed == 1u) {
+                const auto& f = res.failures[0];
+                FBuildProcessResult tmp;
+                tmp.kind = f.status_kind;
+                tmp.exit_code = f.exit_code;
+                tmp.signal_number = f.signal_number;
+                res.error = "Compilation failed for " + f.source_path + " (" + FormatBuildProcessStatus(tmp) + "): " +
+                            f.diagnostic + " [1/" + std::to_string(units.size()) + " translation units failed]";
+            } else {
+                std::ostringstream es;
+                es << "Compilation failed [" << total_failed << "/" << units.size() << " translation units failed]: ";
+                const size_t shown = std::min<size_t>(total_failed, 8u);
+                for (size_t i = 0; i < shown; ++i) {
+                    if (i > 0) es << " | ";
+                    const auto& f = res.failures[i];
+                    FBuildProcessResult tmp;
+                    tmp.kind = f.status_kind;
+                    tmp.exit_code = f.exit_code;
+                    tmp.signal_number = f.signal_number;
+                    es << f.source_path << " (" << FormatBuildProcessStatus(tmp) << "): " << f.diagnostic;
+                }
+                if (total_failed > shown) {
+                    es << " | ... (+" << (total_failed - shown) << " more)";
+                }
+                res.error = SanitizeDiagnosticText(es.str(), 2048u);
+            }
             return res;
         }
 
@@ -762,9 +1621,11 @@ BuildResult BuildProject(const BuildOptions& opts) {
         lspec.engine_lib_dir = ResolveEngineLibDir(engine_dir).string();
         lspec.out_lib_path = out_lib.string();
         std::string lcmd_str;
+        std::string expected_ld = linker;
+        bool need_win_pdb_mirror = false;
+        fs::path unique_pdb;
 #ifdef _WIN32
         if (toolchain == EToolchainKind::MsvcWindows || toolchain == EToolchainKind::ClangClWindows) {
-            // Best-effort cleanup of stale UUIDv7-stamped PDBs so repeated hot-reloads never lock or leak disk
             const std::string pdb_prefix = mod_name + "_";
             for (const auto& ent : fs::directory_iterator(bin_dir, ec)) {
                 if (!ent.is_regular_file(ec)) continue;
@@ -774,8 +1635,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
                     fs::remove(ent.path(), rm_ec);
                 }
             }
-            const fs::path unique_pdb = bin_dir / (mod_name + "_" + Uuid7::New().ToString().substr(0, 13) + ".pdb");
-            // Use a linker response file (@link.rsp) to avoid Windows cmd.exe's 8,191-char command-line limit
+            unique_pdb = bin_dir / (mod_name + "_" + Uuid7::New().ToString().substr(0, 13) + ".pdb");
             fs::path rsp_path = obj_dir / (mod_name + "_link.rsp");
             std::string lib_path = lspec.engine_lib_dir.empty()
                 ? "ooo.lib"
@@ -791,34 +1651,38 @@ BuildResult BuildProject(const BuildOptions& opts) {
             const std::string ld = !lspec.linker_path.empty()
                 ? lspec.linker_path
                 : (toolchain == EToolchainKind::MsvcWindows ? "link.exe" : "lld-link.exe");
+            expected_ld = ld;
             lcmd_str = WinQuote(ld) + " @" + WinQuote(rsp_path.string());
             if (toolchain == EToolchainKind::MsvcWindows && !vcvars_bat.empty()) {
                 lcmd_str = WrapWithVsEnv(lcmd_str, vcvars_bat);
             }
-            int lrc_win = std::system(lcmd_str.c_str());
-            if (lrc_win != 0) {
-                res.error = "Link failed for " + out_lib.string() + " (exit " + std::to_string(lrc_win) + ")";
-                return res;
-            }
-            // Mirror unique PDB to canonical <mod>.pdb best-effort (never fails if a debugger holds the old one)
-            std::error_code cp_ec;
-            fs::copy_file(unique_pdb, bin_dir / (mod_name + ".pdb"), fs::copy_options::overwrite_existing, cp_ec);
+            need_win_pdb_mirror = true;
         } else {
             lcmd_str = FormatModuleLinkCommand(lspec);
-            int lrc = std::system(lcmd_str.c_str());
-            if (lrc != 0) {
-                res.error = "Link failed for " + out_lib.string() + " (exit " + std::to_string(lrc) + ")";
-                return res;
-            }
         }
 #else
         lcmd_str = FormatModuleLinkCommand(lspec);
-        int lrc = std::system(lcmd_str.c_str());
-        if (lrc != 0) {
-            res.error = "Link failed for " + out_lib.string() + " (exit " + std::to_string(lrc) + ")";
+#endif
+        FBuildProcessResult lpr = RunBuildSubprocess(lcmd_str, expected_ld, 65536u);
+        if (!lpr.Succeeded()) {
+            FBuildUnitFailure lf;
+            lf.source_path = out_lib.string();
+            lf.phase = "link";
+            lf.status_kind = lpr.kind;
+            lf.exit_code = lpr.exit_code;
+            lf.signal_number = lpr.signal_number;
+            lf.diagnostic = ExtractFirstCompilerDiagnostic(lpr.output, 320u);
+            if (lf.diagnostic.empty()) {
+                lf.diagnostic = "Linker failed without diagnostic output (" + FormatBuildProcessStatus(lpr) + ")";
+            }
+            res.error = "Link failed for " + out_lib.string() + " (" + FormatBuildProcessStatus(lpr) + "): " + lf.diagnostic;
+            res.failures.push_back(std::move(lf));
             return res;
         }
-#endif
+        if (need_win_pdb_mirror) {
+            std::error_code cp_ec;
+            fs::copy_file(unique_pdb, bin_dir / (mod_name + ".pdb"), fs::copy_options::overwrite_existing, cp_ec);
+        }
 
         // Write sidecar .abi signature file for fast pre-dlopen ABI validation
         {
@@ -828,8 +1692,76 @@ BuildResult BuildProject(const BuildOptions& opts) {
             if (sf) sf << abi_sig << "\n";
         }
 
+        // Collect & hash discovered non-system header dependencies + generated reflection files for manifest
+        std::unordered_set<std::string> unique_dep_paths;
+        for (const auto& dep_list : unit_discovered_deps) {
+            for (const auto& dp : dep_list) {
+                std::string norm_dep;
+                if (IsTrackedExternalDependency(fs::path(dp), engine_dir, gen_dir, sdk, norm_dep)) {
+                    unique_dep_paths.insert(std::move(norm_dep));
+                }
+            }
+        }
+        std::vector<std::string> sorted_deps(unique_dep_paths.begin(), unique_dep_paths.end());
+        std::sort(sorted_deps.begin(), sorted_deps.end());
+        std::vector<std::pair<std::string, std::string>> hashed_deps;
+        hashed_deps.reserve(sorted_deps.size());
+        for (const auto& dp : sorted_deps) {
+            std::string h = FileBlake3Hex(fs::path(dp));
+            if (!h.empty()) hashed_deps.emplace_back(dp, std::move(h));
+        }
+
+        std::vector<fs::path> gen_paths;
+        if (fs::is_directory(gen_dir, ec)) {
+            for (const auto& ent : fs::recursive_directory_iterator(gen_dir, ec)) {
+                if (ent.is_regular_file(ec)) gen_paths.push_back(ent.path());
+            }
+        }
+        std::sort(gen_paths.begin(), gen_paths.end());
+        std::vector<std::pair<std::string, std::string>> hashed_gen_files;
+        hashed_gen_files.reserve(gen_paths.size());
+        for (const auto& gp : gen_paths) {
+            std::string h = FileBlake3Hex(gp);
+            if (!h.empty()) hashed_gen_files.emplace_back(gp.lexically_normal().generic_string(), std::move(h));
+        }
+
+        const std::string flags_blake3 = ComputeToolchainFlagsHash(tc, mod_name, engine_dir, proj_dir, mod_src);
+        const std::string out_lib_blake3 = FileBlake3Hex(out_lib);
+        fs::path manifest_sidecar = out_lib;
+        manifest_sidecar += ".manifest.json";
+        WriteModuleBuildManifest(manifest_sidecar, mod_name, abi_sig, uproj_blake3, runtime_mods,
+                                 tc, flags_blake3, src_tree_blake3, hashed_deps, hashed_gen_files, out_lib_blake3);
+
         res.built_modules.push_back(mod_name);
         res.output_dylib = out_lib.string();
+    }
+
+    // Under opts.clean, prune stale module libraries/sidecars from bin_dir when a module was removed from .uproject
+    if (opts.clean && !last_bin_dir.empty() && !res.built_modules.empty()) {
+        std::unordered_set<std::string> keep_libs;
+        for (const auto& m : res.built_modules) {
+            keep_libs.insert(shlib_prefix + m + shlib_ext);
+        }
+        std::error_code ec;
+        for (const auto& ent : fs::directory_iterator(last_bin_dir, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            const std::string fname = ent.path().filename().string();
+            auto endsWith = [](const std::string& s, const std::string& suf) -> bool {
+                return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+            };
+            std::string base_lib;
+            if (endsWith(fname, shlib_ext)) {
+                base_lib = fname;
+            } else if (endsWith(fname, shlib_ext + ".abi")) {
+                base_lib = fname.substr(0, fname.size() - 4u);
+            } else if (endsWith(fname, shlib_ext + ".manifest.json")) {
+                base_lib = fname.substr(0, fname.size() - 14u);
+            }
+            if (!base_lib.empty() && !keep_libs.count(base_lib)) {
+                std::error_code rm_ec;
+                fs::remove(ent.path(), rm_ec);
+            }
+        }
     }
 
     res.elapsed_seconds = FPlatformTime::Seconds() - t0;
@@ -838,30 +1770,6 @@ BuildResult BuildProject(const BuildOptions& opts) {
         "Build succeeded in " + std::to_string(res.elapsed_seconds) + "s -> " + res.output_dylib);
     return res;
 }
-
-namespace {
-static std::string FileBlake3HexPkg(const fs::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return {};
-    OooBlake3Hasher h;
-    ooo_blake3_init(&h);
-    char buf[16384];
-    while (f) {
-        f.read(buf, sizeof(buf));
-        std::streamsize n = f.gcount();
-        if (n > 0) ooo_blake3_update(&h, buf, static_cast<size_t>(n));
-    }
-    uint8_t digest[32];
-    ooo_blake3_finalize(&h, digest, 32);
-    static const char kHex[] = "0123456789abcdef";
-    std::string out(64, '0');
-    for (int i = 0; i < 32; ++i) {
-        out[static_cast<size_t>(i * 2)] = kHex[(digest[i] >> 4) & 0xF];
-        out[static_cast<size_t>(i * 2 + 1)] = kHex[digest[i] & 0xF];
-    }
-    return out;
-}
-} // namespace
 
 FPackageResult PackageProject(const FPackageOptions& opts) {
     FPackageResult res;
@@ -911,7 +1819,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
         if (e2) return;
         uint64_t sz = fs::file_size(dst, e2);
         std::string rel = fs::relative(dst, out_root, e2).generic_string();
-        manifest_entries.push_back({rel, sz, FileBlake3HexPkg(dst)});
+        manifest_entries.push_back({rel, sz, FileBlake3Hex(dst)});
         res.total_output_bytes += sz;
         res.packaged_files++;
     };
@@ -989,7 +1897,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
                 res.iostore_entries = entries.size();
                 for (const auto& ip : {utoc_p, ucas_p}) {
                     uint64_t sz = fs::file_size(ip, ec);
-                    manifest_entries.push_back({fs::relative(ip, out_root, ec).generic_string(), sz, FileBlake3HexPkg(ip)});
+                    manifest_entries.push_back({fs::relative(ip, out_root, ec).generic_string(), sz, FileBlake3Hex(ip)});
                     res.total_output_bytes += sz;
                     res.packaged_files++;
                 }
@@ -1015,7 +1923,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
                                 fs::perms::others_read | fs::perms::others_exec, ec);
         if (fs::is_regular_file(run_sh, ec)) {
             uint64_t sz = fs::file_size(run_sh, ec);
-            manifest_entries.push_back({"run.sh", sz, FileBlake3HexPkg(run_sh)});
+            manifest_entries.push_back({"run.sh", sz, FileBlake3Hex(run_sh)});
             res.total_output_bytes += sz;
             res.packaged_files++;
             res.launcher_path = run_sh.string();
@@ -1034,7 +1942,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
         }
         if (fs::is_regular_file(run_bat, ec)) {
             uint64_t sz = fs::file_size(run_bat, ec);
-            manifest_entries.push_back({"run.bat", sz, FileBlake3HexPkg(run_bat)});
+            manifest_entries.push_back({"run.bat", sz, FileBlake3Hex(run_bat)});
             res.total_output_bytes += sz;
             res.packaged_files++;
             res.launcher_path = run_bat.string();
@@ -1073,7 +1981,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
         for (const auto& ap : {plist_p, exec_p}) {
             if (fs::is_regular_file(ap, ec)) {
                 uint64_t sz = fs::file_size(ap, ec);
-                manifest_entries.push_back({fs::relative(ap, out_root, ec).generic_string(), sz, FileBlake3HexPkg(ap)});
+                manifest_entries.push_back({fs::relative(ap, out_root, ec).generic_string(), sz, FileBlake3Hex(ap)});
                 res.total_output_bytes += sz;
                 res.packaged_files++;
             }

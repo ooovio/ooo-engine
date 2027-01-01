@@ -16,12 +16,38 @@ struct BuildOptions {
     bool verbose = false;
 };
 
+enum class EBuildProcessStatusKind {
+    Exited,
+    Signaled,
+    LaunchFailed
+};
+
+struct FBuildProcessResult {
+    EBuildProcessStatusKind kind = EBuildProcessStatusKind::LaunchFailed;
+    int exit_code = -1;
+    int signal_number = 0;
+    std::string output;
+    bool Succeeded() const {
+        return kind == EBuildProcessStatusKind::Exited && exit_code == 0;
+    }
+};
+
+struct FBuildUnitFailure {
+    std::string source_path;
+    std::string phase; // "compile" or "link"
+    EBuildProcessStatusKind status_kind = EBuildProcessStatusKind::Exited;
+    int exit_code = -1;
+    int signal_number = 0;
+    std::string diagnostic;
+};
+
 struct BuildResult {
     bool ok = false;
     std::vector<std::string> built_modules;
     std::string output_dylib;
     double elapsed_seconds = 0.0;
     std::string error;
+    std::vector<FBuildUnitFailure> failures;
 };
 
 struct FPackageOptions {
@@ -67,6 +93,8 @@ struct FModuleCompileCommandSpec {
     std::vector<std::string> include_dirs;
     std::string src_path;
     std::string obj_path;
+    std::string depfile_path;
+    bool emit_show_includes = false;
 };
 
 struct FModuleLinkCommandSpec {
@@ -82,15 +110,22 @@ struct FModuleLinkCommandSpec {
 std::string FormatModuleCompileCommand(const FModuleCompileCommandSpec& spec);
 std::string FormatModuleLinkCommand(const FModuleLinkCommandSpec& spec);
 
+// Decode raw POSIX wait status (or Windows exit code) into structured exit / signal / launch-failure status.
+FBuildProcessResult DecodeSubprocessWaitStatus(int raw_status, bool launch_failed = false);
+std::string FormatBuildProcessStatus(const FBuildProcessResult& status);
+// Extract a bounded, sanitized first compiler/linker error diagnostic (location + message).
+std::string ExtractFirstCompilerDiagnostic(const std::string& raw_output, size_t max_chars = 320);
+
 // Deterministic 64-hex BLAKE3 hash of engine C++ ABI headers (include/ue/**, rhi.h, uuid7.h)
 std::string ComputeEngineAbiSignature(const std::string& engine_root = "");
 
-// Resolves ABI-compatible compiled runtime module directory for a .uproject, automatically
-// performing an out-of-tree rebuild into a temp cache when missing or ABI-stale (leaving source project untouched).
+// Resolves ABI- and source-manifest-fresh compiled runtime module directory for a .uproject, automatically
+// performing an out-of-tree rebuild into a temp cache when missing, ABI-stale, or input-stale (leaving source project untouched).
 std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
                                          const std::string& explicit_module_dir,
                                          std::string* out_error = nullptr,
-                                         bool* out_rebuilt = nullptr);
+                                         bool* out_rebuilt = nullptr,
+                                         std::vector<FBuildUnitFailure>* out_failures = nullptr);
 
 BuildResult BuildProject(const BuildOptions& opts);
 FPackageResult PackageProject(const FPackageOptions& opts);

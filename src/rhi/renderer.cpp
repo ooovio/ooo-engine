@@ -585,6 +585,8 @@ struct RendererCacheState {
     };
     std::vector<SceneRvtDecalStamp> rvt_decals;
     GpuRtStats rt_stats{};
+    GpuRtQualityControllerState rt_quality_ctrl{};
+    uint32_t rt_ema_reset_countdown = 0u;
     double smoothed_gpu_ms = 0.0;
     bool has_rendered_frame = false;
     Uuid7 uploaded_sdf_id;
@@ -1257,6 +1259,8 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.tex_mean_albedo.clear();
     cs.last_rt_hash = 0;
     cs.rt_stats = {};
+    cs.rt_quality_ctrl = {};
+    cs.rt_ema_reset_countdown = 0u;
     cs.smoothed_gpu_ms = 0.0;
     cs.has_rendered_frame = false;
     last_synced_ts_cvar_ = 1;
@@ -1309,6 +1313,8 @@ void Renderer::Shutdown() {
     cs.tex_mean_albedo.clear();
     cs.last_rt_hash = 0;
     cs.rt_stats = {};
+    cs.rt_quality_ctrl = {};
+    cs.rt_ema_reset_countdown = 0u;
     cs.smoothed_gpu_ms = 0.0;
     cs.has_rendered_frame = false;
     last_synced_ts_cvar_ = 1;
@@ -1444,21 +1450,78 @@ GpuRayTracingCapabilities ClassifyRayTracingCapabilities(const GpuRayTracingProb
     return out;
 }
 
+static void PopulateRtBudgetForTier(GpuRtBudget& b, const GpuRtBudgetInput& in) {
+    if (b.tier == ERayTracingQualityTier::Off) {
+        b.resolution_divisor   = 0u;
+        b.internal_width       = 0u;
+        b.internal_height      = 0u;
+        b.shadow_rays_per_px   = 0u;
+        b.refl_rays_per_px     = 0u;
+        b.gi_candidates_per_px = 0u;
+        b.max_rays_per_pixel   = 0u;
+        b.max_bounces          = 0u;
+        b.multibounce_enabled  = false;
+        b.restir_enabled       = false;
+        b.denoise_enabled      = false;
+        return;
+    }
+    const uint32_t rw = std::max(1u, in.render_width);
+    const uint32_t rh = std::max(1u, in.render_height);
+    if (b.tier == ERayTracingQualityTier::Low) {
+        b.resolution_divisor   = 4u;
+        b.internal_width       = std::max(1u, rw / 4u);
+        b.internal_height      = std::max(1u, rh / 4u);
+        b.shadow_rays_per_px   = 1u;
+        b.refl_rays_per_px     = 1u;
+        b.gi_candidates_per_px = 0u;
+        b.max_bounces          = 1u;
+        b.multibounce_enabled  = false;
+        b.restir_enabled       = false;
+        b.denoise_enabled      = in.allow_denoise;
+    } else if (b.tier == ERayTracingQualityTier::Medium) {
+        b.resolution_divisor   = 2u;
+        b.internal_width       = std::max(1u, rw / 2u);
+        b.internal_height      = std::max(1u, rh / 2u);
+        b.shadow_rays_per_px   = 1u;
+        b.refl_rays_per_px     = 1u;
+        b.gi_candidates_per_px = in.allow_multibounce ? 1u : 0u;
+        b.max_bounces          = 1u;
+        b.multibounce_enabled  = in.allow_multibounce;
+        b.restir_enabled       = false;
+        b.denoise_enabled      = in.allow_denoise;
+    } else {
+        b.resolution_divisor   = 2u;
+        b.internal_width       = std::max(1u, rw / 2u);
+        b.internal_height      = std::max(1u, rh / 2u);
+        b.shadow_rays_per_px   = 1u;
+        b.refl_rays_per_px     = in.allow_multibounce ? 2u : 1u;
+        b.gi_candidates_per_px = in.allow_multibounce ? (in.allow_restir ? 2u : 1u) : 0u;
+        b.max_bounces          = in.allow_multibounce ? 2u : 1u;
+        b.multibounce_enabled  = in.allow_multibounce;
+        b.restir_enabled       = in.allow_multibounce && in.allow_restir;
+        b.denoise_enabled      = in.allow_denoise;
+    }
+    b.max_rays_per_pixel = b.shadow_rays_per_px + b.refl_rays_per_px + b.gi_candidates_per_px;
+}
+
 GpuRtBudget SelectRayTracingBudget(const GpuRtBudgetInput& in) {
     GpuRtBudget b{};
     if (!in.caps.api_supported) {
         b.tier = ERayTracingQualityTier::Off;
         b.selection_reason = "backend_rt_api_unsupported";
+        PopulateRtBudgetForTier(b, in);
         return b;
     }
     if (in.rt_cvar_mode <= 0) {
         b.tier = ERayTracingQualityTier::Off;
         b.selection_reason = "disabled_by_r_raytracing_0";
+        PopulateRtBudgetForTier(b, in);
         return b;
     }
     if (in.quality_override == 0) {
         b.tier = ERayTracingQualityTier::Off;
         b.selection_reason = "disabled_by_r_raytracing_quality_0";
+        PopulateRtBudgetForTier(b, in);
         return b;
     }
 
@@ -1509,47 +1572,281 @@ GpuRtBudget SelectRayTracingBudget(const GpuRtBudgetInput& in) {
             case ERayTracingAccelerationTier::Unsupported:
                 b.tier = ERayTracingQualityTier::Off;
                 b.selection_reason = "backend_rt_api_unsupported";
+                PopulateRtBudgetForTier(b, in);
                 return b;
         }
     }
 
-    const uint32_t rw = std::max(1u, in.render_width);
-    const uint32_t rh = std::max(1u, in.render_height);
-    if (b.tier == ERayTracingQualityTier::Low) {
-        b.resolution_divisor   = 4u;
-        b.internal_width       = std::max(1u, rw / 4u);
-        b.internal_height      = std::max(1u, rh / 4u);
-        b.shadow_rays_per_px   = 1u;
-        b.refl_rays_per_px     = 1u;
-        b.gi_candidates_per_px = 0u;
-        b.max_bounces          = 1u;
-        b.multibounce_enabled  = false;
-        b.restir_enabled       = false;
-        b.denoise_enabled      = in.allow_denoise;
-    } else if (b.tier == ERayTracingQualityTier::Medium) {
-        b.resolution_divisor   = 2u;
-        b.internal_width       = std::max(1u, rw / 2u);
-        b.internal_height      = std::max(1u, rh / 2u);
-        b.shadow_rays_per_px   = 1u;
-        b.refl_rays_per_px     = 1u;
-        b.gi_candidates_per_px = in.allow_multibounce ? 1u : 0u;
-        b.max_bounces          = 1u;
-        b.multibounce_enabled  = in.allow_multibounce;
-        b.restir_enabled       = false;
-        b.denoise_enabled      = in.allow_denoise;
-    } else {
-        b.resolution_divisor   = 2u;
-        b.internal_width       = std::max(1u, rw / 2u);
-        b.internal_height      = std::max(1u, rh / 2u);
-        b.shadow_rays_per_px   = 1u;
-        b.refl_rays_per_px     = in.allow_multibounce ? 2u : 1u;
-        b.gi_candidates_per_px = in.allow_multibounce ? (in.allow_restir ? 2u : 1u) : 0u;
-        b.max_bounces          = in.allow_multibounce ? 2u : 1u;
-        b.multibounce_enabled  = in.allow_multibounce;
-        b.restir_enabled       = in.allow_multibounce && in.allow_restir;
-        b.denoise_enabled      = in.allow_denoise;
+    PopulateRtBudgetForTier(b, in);
+    return b;
+}
+
+GpuRtBudget SelectRayTracingBudgetAdaptive(const GpuRtBudgetInput& in,
+                                           double now_s,
+                                           GpuRtQualityControllerState& state) {
+    state.tier_changed_this_frame = false;
+    state.frame_index++;
+
+    auto clearRejectedMemory = [&]() {
+        for (int i = 0; i < 4; ++i) {
+            state.tier_rejected[i] = false;
+            state.rejected_tier_cost_ms[i] = 0.0;
+            state.rejected_tier_lower_baseline_ms[i] = 0.0;
+            state.rejected_tier_lower_baseline_captured[i] = false;
+            state.rejected_tier_time_s[i] = -1e9;
+            state.lower_settle_frames[i] = 0u;
+        }
+    };
+
+    auto recordTransition = [&](GpuRtBudget& b, bool is_auto) {
+        const ERayTracingQualityTier prev_tier = state.current_tier;
+        const bool tier_changed = state.initialized && (b.tier != prev_tier);
+        if (tier_changed) {
+            state.total_transitions++;
+            state.tier_changed_this_frame = true;
+            if (is_auto && state.current_is_auto) {
+                state.auto_transitions++;
+            }
+            if (b.tier != ERayTracingQualityTier::Off &&
+                state.last_resolution_divisor != 0u &&
+                b.resolution_divisor != state.last_resolution_divisor) {
+                state.grid_resize_transitions++;
+            }
+            state.last_transition_reason = b.selection_reason;
+        } else if (!state.initialized) {
+            state.last_transition_reason = b.selection_reason;
+        }
+        state.initialized = true;
+        state.current_tier = b.tier;
+        state.current_is_auto = is_auto;
+        if (b.tier != ERayTracingQualityTier::Off && b.resolution_divisor > 0u) {
+            state.last_resolution_divisor = b.resolution_divisor;
+        }
+    };
+
+    const bool is_explicit_non_auto =
+        !in.caps.api_supported ||
+        in.caps.acceleration_tier == ERayTracingAccelerationTier::Unsupported ||
+        in.rt_cvar_mode <= 0 ||
+        in.rt_cvar_mode >= 2 ||
+        (in.quality_override >= 0 && in.quality_override <= 3);
+
+    if (is_explicit_non_auto) {
+        GpuRtBudget b = SelectRayTracingBudget(in);
+        state.over_budget_streak = 0u;
+        state.headroom_streak = 0u;
+        state.settle_frames_remaining = 0u;
+        if (b.tier == ERayTracingQualityTier::Off) {
+            clearRejectedMemory();
+        }
+        state.last_target_frame_ms = std::max(1.0, in.target_frame_ms);
+        state.last_render_width = in.render_width;
+        state.last_render_height = in.render_height;
+        recordTransition(b, false);
+        return b;
     }
-    b.max_rays_per_pixel = b.shadow_rays_per_px + b.refl_rays_per_px + b.gi_candidates_per_px;
+
+    // Automatic mode: asymmetric hysteresis, sustained headroom, cooldown, and rejected-tier cost memory
+    const double target_ms = std::max(1.0, in.target_frame_ms);
+    ERayTracingQualityTier max_auto_tier = ERayTracingQualityTier::Low;
+    if (in.caps.acceleration_tier == ERayTracingAccelerationTier::DedicatedHardware) {
+        max_auto_tier = ERayTracingQualityTier::High;
+    } else if (in.caps.acceleration_tier == ERayTracingAccelerationTier::ShaderEmulated) {
+        max_auto_tier = ERayTracingQualityTier::Medium;
+    }
+
+    auto stepDown = [](ERayTracingQualityTier t) -> ERayTracingQualityTier {
+        if (t == ERayTracingQualityTier::High) return ERayTracingQualityTier::Medium;
+        return ERayTracingQualityTier::Low;
+    };
+    auto stepUp = [](ERayTracingQualityTier t, ERayTracingQualityTier max_t) -> ERayTracingQualityTier {
+        ERayTracingQualityTier next = t;
+        if (t == ERayTracingQualityTier::Low) next = ERayTracingQualityTier::Medium;
+        else if (t == ERayTracingQualityTier::Medium) next = ERayTracingQualityTier::High;
+        return (static_cast<uint8_t>(next) <= static_cast<uint8_t>(max_t)) ? next : max_t;
+    };
+
+    // Entering automatic mode fresh or resuming from explicit override / off
+    if (!state.initialized || !state.current_is_auto || state.current_tier == ERayTracingQualityTier::Off) {
+        GpuRtBudget b{};
+        b.tier = max_auto_tier;
+        b.selection_reason = std::string(state.initialized ? "auto_resumed_" : "auto_initial_") +
+                             RayTracingQualityTierName(b.tier);
+        PopulateRtBudgetForTier(b, in);
+        state.over_budget_streak = 0u;
+        state.headroom_streak = 0u;
+        state.settle_frames_remaining = 3u;
+        state.last_auto_switch_time_s = now_s - 10.0;
+        state.frames_since_auto_switch = 12u;
+        state.last_target_frame_ms = target_ms;
+        state.last_render_width = in.render_width;
+        state.last_render_height = in.render_height;
+        recordTransition(b, true);
+        return b;
+    }
+
+    // Relax cooldown when target frame budget explicitly increases or render area drops noticeably
+    const uint64_t cur_area = static_cast<uint64_t>(in.render_width) * static_cast<uint64_t>(in.render_height);
+    const uint64_t prev_area = static_cast<uint64_t>(state.last_render_width) * static_cast<uint64_t>(state.last_render_height);
+    if (target_ms > state.last_target_frame_ms * 1.10 ||
+        (prev_area > 0u && cur_area * 10u < prev_area * 8u)) {
+        state.last_auto_switch_time_s = now_s - 10.0;
+        state.frames_since_auto_switch = 12u;
+    }
+    state.last_target_frame_ms = target_ms;
+    state.last_render_width = in.render_width;
+    state.last_render_height = in.render_height;
+
+    ERayTracingQualityTier cur = state.current_tier;
+    if (static_cast<uint8_t>(cur) > static_cast<uint8_t>(max_auto_tier)) {
+        cur = max_auto_tier;
+    }
+    state.frames_since_auto_switch++;
+
+    // Post-transition settle window so stale triple-buffered GPU timings don't trigger immediate churn
+    if (state.settle_frames_remaining > 0u) {
+        state.settle_frames_remaining--;
+        GpuRtBudget b{};
+        b.tier = cur;
+        b.selection_reason = std::string("auto_settling_") + RayTracingQualityTierName(cur);
+        PopulateRtBudgetForTier(b, in);
+        recordTransition(b, true);
+        return b;
+    }
+
+    constexpr uint32_t kDemoteConsecutiveFrames = 3u;
+    constexpr uint32_t kSevereDemoteConsecutiveFrames = 2u;
+    constexpr uint32_t kPromoteConsecutiveFrames = 12u;
+    constexpr uint64_t kMinFramesBetweenAutoSwitches = 12u;
+    constexpr double   kMinAutoSwitchCooldownSec = 1.5;
+    constexpr double   kPromoteHeadroomRatio = 0.72;
+    constexpr double   kPredictedHigherSafetyRatio = 0.90;
+
+    // Capture settled lower-tier baseline cost for a recently rejected next-higher tier
+    const ERayTracingQualityTier next_tier = stepUp(cur, max_auto_tier);
+    const uint8_t next_idx = static_cast<uint8_t>(next_tier);
+    if (next_tier != cur &&
+        state.tier_rejected[next_idx] &&
+        !state.rejected_tier_lower_baseline_captured[next_idx] &&
+        in.measured_gpu_ms > 0.0) {
+        state.lower_settle_frames[next_idx]++;
+        if (state.lower_settle_frames[next_idx] >= 3u) {
+            state.rejected_tier_lower_baseline_ms[next_idx] = in.measured_gpu_ms;
+            state.rejected_tier_lower_baseline_captured[next_idx] = true;
+        }
+    }
+
+    // 1. Demotion check (sustained overload above demotion threshold; ignores 1-frame spikes)
+    if (cur != ERayTracingQualityTier::Low && in.measured_gpu_ms > 0.0) {
+        const double demote_ratio = (cur == ERayTracingQualityTier::High) ? 1.10 : 1.15;
+        if (in.measured_gpu_ms > target_ms * demote_ratio) {
+            state.over_budget_streak++;
+            state.headroom_streak = 0u;
+            const uint32_t need_streak = (in.measured_gpu_ms > target_ms * 1.50)
+                ? kSevereDemoteConsecutiveFrames : kDemoteConsecutiveFrames;
+            if (state.over_budget_streak >= need_streak) {
+                const uint8_t cur_idx = static_cast<uint8_t>(cur);
+                state.tier_rejected[cur_idx] = true;
+                state.rejected_tier_cost_ms[cur_idx] = in.measured_gpu_ms;
+                state.rejected_tier_lower_baseline_ms[cur_idx] = 0.0;
+                state.rejected_tier_lower_baseline_captured[cur_idx] = false;
+                state.lower_settle_frames[cur_idx] = 0u;
+                state.rejected_tier_time_s[cur_idx] = now_s;
+
+                const ERayTracingQualityTier lower = stepDown(cur);
+                state.over_budget_streak = 0u;
+                state.headroom_streak = 0u;
+                state.settle_frames_remaining = 3u;
+                state.last_auto_switch_time_s = now_s;
+                state.frames_since_auto_switch = 0u;
+
+                GpuRtBudget b{};
+                b.tier = lower;
+                b.selection_reason = std::string("auto_demoted_sustained_overload_") + RayTracingQualityTierName(lower);
+                PopulateRtBudgetForTier(b, in);
+                recordTransition(b, true);
+                return b;
+            }
+            GpuRtBudget b{};
+            b.tier = cur;
+            b.selection_reason = std::string("auto_") + RayTracingQualityTierName(cur) + "_over_budget_confirming";
+            PopulateRtBudgetForTier(b, in);
+            recordTransition(b, true);
+            return b;
+        } else {
+            state.over_budget_streak = 0u;
+        }
+    } else {
+        state.over_budget_streak = 0u;
+    }
+
+    // 2. Promotion check (sustained headroom + cooldown + remembered rejected-tier cost guard)
+    if (next_tier != cur && in.measured_gpu_ms > 0.0) {
+        double predicted_higher_ms = in.measured_gpu_ms * 1.25;
+        if (state.tier_rejected[next_idx]) {
+            if (state.rejected_tier_lower_baseline_captured[next_idx] &&
+                state.rejected_tier_lower_baseline_ms[next_idx] > 1e-3) {
+                const double ratio = std::clamp(
+                    state.rejected_tier_cost_ms[next_idx] / state.rejected_tier_lower_baseline_ms[next_idx],
+                    1.25, 4.0);
+                predicted_higher_ms = in.measured_gpu_ms * ratio;
+            } else {
+                predicted_higher_ms = std::max(state.rejected_tier_cost_ms[next_idx], in.measured_gpu_ms * 1.6);
+            }
+        }
+
+        const bool below_headroom = (in.measured_gpu_ms <= target_ms * kPromoteHeadroomRatio);
+        const bool predicted_fits = (predicted_higher_ms <= target_ms * kPredictedHigherSafetyRatio);
+        if (below_headroom && predicted_fits) {
+            state.headroom_streak++;
+            const bool cooldown_ok =
+                ((now_s - state.last_auto_switch_time_s) >= kMinAutoSwitchCooldownSec) &&
+                (state.frames_since_auto_switch >= kMinFramesBetweenAutoSwitches);
+            if (cooldown_ok && state.headroom_streak >= kPromoteConsecutiveFrames) {
+                state.tier_rejected[next_idx] = false;
+                state.rejected_tier_cost_ms[next_idx] = 0.0;
+                state.rejected_tier_lower_baseline_ms[next_idx] = 0.0;
+                state.rejected_tier_lower_baseline_captured[next_idx] = false;
+                state.lower_settle_frames[next_idx] = 0u;
+                state.over_budget_streak = 0u;
+                state.headroom_streak = 0u;
+                state.settle_frames_remaining = 3u;
+                state.last_auto_switch_time_s = now_s;
+                state.frames_since_auto_switch = 0u;
+
+                GpuRtBudget b{};
+                b.tier = next_tier;
+                b.selection_reason = std::string("auto_promoted_sustained_headroom_") + RayTracingQualityTierName(next_tier);
+                PopulateRtBudgetForTier(b, in);
+                recordTransition(b, true);
+                return b;
+            }
+            GpuRtBudget b{};
+            b.tier = cur;
+            b.selection_reason = std::string("auto_") + RayTracingQualityTierName(cur) + "_waiting_headroom_cooldown";
+            PopulateRtBudgetForTier(b, in);
+            recordTransition(b, true);
+            return b;
+        } else {
+            state.headroom_streak = 0u;
+            GpuRtBudget b{};
+            b.tier = cur;
+            if (state.tier_rejected[next_idx] && below_headroom && !predicted_fits) {
+                b.selection_reason = std::string("auto_") + RayTracingQualityTierName(cur) + "_held_rejected_higher_tier_cost";
+            } else {
+                b.selection_reason = std::string("auto_") + RayTracingQualityTierName(cur) + "_steady";
+            }
+            PopulateRtBudgetForTier(b, in);
+            recordTransition(b, true);
+            return b;
+        }
+    }
+
+    GpuRtBudget b{};
+    b.tier = cur;
+    b.selection_reason = std::string("auto_") + RayTracingQualityTierName(cur) + "_steady";
+    PopulateRtBudgetForTier(b, in);
+    recordTransition(b, true);
     return b;
 }
 
@@ -2167,7 +2464,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     rt_budget_in.render_height     = static_cast<uint32_t>(std::max(1.0f, std::floor(static_cast<float>(height_) * cur_rscale + 0.5f)));
     rt_budget_in.measured_gpu_ms   = cs.smoothed_gpu_ms;
     rt_budget_in.target_frame_ms   = rt_target_ms;
-    const GpuRtBudget rt_budget    = SelectRayTracingBudget(rt_budget_in);
+    const GpuRtBudget rt_budget    = SelectRayTracingBudgetAdaptive(rt_budget_in, t0, cs.rt_quality_ctrl);
+    if (cs.rt_quality_ctrl.tier_changed_this_frame) {
+        cs.rt_ema_reset_countdown = 2u;
+    }
 
     const int vsm_mode = cvarInt(TEXT("r.Shadow.Virtual"), 1);
     const bool within_auto_budget = (cs.prev_frame_tris <= 2000000u);
@@ -5414,9 +5714,16 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     out_metrics.render_ms = (t1 - t0) * 1000.0;
     out_metrics.gpu_ms = device_->LastFrameGpuMs();
     if (out_metrics.gpu_ms > 0.0) {
-        cs.smoothed_gpu_ms = (cs.smoothed_gpu_ms > 0.0)
-            ? (cs.smoothed_gpu_ms * 0.8 + out_metrics.gpu_ms * 0.2)
-            : out_metrics.gpu_ms;
+        if (cs.rt_ema_reset_countdown > 0u) {
+            cs.rt_ema_reset_countdown--;
+            if (cs.rt_ema_reset_countdown == 0u) {
+                cs.smoothed_gpu_ms = out_metrics.gpu_ms;
+            }
+        } else {
+            cs.smoothed_gpu_ms = (cs.smoothed_gpu_ms > 0.0)
+                ? (cs.smoothed_gpu_ms * 0.8 + out_metrics.gpu_ms * 0.2)
+                : out_metrics.gpu_ms;
+        }
     }
     cs.has_rendered_frame = true;
     {
@@ -5428,6 +5735,19 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         cs.rt_stats.pass_enabled = pass_ran;
         cs.rt_stats.rt_active = pass_ran;
         cs.rt_stats.measured_gpu_ms = cs.smoothed_gpu_ms;
+        cs.rt_stats.quality_transition_count = cs.rt_quality_ctrl.total_transitions;
+        cs.rt_stats.auto_transition_count = cs.rt_quality_ctrl.auto_transitions;
+        cs.rt_stats.grid_resize_count = cs.rt_quality_ctrl.grid_resize_transitions;
+        cs.rt_stats.last_transition_reason = cs.rt_quality_ctrl.last_transition_reason;
+        double next_rej_cost = 0.0;
+        if (cs.rt_quality_ctrl.current_tier == ERayTracingQualityTier::Low &&
+            cs.rt_quality_ctrl.tier_rejected[static_cast<uint8_t>(ERayTracingQualityTier::Medium)]) {
+            next_rej_cost = cs.rt_quality_ctrl.rejected_tier_cost_ms[static_cast<uint8_t>(ERayTracingQualityTier::Medium)];
+        } else if (cs.rt_quality_ctrl.current_tier == ERayTracingQualityTier::Medium &&
+                   cs.rt_quality_ctrl.tier_rejected[static_cast<uint8_t>(ERayTracingQualityTier::High)]) {
+            next_rej_cost = cs.rt_quality_ctrl.rejected_tier_cost_ms[static_cast<uint8_t>(ERayTracingQualityTier::High)];
+        }
+        cs.rt_stats.rejected_higher_tier_cost_ms = next_rej_cost;
         if (pass_ran) {
             cs.rt_stats.quality_tier = rt_budget.tier;
             cs.rt_stats.selection_reason = rt_budget.selection_reason;

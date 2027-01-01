@@ -789,6 +789,11 @@ struct GpuRtStats {
     bool                   restir_enabled = false;
     bool                   denoise_enabled = false;
     double                 measured_gpu_ms = 0.0;
+    uint64_t               quality_transition_count = 0u;
+    uint64_t               auto_transition_count = 0u;
+    uint64_t               grid_resize_count = 0u;
+    std::string            last_transition_reason = "initial";
+    double                 rejected_higher_tier_cost_ms = 0.0;
 };
 
 struct GpuVtFeedbackEntry {
@@ -872,8 +877,43 @@ struct GpuRtBudget {
     std::string            selection_reason;
 };
 
+struct GpuRtQualityControllerState {
+    bool                   initialized = false;
+    ERayTracingQualityTier current_tier = ERayTracingQualityTier::Off;
+    bool                   current_is_auto = false;
+    uint32_t               last_resolution_divisor = 0u;
+
+    uint32_t               over_budget_streak = 0u;
+    uint32_t               headroom_streak = 0u;
+    uint32_t               settle_frames_remaining = 0u;
+
+    double                 last_auto_switch_time_s = -1e9;
+    uint64_t               frames_since_auto_switch = 0u;
+    uint64_t               frame_index = 0u;
+
+    bool                   tier_rejected[4] = {false, false, false, false};
+    double                 rejected_tier_cost_ms[4] = {0.0, 0.0, 0.0, 0.0};
+    double                 rejected_tier_lower_baseline_ms[4] = {0.0, 0.0, 0.0, 0.0};
+    bool                   rejected_tier_lower_baseline_captured[4] = {false, false, false, false};
+    double                 rejected_tier_time_s[4] = {-1e9, -1e9, -1e9, -1e9};
+    uint32_t               lower_settle_frames[4] = {0u, 0u, 0u, 0u};
+
+    double                 last_target_frame_ms = 16.6;
+    uint32_t               last_render_width = 0u;
+    uint32_t               last_render_height = 0u;
+
+    uint64_t               total_transitions = 0u;
+    uint64_t               auto_transitions = 0u;
+    uint64_t               grid_resize_transitions = 0u;
+    std::string            last_transition_reason = "initial";
+    bool                   tier_changed_this_frame = false;
+};
+
 GpuRayTracingCapabilities ClassifyRayTracingCapabilities(const GpuRayTracingProbeInput& in);
 GpuRtBudget SelectRayTracingBudget(const GpuRtBudgetInput& in);
+GpuRtBudget SelectRayTracingBudgetAdaptive(const GpuRtBudgetInput& in,
+                                           double now_s,
+                                           GpuRtQualityControllerState& state);
 
 struct GpuDeviceCapabilitySummary {
     std::string                 device_name;

@@ -773,6 +773,35 @@ struct GpuRayTracingCapabilities {
     }
 };
 
+struct GpuRtDispatchLimits {
+    uint32_t max_reflection_bounces   = 1u; // Explicit specular reflection bounce cap (0..2)
+    uint32_t gi_candidates_per_sample = 0u; // Explicit diffuse GI candidate count (0..2), independent of reflection depth
+};
+
+struct GpuRtDiagnosticQueryCounts {
+    bool     valid                      = false;
+    bool     used_multibounce_kernel    = false;
+    uint32_t dispatch_width             = 0u;
+    uint32_t dispatch_height            = 0u;
+    uint32_t active_surface_samples     = 0u;
+    uint32_t sky_vis_queries            = 0u;
+    uint32_t short_ao_queries           = 0u;
+    uint32_t refl_primary_queries       = 0u;
+    uint32_t refl_second_bounce_queries = 0u;
+    uint32_t gi_candidate_queries       = 0u;
+    uint32_t secondary_vis_queries      = 0u;
+    uint32_t max_queries_single_sample  = 0u;
+
+    uint64_t TotalQueries() const {
+        return static_cast<uint64_t>(sky_vis_queries) +
+               static_cast<uint64_t>(short_ao_queries) +
+               static_cast<uint64_t>(refl_primary_queries) +
+               static_cast<uint64_t>(refl_second_bounce_queries) +
+               static_cast<uint64_t>(gi_candidate_queries) +
+               static_cast<uint64_t>(secondary_vis_queries);
+    }
+};
+
 struct GpuRtStats {
     GpuRayTracingCapabilities capabilities{};
     uint32_t               blas_built_total = 0;
@@ -786,10 +815,18 @@ struct GpuRtStats {
     uint32_t               resolution_divisor = 0u;
     uint32_t               internal_width = 0u;
     uint32_t               internal_height = 0u;
-    uint32_t               max_rays_per_pixel = 0u;
+    uint32_t               display_width = 0u;
+    uint32_t               display_height = 0u;
+    uint32_t               sky_visibility_rays_per_sample = 0u;
+    uint32_t               short_ao_rays_per_sample = 0u;
     uint32_t               shadow_rays_per_pixel = 0u;
     uint32_t               reflection_rays_per_pixel = 0u;
+    uint32_t               max_reflection_bounces = 0u;
     uint32_t               gi_candidates_per_pixel = 0u;
+    uint32_t               secondary_visibility_rays_per_sample = 0u;
+    uint32_t               max_rays_per_internal_sample = 0u;
+    uint32_t               max_rays_per_pixel = 0u;
+    double                 max_rays_per_display_pixel_avg = 0.0;
     uint32_t               max_bounces = 0u;
     bool                   multibounce_enabled = false;
     bool                   restir_enabled = false;
@@ -886,18 +923,24 @@ struct GpuRtBudgetInput {
 };
 
 struct GpuRtBudget {
-    ERayTracingQualityTier tier                 = ERayTracingQualityTier::Off;
-    uint32_t               resolution_divisor   = 2u;
-    uint32_t               internal_width       = 0u;
-    uint32_t               internal_height      = 0u;
-    uint32_t               shadow_rays_per_px   = 0u;
-    uint32_t               refl_rays_per_px     = 0u;
-    uint32_t               gi_candidates_per_px = 0u;
-    uint32_t               max_rays_per_pixel   = 0u;
-    uint32_t               max_bounces          = 0u;
-    bool                   multibounce_enabled  = false;
-    bool                   restir_enabled       = false;
-    bool                   denoise_enabled      = false;
+    ERayTracingQualityTier tier                                 = ERayTracingQualityTier::Off;
+    uint32_t               resolution_divisor                   = 2u;
+    uint32_t               internal_width                       = 0u;
+    uint32_t               internal_height                      = 0u;
+    uint32_t               sky_visibility_rays_per_sample       = 0u;
+    uint32_t               short_ao_rays_per_sample             = 0u;
+    uint32_t               shadow_rays_per_px                   = 0u;
+    uint32_t               refl_rays_per_px                     = 0u;
+    uint32_t               max_reflection_bounces               = 0u;
+    uint32_t               gi_candidates_per_px                 = 0u;
+    uint32_t               secondary_visibility_rays_per_sample = 0u;
+    uint32_t               max_rays_per_internal_sample         = 0u;
+    uint32_t               max_rays_per_pixel                   = 0u;
+    double                 max_rays_per_display_pixel_avg       = 0.0;
+    uint32_t               max_bounces                          = 0u;
+    bool                   multibounce_enabled                  = false;
+    bool                   restir_enabled                       = false;
+    bool                   denoise_enabled                      = false;
     std::string            selection_reason;
 };
 
@@ -1090,6 +1133,10 @@ public:
     bool SupportsRayTracingApi() const { return GetRayTracingCapabilities().api_supported; }
     bool SupportsDedicatedRayTracingHardware() const { return GetRayTracingCapabilities().HasDedicatedAcceleration(); }
     virtual void SetRayTracingResolutionDivisor(uint32_t divisor) { (void)divisor; }
+    virtual void SetRayTracingDispatchLimits(const GpuRtDispatchLimits& limits) { (void)limits; }
+    virtual void SetRayTracingDiagnosticsEnabled(bool enabled) { (void)enabled; }
+    virtual bool IsRayTracingDiagnosticsEnabled() const { return false; }
+    virtual GpuRtDiagnosticQueryCounts LastRayTracingDiagnosticQueryCounts() const { return {}; }
     virtual void GetLastRayTracingPassInfo(bool& out_pass_enabled, uint32_t& out_internal_w, uint32_t& out_internal_h) const {
         out_pass_enabled = false;
         out_internal_w = 0u;

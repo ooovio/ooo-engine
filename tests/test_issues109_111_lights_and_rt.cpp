@@ -390,7 +390,15 @@ OOO_TEST(Issue111_RayTracingCapabilitiesAccelerationTierAndActivePassState) {
         const GpuRtBudget b_override = SelectRayTracingBudget(bi);
         CHECK(b_override.tier == ERayTracingQualityTier::High);
         CHECK(b_override.restir_enabled);
-        CHECK_EQ(b_override.max_rays_per_pixel, 5u);
+        CHECK_EQ(b_override.sky_visibility_rays_per_sample, 1u);
+        CHECK_EQ(b_override.short_ao_rays_per_sample, 1u);
+        CHECK_EQ(b_override.shadow_rays_per_px, 2u);
+        CHECK_EQ(b_override.refl_rays_per_px, 2u);
+        CHECK_EQ(b_override.max_reflection_bounces, 2u);
+        CHECK_EQ(b_override.gi_candidates_per_px, 2u);
+        CHECK_EQ(b_override.secondary_visibility_rays_per_sample, 3u);
+        CHECK_EQ(b_override.max_rays_per_internal_sample, 9u);
+        CHECK_EQ(b_override.max_rays_per_pixel, 9u);
     }
 
     // 1b. Apple family 9+ GPU (M3/M4): API supported + dedicated intersector hardware
@@ -420,7 +428,8 @@ OOO_TEST(Issue111_RayTracingCapabilitiesAccelerationTierAndActivePassState) {
         const GpuRtBudget b_auto = SelectRayTracingBudget(bi);
         CHECK(b_auto.tier == ERayTracingQualityTier::High);
         CHECK(b_auto.restir_enabled);
-        CHECK_EQ(b_auto.max_rays_per_pixel, 5u);
+        CHECK_EQ(b_auto.max_rays_per_internal_sample, 9u);
+        CHECK_EQ(b_auto.max_rays_per_pixel, 9u);
 
         // Heavy frame time downgrades dedicated HW automatically
         bi.measured_gpu_ms = 19.0;
@@ -607,7 +616,7 @@ OOO_TEST(Issue111_RayTracingCapabilitiesAccelerationTierAndActivePassState) {
     CHECK((*rt_low)->TryGetNumberField(TEXT("internal_width"), iw_low) && static_cast<int>(iw_low) == 160);
     CHECK((*rt_low)->TryGetNumberField(TEXT("internal_height"), ih_low) && static_cast<int>(ih_low) == 90);
 
-    // 2d. User override r.RayTracing.Quality = 3 (High -> half-res 320x180, ReSTIR on, 5 rays/px)
+    // 2d. User override r.RayTracing.Quality = 3 (High -> half-res 320x180, ReSTIR on, 9 max rays/internal sample)
     IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.Quality"))->Set(3);
     CHECK(CallMcp109(srv, ++req_id, "render_hardware_benchmark", R"({"frames":1,"warmup_frames":0})") != nullptr);
     auto intr_hi = CallMcp109(srv, ++req_id, "introspect_runtime", "{}");
@@ -617,13 +626,15 @@ OOO_TEST(Issue111_RayTracingCapabilitiesAccelerationTierAndActivePassState) {
     CHECK((*rhi_hi)->TryGetObjectField(TEXT("ray_tracing"), rt_hi) && rt_hi && *rt_hi);
     FString qtier_hi;
     bool restir_hi = false;
-    double iw_hi = 0, ih_hi = 0, rays_hi = 0;
+    double iw_hi = 0, ih_hi = 0, rays_hi = 0, rays_int_hi = 0, rays_disp_hi = 0;
     CHECK((*rt_hi)->TryGetBoolField(TEXT("pass_enabled"), pass_on) && pass_on);
     CHECK((*rt_hi)->TryGetStringField(TEXT("quality_tier"), qtier_hi) && qtier_hi.Std() == "high");
     CHECK((*rt_hi)->TryGetBoolField(TEXT("restir_enabled"), restir_hi) && restir_hi);
     CHECK((*rt_hi)->TryGetNumberField(TEXT("internal_width"), iw_hi) && static_cast<int>(iw_hi) == 320);
     CHECK((*rt_hi)->TryGetNumberField(TEXT("internal_height"), ih_hi) && static_cast<int>(ih_hi) == 180);
-    CHECK((*rt_hi)->TryGetNumberField(TEXT("max_rays_per_pixel"), rays_hi) && static_cast<int>(rays_hi) == 5);
+    CHECK((*rt_hi)->TryGetNumberField(TEXT("max_rays_per_internal_sample"), rays_int_hi) && static_cast<int>(rays_int_hi) == 9);
+    CHECK((*rt_hi)->TryGetNumberField(TEXT("max_rays_per_pixel"), rays_hi) && static_cast<int>(rays_hi) == 9);
+    CHECK((*rt_hi)->TryGetNumberField(TEXT("max_rays_per_display_pixel_avg"), rays_disp_hi) && std::abs(rays_disp_hi - 2.25) < 0.01);
 
     // 2e. Disable pass (r.RayTracing = 0) -> live TLAS stays tracked separately from capability & active pass!
     IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing"))->Set(0);

@@ -3267,94 +3267,178 @@ static inline float3 CosineSampleHemisphereMsl(float3 N, float u1, float u2) {
     return normalize(T * (cos(phi) * r) + B * (sin(phi) * r) + N * z);
 }
 
+#ifdef OOO_RT_DIAG_COUNTERS
+struct GpuRtDiagCounters {
+    atomic_uint active_surface_samples;      // [0] threads that passed sky/depth check
+    atomic_uint sky_vis_queries;             // [1] 35 m sky visibility queries (sray)
+    atomic_uint short_ao_queries;            // [2] 1.4 m cavity AO queries (cray)
+    atomic_uint refl_primary_queries;        // [3] primary specular reflection queries (rray)
+    atomic_uint refl_second_bounce_queries;  // [4] second specular bounce queries (rray2)
+    atomic_uint gi_candidate_queries;        // [5] diffuse GI candidate queries (gray)
+    atomic_uint secondary_vis_queries;       // [6] offscreen sun visibility queries (rsray + hsray)
+    atomic_uint max_queries_single_sample;   // [7] max total queries executed by any single active sample
+};
+#endif
+
 kernel void rt_shadows_reflections_gi_kernel(
     constant GpuFrameConstants& frame                          [[buffer(0)]],
     raytracing::instance_acceleration_structure tlas           [[buffer(1)]],
+#ifdef OOO_RT_DIAG_COUNTERS
+    device GpuRtDiagCounters* diag_counts                      [[buffer(2)]],
+#endif
     depth2d<float, access::sample> depth_tex                   [[texture(0)]],
     texture2d<float, access::sample> normal_rough_tex          [[texture(1)]],
     texture2d<float, access::sample> hdr_tex                   [[texture(2)]],
     texture2d<float, access::write> out_rt_tex                 [[texture(3)]],
     sampler nearest_samp                                       [[sampler(0)]],
+#ifdef OOO_RT_DIAG_COUNTERS
+    uint lidx [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint num_simds [[simdgroups_per_threadgroup]],
+#endif
     uint2 gid [[thread_position_in_grid]])
 {
     uint w = out_rt_tex.get_width();
     uint h = out_rt_tex.get_height();
-    if (gid.x >= w || gid.y >= h) return;
-
-    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
-    float d = depth_tex.sample(nearest_samp, uv);
-    float4 nr = normal_rough_tex.sample(nearest_samp, uv);
-    if (d >= 0.9998f || nr.a <= 0.001f) {
-        out_rt_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
-        return;
-    }
-
-    float3 P = ReconstructWorldPos(uv, d, frame);
-    float3 N = normalize(nr.xyz * 2.0f - 1.0f);
-    float3 V = normalize(frame.camera_pos.xyz - P);
-
-    raytracing::intersector<raytracing::triangle_data, raytracing::instancing> isect;
-    isect.assume_geometry_type(raytracing::geometry_type::triangle);
-
-    // 1. 2-Ray Hemisphere Sky Visibility (35 m) + Near-Field Cavity AO (1.4 m) — matches DX12 rt_refl_ao_cs
-    float u1 = RtHash12(float2(gid) + float2(13.71f, 7.19f));
-    float u2 = RtHash12(float2(gid) + float2(5.31f, 19.83f));
-    float u3 = RtHash12(float2(gid) + float2(29.11f, 3.43f));
-    float u4 = RtHash12(float2(gid) + float2(11.47f, 41.29f));
-
-    float vis_long = 1.0f;
-    {
-        raytracing::ray sray;
-        sray.origin = P + N * 2.0f;
-        sray.direction = CosineSampleHemisphereMsl(N, u1, u2);
-        sray.min_distance = 1.5f;
-        sray.max_distance = 3500.0f;
-        isect.accept_any_intersection(true);
-        auto hit = isect.intersect(sray, tlas);
-        if (hit.type == raytracing::intersection_type::triangle) vis_long = 0.0f;
-    }
-    float vis_short = 1.0f;
-    {
-        raytracing::ray cray;
-        cray.origin = P + N * 0.8f;
-        cray.direction = CosineSampleHemisphereMsl(N, u3, u4);
-        cray.min_distance = 0.6f;
-        cray.max_distance = 140.0f;
-        isect.accept_any_intersection(false);
-        auto chit = isect.intersect(cray, tlas);
-        if (chit.type == raytracing::intersection_type::triangle) {
-            vis_short = clamp(chit.distance / 140.0f, 0.0f, 1.0f);
-        }
-    }
-    float sky_vis = clamp(vis_long * 0.55f + vis_short * 0.45f, 0.0f, 1.0f);
-
-    // 2. Hardware RT specular reflection ray
-    float3 refl_col = float3(0.0f);
-    float3 R = reflect(-V, N);
-    {
-        raytracing::ray rray;
-        rray.origin = P + N * 6.0f;
-        rray.direction = R;
-        rray.min_distance = 4.0f;
-        rray.max_distance = 8000.0f;
-        isect.accept_any_intersection(false);
-        auto rhit = isect.intersect(rray, tlas);
-        if (rhit.type == raytracing::intersection_type::triangle) {
-            float3 hp = rray.origin + rray.direction * rhit.distance;
-            float4 hclip = frame.view_proj * float4(hp, 1.0f);
-            float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
-            if (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f) {
-                refl_col = min(hdr_tex.sample(nearest_samp, huv).rgb, float3(4.0f));
-            } else {
-                refl_col = frame.sky_color.rgb * 0.35f + frame.sun_color.rgb * 0.20f;
-            }
+#ifdef OOO_RT_DIAG_COUNTERS
+    uint d_active = 0u, d_sky = 0u, d_ao = 0u, d_r1 = 0u;
+#endif
+    bool active_surface = false;
+    float2 uv = float2(0.0f);
+    float d = 1.0f;
+    float4 nr = float4(0.0f);
+    if (gid.x < w && gid.y < h) {
+        uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+        d = depth_tex.sample(nearest_samp, uv);
+        nr = normal_rough_tex.sample(nearest_samp, uv);
+        if (d >= 0.9998f || nr.a <= 0.001f) {
+            out_rt_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
         } else {
-            float up = clamp(R.z, 0.0f, 1.0f);
-            refl_col = mix(frame.sky_color.rgb * 0.45f, frame.sky_color.rgb * 0.95f, up);
+            active_surface = true;
         }
     }
+#ifndef OOO_RT_DIAG_COUNTERS
+    if (!active_surface) return;
+#endif
 
-    out_rt_tex.write(float4(refl_col, sky_vis), gid);
+    if (active_surface) {
+#ifdef OOO_RT_DIAG_COUNTERS
+        d_active = 1u;
+#endif
+        float3 P = ReconstructWorldPos(uv, d, frame);
+        float3 N = normalize(nr.xyz * 2.0f - 1.0f);
+        float3 V = normalize(frame.camera_pos.xyz - P);
+
+        raytracing::intersector<raytracing::triangle_data, raytracing::instancing> isect;
+        isect.assume_geometry_type(raytracing::geometry_type::triangle);
+
+        // 1. 2-Ray Hemisphere Sky Visibility (35 m) + Near-Field Cavity AO (1.4 m) — matches DX12 rt_refl_ao_cs
+        float u1 = RtHash12(float2(gid) + float2(13.71f, 7.19f));
+        float u2 = RtHash12(float2(gid) + float2(5.31f, 19.83f));
+        float u3 = RtHash12(float2(gid) + float2(29.11f, 3.43f));
+        float u4 = RtHash12(float2(gid) + float2(11.47f, 41.29f));
+
+        float vis_long = 1.0f;
+        {
+            raytracing::ray sray;
+            sray.origin = P + N * 2.0f;
+            sray.direction = CosineSampleHemisphereMsl(N, u1, u2);
+            sray.min_distance = 1.5f;
+            sray.max_distance = 3500.0f;
+            isect.accept_any_intersection(true);
+            auto hit = isect.intersect(sray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+            d_sky += 1u;
+#endif
+            if (hit.type == raytracing::intersection_type::triangle) vis_long = 0.0f;
+        }
+        float vis_short = 1.0f;
+        {
+            raytracing::ray cray;
+            cray.origin = P + N * 0.8f;
+            cray.direction = CosineSampleHemisphereMsl(N, u3, u4);
+            cray.min_distance = 0.6f;
+            cray.max_distance = 140.0f;
+            isect.accept_any_intersection(false);
+            auto chit = isect.intersect(cray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+            d_ao += 1u;
+#endif
+            if (chit.type == raytracing::intersection_type::triangle) {
+                vis_short = clamp(chit.distance / 140.0f, 0.0f, 1.0f);
+            }
+        }
+        float sky_vis = clamp(vis_long * 0.55f + vis_short * 0.45f, 0.0f, 1.0f);
+
+        // 2. Hardware RT specular reflection ray (single bounce)
+        float3 refl_col = float3(0.0f);
+        float3 R = reflect(-V, N);
+        {
+            raytracing::ray rray;
+            rray.origin = P + N * 6.0f;
+            rray.direction = R;
+            rray.min_distance = 4.0f;
+            rray.max_distance = 8000.0f;
+            isect.accept_any_intersection(false);
+            auto rhit = isect.intersect(rray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+            d_r1 += 1u;
+#endif
+            if (rhit.type == raytracing::intersection_type::triangle) {
+                float3 hp = rray.origin + rray.direction * rhit.distance;
+                float4 hclip = frame.view_proj * float4(hp, 1.0f);
+                float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
+                if (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f) {
+                    refl_col = min(hdr_tex.sample(nearest_samp, huv).rgb, float3(4.0f));
+                } else {
+                    refl_col = frame.sky_color.rgb * 0.35f + frame.sun_color.rgb * 0.20f;
+                }
+            } else {
+                float up = clamp(R.z, 0.0f, 1.0f);
+                refl_col = mix(frame.sky_color.rgb * 0.45f, frame.sky_color.rgb * 0.95f, up);
+            }
+        }
+
+        out_rt_tex.write(float4(refl_col, sky_vis), gid);
+    }
+
+#ifdef OOO_RT_DIAG_COUNTERS
+    {
+        uint d_total = d_sky + d_ao + d_r1;
+        uint s_active = simd_sum(d_active);
+        uint s_sky    = simd_sum(d_sky);
+        uint s_ao     = simd_sum(d_ao);
+        uint s_r1     = simd_sum(d_r1);
+        uint s_max    = simd_max(d_total);
+
+        threadgroup uint tg_vals[8][5];
+        if (simd_lane == 0u && simd_id < 8u) {
+            tg_vals[simd_id][0] = s_active;
+            tg_vals[simd_id][1] = s_sky;
+            tg_vals[simd_id][2] = s_ao;
+            tg_vals[simd_id][3] = s_r1;
+            tg_vals[simd_id][4] = s_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lidx == 0u) {
+            uint g_active = 0u, g_sky = 0u, g_ao = 0u, g_r1 = 0u, g_max = 0u;
+            uint sg_cnt = min(num_simds, 8u);
+            for (uint si = 0u; si < sg_cnt; ++si) {
+                g_active += tg_vals[si][0];
+                g_sky    += tg_vals[si][1];
+                g_ao     += tg_vals[si][2];
+                g_r1     += tg_vals[si][3];
+                g_max     = max(g_max, tg_vals[si][4]);
+            }
+            if (g_active) atomic_fetch_add_explicit(&diag_counts->active_surface_samples, g_active, memory_order_relaxed);
+            if (g_sky)    atomic_fetch_add_explicit(&diag_counts->sky_vis_queries,        g_sky,    memory_order_relaxed);
+            if (g_ao)     atomic_fetch_add_explicit(&diag_counts->short_ao_queries,       g_ao,     memory_order_relaxed);
+            if (g_r1)     atomic_fetch_add_explicit(&diag_counts->refl_primary_queries,   g_r1,     memory_order_relaxed);
+            if (g_max)    atomic_fetch_max_explicit(&diag_counts->max_queries_single_sample, g_max, memory_order_relaxed);
+        }
+    }
+#endif
 }
 
 static inline float RtLuminance(float3 c) {
@@ -3381,8 +3465,11 @@ struct GpuRtInstanceMeta {
 kernel void rt_multi_bounce_gi_kernel(
     constant GpuFrameConstants& frame                          [[buffer(0)]],
     raytracing::instance_acceleration_structure tlas           [[buffer(1)]],
-    constant uint4& rt_params                                  [[buffer(2)]], // x = frame_counter, y = meta_count
+    constant uint4& rt_params                                  [[buffer(2)]], // x = frame_counter, y = meta_count, z = max_reflection_bounces, w = gi_candidates_per_sample
     device const GpuRtInstanceMeta* inst_meta                  [[buffer(3)]],
+#ifdef OOO_RT_DIAG_COUNTERS
+    device GpuRtDiagCounters* diag_counts                      [[buffer(4)]],
+#endif
     depth2d<float, access::sample> depth_tex                   [[texture(0)]],
     texture2d<float, access::sample> normal_rough_tex          [[texture(1)]],
     texture2d<float, access::sample> hdr_tex                   [[texture(2)]],
@@ -3390,270 +3477,364 @@ kernel void rt_multi_bounce_gi_kernel(
     texture2d<float, access::write> out_res_rad                [[texture(4)]],
     texture2d<float, access::write> out_res_meta               [[texture(5)]],
     sampler nearest_samp                                       [[sampler(0)]],
+#ifdef OOO_RT_DIAG_COUNTERS
+    uint lidx [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint num_simds [[simdgroups_per_threadgroup]],
+#endif
     uint2 gid [[thread_position_in_grid]])
 {
     uint w = out_rt_tex.get_width();
     uint h = out_rt_tex.get_height();
-    if (gid.x >= w || gid.y >= h) return;
-
-    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
-    float d = depth_tex.sample(nearest_samp, uv);
-    float4 nr = normal_rough_tex.sample(nearest_samp, uv);
-    if (d >= 0.9998f || nr.a <= 0.001f) {
-        out_rt_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
-        out_res_rad.write(float4(0.0f), gid);
-        out_res_meta.write(float4(0.0f), gid);
-        return;
-    }
-
-    float3 P = ReconstructWorldPos(uv, d, frame);
-    float3 N = normalize(nr.xyz * 2.0f - 1.0f);
-    float rough = clamp(nr.a, 0.05f, 0.98f);
-    float3 V = normalize(frame.camera_pos.xyz - P);
-    float3 L = normalize(frame.sun_dir.xyz);
-    uint meta_cnt = rt_params.y;
-    bool use_restir = ((uint(frame.jitter_params.w) & 8192u) != 0u);
-
-    raytracing::intersector<raytracing::triangle_data, raytracing::instancing> isect;
-    isect.assume_geometry_type(raytracing::geometry_type::triangle);
-
-    // 1. 2-Ray Hardware RT Hemisphere Sky Visibility (35 m) + Near-Field Cavity AO (1.4 m) — matches DX12 rt_refl_ao_cs
-    float sky_vis = 1.0f;
-    {
-        float s_seed = float(rt_params.x & 255u);
-        float su1 = RtHash12(float2(gid) + float2(s_seed * 13.71f, s_seed * 7.19f));
-        float su2 = RtHash12(float2(gid) + float2(s_seed * 5.31f, s_seed * 19.83f));
-        float su3 = RtHash12(float2(gid) + float2(s_seed * 29.11f, s_seed * 3.43f));
-        float su4 = RtHash12(float2(gid) + float2(s_seed * 11.47f, s_seed * 41.29f));
-
-        float vis_long = 1.0f;
-        {
-            raytracing::ray sray;
-            sray.origin = P + N * 2.0f;
-            sray.direction = CosineSampleHemisphereMsl(N, su1, su2);
-            sray.min_distance = 1.5f;
-            sray.max_distance = 3500.0f;
-            isect.accept_any_intersection(true);
-            auto hit = isect.intersect(sray, tlas);
-            if (hit.type == raytracing::intersection_type::triangle) vis_long = 0.0f;
+#ifdef OOO_RT_DIAG_COUNTERS
+    uint d_active = 0u, d_sky = 0u, d_ao = 0u, d_r1 = 0u, d_r2 = 0u, d_gi = 0u, d_sec = 0u;
+#endif
+    bool active_surface = false;
+    float2 uv = float2(0.0f);
+    float d = 1.0f;
+    float4 nr = float4(0.0f);
+    if (gid.x < w && gid.y < h) {
+        uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+        d = depth_tex.sample(nearest_samp, uv);
+        nr = normal_rough_tex.sample(nearest_samp, uv);
+        if (d >= 0.9998f || nr.a <= 0.001f) {
+            out_rt_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+            out_res_rad.write(float4(0.0f), gid);
+            out_res_meta.write(float4(0.0f), gid);
+        } else {
+            active_surface = true;
         }
-        float vis_short = 1.0f;
+    }
+#ifndef OOO_RT_DIAG_COUNTERS
+    if (!active_surface) return;
+#endif
+
+    if (active_surface) {
+#ifdef OOO_RT_DIAG_COUNTERS
+        d_active = 1u;
+#endif
+        float3 P = ReconstructWorldPos(uv, d, frame);
+        float3 N = normalize(nr.xyz * 2.0f - 1.0f);
+        float rough = clamp(nr.a, 0.05f, 0.98f);
+        float3 V = normalize(frame.camera_pos.xyz - P);
+        float3 L = normalize(frame.sun_dir.xyz);
+        uint meta_cnt = rt_params.y;
+        uint max_refl_bounces = rt_params.z;
+        uint gi_cand_count = rt_params.w;
+        bool use_restir = ((uint(frame.jitter_params.w) & 8192u) != 0u);
+
+        raytracing::intersector<raytracing::triangle_data, raytracing::instancing> isect;
+        isect.assume_geometry_type(raytracing::geometry_type::triangle);
+
+        // 1. 2-Ray Hardware RT Hemisphere Sky Visibility (35 m) + Near-Field Cavity AO (1.4 m) — matches DX12 rt_refl_ao_cs
+        float sky_vis = 1.0f;
         {
-            raytracing::ray cray;
-            cray.origin = P + N * 0.8f;
-            cray.direction = CosineSampleHemisphereMsl(N, su3, su4);
-            cray.min_distance = 0.6f;
-            cray.max_distance = 140.0f;
-            isect.accept_any_intersection(false);
-            auto chit = isect.intersect(cray, tlas);
-            if (chit.type == raytracing::intersection_type::triangle) {
-                vis_short = clamp(chit.distance / 140.0f, 0.0f, 1.0f);
-            }
-        }
-        sky_vis = clamp(vis_long * 0.55f + vis_short * 0.45f, 0.0f, 1.0f);
-    }
+            float s_seed = float(rt_params.x & 255u);
+            float su1 = RtHash12(float2(gid) + float2(s_seed * 13.71f, s_seed * 7.19f));
+            float su2 = RtHash12(float2(gid) + float2(s_seed * 5.31f, s_seed * 19.83f));
+            float su3 = RtHash12(float2(gid) + float2(s_seed * 29.11f, s_seed * 3.43f));
+            float su4 = RtHash12(float2(gid) + float2(s_seed * 11.47f, s_seed * 41.29f));
 
-    float sun_elev = clamp(L.z, 0.0f, 1.0f);
-    float3 sun_trans = frame.sun_color.rgb * exp(-float3(0.022f, 0.115f, 0.340f) / max(sun_elev, 0.22f));
-    float sky_s = clamp(frame.sun_color.w * 0.38f, 0.0f, 2.0f);
-    float3 sky_atmo = frame.sky_color.rgb * mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
-    float3 sky_fill = mix(sky_atmo * sky_s,
-                          sun_trans * clamp(frame.sun_dir.w * 0.20f, 0.0f, 1.6f), 0.18f);
-
-    // 2. True 2-Bounce Hardware RT GGX Glossy Specular Reflection (with per-instance albedo + emissive + glossy 2nd bounce)
-    float3 refl_col = float3(0.0f);
-    float3 R_perf = reflect(-V, N);
-    float3 R = R_perf;
-    if (rough > 0.08f) {
-        float3 r_up = (abs(R_perf.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-        float3 r_t = normalize(cross(r_up, R_perf));
-        float3 r_b = cross(R_perf, r_t);
-        float r_seed = float(rt_params.x & 255u) * 2.137f;
-        float ru1 = RtHash12(float2(gid) + float2(r_seed * 23.1f, 3.7f));
-        float ru2 = RtHash12(float2(gid) + float2(11.3f, r_seed * 37.9f));
-        float ggx_a = clamp(rough * rough, 0.006f, 0.65f);
-        float r_phi = 6.2831853f * ru1;
-        float r_cone = ggx_a * sqrt(clamp(ru2, 0.0f, 0.98f)) * 0.45f;
-        float3 R_jit = normalize(R_perf + r_t * (cos(r_phi) * r_cone) + r_b * (sin(r_phi) * r_cone));
-        if (dot(R_jit, N) > 0.02f) R = R_jit;
-    }
-    {
-        raytracing::ray rray;
-        rray.origin = P + N * 6.0f;
-        rray.direction = R;
-        rray.min_distance = 4.0f;
-        rray.max_distance = 8000.0f;
-        isect.accept_any_intersection(false);
-        auto rhit = isect.intersect(rray, tlas);
-        if (rhit.type == raytracing::intersection_type::triangle) {
-            float3 hit_albedo = float3(0.8f);
-            float hit_rough = 0.5f;
-            float3 hit_emissive = float3(0.0f);
-            if (meta_cnt > 0u) {
-                uint midx = min(rhit.instance_id, meta_cnt - 1u);
-                hit_albedo = inst_meta[midx].albedo_rough.rgb;
-                hit_rough = clamp(inst_meta[midx].albedo_rough.a, 0.05f, 0.98f);
-                hit_emissive = inst_meta[midx].emissive_flags.rgb;
+            float vis_long = 1.0f;
+            {
+                raytracing::ray sray;
+                sray.origin = P + N * 2.0f;
+                sray.direction = CosineSampleHemisphereMsl(N, su1, su2);
+                sray.min_distance = 1.5f;
+                sray.max_distance = 3500.0f;
+                isect.accept_any_intersection(true);
+                auto hit = isect.intersect(sray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+                d_sky += 1u;
+#endif
+                if (hit.type == raytracing::intersection_type::triangle) vis_long = 0.0f;
             }
-            float3 hp = rray.origin + rray.direction * rhit.distance;
-            float4 hclip = frame.view_proj * float4(hp, 1.0f);
-            float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
-            bool hit_on_screen = (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f);
-            if (hit_on_screen) {
-                refl_col = FireflySoftClamp(hdr_tex.sample(nearest_samp, huv).rgb + hit_emissive, 2.5f, 5.5f);
-            } else {
-                float refl_sun = 1.0f;
-                {
-                    raytracing::ray rsray;
-                    rsray.origin = hp - rray.direction * 6.0f + L * 4.0f;
-                    rsray.direction = L;
-                    rsray.min_distance = 4.0f;
-                    rsray.max_distance = 6000.0f;
-                    isect.accept_any_intersection(true);
-                    if (isect.intersect(rsray, tlas).type == raytracing::intersection_type::triangle) refl_sun = 0.0f;
-                }
-                refl_col = hit_albedo * (sky_atmo * (sky_s * 1.25f) + sun_trans * (frame.sun_dir.w * (0.14f * refl_sun + 0.025f * sun_elev))) + hit_emissive;
-            }
-
-            // Second specular bounce for glossy/metallic hit surfaces (mirrors & metals reflecting emissives/sky)
-            if (hit_rough < 0.45f) {
-                float3 hit_N = normalize(-rray.direction + float3(0.0f, 0.0f, 0.35f));
-                if (hit_on_screen) {
-                    float4 hnr = normal_rough_tex.sample(nearest_samp, huv);
-                    if (hnr.a > 0.001f) {
-                        hit_N = normalize(hnr.xyz * 2.0f - 1.0f);
-                    }
-                }
-                float3 R2 = reflect(rray.direction, hit_N);
-                raytracing::ray rray2;
-                rray2.origin = hp + hit_N * 6.0f;
-                rray2.direction = R2;
-                rray2.min_distance = 4.0f;
-                rray2.max_distance = 6000.0f;
+            float vis_short = 1.0f;
+            {
+                raytracing::ray cray;
+                cray.origin = P + N * 0.8f;
+                cray.direction = CosineSampleHemisphereMsl(N, su3, su4);
+                cray.min_distance = 0.6f;
+                cray.max_distance = 140.0f;
                 isect.accept_any_intersection(false);
-                auto rhit2 = isect.intersect(rray2, tlas);
-                float3 bounce2 = float3(0.0f);
-                if (rhit2.type == raytracing::intersection_type::triangle) {
-                    float3 a2 = float3(0.75f);
-                    float3 e2 = float3(0.0f);
-                    if (meta_cnt > 0u) {
-                        uint midx2 = min(rhit2.instance_id, meta_cnt - 1u);
-                        a2 = inst_meta[midx2].albedo_rough.rgb;
-                        e2 = inst_meta[midx2].emissive_flags.rgb;
-                    }
-                    float3 hp2 = rray2.origin + rray2.direction * rhit2.distance;
-                    float4 hc2 = frame.view_proj * float4(hp2, 1.0f);
-                    float2 huv2 = hc2.xy / max(abs(hc2.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
-                    if (hc2.w > 0.1f && huv2.x > 0.01f && huv2.x < 0.99f && huv2.y > 0.01f && huv2.y < 0.99f) {
-                        bounce2 = FireflySoftClamp(hdr_tex.sample(nearest_samp, huv2).rgb + e2, 2.0f, 4.5f);
-                    } else {
-                        bounce2 = a2 * (sky_atmo * (sky_s * 0.95f) + sun_trans * (frame.sun_dir.w * 0.08f)) + e2;
-                    }
-                } else {
-                    bounce2 = EvaluatePhysicalSkyRadiance(R2, frame, false, false) * 0.55f;
+                auto chit = isect.intersect(cray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+                d_ao += 1u;
+#endif
+                if (chit.type == raytracing::intersection_type::triangle) {
+                    vis_short = clamp(chit.distance / 140.0f, 0.0f, 1.0f);
                 }
-                float b2_w = (1.0f - hit_rough / 0.45f) * 0.45f;
-                refl_col = mix(refl_col, hit_albedo * bounce2 + hit_emissive, b2_w);
+            }
+            sky_vis = clamp(vis_long * 0.55f + vis_short * 0.45f, 0.0f, 1.0f);
+        }
+
+        float sun_elev = clamp(L.z, 0.0f, 1.0f);
+        float3 sun_trans = frame.sun_color.rgb * exp(-float3(0.022f, 0.115f, 0.340f) / max(sun_elev, 0.22f));
+        float sky_s = clamp(frame.sun_color.w * 0.38f, 0.0f, 2.0f);
+        float3 sky_atmo = frame.sky_color.rgb * mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
+
+        // 2. Hardware RT GGX Glossy Specular Reflection gated explicitly by max_refl_bounces (independent of GI candidates)
+        float3 refl_col = float3(0.0f);
+        float3 R_perf = reflect(-V, N);
+        float3 R = R_perf;
+        if (rough > 0.08f) {
+            float3 r_up = (abs(R_perf.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+            float3 r_t = normalize(cross(r_up, R_perf));
+            float3 r_b = cross(R_perf, r_t);
+            float r_seed = float(rt_params.x & 255u) * 2.137f;
+            float ru1 = RtHash12(float2(gid) + float2(r_seed * 23.1f, 3.7f));
+            float ru2 = RtHash12(float2(gid) + float2(11.3f, r_seed * 37.9f));
+            float ggx_a = clamp(rough * rough, 0.006f, 0.65f);
+            float r_phi = 6.2831853f * ru1;
+            float r_cone = ggx_a * sqrt(clamp(ru2, 0.0f, 0.98f)) * 0.45f;
+            float3 R_jit = normalize(R_perf + r_t * (cos(r_phi) * r_cone) + r_b * (sin(r_phi) * r_cone));
+            if (dot(R_jit, N) > 0.02f) R = R_jit;
+        }
+        if (max_refl_bounces >= 1u) {
+            raytracing::ray rray;
+            rray.origin = P + N * 6.0f;
+            rray.direction = R;
+            rray.min_distance = 4.0f;
+            rray.max_distance = 8000.0f;
+            isect.accept_any_intersection(false);
+            auto rhit = isect.intersect(rray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+            d_r1 += 1u;
+#endif
+            if (rhit.type == raytracing::intersection_type::triangle) {
+                float3 hit_albedo = float3(0.8f);
+                float hit_rough = 0.5f;
+                float3 hit_emissive = float3(0.0f);
+                if (meta_cnt > 0u) {
+                    uint midx = min(rhit.instance_id, meta_cnt - 1u);
+                    hit_albedo = inst_meta[midx].albedo_rough.rgb;
+                    hit_rough = clamp(inst_meta[midx].albedo_rough.a, 0.05f, 0.98f);
+                    hit_emissive = inst_meta[midx].emissive_flags.rgb;
+                }
+                float3 hp = rray.origin + rray.direction * rhit.distance;
+                float4 hclip = frame.view_proj * float4(hp, 1.0f);
+                float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
+                bool hit_on_screen = (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f);
+                if (hit_on_screen) {
+                    refl_col = FireflySoftClamp(hdr_tex.sample(nearest_samp, huv).rgb + hit_emissive, 2.5f, 5.5f);
+                } else {
+                    float refl_sun = 1.0f;
+                    {
+                        raytracing::ray rsray;
+                        rsray.origin = hp - rray.direction * 6.0f + L * 4.0f;
+                        rsray.direction = L;
+                        rsray.min_distance = 4.0f;
+                        rsray.max_distance = 6000.0f;
+                        isect.accept_any_intersection(true);
+                        auto rsh = isect.intersect(rsray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+                        d_sec += 1u;
+#endif
+                        if (rsh.type == raytracing::intersection_type::triangle) refl_sun = 0.0f;
+                    }
+                    refl_col = hit_albedo * (sky_atmo * (sky_s * 1.25f) + sun_trans * (frame.sun_dir.w * (0.14f * refl_sun + 0.025f * sun_elev))) + hit_emissive;
+                }
+
+                // Second specular bounce strictly gated by max_refl_bounces >= 2 (honors Medium's 1-bounce cap!)
+                if (max_refl_bounces >= 2u && hit_rough < 0.45f) {
+                    float3 hit_N = normalize(-rray.direction + float3(0.0f, 0.0f, 0.35f));
+                    if (hit_on_screen) {
+                        float4 hnr = normal_rough_tex.sample(nearest_samp, huv);
+                        if (hnr.a > 0.001f) {
+                            hit_N = normalize(hnr.xyz * 2.0f - 1.0f);
+                        }
+                    }
+                    float3 R2 = reflect(rray.direction, hit_N);
+                    raytracing::ray rray2;
+                    rray2.origin = hp + hit_N * 6.0f;
+                    rray2.direction = R2;
+                    rray2.min_distance = 4.0f;
+                    rray2.max_distance = 6000.0f;
+                    isect.accept_any_intersection(false);
+                    auto rhit2 = isect.intersect(rray2, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+                    d_r2 += 1u;
+#endif
+                    float3 bounce2 = float3(0.0f);
+                    if (rhit2.type == raytracing::intersection_type::triangle) {
+                        float3 a2 = float3(0.75f);
+                        float3 e2 = float3(0.0f);
+                        if (meta_cnt > 0u) {
+                            uint midx2 = min(rhit2.instance_id, meta_cnt - 1u);
+                            a2 = inst_meta[midx2].albedo_rough.rgb;
+                            e2 = inst_meta[midx2].emissive_flags.rgb;
+                        }
+                        float3 hp2 = rray2.origin + rray2.direction * rhit2.distance;
+                        float4 hc2 = frame.view_proj * float4(hp2, 1.0f);
+                        float2 huv2 = hc2.xy / max(abs(hc2.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
+                        if (hc2.w > 0.1f && huv2.x > 0.01f && huv2.x < 0.99f && huv2.y > 0.01f && huv2.y < 0.99f) {
+                            bounce2 = FireflySoftClamp(hdr_tex.sample(nearest_samp, huv2).rgb + e2, 2.0f, 4.5f);
+                        } else {
+                            bounce2 = a2 * (sky_atmo * (sky_s * 0.95f) + sun_trans * (frame.sun_dir.w * 0.08f)) + e2;
+                        }
+                    } else {
+                        bounce2 = EvaluatePhysicalSkyRadiance(R2, frame, false, false) * 0.55f;
+                    }
+                    float b2_w = (1.0f - hit_rough / 0.45f) * 0.45f;
+                    refl_col = mix(refl_col, hit_albedo * bounce2 + hit_emissive, b2_w);
+                }
+            } else {
+                refl_col = EvaluatePhysicalSkyRadiance(R, frame, false, false) * 0.78f;
             }
         } else {
             refl_col = EvaluatePhysicalSkyRadiance(R, frame, false, false) * 0.78f;
         }
-    }
 
-    // 3. Multi-Bounce Diffuse GI with 2-Candidate RIS + Energy-Preserving Firefly Clamp -> ReSTIR Reservoir
-    float3 res_rad = float3(0.0f);
-    float3 res_dir = N;
-    float res_W = 0.0f;
-    float res_M = 0.0f;
-    float3 out_rgb = refl_col;
+        // 3. Multi-Bounce Diffuse GI gated independently by gi_cand_count (rt_params.w) -> ReSTIR Reservoir
+        float3 res_rad = float3(0.0f);
+        float3 res_dir = N;
+        float res_W = 0.0f;
+        float res_M = 0.0f;
+        float3 out_rgb = refl_col;
 
-    if ((uint(frame.jitter_params.w) & 512u) != 0u) {
-        float3 ref_up = (abs(N.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-        float3 T = normalize(cross(ref_up, N));
-        float3 B = cross(N, T);
+        if (gi_cand_count > 0u) {
+            float3 ref_up = (abs(N.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+            float3 T = normalize(cross(ref_up, N));
+            float3 B = cross(N, T);
 
-        float wsum = 0.0f;
-        float selected_p = 0.01f;
-        const uint cand_count = use_restir ? 2u : 1u;
+            float wsum = 0.0f;
+            float selected_p = 0.01f;
 
-        for (uint ci = 0u; ci < cand_count; ++ci) {
-            float fseed = float((rt_params.x * 2u + ci) & 255u) * 1.6180339f;
-            float u1 = RtHash12(float2(gid) + float2(fseed * 17.3f + float(ci) * 11.1f, fseed * 31.7f));
-            float u2 = RtHash12(float2(gid) + float2(fseed * 43.1f + 7.1f, fseed * 19.9f + 13.7f + float(ci) * 5.3f));
-            float u_sel = RtHash12(float2(gid) + float2(fseed * 23.7f + 3.9f, fseed * 53.3f + float(ci) * 17.0f));
-            float phi = 6.2831853f * u1;
-            float r_disk = sqrt(clamp(u2, 0.0f, 0.9999f));
-            float z_hemi = sqrt(max(1.0f - u2, 0.0f));
-            float3 gi_dir = normalize(T * (cos(phi) * r_disk) + B * (sin(phi) * r_disk) + N * z_hemi);
+            for (uint ci = 0u; ci < gi_cand_count; ++ci) {
+                float fseed = float((rt_params.x * 2u + ci) & 255u) * 1.6180339f;
+                float u1 = RtHash12(float2(gid) + float2(fseed * 17.3f + float(ci) * 11.1f, fseed * 31.7f));
+                float u2 = RtHash12(float2(gid) + float2(fseed * 43.1f + 7.1f, fseed * 19.9f + 13.7f + float(ci) * 5.3f));
+                float u_sel = RtHash12(float2(gid) + float2(fseed * 23.7f + 3.9f, fseed * 53.3f + float(ci) * 17.0f));
+                float phi = 6.2831853f * u1;
+                float r_disk = sqrt(clamp(u2, 0.0f, 0.9999f));
+                float z_hemi = sqrt(max(1.0f - u2, 0.0f));
+                float3 gi_dir = normalize(T * (cos(phi) * r_disk) + B * (sin(phi) * r_disk) + N * z_hemi);
 
-            raytracing::ray gray;
-            gray.origin = P + N * 6.0f;
-            gray.direction = gi_dir;
-            gray.min_distance = 6.0f;
-            gray.max_distance = 6000.0f;
-            isect.accept_any_intersection(false);
-            auto ghit = isect.intersect(gray, tlas);
+                raytracing::ray gray;
+                gray.origin = P + N * 6.0f;
+                gray.direction = gi_dir;
+                gray.min_distance = 6.0f;
+                gray.max_distance = 6000.0f;
+                isect.accept_any_intersection(false);
+                auto ghit = isect.intersect(gray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+                d_gi += 1u;
+#endif
 
-            float3 gi_col = float3(0.0f);
-            if (ghit.type == raytracing::intersection_type::triangle) {
-                float3 hit_albedo = float3(0.75f);
-                float3 hit_emissive = float3(0.0f);
-                if (meta_cnt > 0u) {
-                    uint midx = min(ghit.instance_id, meta_cnt - 1u);
-                    hit_albedo = inst_meta[midx].albedo_rough.rgb;
-                    hit_emissive = inst_meta[midx].emissive_flags.rgb;
-                }
-                float3 hp = gray.origin + gray.direction * ghit.distance;
-                float4 hclip = frame.view_proj * float4(hp, 1.0f);
-                float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
-                float hit_ndc_z = hclip.z / max(abs(hclip.w), 1e-4f);
-                bool used_screen = false;
-                if (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f) {
-                    float scene_d = depth_tex.sample(nearest_samp, huv);
-                    if (abs(hit_ndc_z - scene_d) < 0.010f) {
-                        gi_col = min(hdr_tex.sample(nearest_samp, huv).rgb + hit_emissive * 0.85f, float3(3.0f));
-                        used_screen = true;
+                float3 gi_col = float3(0.0f);
+                if (ghit.type == raytracing::intersection_type::triangle) {
+                    float3 hit_albedo = float3(0.75f);
+                    float3 hit_emissive = float3(0.0f);
+                    if (meta_cnt > 0u) {
+                        uint midx = min(ghit.instance_id, meta_cnt - 1u);
+                        hit_albedo = inst_meta[midx].albedo_rough.rgb;
+                        hit_emissive = inst_meta[midx].emissive_flags.rgb;
                     }
-                }
-                if (!used_screen) {
-                    float hit_sun = 1.0f;
-                    {
-                        raytracing::ray hsray;
-                        hsray.origin = hp - gray.direction * 6.0f + L * 4.0f;
-                        hsray.direction = L;
-                        hsray.min_distance = 4.0f;
-                        hsray.max_distance = 6000.0f;
-                        isect.accept_any_intersection(true);
-                        auto hsh = isect.intersect(hsray, tlas);
-                        if (hsh.type == raytracing::intersection_type::triangle) hit_sun = 0.0f;
+                    float3 hp = gray.origin + gray.direction * ghit.distance;
+                    float4 hclip = frame.view_proj * float4(hp, 1.0f);
+                    float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
+                    float hit_ndc_z = hclip.z / max(abs(hclip.w), 1e-4f);
+                    bool used_screen = false;
+                    if (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f) {
+                        float scene_d = depth_tex.sample(nearest_samp, huv);
+                        if (abs(hit_ndc_z - scene_d) < 0.010f) {
+                            gi_col = min(hdr_tex.sample(nearest_samp, huv).rgb + hit_emissive * 0.85f, float3(3.0f));
+                            used_screen = true;
+                        }
                     }
-                    gi_col = hit_albedo * (sun_trans * (frame.sun_dir.w * (0.18f * hit_sun + 0.03f * sun_elev)) + sky_atmo * (sky_s * ((hit_sun > 0.5f) ? 1.05f : 1.35f))) + hit_emissive * 0.95f;
+                    if (!used_screen) {
+                        float hit_sun = 1.0f;
+                        {
+                            raytracing::ray hsray;
+                            hsray.origin = hp - gray.direction * 6.0f + L * 4.0f;
+                            hsray.direction = L;
+                            hsray.min_distance = 4.0f;
+                            hsray.max_distance = 6000.0f;
+                            isect.accept_any_intersection(true);
+                            auto hsh = isect.intersect(hsray, tlas);
+#ifdef OOO_RT_DIAG_COUNTERS
+                            d_sec += 1u;
+#endif
+                            if (hsh.type == raytracing::intersection_type::triangle) hit_sun = 0.0f;
+                        }
+                        gi_col = hit_albedo * (sun_trans * (frame.sun_dir.w * (0.18f * hit_sun + 0.03f * sun_elev)) + sky_atmo * (sky_s * ((hit_sun > 0.5f) ? 1.05f : 1.35f))) + hit_emissive * 0.95f;
+                    }
+                } else {
+                    gi_col = sky_atmo * (sky_s * 0.65f);
                 }
-            } else {
-                gi_col = sky_atmo * (sky_s * 0.65f);
+                gi_col = FireflySoftClamp(gi_col, 1.55f, 3.30f);
+
+                float p_hat = RestirTargetPdf(gi_col);
+                wsum += p_hat;
+                res_M += 1.0f;
+                if (ci == 0u || u_sel * wsum < p_hat) {
+                    res_rad = gi_col;
+                    res_dir = gi_dir;
+                    selected_p = p_hat;
+                }
             }
-            gi_col = FireflySoftClamp(gi_col, 1.55f, 3.30f);
+            res_W = (wsum > 1e-5f && res_M > 0.0f) ? clamp((wsum / res_M) / max(selected_p, 1e-4f), 0.0f, 4.0f) : 0.0f;
 
-            float p_hat = RestirTargetPdf(gi_col);
-            wsum += p_hat;
-            res_M += 1.0f;
-            if (ci == 0u || u_sel * wsum < p_hat) {
-                res_rad = gi_col;
-                res_dir = gi_dir;
-                selected_p = p_hat;
+            if (!use_restir) {
+                float3 gi_eval = FireflySoftClamp(res_rad * res_W, 1.6f, 3.6f);
+                out_rgb = mix(refl_col, gi_eval, clamp(rough * 0.85f, 0.15f, 0.90f));
             }
         }
-        res_W = (wsum > 1e-5f && res_M > 0.0f) ? clamp((wsum / res_M) / max(selected_p, 1e-4f), 0.0f, 4.0f) : 0.0f;
 
-        if (!use_restir) {
-            float3 gi_eval = FireflySoftClamp(res_rad * res_W, 1.6f, 3.6f);
-            out_rgb = mix(refl_col, gi_eval, clamp(rough * 0.85f, 0.15f, 0.90f));
-        }
+        out_rt_tex.write(float4(out_rgb, sky_vis), gid);
+        out_res_rad.write(float4(res_rad, res_W), gid);
+        out_res_meta.write(float4(res_dir, res_M), gid);
     }
 
-    out_rt_tex.write(float4(out_rgb, sky_vis), gid);
-    out_res_rad.write(float4(res_rad, res_W), gid);
-    out_res_meta.write(float4(res_dir, res_M), gid);
+#ifdef OOO_RT_DIAG_COUNTERS
+    {
+        uint d_total = d_sky + d_ao + d_r1 + d_r2 + d_gi + d_sec;
+        uint s_active = simd_sum(d_active);
+        uint s_sky    = simd_sum(d_sky);
+        uint s_ao     = simd_sum(d_ao);
+        uint s_r1     = simd_sum(d_r1);
+        uint s_r2     = simd_sum(d_r2);
+        uint s_gi     = simd_sum(d_gi);
+        uint s_sec    = simd_sum(d_sec);
+        uint s_max    = simd_max(d_total);
+
+        threadgroup uint tg_vals[8][8];
+        if (simd_lane == 0u && simd_id < 8u) {
+            tg_vals[simd_id][0] = s_active;
+            tg_vals[simd_id][1] = s_sky;
+            tg_vals[simd_id][2] = s_ao;
+            tg_vals[simd_id][3] = s_r1;
+            tg_vals[simd_id][4] = s_r2;
+            tg_vals[simd_id][5] = s_gi;
+            tg_vals[simd_id][6] = s_sec;
+            tg_vals[simd_id][7] = s_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lidx == 0u) {
+            uint g_active = 0u, g_sky = 0u, g_ao = 0u, g_r1 = 0u, g_r2 = 0u, g_gi = 0u, g_sec = 0u, g_max = 0u;
+            uint sg_cnt = min(num_simds, 8u);
+            for (uint si = 0u; si < sg_cnt; ++si) {
+                g_active += tg_vals[si][0];
+                g_sky    += tg_vals[si][1];
+                g_ao     += tg_vals[si][2];
+                g_r1     += tg_vals[si][3];
+                g_r2     += tg_vals[si][4];
+                g_gi     += tg_vals[si][5];
+                g_sec    += tg_vals[si][6];
+                g_max     = max(g_max, tg_vals[si][7]);
+            }
+            if (g_active) atomic_fetch_add_explicit(&diag_counts->active_surface_samples,     g_active, memory_order_relaxed);
+            if (g_sky)    atomic_fetch_add_explicit(&diag_counts->sky_vis_queries,            g_sky,    memory_order_relaxed);
+            if (g_ao)     atomic_fetch_add_explicit(&diag_counts->short_ao_queries,           g_ao,     memory_order_relaxed);
+            if (g_r1)     atomic_fetch_add_explicit(&diag_counts->refl_primary_queries,       g_r1,     memory_order_relaxed);
+            if (g_r2)     atomic_fetch_add_explicit(&diag_counts->refl_second_bounce_queries, g_r2,     memory_order_relaxed);
+            if (g_gi)     atomic_fetch_add_explicit(&diag_counts->gi_candidate_queries,       g_gi,     memory_order_relaxed);
+            if (g_sec)    atomic_fetch_add_explicit(&diag_counts->secondary_vis_queries,      g_sec,    memory_order_relaxed);
+            if (g_max)    atomic_fetch_max_explicit(&diag_counts->max_queries_single_sample,  g_max,    memory_order_relaxed);
+        }
+    }
+#endif
 }
 
 kernel void rt_restir_temporal_kernel(

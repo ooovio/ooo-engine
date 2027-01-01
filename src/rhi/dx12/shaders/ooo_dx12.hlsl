@@ -2071,7 +2071,21 @@ void hiz_downsample_cs(uint3 gid : SV_DispatchThreadID) {
     float d1 = g_hiz_src_tex.Load(int3(p10, 0));
     float d2 = g_hiz_src_tex.Load(int3(p01, 0));
     float d3 = g_hiz_src_tex.Load(int3(p11, 0));
-    g_hiz_dst_uav[gid.xy] = max(max(d0, d1), max(d2, d3));
+    float max_d = max(max(d0, d1), max(d2, d3));
+    bool odd_x = ((sw & 1u) != 0u) && (gid.x + 1u == dw) && (sw > 1u);
+    bool odd_y = ((sh & 1u) != 0u) && (gid.y + 1u == dh) && (sh > 1u);
+    uint x2 = min(gid.x * 2u + 2u, sw - 1u);
+    uint y2 = min(gid.y * 2u + 2u, sh - 1u);
+    if (odd_x) {
+        max_d = max(max_d, max(g_hiz_src_tex.Load(int3(x2, p00.y, 0)), g_hiz_src_tex.Load(int3(x2, p01.y, 0))));
+    }
+    if (odd_y) {
+        max_d = max(max_d, max(g_hiz_src_tex.Load(int3(p00.x, y2, 0)), g_hiz_src_tex.Load(int3(p10.x, y2, 0))));
+    }
+    if (odd_x && odd_y) {
+        max_d = max(max_d, g_hiz_src_tex.Load(int3(x2, y2, 0)));
+    }
+    g_hiz_dst_uav[gid.xy] = max_d;
 }
 
 [numthreads(64, 1, 1)]

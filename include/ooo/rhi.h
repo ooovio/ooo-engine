@@ -820,6 +820,24 @@ inline bool IsSphereInsideFrustumPlanes(const float planes[6][4], const float or
     return true;
 }
 
+struct HiZPyramidCpu {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    std::vector<uint32_t> mip_w;
+    std::vector<uint32_t> mip_h;
+    std::vector<std::vector<float>> mips;
+
+    void BuildFromDepthMip0(uint32_t w, uint32_t h, const std::vector<float>& mip0, uint32_t max_mips = 0u);
+};
+
+bool TestProjectedRectHiZOccludedCpu(const HiZPyramidCpu& pyr,
+                                     float px_min_x, float px_min_y,
+                                     float px_max_x, float px_max_y,
+                                     float min_ndc_z,
+                                     float depth_bias = 0.0025f,
+                                     uint32_t* out_mip = nullptr,
+                                     uint32_t* out_cells_read = nullptr);
+
 enum class RHIBackendType : uint8_t {
     Metal3    = 0,
     CUDA      = 1,

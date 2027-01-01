@@ -2255,6 +2255,77 @@ kernel void hiz_downsample_kernel(
     dst_mip.write(float4(max_d, 0.0f, 0.0f, 0.0f), gid);
 }
 
+// Issue #116: Conservative integer-cell Hi-Z occlusion test with explicit mip reads.
+// Matches hiz_downsample_kernel's exact odd trailing row/column reduction (min(coord >> 1, dim_next - 1))
+// and covers every intersecting depth cell (never skipping middle columns/rows between corners).
+static inline bool TestSphereHiZOccludedMipReads(float3 wc, float wr,
+                                                 float4x4 view_proj,
+                                                 float3 camera_pos,
+                                                 uint mip_count,
+                                                 float depth_bias,
+                                                 texture2d<float> hiz_tex) {
+    float d_cam = length(wc - camera_pos);
+    if (d_cam <= wr * 1.6f) return false;
+    uint w0 = hiz_tex.get_width(0);
+    uint h0 = hiz_tex.get_height(0);
+    if (w0 == 0u || h0 == 0u) return false;
+
+    float2 uv_min = float2(1e9f, 1e9f);
+    float2 uv_max = float2(-1e9f, -1e9f);
+    float min_ndc_z = 1.0f;
+    for (int ci = 0; ci < 8; ++ci) {
+        float3 corner = wc + float3(
+            (ci & 1) ? wr : -wr,
+            (ci & 2) ? wr : -wr,
+            (ci & 4) ? wr : -wr);
+        float4 cl = view_proj * float4(corner, 1.0f);
+        if (cl.w <= 0.1f) return false;
+        float inv_w = 1.0f / cl.w;
+        float3 ndc = cl.xyz * inv_w;
+        float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+        uv_min = min(uv_min, uv);
+        uv_max = max(uv_max, uv);
+        min_ndc_z = min(min_ndc_z, ndc.z);
+    }
+    if (min_ndc_z <= 0.0f || min_ndc_z >= 1.0f) return false;
+    if (uv_max.x < 0.0f || uv_min.x > 1.0f || uv_max.y < 0.0f || uv_min.y > 1.0f) return false;
+
+    uv_min = clamp(uv_min, float2(0.0f), float2(1.0f));
+    uv_max = clamp(uv_max, float2(0.0f), float2(1.0f));
+
+    uint x0 = uint(clamp(int(floor(uv_min.x * float(w0))), 0, int(w0) - 1));
+    uint y0 = uint(clamp(int(floor(uv_min.y * float(h0))), 0, int(h0) - 1));
+    uint x1 = uint(clamp(int(floor(uv_max.x * float(w0))), 0, int(w0) - 1));
+    uint y1 = uint(clamp(int(floor(uv_max.y * float(h0))), 0, int(h0) - 1));
+
+    uint tex_mips = max(hiz_tex.get_num_mip_levels(), 1u);
+    uint max_mip = min(max(mip_count, 1u), tex_mips) - 1u;
+    uint mw = w0;
+    uint mh = h0;
+    uint mip = 0u;
+    while ((x1 - x0 > 1u || y1 - y0 > 1u) && mip < max_mip) {
+        ++mip;
+        mw = max(1u, mw >> 1u);
+        mh = max(1u, mh >> 1u);
+        x0 = min(x0 >> 1u, mw - 1u);
+        x1 = min(x1 >> 1u, mw - 1u);
+        y0 = min(y0 >> 1u, mh - 1u);
+        y1 = min(y1 >> 1u, mh - 1u);
+    }
+
+    float max_hiz = 0.0f;
+    for (uint cy = y0; cy <= y1; ++cy) {
+        for (uint cx = x0; cx <= x1; ++cx) {
+            float d = hiz_tex.read(uint2(cx, cy), mip).r;
+            if (d >= 0.9995f || min_ndc_z <= d + depth_bias) {
+                return false;
+            }
+            max_hiz = max(max_hiz, d);
+        }
+    }
+    return (max_hiz < 0.9995f && min_ndc_z > max_hiz + depth_bias);
+}
+
 // ============================================================================
 // Metal 3 Hardware Mesh Shaders ([[object]] + [[mesh]]) with Hi-Z + DAG + Cone Culling
 // ============================================================================
@@ -2358,20 +2429,12 @@ kernel void meshlet_cull_compact_kernel(
         }
 
         // 4. Conservative Hi-Z Occlusion Cull against previous frame depth pyramid
+        (void)nearest_samp;
         if (vis && mparams.hiz_enabled != 0u) {
-            float3 to_cam = normalize(frame.camera_pos.xyz - world_c);
-            float3 front_pt = world_c + to_cam * world_r;
-            float4 clip_front = frame.prev_view_proj * float4(front_pt, 1.0f);
-            if (clip_front.w > 1.0f) {
-                float3 ndc = clip_front.xyz / clip_front.w;
-                float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-                if (uv.x > 0.02f && uv.x < 0.98f && uv.y > 0.02f && uv.y < 0.98f && ndc.z > 0.0f && ndc.z < 1.0f) {
-                    float dist_cam = max(length(world_c - frame.camera_pos.xyz), 1.0f);
-                    float screen_diam = (world_r * 2.0f * mparams.lod_params.y) / dist_cam;
-                    float mip = clamp(ceil(log2(max(screen_diam, 1.0f))), 0.0f, float(max(mparams.hiz_mip_count, 1u) - 1u));
-                    float hiz_max_z = hiz_tex.sample(nearest_samp, uv, level(mip)).r;
-                    if (ndc.z > hiz_max_z + 0.004f) vis = false;
-                }
+            if (TestSphereHiZOccludedMipReads(world_c, world_r, frame.prev_view_proj,
+                                              frame.camera_pos.xyz, mparams.hiz_mip_count,
+                                              0.004f, hiz_tex)) {
+                vis = false;
             }
         }
     }
@@ -2476,22 +2539,12 @@ kernel void meshlet_cull_compact_kernel(
         }
 
         // 4. Conservative Hi-Z Occlusion Cull against previous frame depth pyramid
+        (void)nearest_samp;
         if (visible && mparams.hiz_enabled != 0u) {
-            float3 to_cam = normalize(frame.camera_pos.xyz - world_c);
-            float3 front_pt = world_c + to_cam * world_r;
-            float4 clip_front = frame.prev_view_proj * float4(front_pt, 1.0f);
-            if (clip_front.w > 1.0f) {
-                float3 ndc = clip_front.xyz / clip_front.w;
-                float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-                if (uv.x > 0.02f && uv.x < 0.98f && uv.y > 0.02f && uv.y < 0.98f && ndc.z > 0.0f && ndc.z < 1.0f) {
-                    float dist_cam = max(length(world_c - frame.camera_pos.xyz), 1.0f);
-                    float screen_diam = (world_r * 2.0f * mparams.lod_params.y) / dist_cam;
-                    float mip = clamp(ceil(log2(max(screen_diam, 1.0f))), 0.0f, float(max(mparams.hiz_mip_count, 1u) - 1u));
-                    float hiz_max_z = hiz_tex.sample(nearest_samp, uv, level(mip)).r;
-                    if (ndc.z > hiz_max_z + 0.004f) {
-                        visible = false;
-                    }
-                }
+            if (TestSphereHiZOccludedMipReads(world_c, world_r, frame.prev_view_proj,
+                                              frame.camera_pos.xyz, mparams.hiz_mip_count,
+                                              0.004f, hiz_tex)) {
+                visible = false;
             }
         }
     }
@@ -2689,38 +2742,9 @@ static inline bool TestSphereHiZOccluded(float3 wc, float wr,
                                          device const GpuFrameConstants* frame_ptr,
                                          texture2d<float, access::sample> hiz_tex,
                                          sampler hiz_samp) {
-    float d_cam = length(wc - frame_ptr->camera_pos.xyz);
-    if (d_cam <= wr * 1.6f) return false;
-    float2 uv_min = float2(1.0f, 1.0f);
-    float2 uv_max = float2(0.0f, 0.0f);
-    float min_ndc_z = 1.0f;
-    for (int ci = 0; ci < 8; ++ci) {
-        float3 corner = wc + float3(
-            (ci & 1) ? wr : -wr,
-            (ci & 2) ? wr : -wr,
-            (ci & 4) ? wr : -wr);
-        float4 cl = cu.view_proj * float4(corner, 1.0f);
-        if (cl.w <= 0.1f) return false;
-        float inv_w = 1.0f / cl.w;
-        float3 ndc = cl.xyz * inv_w;
-        float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-        uv_min = min(uv_min, uv);
-        uv_max = max(uv_max, uv);
-        min_ndc_z = min(min_ndc_z, ndc.z);
-    }
-    if (min_ndc_z <= 0.0f || min_ndc_z >= 1.0f) return false;
-    uv_min = clamp(uv_min, float2(0.0f), float2(1.0f));
-    uv_max = clamp(uv_max, float2(0.0f), float2(1.0f));
-    float span_px = max((uv_max.x - uv_min.x) * cu.screen_dims.x,
-                        (uv_max.y - uv_min.y) * cu.screen_dims.y);
-    float max_mip = max(cu.screen_dims.z - 1.0f, 0.0f);
-    float mip = clamp(ceil(log2(max(span_px * 0.5f, 1.0f))), 0.0f, max_mip);
-    float d00 = hiz_tex.sample(hiz_samp, float2(uv_min.x, uv_min.y), level(mip)).r;
-    float d10 = hiz_tex.sample(hiz_samp, float2(uv_max.x, uv_min.y), level(mip)).r;
-    float d01 = hiz_tex.sample(hiz_samp, float2(uv_min.x, uv_max.y), level(mip)).r;
-    float d11 = hiz_tex.sample(hiz_samp, float2(uv_max.x, uv_max.y), level(mip)).r;
-    float max_hiz = max(max(d00, d10), max(d01, d11));
-    return (max_hiz < 0.9995f && min_ndc_z > max_hiz + 0.0025f);
+    (void)hiz_samp;
+    return TestSphereHiZOccludedMipReads(wc, wr, cu.view_proj, frame_ptr->camera_pos.xyz,
+                                         uint(max(cu.screen_dims.z, 1.0f)), 0.0025f, hiz_tex);
 }
 
 kernel void indirect_encode_pbr_kernel(

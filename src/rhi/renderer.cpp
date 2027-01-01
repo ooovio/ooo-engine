@@ -2225,6 +2225,119 @@ bool Renderer::ShouldUseClusteredLights(int cluster_mode, uint32_t clustered_lig
            (cluster_mode == 1 && clustered_light_count > kMaxRenderDirectPointLights);
 }
 
+void HiZPyramidCpu::BuildFromDepthMip0(uint32_t w, uint32_t h, const std::vector<float>& mip0, uint32_t max_mips) {
+    width = w;
+    height = h;
+    mip_w.clear();
+    mip_h.clear();
+    mips.clear();
+    if (w == 0u || h == 0u || mip0.size() < static_cast<size_t>(w) * static_cast<size_t>(h)) return;
+
+    mip_w.push_back(w);
+    mip_h.push_back(h);
+    mips.emplace_back(mip0.begin(), mip0.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(w) * static_cast<size_t>(h)));
+
+    uint32_t sw = w;
+    uint32_t sh = h;
+    while ((sw > 1u || sh > 1u) && (max_mips == 0u || mips.size() < max_mips)) {
+        const uint32_t dw = std::max(1u, sw >> 1u);
+        const uint32_t dh = std::max(1u, sh >> 1u);
+        const auto& src = mips.back();
+        std::vector<float> dst(static_cast<size_t>(dw) * static_cast<size_t>(dh), 0.0f);
+        auto sampleSrc = [&](uint32_t sx, uint32_t sy) -> float {
+            return src[static_cast<size_t>(sy) * static_cast<size_t>(sw) + static_cast<size_t>(sx)];
+        };
+        for (uint32_t y = 0u; y < dh; ++y) {
+            const uint32_t y0 = std::min(y * 2u, sh - 1u);
+            const uint32_t y1 = std::min(y * 2u + 1u, sh - 1u);
+            const uint32_t y2 = std::min(y * 2u + 2u, sh - 1u);
+            const bool odd_y = ((sh & 1u) != 0u) && (y + 1u == dh) && (sh > 1u);
+            for (uint32_t x = 0u; x < dw; ++x) {
+                const uint32_t x0 = std::min(x * 2u, sw - 1u);
+                const uint32_t x1 = std::min(x * 2u + 1u, sw - 1u);
+                const uint32_t x2 = std::min(x * 2u + 2u, sw - 1u);
+                const bool odd_x = ((sw & 1u) != 0u) && (x + 1u == dw) && (sw > 1u);
+                float max_d = std::max(std::max(sampleSrc(x0, y0), sampleSrc(x1, y0)),
+                                       std::max(sampleSrc(x0, y1), sampleSrc(x1, y1)));
+                if (odd_x) {
+                    max_d = std::max(max_d, std::max(sampleSrc(x2, y0), sampleSrc(x2, y1)));
+                }
+                if (odd_y) {
+                    max_d = std::max(max_d, std::max(sampleSrc(x0, y2), sampleSrc(x1, y2)));
+                }
+                if (odd_x && odd_y) {
+                    max_d = std::max(max_d, sampleSrc(x2, y2));
+                }
+                dst[static_cast<size_t>(y) * static_cast<size_t>(dw) + static_cast<size_t>(x)] = max_d;
+            }
+        }
+        mip_w.push_back(dw);
+        mip_h.push_back(dh);
+        mips.push_back(std::move(dst));
+        sw = dw;
+        sh = dh;
+    }
+}
+
+bool TestProjectedRectHiZOccludedCpu(const HiZPyramidCpu& pyr,
+                                     float px_min_x, float px_min_y,
+                                     float px_max_x, float px_max_y,
+                                     float min_ndc_z,
+                                     float depth_bias,
+                                     uint32_t* out_mip,
+                                     uint32_t* out_cells_read) {
+    if (out_mip) *out_mip = 0u;
+    if (out_cells_read) *out_cells_read = 0u;
+    if (pyr.mips.empty() || pyr.width == 0u || pyr.height == 0u) return false;
+    if (min_ndc_z <= 0.0f || min_ndc_z >= 1.0f) return false;
+    if (px_max_x < 0.0f || px_min_x > static_cast<float>(pyr.width) ||
+        px_max_y < 0.0f || px_min_y > static_cast<float>(pyr.height)) {
+        return false;
+    }
+
+    const int max_ix = static_cast<int>(pyr.width) - 1;
+    const int max_iy = static_cast<int>(pyr.height) - 1;
+    uint32_t x0 = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(px_min_x)), 0, max_ix));
+    uint32_t y0 = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(px_min_y)), 0, max_iy));
+    uint32_t x1 = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(px_max_x)), 0, max_ix));
+    uint32_t y1 = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(px_max_y)), 0, max_iy));
+    if (x1 < x0) std::swap(x0, x1);
+    if (y1 < y0) std::swap(y0, y1);
+
+    const uint32_t max_mip = static_cast<uint32_t>(pyr.mips.size() - 1u);
+    uint32_t mw = pyr.width;
+    uint32_t mh = pyr.height;
+    uint32_t mip = 0u;
+    while ((x1 - x0 > 1u || y1 - y0 > 1u) && mip < max_mip) {
+        ++mip;
+        mw = std::max(1u, mw >> 1u);
+        mh = std::max(1u, mh >> 1u);
+        x0 = std::min(x0 >> 1u, mw - 1u);
+        x1 = std::min(x1 >> 1u, mw - 1u);
+        y0 = std::min(y0 >> 1u, mh - 1u);
+        y1 = std::min(y1 >> 1u, mh - 1u);
+    }
+
+    if (out_mip) *out_mip = mip;
+    const auto& level = pyr.mips[mip];
+    const uint32_t lw = pyr.mip_w[mip];
+    float max_hiz = 0.0f;
+    uint32_t reads = 0u;
+    for (uint32_t cy = y0; cy <= y1; ++cy) {
+        for (uint32_t cx = x0; cx <= x1; ++cx) {
+            const float d = level[static_cast<size_t>(cy) * static_cast<size_t>(lw) + static_cast<size_t>(cx)];
+            reads++;
+            if (d >= 0.9995f || min_ndc_z <= d + depth_bias) {
+                if (out_cells_read) *out_cells_read = reads;
+                return false;
+            }
+            max_hiz = std::max(max_hiz, d);
+        }
+    }
+    if (out_cells_read) *out_cells_read = reads;
+    return (max_hiz < 0.9995f && min_ndc_z > max_hiz + depth_bias);
+}
+
 bool Renderer::IsSceneComponentEffectivelyVisible(const USceneComponent* sc) {
     if (!sc || !sc->IsVisible()) return false;
     const AActor* owner = sc->GetOwner();

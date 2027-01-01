@@ -1453,56 +1453,84 @@ GpuRayTracingCapabilities ClassifyRayTracingCapabilities(const GpuRayTracingProb
 
 static void PopulateRtBudgetForTier(GpuRtBudget& b, const GpuRtBudgetInput& in) {
     if (b.tier == ERayTracingQualityTier::Off) {
-        b.resolution_divisor   = 0u;
-        b.internal_width       = 0u;
-        b.internal_height      = 0u;
-        b.shadow_rays_per_px   = 0u;
-        b.refl_rays_per_px     = 0u;
-        b.gi_candidates_per_px = 0u;
-        b.max_rays_per_pixel   = 0u;
-        b.max_bounces          = 0u;
-        b.multibounce_enabled  = false;
-        b.restir_enabled       = false;
-        b.denoise_enabled      = false;
+        b.resolution_divisor                   = 0u;
+        b.internal_width                       = 0u;
+        b.internal_height                      = 0u;
+        b.sky_visibility_rays_per_sample       = 0u;
+        b.short_ao_rays_per_sample             = 0u;
+        b.shadow_rays_per_px                   = 0u;
+        b.refl_rays_per_px                     = 0u;
+        b.max_reflection_bounces               = 0u;
+        b.gi_candidates_per_px                 = 0u;
+        b.secondary_visibility_rays_per_sample = 0u;
+        b.max_rays_per_internal_sample         = 0u;
+        b.max_rays_per_pixel                   = 0u;
+        b.max_rays_per_display_pixel_avg       = 0.0;
+        b.max_bounces                          = 0u;
+        b.multibounce_enabled                  = false;
+        b.restir_enabled                       = false;
+        b.denoise_enabled                      = false;
         return;
     }
     const uint32_t rw = std::max(1u, in.render_width);
     const uint32_t rh = std::max(1u, in.render_height);
     if (b.tier == ERayTracingQualityTier::Low) {
-        b.resolution_divisor   = 4u;
-        b.internal_width       = std::max(1u, rw / 4u);
-        b.internal_height      = std::max(1u, rh / 4u);
-        b.shadow_rays_per_px   = 1u;
-        b.refl_rays_per_px     = 1u;
-        b.gi_candidates_per_px = 0u;
-        b.max_bounces          = 1u;
-        b.multibounce_enabled  = false;
-        b.restir_enabled       = false;
-        b.denoise_enabled      = in.allow_denoise;
+        b.resolution_divisor                   = 4u;
+        b.internal_width                       = std::max(1u, rw / 4u);
+        b.internal_height                      = std::max(1u, rh / 4u);
+        b.sky_visibility_rays_per_sample       = 1u;
+        b.short_ao_rays_per_sample             = 1u;
+        b.shadow_rays_per_px                   = b.sky_visibility_rays_per_sample + b.short_ao_rays_per_sample;
+        b.refl_rays_per_px                     = 1u;
+        b.max_reflection_bounces               = 1u;
+        b.gi_candidates_per_px                 = 0u;
+        b.secondary_visibility_rays_per_sample = 0u;
+        b.max_bounces                          = 1u;
+        b.multibounce_enabled                  = false;
+        b.restir_enabled                       = false;
+        b.denoise_enabled                      = in.allow_denoise;
     } else if (b.tier == ERayTracingQualityTier::Medium) {
-        b.resolution_divisor   = 2u;
-        b.internal_width       = std::max(1u, rw / 2u);
-        b.internal_height      = std::max(1u, rh / 2u);
-        b.shadow_rays_per_px   = 1u;
-        b.refl_rays_per_px     = 1u;
-        b.gi_candidates_per_px = in.allow_multibounce ? 1u : 0u;
-        b.max_bounces          = 1u;
-        b.multibounce_enabled  = in.allow_multibounce;
-        b.restir_enabled       = false;
-        b.denoise_enabled      = in.allow_denoise;
+        b.resolution_divisor                   = 2u;
+        b.internal_width                       = std::max(1u, rw / 2u);
+        b.internal_height                      = std::max(1u, rh / 2u);
+        b.sky_visibility_rays_per_sample       = 1u;
+        b.short_ao_rays_per_sample             = 1u;
+        b.shadow_rays_per_px                   = b.sky_visibility_rays_per_sample + b.short_ao_rays_per_sample;
+        b.refl_rays_per_px                     = 1u;
+        b.max_reflection_bounces               = 1u;
+        b.gi_candidates_per_px                 = in.allow_multibounce ? 1u : 0u;
+        b.secondary_visibility_rays_per_sample = in.allow_multibounce ? (1u + b.gi_candidates_per_px) : 0u;
+        b.max_bounces                          = 1u;
+        b.multibounce_enabled                  = in.allow_multibounce;
+        b.restir_enabled                       = false;
+        b.denoise_enabled                      = in.allow_denoise;
     } else {
-        b.resolution_divisor   = 2u;
-        b.internal_width       = std::max(1u, rw / 2u);
-        b.internal_height      = std::max(1u, rh / 2u);
-        b.shadow_rays_per_px   = 1u;
-        b.refl_rays_per_px     = in.allow_multibounce ? 2u : 1u;
-        b.gi_candidates_per_px = in.allow_multibounce ? (in.allow_restir ? 2u : 1u) : 0u;
-        b.max_bounces          = in.allow_multibounce ? 2u : 1u;
-        b.multibounce_enabled  = in.allow_multibounce;
-        b.restir_enabled       = in.allow_multibounce && in.allow_restir;
-        b.denoise_enabled      = in.allow_denoise;
+        b.resolution_divisor                   = 2u;
+        b.internal_width                       = std::max(1u, rw / 2u);
+        b.internal_height                      = std::max(1u, rh / 2u);
+        b.sky_visibility_rays_per_sample       = 1u;
+        b.short_ao_rays_per_sample             = 1u;
+        b.shadow_rays_per_px                   = b.sky_visibility_rays_per_sample + b.short_ao_rays_per_sample;
+        b.refl_rays_per_px                     = in.allow_multibounce ? 2u : 1u;
+        b.max_reflection_bounces               = in.allow_multibounce ? 2u : 1u;
+        b.gi_candidates_per_px                 = in.allow_multibounce ? (in.allow_restir ? 2u : 1u) : 0u;
+        b.secondary_visibility_rays_per_sample = in.allow_multibounce ? (1u + b.gi_candidates_per_px) : 0u;
+        b.max_bounces                          = b.max_reflection_bounces;
+        b.multibounce_enabled                  = in.allow_multibounce;
+        b.restir_enabled                       = in.allow_multibounce && in.allow_restir;
+        b.denoise_enabled                      = in.allow_denoise;
     }
-    b.max_rays_per_pixel = b.shadow_rays_per_px + b.refl_rays_per_px + b.gi_candidates_per_px;
+    b.max_rays_per_internal_sample = b.sky_visibility_rays_per_sample +
+                                     b.short_ao_rays_per_sample +
+                                     b.refl_rays_per_px +
+                                     b.gi_candidates_per_px +
+                                     b.secondary_visibility_rays_per_sample;
+    b.max_rays_per_pixel = b.max_rays_per_internal_sample;
+    const double disp_px = static_cast<double>(static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh));
+    const double rt_samples = static_cast<double>(static_cast<uint64_t>(b.internal_width) * static_cast<uint64_t>(b.internal_height));
+    b.max_rays_per_display_pixel_avg = (disp_px > 0.0)
+        ? (static_cast<double>(b.max_rays_per_internal_sample) * rt_samples / disp_px)
+        : 0.0;
 }
 
 GpuRtBudget SelectRayTracingBudget(const GpuRtBudgetInput& in) {
@@ -2592,6 +2620,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     const bool enable_rt_now = (rt_budget.tier != ERayTracingQualityTier::Off);
     if (enable_rt_now) {
         device_->SetRayTracingResolutionDivisor(rt_budget.resolution_divisor);
+        GpuRtDispatchLimits rt_limits{};
+        rt_limits.max_reflection_bounces   = rt_budget.max_reflection_bounces;
+        rt_limits.gi_candidates_per_sample = rt_budget.gi_candidates_per_px;
+        device_->SetRayTracingDispatchLimits(rt_limits);
     }
     const bool enable_vsm_now = (vsm_mode >= 2) || (vsm_mode == 1 && within_auto_budget);
     uint32_t aaa_flags = 0u;
@@ -5952,10 +5984,26 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             cs.rt_stats.resolution_divisor = rt_budget.resolution_divisor;
             cs.rt_stats.internal_width = (actual_rt_w > 0u) ? actual_rt_w : rt_budget.internal_width;
             cs.rt_stats.internal_height = (actual_rt_h > 0u) ? actual_rt_h : rt_budget.internal_height;
-            cs.rt_stats.max_rays_per_pixel = rt_budget.max_rays_per_pixel;
+            cs.rt_stats.display_width = rt_budget_in.render_width;
+            cs.rt_stats.display_height = rt_budget_in.render_height;
+            cs.rt_stats.sky_visibility_rays_per_sample = rt_budget.sky_visibility_rays_per_sample;
+            cs.rt_stats.short_ao_rays_per_sample = rt_budget.short_ao_rays_per_sample;
             cs.rt_stats.shadow_rays_per_pixel = rt_budget.shadow_rays_per_px;
             cs.rt_stats.reflection_rays_per_pixel = rt_budget.refl_rays_per_px;
+            cs.rt_stats.max_reflection_bounces = rt_budget.max_reflection_bounces;
             cs.rt_stats.gi_candidates_per_pixel = rt_budget.gi_candidates_per_px;
+            cs.rt_stats.secondary_visibility_rays_per_sample = rt_budget.secondary_visibility_rays_per_sample;
+            cs.rt_stats.max_rays_per_internal_sample = rt_budget.max_rays_per_internal_sample;
+            cs.rt_stats.max_rays_per_pixel = rt_budget.max_rays_per_pixel;
+            const double disp_px = static_cast<double>(
+                static_cast<uint64_t>(std::max(1u, cs.rt_stats.display_width)) *
+                static_cast<uint64_t>(std::max(1u, cs.rt_stats.display_height)));
+            const double rt_samples = static_cast<double>(
+                static_cast<uint64_t>(cs.rt_stats.internal_width) *
+                static_cast<uint64_t>(cs.rt_stats.internal_height));
+            cs.rt_stats.max_rays_per_display_pixel_avg = (disp_px > 0.0)
+                ? (static_cast<double>(cs.rt_stats.max_rays_per_internal_sample) * rt_samples / disp_px)
+                : 0.0;
             cs.rt_stats.max_bounces = rt_budget.max_bounces;
             cs.rt_stats.multibounce_enabled = rt_budget.multibounce_enabled;
             cs.rt_stats.restir_enabled = rt_budget.restir_enabled;
@@ -5972,10 +6020,18 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             cs.rt_stats.resolution_divisor = 0u;
             cs.rt_stats.internal_width = 0u;
             cs.rt_stats.internal_height = 0u;
-            cs.rt_stats.max_rays_per_pixel = 0u;
+            cs.rt_stats.display_width = rt_budget_in.render_width;
+            cs.rt_stats.display_height = rt_budget_in.render_height;
+            cs.rt_stats.sky_visibility_rays_per_sample = 0u;
+            cs.rt_stats.short_ao_rays_per_sample = 0u;
             cs.rt_stats.shadow_rays_per_pixel = 0u;
             cs.rt_stats.reflection_rays_per_pixel = 0u;
+            cs.rt_stats.max_reflection_bounces = 0u;
             cs.rt_stats.gi_candidates_per_pixel = 0u;
+            cs.rt_stats.secondary_visibility_rays_per_sample = 0u;
+            cs.rt_stats.max_rays_per_internal_sample = 0u;
+            cs.rt_stats.max_rays_per_pixel = 0u;
+            cs.rt_stats.max_rays_per_display_pixel_avg = 0.0;
             cs.rt_stats.max_bounces = 0u;
             cs.rt_stats.multibounce_enabled = false;
             cs.rt_stats.restir_enabled = false;

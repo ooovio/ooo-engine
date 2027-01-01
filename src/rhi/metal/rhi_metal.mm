@@ -1319,6 +1319,15 @@ public:
             froxel_integrate_pso_ = nil;
             rt_trace_pso_ = nil;
             rt_multi_bounce_pso_ = nil;
+            rt_diag_trace_pso_ = nil;
+            rt_diag_multi_bounce_pso_ = nil;
+            rt_diag_library_ = nil;
+            rt_diag_enabled_ = false;
+            rt_dispatch_limits_ = GpuRtDispatchLimits{};
+            rt_dispatch_limits_explicit_ = false;
+            for (uint32_t fi = 0u; fi < kMaxFramesInFlight; ++fi) {
+                frame_slots_[fi].rt_diag_counts_buf = nil;
+            }
             rt_restir_temporal_pso_ = nil;
             rt_restir_spatial_pso_ = nil;
             rt_svgf_temporal_pso_ = nil;
@@ -1361,6 +1370,7 @@ public:
                 std::lock_guard<std::mutex> lk(stats_mutex_);
                 completed_gpu_frames_.clear();
                 last_frame_gpu_ms_ = 0.0;
+                last_rt_diag_counts_ = GpuRtDiagnosticQueryCounts{};
             }
             sky_pso_ = nil;
             shadow_pso_ = nil;
@@ -1603,6 +1613,9 @@ public:
                 custom_meshlet_pso_by_src_hash_.clear();
             }
             DrainInFlightFrames();
+            rt_diag_trace_pso_ = nil;
+            rt_diag_multi_bounce_pso_ = nil;
+            rt_diag_library_ = nil;
             return BuildCoreShaderPipelines(false);
         }
     }
@@ -1782,6 +1795,73 @@ public:
                 ReleaseRtTargets();
             }
         }
+    }
+
+    void SetRayTracingDispatchLimits(const GpuRtDispatchLimits& limits) override {
+        rt_dispatch_limits_.max_reflection_bounces = std::min(limits.max_reflection_bounces, 2u);
+        rt_dispatch_limits_.gi_candidates_per_sample = std::min(limits.gi_candidates_per_sample, 2u);
+        rt_dispatch_limits_explicit_ = true;
+    }
+
+    bool EnsureRtDiagPipelines() {
+        if (!initialized_ || !device_ || !supports_metal3_ || is_paravirtual_) return false;
+        if (rt_diag_trace_pso_ && rt_diag_multi_bounce_pso_) return true;
+        @autoreleasepool {
+            std::string shader_err;
+            std::string src = LoadMetalShaderSource(&shader_err);
+            if (src.empty()) return false;
+            std::string diag_src = "#define OOO_RT_DIAG_COUNTERS 1\n" + src;
+            NSError* err = nil;
+            rt_diag_library_ = CompileMslToMetalLibrary(device_, diag_src, true, &err);
+            if (!rt_diag_library_) {
+                std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown shader error";
+                Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning,
+                    "Diagnostic RT shader compile failed: " + msg);
+                return false;
+            }
+            auto makeDiagPso = [&](NSString* fnName) -> id<MTLComputePipelineState> {
+                id<MTLFunction> fn = [rt_diag_library_ newFunctionWithName:fnName];
+                if (!fn) return nil;
+                MTLComputePipelineDescriptor* cd = [[MTLComputePipelineDescriptor alloc] init];
+                cd.computeFunction = fn;
+                cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                NSError* cerr = nil;
+                id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithDescriptor:cd
+                                                                                         options:MTLPipelineOptionNone
+                                                                                      reflection:nil
+                                                                                           error:&cerr];
+                if (!pso) {
+                    std::string msg = cerr ? std::string([[cerr localizedDescription] UTF8String]) : "nil pso";
+                    Telemetry::Get().EmitLog("LogOooMetal", LogSeverity::Warning,
+                        std::string("Diagnostic RT compute PSO failed for ") + [fnName UTF8String] + ": " + msg);
+                }
+                return pso;
+            };
+            rt_diag_trace_pso_ = makeDiagPso(@"rt_shadows_reflections_gi_kernel");
+            rt_diag_multi_bounce_pso_ = makeDiagPso(@"rt_multi_bounce_gi_kernel");
+            return (rt_diag_trace_pso_ != nil && rt_diag_multi_bounce_pso_ != nil);
+        }
+    }
+
+    void SetRayTracingDiagnosticsEnabled(bool enabled) override {
+        if (!enabled) {
+            rt_diag_enabled_ = false;
+            return;
+        }
+        if (EnsureRtDiagPipelines()) {
+            rt_diag_enabled_ = true;
+        } else {
+            rt_diag_enabled_ = false;
+        }
+    }
+
+    bool IsRayTracingDiagnosticsEnabled() const override {
+        return rt_diag_enabled_ && (rt_diag_trace_pso_ != nil) && (rt_diag_multi_bounce_pso_ != nil);
+    }
+
+    GpuRtDiagnosticQueryCounts LastRayTracingDiagnosticQueryCounts() const override {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        return last_rt_diag_counts_;
     }
 
     void GetLastRayTracingPassInfo(bool& out_pass_enabled, uint32_t& out_internal_w, uint32_t& out_internal_h) const override {
@@ -5799,9 +5879,17 @@ public:
             last_rt_pass_enabled_ = enable_rt;
             last_rt_internal_w_ = enable_rt ? static_cast<uint32_t>(rt_out_tex_.width) : 0u;
             last_rt_internal_h_ = enable_rt ? static_cast<uint32_t>(rt_out_tex_.height) : 0u;
-            const bool enable_rt_multibounce = enable_rt && ((aaa_flags & 512u) != 0u) && (rt_multi_bounce_pso_ != nil) &&
+            const uint32_t eff_max_refl_bounces = rt_dispatch_limits_explicit_
+                ? std::min(rt_dispatch_limits_.max_reflection_bounces, 2u)
+                : (((aaa_flags & 512u) != 0u) ? 2u : 1u);
+            const uint32_t eff_gi_cands = rt_dispatch_limits_explicit_
+                ? std::min(rt_dispatch_limits_.gi_candidates_per_sample, 2u)
+                : (((aaa_flags & 512u) != 0u) ? (((aaa_flags & 8192u) != 0u) ? 2u : 1u) : 0u);
+            const bool want_rt_multi_kernel = ((aaa_flags & 512u) != 0u) ||
+                                              (rt_dispatch_limits_explicit_ && (eff_max_refl_bounces >= 2u || eff_gi_cands > 0u));
+            const bool enable_rt_multibounce = enable_rt && want_rt_multi_kernel && (rt_multi_bounce_pso_ != nil) &&
                                                (rt_restir_init_rad_ != nil) && (rt_restir_init_meta_ != nil);
-            const bool enable_rt_restir = enable_rt_multibounce && ((aaa_flags & 8192u) != 0u) &&
+            const bool enable_rt_restir = enable_rt_multibounce && ((aaa_flags & 8192u) != 0u) && (eff_gi_cands > 0u) &&
                                           (rt_restir_temporal_pso_ != nil) && (rt_restir_spatial_pso_ != nil) &&
                                           rt_restir_rad_[0] && rt_restir_rad_[1] && rt_restir_meta_[0] && rt_restir_meta_[1] &&
                                           rt_prev_depth_tex_ && rt_prev_normal_tex_;
@@ -5809,8 +5897,22 @@ public:
                                            (rt_svgf_temporal_pso_ != nil) && (rt_svgf_atrous_pso_ != nil) && (rt_copy_gbuf_pso_ != nil) &&
                                            rt_hist_tex_[0] && rt_hist_tex_[1] && rt_moments_tex_[0] && rt_moments_tex_[1] &&
                                            rt_denoise_tex_[0] && rt_denoise_tex_[1] && rt_prev_depth_tex_ && rt_prev_normal_tex_;
+            const bool use_rt_diag = rt_diag_enabled_ && EnsureRtDiagPipelines();
+            bool frame_rt_diag_ran = false;
+            id<MTLBuffer> frame_rt_diag_buf = nil;
             id<MTLTexture> final_rt_tex = rt_out_tex_;
             if (enable_rt) {
+                if (use_rt_diag) {
+                    if (!slot.rt_diag_counts_buf) {
+                        slot.rt_diag_counts_buf = [device_ newBufferWithLength:sizeof(uint32_t) * 8u
+                                                                       options:MTLResourceStorageModeShared];
+                    }
+                    if (slot.rt_diag_counts_buf) {
+                        std::memset([slot.rt_diag_counts_buf contents], 0, sizeof(uint32_t) * 8u);
+                        frame_rt_diag_buf = slot.rt_diag_counts_buf;
+                        frame_rt_diag_ran = true;
+                    }
+                }
                 id<MTLComputeCommandEncoder> cenc = newComputeEncoder(cb);
                 const MTLSize rtTg = MTLSizeMake(8, 8, 1);
                 const MTLSize rtGroups = MTLSizeMake((rt_out_tex_.width + 7u) / 8u, (rt_out_tex_.height + 7u) / 8u, 1);
@@ -5821,18 +5923,24 @@ public:
                                                                      length:sizeof(GpuRtInstanceMeta)
                                                                     options:MTLResourceStorageModeShared];
                     }
-                    uint32_t rt_params[4] = {++rt_frame_counter_, rt_instance_meta_count_, 0u, 0u};
-                    [cenc setComputePipelineState:rt_multi_bounce_pso_];
+                    uint32_t rt_params[4] = {++rt_frame_counter_, rt_instance_meta_count_, eff_max_refl_bounces, eff_gi_cands};
+                    [cenc setComputePipelineState:(frame_rt_diag_ran ? rt_diag_multi_bounce_pso_ : rt_multi_bounce_pso_)];
                     [cenc setBuffer:frame_cb offset:0 atIndex:0];
                     [cenc setAccelerationStructure:rt_tlas_ atBufferIndex:1];
                     [cenc setBytes:rt_params length:sizeof(rt_params) atIndex:2];
                     [cenc setBuffer:rt_instance_meta_buf_ offset:0 atIndex:3];
+                    if (frame_rt_diag_ran) {
+                        [cenc setBuffer:frame_rt_diag_buf offset:0 atIndex:4];
+                    }
                     [cenc setTexture:rt_restir_init_rad_ atIndex:4];
                     [cenc setTexture:rt_restir_init_meta_ atIndex:5];
                 } else {
-                    [cenc setComputePipelineState:rt_trace_pso_];
+                    [cenc setComputePipelineState:(frame_rt_diag_ran ? rt_diag_trace_pso_ : rt_trace_pso_)];
                     [cenc setBuffer:frame_cb offset:0 atIndex:0];
                     [cenc setAccelerationStructure:rt_tlas_ atBufferIndex:1];
+                    if (frame_rt_diag_ran) {
+                        [cenc setBuffer:frame_rt_diag_buf offset:0 atIndex:2];
+                    }
                 }
                 for (const auto& [bid, blas] : rt_blas_cache_) {
                     if (blas) [cenc useResource:blas usage:MTLResourceUsageRead];
@@ -6396,6 +6504,12 @@ public:
             const uint64_t cap_cb_cpu0 = cb_cpu0;
             const uint64_t cap_cb_gpu0 = cb_gpu0;
             const uint32_t cap_vb_total_meshlets = frame_vb_total_meshlets;
+            const bool cap_rt_diag_enabled = use_rt_diag;
+            const bool cap_rt_diag_ran = frame_rt_diag_ran;
+            const bool cap_rt_diag_used_mb = enable_rt_multibounce;
+            const uint32_t cap_rt_diag_w = last_rt_internal_w_;
+            const uint32_t cap_rt_diag_h = last_rt_internal_h_;
+            id<MTLBuffer> cap_rt_diag_buf = frame_rt_diag_buf;
             dispatch_semaphore_t cap_sem = in_flight_sem_;
             MetalRHIDevice* self_ptr = this;
 
@@ -6432,6 +6546,26 @@ public:
                         done_vb.visbuf_pixels_shaded = vsc[1];
                         done_vb.tiles_classified = vsc[2];
                         done_vb.material_buckets_active = static_cast<uint32_t>(__builtin_popcount(vsc[3]));
+                    }
+                }
+
+                GpuRtDiagnosticQueryCounts done_rt_diag{};
+                if (cap_rt_diag_enabled) {
+                    done_rt_diag.valid = true;
+                    done_rt_diag.used_multibounce_kernel = cap_rt_diag_ran && cap_rt_diag_used_mb;
+                    done_rt_diag.dispatch_width = cap_rt_diag_ran ? cap_rt_diag_w : 0u;
+                    done_rt_diag.dispatch_height = cap_rt_diag_ran ? cap_rt_diag_h : 0u;
+                    if (cap_rt_diag_ran && cap_rt_diag_buf) {
+                        uint32_t rc[8] = {};
+                        std::memcpy(rc, [cap_rt_diag_buf contents], sizeof(rc));
+                        done_rt_diag.active_surface_samples     = rc[0];
+                        done_rt_diag.sky_vis_queries            = rc[1];
+                        done_rt_diag.short_ao_queries           = rc[2];
+                        done_rt_diag.refl_primary_queries       = rc[3];
+                        done_rt_diag.refl_second_bounce_queries = rc[4];
+                        done_rt_diag.gi_candidate_queries       = rc[5];
+                        done_rt_diag.secondary_vis_queries      = rc[6];
+                        done_rt_diag.max_queries_single_sample  = rc[7];
                     }
                 }
 
@@ -6529,6 +6663,9 @@ public:
                     }
                     self_ptr->last_gpu_driven_stats_ = done_ind;
                     self_ptr->last_visbuf_stats_ = done_vb;
+                    if (cap_rt_diag_enabled) {
+                        self_ptr->last_rt_diag_counts_ = done_rt_diag;
+                    }
                     uint64_t cur_seq = self_ptr->completed_frame_seq_.load(std::memory_order_relaxed);
                     while (cur_seq < this_frame_seq &&
                            !self_ptr->completed_frame_seq_.compare_exchange_weak(cur_seq, this_frame_seq, std::memory_order_release)) {}
@@ -8236,6 +8373,7 @@ private:
         id<MTLBuffer> visbuf_sw_dispatch_args_buf = nil;
         id<MTLBuffer> visbuf_tex_arg_buf = nil;
         id<MTLBuffer> visbuf_stats_buf = nil;
+        id<MTLBuffer> rt_diag_counts_buf = nil;
         id<MTLBuffer> vsm_page_req_buf = nil;
         bool          vsm_req_valid = false;
         int64_t       vsm_req_ox[4]{};
@@ -8407,6 +8545,13 @@ private:
     uint32_t ocean_fft_alloc_n_ = 0u;
 
     id<MTLComputePipelineState> rt_multi_bounce_pso_ = nil;
+    id<MTLLibrary> rt_diag_library_ = nil;
+    id<MTLComputePipelineState> rt_diag_trace_pso_ = nil;
+    id<MTLComputePipelineState> rt_diag_multi_bounce_pso_ = nil;
+    GpuRtDispatchLimits rt_dispatch_limits_{};
+    bool rt_dispatch_limits_explicit_ = false;
+    bool rt_diag_enabled_ = false;
+    GpuRtDiagnosticQueryCounts last_rt_diag_counts_{};
     id<MTLComputePipelineState> rt_restir_temporal_pso_ = nil;
     id<MTLComputePipelineState> rt_restir_spatial_pso_ = nil;
     id<MTLComputePipelineState> rt_svgf_temporal_pso_ = nil;

@@ -3947,10 +3947,18 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"resolution_divisor\":" << rt_st.resolution_divisor
                << ",\"internal_width\":" << rt_st.internal_width
                << ",\"internal_height\":" << rt_st.internal_height
+               << ",\"display_width\":" << rt_st.display_width
+               << ",\"display_height\":" << rt_st.display_height
+               << ",\"max_rays_per_internal_sample\":" << rt_st.max_rays_per_internal_sample
                << ",\"max_rays_per_pixel\":" << rt_st.max_rays_per_pixel
+               << ",\"max_rays_per_display_pixel_avg\":" << rt_st.max_rays_per_display_pixel_avg
+               << ",\"sky_visibility_rays_per_sample\":" << rt_st.sky_visibility_rays_per_sample
+               << ",\"short_ao_rays_per_sample\":" << rt_st.short_ao_rays_per_sample
                << ",\"shadow_rays_per_pixel\":" << rt_st.shadow_rays_per_pixel
                << ",\"reflection_rays_per_pixel\":" << rt_st.reflection_rays_per_pixel
+               << ",\"max_reflection_bounces\":" << rt_st.max_reflection_bounces
                << ",\"gi_candidates_per_pixel\":" << rt_st.gi_candidates_per_pixel
+               << ",\"secondary_visibility_rays_per_sample\":" << rt_st.secondary_visibility_rays_per_sample
                << ",\"max_bounces\":" << rt_st.max_bounces
                << ",\"multibounce_enabled\":" << (rt_st.multibounce_enabled ? "true" : "false")
                << ",\"restir_enabled\":" << (rt_st.restir_enabled ? "true" : "false")
@@ -4182,7 +4190,22 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"resolution_divisor\":" << rt_st.resolution_divisor
            << ",\"internal_width\":" << rt_st.internal_width
            << ",\"internal_height\":" << rt_st.internal_height
+           << ",\"display_width\":" << rt_st.display_width
+           << ",\"display_height\":" << rt_st.display_height
+           << ",\"max_rays_per_internal_sample\":" << rt_st.max_rays_per_internal_sample
            << ",\"max_rays_per_pixel\":" << rt_st.max_rays_per_pixel
+           << ",\"max_rays_per_display_pixel_avg\":" << rt_st.max_rays_per_display_pixel_avg
+           << ",\"sky_visibility_rays_per_sample\":" << rt_st.sky_visibility_rays_per_sample
+           << ",\"short_ao_rays_per_sample\":" << rt_st.short_ao_rays_per_sample
+           << ",\"shadow_rays_per_pixel\":" << rt_st.shadow_rays_per_pixel
+           << ",\"reflection_rays_per_pixel\":" << rt_st.reflection_rays_per_pixel
+           << ",\"max_reflection_bounces\":" << rt_st.max_reflection_bounces
+           << ",\"gi_candidates_per_pixel\":" << rt_st.gi_candidates_per_pixel
+           << ",\"secondary_visibility_rays_per_sample\":" << rt_st.secondary_visibility_rays_per_sample
+           << ",\"max_bounces\":" << rt_st.max_bounces
+           << ",\"multibounce_enabled\":" << (rt_st.multibounce_enabled ? "true" : "false")
+           << ",\"restir_enabled\":" << (rt_st.restir_enabled ? "true" : "false")
+           << ",\"denoise_enabled\":" << (rt_st.denoise_enabled ? "true" : "false")
            << ",\"quality_transition_count\":" << rt_st.quality_transition_count
            << ",\"auto_transition_count\":" << rt_st.auto_transition_count
            << ",\"grid_resize_count\":" << rt_st.grid_resize_count

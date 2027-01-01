@@ -581,6 +581,8 @@ public:
     virtual void Tick(float DeltaSeconds) { (void)DeltaSeconds; }
 };
 
+namespace ooo { class IRHIDevice; }
+
 class UWorld : public UObject {
     OOO_DECLARE_CLASS(UWorld, UObject, Engine)
 public:
@@ -820,6 +822,10 @@ public:
 
     void Tick(float DeltaSeconds);
     std::string DumpSceneJson() const;
+
+    // Issue #136: Non-owning GPU device bound by active Renderer/McpServer so UWorld::Tick owns
+    // batched resident GPU cloth & groom stepping on the single world simulation clock.
+    ooo::IRHIDevice* GpuSimDevice = nullptr;
 };
 
 inline ENetRole UActorComponent::GetOwnerRole() const {

@@ -1265,6 +1265,22 @@ public:
             cloth_corr_buf_ = nil;
             hair_rest_buf_ = nil;
             hair_points_buf_ = nil;
+            if (last_sim_cb_) {
+                [last_sim_cb_ waitUntilCompleted];
+                last_sim_cb_ = nil;
+            }
+            for (const auto& [rid, rc] : resident_cloths_) {
+                allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, rc.gpu_bytes);
+            }
+            resident_cloths_.clear();
+            for (const auto& [rid, rg] : resident_grooms_) {
+                allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, rg.gpu_bytes);
+            }
+            resident_grooms_.clear();
+            {
+                std::lock_guard<std::mutex> lk(sim_diag_mutex_);
+                sim_diag_ = GpuClothHairSimDiagnostics{};
+            }
             contact_sheet_tex_ = nil;
             ocean_wave_buf_ = nil;
             for (int b = 0; b < 2; ++b) {
@@ -7825,6 +7841,291 @@ public:
         }
     }
 
+    // Issue #136: Resident, batched, asynchronous GPU compute solver for all world cloth & groom components.
+    // Encodes all objects in one compute command buffer without blocking CPU wait; completion handler records GPU solver cost.
+    bool StepClothAndGroomBatchResidentGpu(const std::vector<GpuResidentClothStepItem>& cloths,
+                                           const std::vector<GpuResidentGroomStepItem>& grooms) override {
+        if (!initialized_ || !device_ || !queue_ || !cloth_predict_pso_ || !cloth_solve_pso_ ||
+            !cloth_apply_pso_ || !groom_hair_sim_pso_) {
+            return false;
+        }
+        if (cloths.empty() && grooms.empty()) return true;
+        @autoreleasepool {
+            uint64_t uploaded_bytes = 0u;
+            bool need_upload_sync = false;
+            for (const auto& item : cloths) {
+                if (item.particle_count == 0u) continue;
+                auto it = resident_cloths_.find(item.object_id);
+                if (it != resident_cloths_.end() &&
+                    (it->second.cpu_rev != item.cpu_state_revision || it->second.np != item.particle_count || it->second.nc != item.constraint_count)) {
+                    need_upload_sync = true;
+                    break;
+                }
+            }
+            if (!need_upload_sync) {
+                for (const auto& item : grooms) {
+                    if (item.total_points < 2u) continue;
+                    auto it = resident_grooms_.find(item.object_id);
+                    if (it != resident_grooms_.end() &&
+                        (it->second.cpu_rev != item.cpu_state_revision || it->second.total_points != item.total_points)) {
+                        need_upload_sync = true;
+                        break;
+                    }
+                }
+            }
+            if (need_upload_sync && last_sim_cb_ && last_sim_cb_.status < MTLCommandBufferStatusCompleted) {
+                const double tw0 = FPlatformTime::Seconds();
+                [last_sim_cb_ waitUntilCompleted];
+                const double tw_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+                std::lock_guard<std::mutex> lk(sim_diag_mutex_);
+                sim_diag_.total_cpu_wait_ms += tw_ms;
+                sim_diag_.last_cpu_wait_ms = tw_ms;
+            }
+
+            struct ReadyClothBatch {
+                ResidentClothGpu* entry;
+                GpuClothStepParams params;
+                uint32_t np;
+                uint32_t nc;
+                uint32_t iters;
+            };
+            struct ReadyGroomBatch {
+                ResidentGroomGpu* entry;
+                GpuHairStepParams params;
+                uint32_t nstrands;
+            };
+            std::vector<ReadyClothBatch> ready_c;
+            ready_c.reserve(cloths.size());
+            std::vector<ReadyGroomBatch> ready_g;
+            ready_g.reserve(grooms.size());
+
+            for (const auto& item : cloths) {
+                if (item.particle_count == 0u) continue;
+                auto& e = resident_cloths_[item.object_id];
+                const uint32_t np = item.particle_count;
+                const uint32_t nc = item.constraint_count;
+                const size_t pbytes = static_cast<size_t>(np) * sizeof(GpuClothParticle);
+                const size_t cbytes = std::max<size_t>(1u, nc) * sizeof(GpuClothConstraint);
+                const size_t abytes = static_cast<size_t>(np) * 4u * sizeof(int32_t);
+                const bool need_alloc = (!e.particles || e.particles.length < pbytes ||
+                                         !e.constraints || e.constraints.length < cbytes ||
+                                         !e.corr || e.corr.length < abytes);
+                if (need_alloc) {
+                    allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, e.gpu_bytes);
+                    e.particles = [device_ newBufferWithLength:pbytes options:MTLResourceStorageModeShared];
+                    e.constraints = [device_ newBufferWithLength:cbytes options:MTLResourceStorageModeShared];
+                    e.corr = [device_ newBufferWithLength:abytes options:MTLResourceStorageModePrivate];
+                    e.gpu_bytes = static_cast<uint64_t>(pbytes + cbytes + abytes);
+                    allocated_gpu_bytes_ += e.gpu_bytes;
+                    e.cpu_rev = 0u;
+                }
+                if (!e.particles || !e.constraints || !e.corr) continue;
+                if (e.cpu_rev != item.cpu_state_revision || e.np != np || e.nc != nc) {
+                    if (item.initial_particles) {
+                        std::memcpy([e.particles contents], item.initial_particles, pbytes);
+                        uploaded_bytes += static_cast<uint64_t>(pbytes);
+                    }
+                    if (nc > 0u && item.constraints) {
+                        std::memcpy([e.constraints contents], item.constraints, nc * sizeof(GpuClothConstraint));
+                        uploaded_bytes += static_cast<uint64_t>(nc * sizeof(GpuClothConstraint));
+                    }
+                    e.np = np;
+                    e.nc = nc;
+                    e.cpu_rev = item.cpu_state_revision;
+                }
+                GpuClothStepParams cp = item.params;
+                cp.counts[0] = np;
+                cp.counts[1] = nc;
+                const uint32_t iters = std::clamp(cp.counts[2], 1u, 16u);
+                cp.counts[2] = iters;
+                ready_c.push_back({&e, cp, np, nc, iters});
+            }
+
+            for (const auto& item : grooms) {
+                if (item.total_points < 2u || item.params.counts[0] == 0u || item.params.counts[1] < 2u) continue;
+                auto& e = resident_grooms_[item.object_id];
+                const size_t bytes = static_cast<size_t>(item.total_points) * sizeof(GpuHairPoint);
+                const bool need_alloc = (!e.rest_pts || e.rest_pts.length < bytes ||
+                                         !e.cur_pts || e.cur_pts.length < bytes);
+                if (need_alloc) {
+                    allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, e.gpu_bytes);
+                    e.rest_pts = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                    e.cur_pts = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                    e.gpu_bytes = static_cast<uint64_t>(bytes * 2u);
+                    allocated_gpu_bytes_ += e.gpu_bytes;
+                    e.cpu_rev = 0u;
+                }
+                if (!e.rest_pts || !e.cur_pts) continue;
+                if (e.cpu_rev != item.cpu_state_revision || e.total_points != item.total_points) {
+                    if (item.rest_points) {
+                        std::memcpy([e.rest_pts contents], item.rest_points, bytes);
+                        uploaded_bytes += static_cast<uint64_t>(bytes);
+                    }
+                    if (item.initial_points) {
+                        std::memcpy([e.cur_pts contents], item.initial_points, bytes);
+                        uploaded_bytes += static_cast<uint64_t>(bytes);
+                    }
+                    e.total_points = item.total_points;
+                    e.cpu_rev = item.cpu_state_revision;
+                }
+                ready_g.push_back({&e, item.params, item.params.counts[0]});
+            }
+
+            if (ready_c.empty() && ready_g.empty()) return false;
+
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            for (const auto& rc : ready_c) {
+                [ce setComputePipelineState:cloth_predict_pso_];
+                [ce setBytes:&rc.params length:sizeof(rc.params) atIndex:0];
+                [ce setBuffer:rc.entry->particles offset:0 atIndex:1];
+                [ce setBuffer:rc.entry->corr offset:0 atIndex:2];
+                [ce dispatchThreads:MTLSizeMake(rc.np, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64, rc.np), 1, 1)];
+                [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                for (uint32_t it = 0u; it < rc.iters; ++it) {
+                    if (rc.nc > 0u) {
+                        [ce setComputePipelineState:cloth_solve_pso_];
+                        [ce setBytes:&rc.params length:sizeof(rc.params) atIndex:0];
+                        [ce setBuffer:rc.entry->particles offset:0 atIndex:1];
+                        [ce setBuffer:rc.entry->constraints offset:0 atIndex:2];
+                        [ce setBuffer:rc.entry->corr offset:0 atIndex:3];
+                        [ce dispatchThreads:MTLSizeMake(rc.nc, 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64, rc.nc), 1, 1)];
+                        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                    [ce setComputePipelineState:cloth_apply_pso_];
+                    [ce setBytes:&rc.params length:sizeof(rc.params) atIndex:0];
+                    [ce setBuffer:rc.entry->particles offset:0 atIndex:1];
+                    [ce setBuffer:rc.entry->corr offset:0 atIndex:2];
+                    [ce dispatchThreads:MTLSizeMake(rc.np, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64, rc.np), 1, 1)];
+                    [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            }
+            for (const auto& rg : ready_g) {
+                [ce setComputePipelineState:groom_hair_sim_pso_];
+                [ce setBytes:&rg.params length:sizeof(rg.params) atIndex:0];
+                [ce setBuffer:rg.entry->rest_pts offset:0 atIndex:1];
+                [ce setBuffer:rg.entry->cur_pts offset:0 atIndex:2];
+                [ce dispatchThreads:MTLSizeMake(rg.nstrands, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64, rg.nstrands), 1, 1)];
+            }
+            [ce endEncoding];
+
+            auto diag_state = sim_diag_shared_;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completedCb) {
+                if (!diag_state) return;
+                const double t0 = completedCb.GPUStartTime;
+                const double t1 = completedCb.GPUEndTime;
+                if (t1 >= t0 && t0 > 0.0) {
+                    const double ms = (t1 - t0) * 1000.0;
+                    std::lock_guard<std::mutex> lk(diag_state->mtx);
+                    diag_state->total_solver_gpu_ms += ms;
+                    diag_state->last_solver_gpu_ms = ms;
+                }
+            }];
+            last_sim_cb_ = cb;
+            [cb commit]; // Asynchronous: NO CPU waitUntilCompleted!
+
+            uint64_t total_res_bytes = 0u;
+            for (const auto& kv : resident_cloths_) total_res_bytes += kv.second.gpu_bytes;
+            for (const auto& kv : resident_grooms_) total_res_bytes += kv.second.gpu_bytes;
+            {
+                std::lock_guard<std::mutex> lk(sim_diag_mutex_);
+                sim_diag_.batched_dispatches += 1u;
+                sim_diag_.cloth_steps += static_cast<uint64_t>(ready_c.size());
+                sim_diag_.groom_steps += static_cast<uint64_t>(ready_g.size());
+                sim_diag_.resident_cloth_count = static_cast<uint32_t>(resident_cloths_.size());
+                sim_diag_.resident_groom_count = static_cast<uint32_t>(resident_grooms_.size());
+                sim_diag_.resident_gpu_bytes = total_res_bytes;
+                sim_diag_.total_bytes_uploaded += uploaded_bytes;
+            }
+            return true;
+        }
+    }
+
+    bool ReadbackResidentClothGpu(const Uuid7& object_id,
+                                  std::vector<GpuClothParticle>& out_particles) override {
+        auto it = resident_cloths_.find(object_id);
+        if (!initialized_ || it == resident_cloths_.end() || !it->second.particles || it->second.np == 0u) {
+            out_particles.clear();
+            return false;
+        }
+        @autoreleasepool {
+            if (last_sim_cb_ && last_sim_cb_.status < MTLCommandBufferStatusCompleted) {
+                const double tw0 = FPlatformTime::Seconds();
+                [last_sim_cb_ waitUntilCompleted];
+                const double tw_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+                std::lock_guard<std::mutex> lk(sim_diag_mutex_);
+                sim_diag_.total_cpu_wait_ms += tw_ms;
+                sim_diag_.last_cpu_wait_ms = tw_ms;
+            }
+            const size_t bytes = static_cast<size_t>(it->second.np) * sizeof(GpuClothParticle);
+            out_particles.resize(it->second.np);
+            std::memcpy(out_particles.data(), [it->second.particles contents], bytes);
+            {
+                std::lock_guard<std::mutex> lk(sim_diag_mutex_);
+                sim_diag_.total_bytes_downloaded += static_cast<uint64_t>(bytes);
+            }
+            return true;
+        }
+    }
+
+    bool ReadbackResidentGroomGpu(const Uuid7& object_id,
+                                  std::vector<GpuHairPoint>& out_points) override {
+        auto it = resident_grooms_.find(object_id);
+        if (!initialized_ || it == resident_grooms_.end() || !it->second.cur_pts || it->second.total_points == 0u) {
+            out_points.clear();
+            return false;
+        }
+        @autoreleasepool {
+            if (last_sim_cb_ && last_sim_cb_.status < MTLCommandBufferStatusCompleted) {
+                const double tw0 = FPlatformTime::Seconds();
+                [last_sim_cb_ waitUntilCompleted];
+                const double tw_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+                std::lock_guard<std::mutex> lk(sim_diag_mutex_);
+                sim_diag_.total_cpu_wait_ms += tw_ms;
+                sim_diag_.last_cpu_wait_ms = tw_ms;
+            }
+            const size_t bytes = static_cast<size_t>(it->second.total_points) * sizeof(GpuHairPoint);
+            out_points.resize(it->second.total_points);
+            std::memcpy(out_points.data(), [it->second.cur_pts contents], bytes);
+            {
+                std::lock_guard<std::mutex> lk(sim_diag_mutex_);
+                sim_diag_.total_bytes_downloaded += static_cast<uint64_t>(bytes);
+            }
+            return true;
+        }
+    }
+
+    void ReleaseResidentClothGroomGpu(const Uuid7& object_id) override {
+        auto cit = resident_cloths_.find(object_id);
+        if (cit != resident_cloths_.end()) {
+            allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, cit->second.gpu_bytes);
+            resident_cloths_.erase(cit);
+        }
+        auto git = resident_grooms_.find(object_id);
+        if (git != resident_grooms_.end()) {
+            allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, git->second.gpu_bytes);
+            resident_grooms_.erase(git);
+        }
+    }
+
+    GpuClothHairSimDiagnostics GetGpuClothHairDiagnostics() const override {
+        GpuClothHairSimDiagnostics out{};
+        {
+            std::lock_guard<std::mutex> lk(sim_diag_mutex_);
+            out = sim_diag_;
+        }
+        if (sim_diag_shared_) {
+            std::lock_guard<std::mutex> lk(sim_diag_shared_->mtx);
+            out.total_solver_gpu_ms = sim_diag_shared_->total_solver_gpu_ms;
+            out.last_solver_gpu_ms = sim_diag_shared_->last_solver_gpu_ms;
+        }
+        return out;
+    }
+
     // Wave 7 Track 8: 2x2 Diagnostic G-Buffer Contact Sheet (safe when lazy object_vel_tex_ was skipped!)
     bool ReadbackGBufferContactSheetRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
         if (!initialized_ || !device_ || !queue_ || !gbuffer_contact_sheet_pso_ ||
@@ -8933,6 +9234,33 @@ private:
     id<MTLBuffer> cloth_corr_buf_ = nil;
     id<MTLBuffer> hair_rest_buf_ = nil;
     id<MTLBuffer> hair_points_buf_ = nil;
+    struct ResidentClothGpu {
+        id<MTLBuffer> particles = nil;
+        id<MTLBuffer> constraints = nil;
+        id<MTLBuffer> corr = nil;
+        uint32_t np = 0;
+        uint32_t nc = 0;
+        uint64_t cpu_rev = 0;
+        uint64_t gpu_bytes = 0;
+    };
+    struct ResidentGroomGpu {
+        id<MTLBuffer> rest_pts = nil;
+        id<MTLBuffer> cur_pts = nil;
+        uint32_t total_points = 0;
+        uint64_t cpu_rev = 0;
+        uint64_t gpu_bytes = 0;
+    };
+    struct SimDiagShared {
+        std::mutex mtx;
+        double total_solver_gpu_ms = 0.0;
+        double last_solver_gpu_ms = 0.0;
+    };
+    std::unordered_map<Uuid7, ResidentClothGpu> resident_cloths_;
+    std::unordered_map<Uuid7, ResidentGroomGpu> resident_grooms_;
+    id<MTLCommandBuffer> last_sim_cb_ = nil;
+    mutable std::mutex sim_diag_mutex_;
+    GpuClothHairSimDiagnostics sim_diag_{};
+    std::shared_ptr<SimDiagShared> sim_diag_shared_ = std::make_shared<SimDiagShared>();
     id<MTLTexture> contact_sheet_tex_ = nil;
 
     // Issue #68: Persistent Ocean Wave & FFT buffers

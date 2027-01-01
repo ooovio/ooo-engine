@@ -53,8 +53,23 @@ class UVioClothComponent : public UProceduralMeshComponent {
 public:
     ooo::Uuid7 ClothComponentId;
     ooo::FVioClothSim Sim;
+    bool bSimulateInWorldTick = true;
+    uint64_t CpuStateRevision = 1;
+    uint64_t SimStepRevision = 0;
+    uint64_t LastMeshSyncRevision = 0;
+    mutable bool bGpuStatePendingSync = false;
+    mutable std::function<void()> PendingGpuSyncFn;
 
     UVioClothComponent() : ClothComponentId(ooo::Uuid7::New()) {}
+
+    void SyncFromGpuIfNeeded() const {
+        if (bGpuStatePendingSync && PendingGpuSyncFn) {
+            auto fn = std::move(PendingGpuSyncFn);
+            PendingGpuSyncFn = nullptr;
+            bGpuStatePendingSync = false;
+            fn();
+        }
+    }
 
     void InitClothGrid(int Nx, int Ny, double SpacingCm, bool bPinTopRow = true);
     void SetWind(const FVector& Wind);
@@ -63,6 +78,7 @@ public:
     ooo::Uuid7 AddCapsuleCollider(const FVector& P0, const FVector& P1, double Radius);
     void TickCloth(float Dt, UWorld* World = nullptr);
     void SyncMeshSectionFromSim();
+    virtual void UpdateBounds() override;
 
     virtual void GetMeshId(FString& OutMeshId) override {
         OutMeshId = FString::Printf(TEXT("VioCloth_%s_%dx%d"),

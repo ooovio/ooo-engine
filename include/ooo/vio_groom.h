@@ -4,6 +4,7 @@
 #include "ooo/uuid7.h"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 struct FVioHairStrand {
@@ -37,16 +38,35 @@ public:
     UVioGroomAsset* GroomAsset = nullptr;
     std::vector<FVioHairStrand> SimStrands;
     FVector Gravity = FVector(0.0, 0.0, -980.0); // cm/s^2
+    FVector WindVelocity = FVector(45.0, 18.0, 0.0);
     float Damping = 0.96f;
     float Stiffness = 0.22f;
     int ConstraintIterations = 3;
     uint64 GeometryRevision = 0;
+    bool bSimulateInWorldTick = true;
+    uint64_t CpuStateRevision = 1;
+    uint64_t SimStepRevision = 0;
+    uint64_t LastMeshSyncRevision = 0;
+    mutable bool bGpuStatePendingSync = false;
+    mutable std::function<void()> PendingGpuSyncFn;
 
     UVioGroomComponent();
 
+    void SyncFromGpuIfNeeded() const {
+        if (bGpuStatePendingSync && PendingGpuSyncFn) {
+            auto fn = std::move(PendingGpuSyncFn);
+            PendingGpuSyncFn = nullptr;
+            bGpuStatePendingSync = false;
+            fn();
+        }
+    }
+
     void SetGroomAsset(UVioGroomAsset* InAsset);
     UVioGroomAsset* GetGroomAsset() const { return GroomAsset; }
-    const std::vector<FVioHairStrand>& GetSimulatedStrands() const { return SimStrands; }
+    const std::vector<FVioHairStrand>& GetSimulatedStrands() const {
+        SyncFromGpuIfNeeded();
+        return SimStrands;
+    }
 
     // Verlet hair dynamics step with gravity, wind turbulence, rest-shape stiffness,
     // segment length constraints, and root vertex 0 pinning.

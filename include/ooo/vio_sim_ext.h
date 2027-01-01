@@ -79,6 +79,10 @@ public:
     void TickCloth(float Dt, UWorld* World = nullptr);
     void SyncMeshSectionFromSim();
     virtual void UpdateBounds() override;
+    // Conservative world-space motion bounds without triggering GPU->CPU readback (Issue #141).
+    void RefreshConservativeBoundsFromCpu();
+    void ExpandConservativeBoundsForGpuStep(float Dt);
+    FBoxSphereBounds GetConservativeBoundsNoGpuSync() const;
 
     virtual void GetMeshId(FString& OutMeshId) override {
         OutMeshId = FString::Printf(TEXT("VioCloth_%s_%dx%d"),
@@ -95,6 +99,11 @@ private:
 
     TArray<FVector2D> CachedUVs_;
     TArray<FColor> CachedColors_;
+    FBox ConservativeWorldBox_;
+    FBox PinnedAnchorWorldBox_;
+    double MaxPinnedReachCm_ = 0.0;
+    double PendingMaxSpeedCmS_ = 0.0;
+    bool HasPinnedParticles_ = false;
 };
 
 // ============================================================================

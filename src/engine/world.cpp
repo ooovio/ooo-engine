@@ -1508,6 +1508,7 @@ void UWorld::Tick(float DeltaSeconds) {
                 for (UVioClothComponent* cloth : batched_cloths) {
                     cloth->Sim.AdvanceSimTimeOnly(static_cast<double>(sim_dt));
                     ++cloth->SimStepRevision;
+                    cloth->ExpandConservativeBoundsForGpuStep(sim_dt);
                     const ooo::Uuid7 cid = cloth->ObjectId;
                     const double last_dt = static_cast<double>(sim_dt);
                     cloth->bGpuStatePendingSync = true;
@@ -1527,6 +1528,7 @@ void UWorld::Tick(float DeltaSeconds) {
                                 new_prev[pi] = FVector(gpu_p[pi].prev_pos_pad[0], gpu_p[pi].prev_pos_pad[1], gpu_p[pi].prev_pos_pad[2]);
                             }
                             c->Sim.ApplyExternalStatePreserveTime(new_pos, new_prev, last_dt);
+                            c->RefreshConservativeBoundsFromCpu();
                         }
                     };
                     cloth->PendingGpuSyncFn = sync_fn;

@@ -129,20 +129,35 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
     static const std::unordered_set<const void*> kEmptySet;
 
     const size_t n = positions_.size();
-    std::vector<FVector> forces(n, FVector::ZeroVector);
+    forces_scratch_.resize(n);
+    const double mu_fric = std::clamp(FrictionCoefficient, 0.0, 1.0);
+
+    // Helper: apply Coulomb contact friction along tangent plane of contact normal
+    auto applyContactFriction = [&](size_t i, const FVector& n_out, double pen) {
+        if (mu_fric <= 1e-5 || pen <= 1e-9) return;
+        const FVector disp = positions_[i] - prev_positions_[i];
+        const FVector tang = disp - n_out * FVector::DotProduct(disp, n_out);
+        const double tang_len = tang.Size();
+        if (tang_len > 1e-7) {
+            const double max_stop = mu_fric * pen;
+            const double scale = (tang_len <= max_stop) ? 0.0 : (1.0 - max_stop / tang_len);
+            positions_[i] -= tang * (1.0 - scale);
+        }
+    };
 
     for (int sub = 0; sub < substeps; ++sub) {
         sim_time_ += h;
-        std::fill(forces.begin(), forces.end(), FVector::ZeroVector);
+        std::fill(forces_scratch_.begin(), forces_scratch_.end(), FVector::ZeroVector);
 
         // 1. Gravity
+        const FVector grav_f = Gravity * ParticleMass;
         for (size_t i = 0; i < n; ++i) {
             if (inv_masses_[i] > 0.0) {
-                forces[i] += Gravity * ParticleMass;
+                forces_scratch_[i] += grav_f;
             }
         }
 
-        // 2. Per-triangle aerodynamic wind (with optional turbulent gust field) & drag forces
+        // 2. Per-triangle aerodynamic wind (normal drag + tangential shear + Bernoulli cross-flow lift + curl gusts)
         for (size_t t = 0; t + 2 < tri_indices_.size(); t += 3) {
             uint32_t i0 = tri_indices_[t];
             uint32_t i1 = tri_indices_[t + 1];
@@ -167,13 +182,21 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
             double area = 0.5 * double_area;
             FVector normal = cross_e / double_area;
             double vn = FVector::DotProduct(v_rel, normal);
+            double cos_a = vn / v_rel_len;
 
-            // Normal aerodynamic pressure + slight tangential viscous drag
+            // Normal aerodynamic pressure + tangential viscous drag + oblique lift (creates realistic billowing ripples)
             FVector f_aero = (normal * vn + v_rel * 0.15) * (DragCoefficient * area * v_rel_len);
+            if (LiftCoefficient > 1e-12) {
+                FVector lift_dir = normal * (v_rel_len * v_rel_len) - v_rel * (vn * v_rel_len);
+                double lift_len = lift_dir.Size();
+                if (lift_len > 1e-6) {
+                    f_aero += (lift_dir / lift_len) * (LiftCoefficient * area * v_rel_len * v_rel_len * std::fabs(cos_a));
+                }
+            }
             FVector f_third = f_aero * (1.0 / 3.0);
-            forces[i0] += f_third;
-            forces[i1] += f_third;
-            forces[i2] += f_third;
+            forces_scratch_[i0] += f_third;
+            forces_scratch_[i1] += f_third;
+            forces_scratch_[i2] += f_third;
         }
 
         // 3. Symplectic prediction
@@ -183,7 +206,7 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
                 velocities_[i] = FVector::ZeroVector;
                 continue;
             }
-            velocities_[i] += forces[i] * (inv_masses_[i] * h);
+            velocities_[i] += forces_scratch_[i] * (inv_masses_[i] * h);
             velocities_[i] *= std::max(0.0, 1.0 - LinearDamping * h);
             positions_[i] += velocities_[i] * h;
         }
@@ -212,7 +235,7 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
                 if (w1 > 0.0) positions_[c.i1] += corr * w1;
             }
 
-            // 5. Sphere & static BVH collisions
+            // 5. Sphere, capsule, and static BVH collisions with Coulomb surface friction
             for (size_t i = 0; i < n; ++i) {
                 if (inv_masses_[i] <= 0.0) continue;
 
@@ -223,7 +246,9 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
                     if (d2 < min_r * min_r) {
                         double d = std::sqrt(std::max(d2, 1e-12));
                         FVector dir = (d > 1e-6) ? (diff / d) : FVector::UpVector;
+                        double pen = min_r - d;
                         positions_[i] = sc.center + dir * min_r;
+                        applyContactFriction(i, dir, pen);
                     }
                 }
 
@@ -240,7 +265,9 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
                     if (d2 < min_r * min_r) {
                         const double d = std::sqrt(std::max(d2, 1e-12));
                         const FVector dir = (d > 1e-6) ? (diff / d) : FVector::RightVector;
+                        const double pen = min_r - d;
                         positions_[i] = closest + dir * min_r;
+                        applyContactFriction(i, dir, pen);
                     }
                 }
 
@@ -251,7 +278,65 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
                         if (world->LineTraceSingle(prev_positions_[i], positions_[i],
                                                    0xFFFFFFFFu, kEmptySet, kEmptySet, rh) && rh.hit) {
                             FVector n_out = rh.impact_normal.GetSafeNormal(1e-8, FVector::UpVector);
-                            positions_[i] = rh.impact_point + n_out * ClothThickness;
+                            FVector target = rh.impact_point + n_out * ClothThickness;
+                            double pen = FVector::DotProduct(target - positions_[i], n_out);
+                            positions_[i] = target;
+                            applyContactFriction(i, n_out, std::max(pen, 0.0));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5b. O(N) Spatial-Hash Cloth Self-Collision Repulsion (non-adjacent cloth folds never clip through themselves!)
+        if (EnableSelfCollision && ClothThickness > 1e-3 && n >= 16u && grid_nx_ >= 2 && grid_ny_ >= 2) {
+            const double min_sep = ClothThickness * 1.85;
+            const double min_sep2 = min_sep * min_sep;
+            const double inv_cell = 1.0 / std::max(min_sep, 0.5);
+            auto cellHash = [](int cx, int cy, int cz) -> uint64_t {
+                uint64_t h0 = static_cast<uint64_t>(static_cast<uint32_t>(cx)) * 73856093ULL;
+                uint64_t h1 = static_cast<uint64_t>(static_cast<uint32_t>(cy)) * 19349663ULL;
+                uint64_t h2 = static_cast<uint64_t>(static_cast<uint32_t>(cz)) * 83492791ULL;
+                return h0 ^ h1 ^ h2;
+            };
+            std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
+            grid.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                const int cx = static_cast<int>(std::floor(positions_[i].X * inv_cell));
+                const int cy = static_cast<int>(std::floor(positions_[i].Y * inv_cell));
+                const int cz = static_cast<int>(std::floor(positions_[i].Z * inv_cell));
+                grid[cellHash(cx, cy, cz)].push_back(static_cast<uint32_t>(i));
+            }
+            for (size_t i = 0; i < n; ++i) {
+                if (inv_masses_[i] <= 0.0) continue;
+                const int ix = static_cast<int>(i) % grid_nx_;
+                const int iy = static_cast<int>(i) / grid_nx_;
+                const int cx = static_cast<int>(std::floor(positions_[i].X * inv_cell));
+                const int cy = static_cast<int>(std::floor(positions_[i].Y * inv_cell));
+                const int cz = static_cast<int>(std::floor(positions_[i].Z * inv_cell));
+                for (int dz = -1; dz <= 1; ++dz) {
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            auto it = grid.find(cellHash(cx + dx, cy + dy, cz + dz));
+                            if (it == grid.end()) continue;
+                            for (uint32_t j : it->second) {
+                                if (j <= i) continue;
+                                const int jx = static_cast<int>(j) % grid_nx_;
+                                const int jy = static_cast<int>(j) / grid_nx_;
+                                // Skip topologically adjacent structural/shear/bend neighbors
+                                if (std::abs(ix - jx) <= 2 && std::abs(iy - jy) <= 2) continue;
+                                const double w_sum = inv_masses_[i] + inv_masses_[j];
+                                if (w_sum <= 0.0) continue;
+                                const FVector diff = positions_[j] - positions_[i];
+                                const double d2 = diff.SizeSquared();
+                                if (d2 < min_sep2 && d2 > 1e-12) {
+                                    const double d = std::sqrt(d2);
+                                    const double pen = (min_sep - d) * 0.5;
+                                    const FVector corr = (diff / d) * (pen / w_sum);
+                                    positions_[i] -= corr * inv_masses_[i];
+                                    positions_[j] += corr * inv_masses_[j];
+                                }
+                            }
                         }
                     }
                 }

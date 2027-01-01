@@ -3792,6 +3792,30 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         computeDistAndShadowBounds(b, pc->bCastShadow, item);
     };
 
+    const bool rt_wants_offscreen_sim = ((aaa_flags & 64u) != 0u) && device_->SupportsRayTracingApi();
+    auto isOffscreenSimCasterNeeded = [&](const FBoxSphereBounds& b, bool bCastShadow) -> bool {
+        if (b.SphereRadius <= 0.0) return false;
+        const double cam_d2 = (b.Origin - cam_pos).SizeSquared();
+        if (frame.shadow_params[0] > 0.5f && bCastShadow) {
+            const double srad = static_cast<double>(kCascadeHalfExtents[2]) + b.SphereRadius;
+            if (cam_d2 <= 3500.0 * 3500.0 ||
+                (b.SphereRadius >= 40.0 && cam_d2 <= 10000.0 * 10000.0) ||
+                ((b.Origin - far_shadow_center).SizeSquared() <= srad * srad)) {
+                return true;
+            }
+            for (uint32_t psi = 0; psi < active_pt_shadow_count; ++psi) {
+                const double prad = static_cast<double>(active_pt_shadow_spheres[psi].radius) + b.SphereRadius;
+                if ((b.Origin - active_pt_shadow_spheres[psi].pos).SizeSquared() <= prad * prad) {
+                    return true;
+                }
+            }
+        }
+        if (rt_wants_offscreen_sim && cam_d2 <= 6000.0 * 6000.0) {
+            return true;
+        }
+        return false;
+    };
+
     // Parallel prewarm all unique master custom materials on Frame 1 across all CPU cores (DDC-cached .metallib!)
     if (profile_frame1) {
         const double t_pw0 = FPlatformTime::Seconds();
@@ -3807,7 +3831,14 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
         if (!IsSceneComponentEffectivelyVisible(pc)) continue;
 
-        if (!pc->bBoundsValid) pc->UpdateBounds();
+        if (!pc->bBoundsValid) {
+            // Issue #141: Avoid triggering GPU->CPU readback via UpdateBounds() before conservative frustum/shadow culling.
+            const auto* cloth_nb = (pc->PrimitiveKind == EPrimitiveKind::ProceduralMesh) ? Cast<UVioClothComponent>(pc) : nullptr;
+            const auto* groom_nb = (pc->PrimitiveKind == EPrimitiveKind::Groom) ? static_cast<const UVioGroomComponent*>(pc) : nullptr;
+            if (!(cloth_nb && cloth_nb->bGpuStatePendingSync) && !(groom_nb && groom_nb->bGpuStatePendingSync)) {
+                pc->UpdateBounds();
+            }
+        }
         const size_t draw_start_idx = draws.size();
         const Uuid7 owner_actor_id = pc->GetOwner() ? pc->GetOwner()->ObjectId : pc->ObjectId;
         uint32_t actor_pick = 0u;
@@ -3827,14 +3858,29 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 if (auto* lc = Cast<ULandscapeComponent>(pc)) {
                     lc->RebuildLodForCamera(cam_pos);
                 }
-                // Issue #136: Renderer is strictly read-only wrt cloth simulation time; sync dirty GPU pose ONCE per tick revision.
+                bool cloth_offscreen_caster = false;
                 if (auto* cloth = Cast<UVioClothComponent>(pc)) {
+                    // Issue #136 & #141: Evaluate conservative motion bounds WITHOUT GPU->CPU readback before syncing.
+                    const FBoxSphereBounds test_bounds = cloth->bGpuStatePendingSync
+                        ? cloth->GetConservativeBoundsNoGpuSync()
+                        : (pc->bBoundsValid ? pc->Bounds : cloth->GetConservativeBoundsNoGpuSync());
+                    const bool in_view_cons = !(test_bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, test_bounds));
+                    const bool need_offscreen = !in_view_cons && isOffscreenSimCasterNeeded(test_bounds, pc->bCastShadow);
+                    if (!in_view_cons && !need_offscreen) {
+                        draws_culled++;
+                        break;
+                    }
                     if (cloth->bGpuStatePendingSync || cloth->SimStepRevision != cloth->LastMeshSyncRevision) {
                         cloth->SyncMeshSectionFromSim();
                         cloth->UpdateBounds();
                     }
-                }
-                if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, pc->Bounds)) {
+                    const bool in_view_exact = !(pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, pc->Bounds));
+                    cloth_offscreen_caster = !in_view_exact && isOffscreenSimCasterNeeded(pc->Bounds, pc->bCastShadow);
+                    if (!in_view_exact && !cloth_offscreen_caster) {
+                        draws_culled++;
+                        break;
+                    }
+                } else if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, pc->Bounds)) {
                     draws_culled++;
                     break;
                 }
@@ -3859,7 +3905,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     FBoxSphereBounds sec_bounds = sec->SectionLocalBox.IsValid
                         ? TransformLocalBoxToBounds(sec->SectionLocalBox, compXf)
                         : (pc->bBoundsValid ? pc->Bounds : FBoxSphereBounds(pc->GetComponentLocation(), FVector(500.0), 500.0));
-                    if (sec->SectionLocalBox.IsValid && (!IsBoundsInFrustum(frustum, sec_bounds) || isTooSmallOnScreen(sec_bounds))) {
+                    if (!cloth_offscreen_caster && sec->SectionLocalBox.IsValid && (!IsBoundsInFrustum(frustum, sec_bounds) || isTooSmallOnScreen(sec_bounds))) {
                         draws_culled++;
                         continue;
                     }
@@ -5022,13 +5068,23 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
 
             case EPrimitiveKind::Groom: {
                 auto* gc = static_cast<UVioGroomComponent*>(pc);
-                // Issue #136: Renderer is strictly read-only wrt groom simulation time; sync pending GPU pose & bounds without stepping.
+                // Issue #136 & #141: Test conservative root+length bounds WITHOUT GPU->CPU readback before syncing.
+                const FBoxSphereBounds test_bounds = gc->bGpuStatePendingSync
+                    ? gc->GetConservativeBoundsNoGpuSync()
+                    : (pc->bBoundsValid ? pc->Bounds : gc->GetConservativeBoundsNoGpuSync());
+                const bool in_view_cons = !(test_bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, test_bounds));
+                const bool need_offscreen = !in_view_cons && isOffscreenSimCasterNeeded(test_bounds, pc->bCastShadow);
+                if (!in_view_cons && !need_offscreen) {
+                    draws_culled++;
+                    break;
+                }
                 if (gc->bGpuStatePendingSync || gc->SimStepRevision != gc->LastMeshSyncRevision) {
                     gc->SyncFromGpuIfNeeded();
                     gc->UpdateBounds();
                     gc->LastMeshSyncRevision = gc->SimStepRevision;
                 }
-                if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, pc->Bounds)) {
+                const bool in_view_exact = !(pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, pc->Bounds));
+                if (!in_view_exact && !isOffscreenSimCasterNeeded(pc->Bounds, pc->bCastShadow)) {
                     draws_culled++;
                     break;
                 }
@@ -5346,20 +5402,36 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             default:
                 break;
         }
-        // Stamp per-object previous model matrix (motion vectors) & semantic Actor UUID pick ID
+        // Stamp per-object previous model matrix (motion vectors) & semantic Actor UUID pick ID.
+        // Only flag has_prev_model when the primitive actually moved since the previous frame or is
+        // a deforming mesh, so large static scenes avoid rasterizing static geometry into the
+        // per-object motion-vector pass (TAA/upscalers reproject static depth analytically).
         if (draws.size() > draw_start_idx) {
             auto prev_it = cs.prev_comp_models.find(pc->ObjectId);
             const bool had_prev = (prev_it != cs.prev_comp_models.end());
-            const GpuMat4 prev_m = had_prev ? prev_it->second : draws[draw_start_idx].uniforms.model;
+            const GpuMat4& cur_m = draws[draw_start_idx].uniforms.model;
+            const GpuMat4 prev_m = had_prev ? prev_it->second : cur_m;
+            bool transform_moved = false;
+            if (had_prev) {
+                for (int k = 0; k < 16; ++k) {
+                    if (std::fabs(prev_m.m[k] - cur_m.m[k]) > 1e-6f) {
+                        transform_moved = true;
+                        break;
+                    }
+                }
+            }
+            const bool is_deforming = (pc->PrimitiveKind == EPrimitiveKind::SkinnedMesh) ||
+                                      (pc->PrimitiveKind == EPrimitiveKind::Groom);
+            const bool has_object_motion = transform_moved || is_deforming;
             for (size_t di = draw_start_idx; di < draws.size(); ++di) {
                 draws[di].actor_pick_id = actor_pick;
                 draws[di].prev_model = had_prev ? prev_m : draws[di].uniforms.model;
-                draws[di].has_prev_model = true;
+                draws[di].has_prev_model = has_object_motion || draws[di].has_skinned_prev_pos;
             }
             if (had_prev) {
-                prev_it->second = draws[draw_start_idx].uniforms.model;
+                prev_it->second = cur_m;
             } else {
-                cs.prev_comp_models.emplace(pc->ObjectId, draws[draw_start_idx].uniforms.model);
+                cs.prev_comp_models.emplace(pc->ObjectId, cur_m);
             }
         }
     }

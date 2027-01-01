@@ -461,20 +461,88 @@ struct FTransform;
 struct FVector2f {
     float X = 0.f, Y = 0.f;
     FVector2f() = default;
+    explicit FVector2f(float InF) : X(InF), Y(InF) {}
     FVector2f(float InX, float InY) : X(InX), Y(InY) {}
+
+    FVector2f operator+(const FVector2f& O) const { return {X + O.X, Y + O.Y}; }
+    FVector2f operator-(const FVector2f& O) const { return {X - O.X, Y - O.Y}; }
+    FVector2f operator-() const { return {-X, -Y}; }
+    FVector2f operator*(float S) const { return {X * S, Y * S}; }
+    FVector2f operator*(const FVector2f& O) const { return {X * O.X, Y * O.Y}; }
+    FVector2f operator/(float S) const { return {X / S, Y / S}; }
+    FVector2f& operator+=(const FVector2f& O) { X += O.X; Y += O.Y; return *this; }
+    FVector2f& operator-=(const FVector2f& O) { X -= O.X; Y -= O.Y; return *this; }
+    FVector2f& operator*=(float S) { X *= S; Y *= S; return *this; }
+    FVector2f& operator/=(float S) { X /= S; Y /= S; return *this; }
+    bool operator==(const FVector2f& O) const { return X == O.X && Y == O.Y; }
+    bool operator!=(const FVector2f& O) const { return !(*this == O); }
+    float SizeSquared() const { return X * X + Y * Y; }
+    float Size() const { return std::sqrt(SizeSquared()); }
+    static float DotProduct(const FVector2f& A, const FVector2f& B) { return A.X * B.X + A.Y * B.Y; }
 };
+inline FVector2f operator*(float S, const FVector2f& V) { return {V.X * S, V.Y * S}; }
+static_assert(sizeof(FVector2f) == 8, "FVector2f must remain tightly packed (8 bytes)");
 
 struct FVector3f {
     float X = 0.f, Y = 0.f, Z = 0.f;
     FVector3f() = default;
+    explicit FVector3f(float InF) : X(InF), Y(InF), Z(InF) {}
     FVector3f(float InX, float InY, float InZ) : X(InX), Y(InY), Z(InZ) {}
+
+    FVector3f operator+(const FVector3f& O) const { return {X + O.X, Y + O.Y, Z + O.Z}; }
+    FVector3f operator-(const FVector3f& O) const { return {X - O.X, Y - O.Y, Z - O.Z}; }
+    FVector3f operator-() const { return {-X, -Y, -Z}; }
+    FVector3f operator*(float S) const { return {X * S, Y * S, Z * S}; }
+    FVector3f operator*(const FVector3f& O) const { return {X * O.X, Y * O.Y, Z * O.Z}; }
+    FVector3f operator/(float S) const { return {X / S, Y / S, Z / S}; }
+    FVector3f& operator+=(const FVector3f& O) { X += O.X; Y += O.Y; Z += O.Z; return *this; }
+    FVector3f& operator-=(const FVector3f& O) { X -= O.X; Y -= O.Y; Z -= O.Z; return *this; }
+    FVector3f& operator*=(float S) { X *= S; Y *= S; Z *= S; return *this; }
+    FVector3f& operator/=(float S) { X /= S; Y /= S; Z /= S; return *this; }
+    bool operator==(const FVector3f& O) const { return X == O.X && Y == O.Y && Z == O.Z; }
+    bool operator!=(const FVector3f& O) const { return !(*this == O); }
+    float SizeSquared() const { return X * X + Y * Y + Z * Z; }
+    float Size() const { return std::sqrt(SizeSquared()); }
+    FVector3f GetSafeNormal(float Tolerance = 1e-6f) const {
+        const float sq = SizeSquared();
+        if (sq <= Tolerance * Tolerance) return {0.f, 0.f, 0.f};
+        const float inv = 1.f / std::sqrt(sq);
+        return {X * inv, Y * inv, Z * inv};
+    }
+    static float DotProduct(const FVector3f& A, const FVector3f& B) { return A.X * B.X + A.Y * B.Y + A.Z * B.Z; }
+    static FVector3f CrossProduct(const FVector3f& A, const FVector3f& B) {
+        return {A.Y * B.Z - A.Z * B.Y, A.Z * B.X - A.X * B.Z, A.X * B.Y - A.Y * B.X};
+    }
 };
+inline FVector3f operator*(float S, const FVector3f& V) { return {V.X * S, V.Y * S, V.Z * S}; }
+static_assert(sizeof(FVector3f) == 12, "FVector3f must remain tightly packed (12 bytes)");
 
 struct FVector4f {
     float X = 0.f, Y = 0.f, Z = 0.f, W = 0.f;
     FVector4f() = default;
+    explicit FVector4f(float InF) : X(InF), Y(InF), Z(InF), W(InF) {}
     FVector4f(float InX, float InY, float InZ, float InW) : X(InX), Y(InY), Z(InZ), W(InW) {}
+
+    FVector4f operator+(const FVector4f& O) const { return {X + O.X, Y + O.Y, Z + O.Z, W + O.W}; }
+    FVector4f operator-(const FVector4f& O) const { return {X - O.X, Y - O.Y, Z - O.Z, W - O.W}; }
+    FVector4f operator-() const { return {-X, -Y, -Z, -W}; }
+    FVector4f operator*(float S) const { return {X * S, Y * S, Z * S, W * S}; }
+    FVector4f operator*(const FVector4f& O) const { return {X * O.X, Y * O.Y, Z * O.Z, W * O.W}; }
+    FVector4f operator/(float S) const { return {X / S, Y / S, Z / S, W / S}; }
+    FVector4f& operator+=(const FVector4f& O) { X += O.X; Y += O.Y; Z += O.Z; W += O.W; return *this; }
+    FVector4f& operator-=(const FVector4f& O) { X -= O.X; Y -= O.Y; Z -= O.Z; W -= O.W; return *this; }
+    FVector4f& operator*=(float S) { X *= S; Y *= S; Z *= S; W *= S; return *this; }
+    FVector4f& operator/=(float S) { X /= S; Y /= S; Z /= S; W /= S; return *this; }
+    bool operator==(const FVector4f& O) const { return X == O.X && Y == O.Y && Z == O.Z && W == O.W; }
+    bool operator!=(const FVector4f& O) const { return !(*this == O); }
+    float SizeSquared() const { return X * X + Y * Y + Z * Z + W * W; }
+    float Size() const { return std::sqrt(SizeSquared()); }
+    static float DotProduct(const FVector4f& A, const FVector4f& B) {
+        return A.X * B.X + A.Y * B.Y + A.Z * B.Z + A.W * B.W;
+    }
 };
+inline FVector4f operator*(float S, const FVector4f& V) { return {V.X * S, V.Y * S, V.Z * S, V.W * S}; }
+static_assert(sizeof(FVector4f) == 16, "FVector4f must remain tightly packed (16 bytes)");
 
 struct FVector2D {
     double X = 0.0, Y = 0.0;

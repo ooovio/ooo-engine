@@ -269,6 +269,46 @@ static inline float3 ComputeIntrinsicRtReceiverResponse(float3 albedo, float met
     return clamp(mix(recv_dielectric, recv_conductor, clamp(metallic, 0.0f, 1.0f)), float3(0.0f), float3(1.0f));
 }
 
+// Physical decoupled RT receiver packing in compact 16-bit RG8Unorm (R5G5B5 sqrt-reflectance + 1-bit conductor flag):
+// - Dielectric (M=0): pure linear diffuse receiver response (1 - F_ibl) * (1 - metallic) * albedo * ao_recv;
+//   glossy dielectric specular Fresnel is reconstructed physically from (N, V, rough) with F0=0.04 (zero diffuse tinting!).
+// - Conductor  (M=1): exact metallic split-sum reflectance F0 * brdf.x + F90 * brdf.y (exact 0 for black conductors!).
+static inline float2 PackRtReceiverRG8(float3 linear_recv, bool is_conductor) {
+    float3 s = sqrt(clamp(linear_recv, float3(0.0f), float3(1.0f)));
+    uint r5 = min(31u, uint(round(s.r * 31.0f)));
+    uint g5 = min(31u, uint(round(s.g * 31.0f)));
+    uint b5 = min(31u, uint(round(s.b * 31.0f)));
+    uint w16 = (r5 << 11u) | (g5 << 6u) | (b5 << 1u) | (is_conductor ? 1u : 0u);
+    return float2(float(w16 & 0xFFu) * (1.0f / 255.0f),
+                  float((w16 >> 8u) & 0xFFu) * (1.0f / 255.0f));
+}
+
+static inline float3 UnpackRtReceiverRG8(float2 rg, thread bool& out_is_conductor) {
+    uint lo = min(255u, uint(round(clamp(rg.x, 0.0f, 1.0f) * 255.0f)));
+    uint hi = min(255u, uint(round(clamp(rg.y, 0.0f, 1.0f) * 255.0f)));
+    uint w16 = lo | (hi << 8u);
+    out_is_conductor = ((w16 & 1u) != 0u);
+    float3 s = float3(float((w16 >> 11u) & 31u) * (1.0f / 31.0f),
+                      float((w16 >> 6u)  & 31u) * (1.0f / 31.0f),
+                      float((w16 >> 1u)  & 31u) * (1.0f / 31.0f));
+    return s * s;
+}
+
+static inline float2 ComputeAndPackRtReceiverRG8(float3 albedo, float metallic, float mat_ao, half2 brdf, half3 F_ibl) {
+    half3 albedo_h = half3(clamp(albedo, float3(0.0f), float3(1.0f)));
+    half metallic_h = half(clamp(metallic, 0.0f, 1.0f));
+    bool is_conductor = (metallic >= 0.5f);
+    if (is_conductor) {
+        half3 F0_h = mix(half3(0.04h), albedo_h, metallic_h);
+        half3 F90_spec = mix(half3(saturate(50.0h * F0_h.g)), F0_h, metallic_h);
+        float3 spec_resp = float3(F0_h * brdf.x + F90_spec * brdf.y);
+        return PackRtReceiverRG8(spec_resp, true);
+    }
+    half3 kD_ibl = (1.0h - F_ibl) * (1.0h - metallic_h);
+    float3 diff_resp = float3(kD_ibl) * clamp(albedo, float3(0.0f), float3(1.0f)) * mix(0.55f, 1.0f, clamp(mat_ao, 0.0f, 1.0f));
+    return PackRtReceiverRG8(diff_resp, false);
+}
+
 // Exact 3x3 cofactor/adjugate normal matrix (handles non-uniform scale & mirroring cleanly, Issue #65)
 static inline float3x3 ComputeNormalMatrix(float4x4 m, thread float& out_det_sign) {
     float3 c0 = m[0].xyz;
@@ -443,18 +483,27 @@ static inline float SampleVirtualShadowMap(depth2d<float> vsm_atlas,
         float ca = cos(ang), sa = sin(ang);
         const float2 pcf9[9] = {
             float2( 0.0f,  0.0f),
-            float2(-1.0f, -1.0f), float2( 0.0f, -1.0f), float2( 1.0f, -1.0f),
-            float2(-1.0f,  0.0f),                       float2( 1.0f,  0.0f),
-            float2(-1.0f,  1.0f), float2( 0.0f,  1.0f), float2( 1.0f,  1.0f)
+            float2(-1.0f, -1.0f), float2( 1.0f, -1.0f),
+            float2(-1.0f,  1.0f), float2( 1.0f,  1.0f),
+            float2( 0.0f, -1.0f), float2(-1.0f,  0.0f),
+            float2( 1.0f,  0.0f), float2( 0.0f,  1.0f)
         };
         float vis = 0.0f;
-        for (int i = 0; i < 9; ++i) {
+        for (int i = 0; i < 5; ++i) {
             float2 o = pcf9[i] * filter_r;
             float2 rot = float2(o.x * ca - o.y * sa, o.x * sa + o.y * ca);
             float2 tuv = clamp(atlas_uv + rot, tile_min, tile_max);
             vis += vsm_atlas.sample_compare(vsm_samp, tuv, z);
         }
         out_hit = true;
+        if (vis <= 0.001f) return 0.0f;
+        if (vis >= 4.999f) return 1.0f;
+        for (int i = 5; i < 9; ++i) {
+            float2 o = pcf9[i] * filter_r;
+            float2 rot = float2(o.x * ca - o.y * sa, o.x * sa + o.y * ca);
+            float2 tuv = clamp(atlas_uv + rot, tile_min, tile_max);
+            vis += vsm_atlas.sample_compare(vsm_samp, tuv, z);
+        }
         return vis * (1.0f / 9.0f);
     }
     return 1.0f;
@@ -500,16 +549,23 @@ static inline float SampleCascadeShadowPCF(depth2d_array<float> shadow_arr,
     float ca = cos(ang), sa = sin(ang);
     const float2 poisson[16] = {
         float2(-0.94201624f, -0.39906216f), float2( 0.94558609f, -0.76890725f),
+        float2(-0.81409955f,  0.91437590f), float2( 0.97484398f,  0.75648379f),
         float2(-0.09418410f, -0.92938870f), float2( 0.34495938f,  0.29387760f),
         float2(-0.91588581f,  0.45771432f), float2(-0.81544232f, -0.87912464f),
-        float2(-0.38277543f,  0.27676845f), float2( 0.97484398f,  0.75648379f),
-        float2( 0.44323325f, -0.97511554f), float2( 0.53742981f, -0.47373420f),
-        float2(-0.26496911f, -0.41893023f), float2( 0.79197514f,  0.19090188f),
-        float2(-0.24188840f,  0.99706507f), float2(-0.81409955f,  0.91437590f),
+        float2(-0.38277543f,  0.27676845f), float2( 0.44323325f, -0.97511554f),
+        float2( 0.53742981f, -0.47373420f), float2(-0.26496911f, -0.41893023f),
+        float2( 0.79197514f,  0.19090188f), float2(-0.24188840f,  0.99706507f),
         float2( 0.19984126f,  0.78641367f), float2( 0.14383161f, -0.14100790f)
     };
     float vis = 0.0f;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 4; ++i) {
+        float2 p = poisson[i];
+        float2 rot = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+        vis += shadow_arr.sample_compare(shadow_samp, uv + rot * radius, cidx, z);
+    }
+    if (vis <= 0.001f) return 0.0f;
+    if (vis >= 3.999f) return 1.0f;
+    for (int i = 4; i < 16; ++i) {
         float2 p = poisson[i];
         float2 rot = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
         vis += shadow_arr.sample_compare(shadow_samp, uv + rot * radius, cidx, z);

@@ -131,8 +131,10 @@ public:
 
 private:
     void InitPhillipsSpectrum();
+    static void Fft1DInPlace(float* re, float* im, size_t n, bool inverse);
     static void Fft1D(std::vector<float>& re, std::vector<float>& im, bool inverse);
-    static void Fft2D(int n, std::vector<float>& re, std::vector<float>& im, bool inverse);
+    static void Fft2D(int n, std::vector<float>& re, std::vector<float>& im, bool inverse,
+                      std::vector<float>& col_re, std::vector<float>& col_im);
 
     Uuid7 ocean_id_;
     FVioOceanFftConfig cfg_;
@@ -150,6 +152,12 @@ private:
     std::vector<float> grad_x_;
     std::vector<float> grad_y_;
     std::vector<float> foam_;
+
+    // Pre-allocated scratch buffers for zero-allocation packed complex 2D FFT (3x FFT instead of 5x!)
+    std::vector<float> fft_h_re_, fft_h_im_;
+    std::vector<float> fft_dxy_re_, fft_dxy_im_;
+    std::vector<float> fft_sxy_re_, fft_sxy_im_;
+    std::vector<float> fft_col_re_, fft_col_im_;
 };
 
 // ============================================================================

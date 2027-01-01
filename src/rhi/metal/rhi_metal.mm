@@ -908,6 +908,24 @@ public:
                 brdf_lut_baked_ = false;
                 sky_ibl_valid_ = false;
                 sky_ibl_frame_ = 0;
+
+                MTLTextureDescriptor* dcd = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                                  size:1
+                                                                                             mipmapped:NO];
+                dcd.usage = MTLTextureUsageShaderRead;
+                dcd.storageMode = MTLStorageModeShared;
+                dummy_sky_cubemap_ = [device_ newTextureWithDescriptor:dcd];
+                if (dummy_sky_cubemap_) {
+                    const uint16_t one_half[4] = {0x3C00u, 0x3C00u, 0x3C00u, 0x3C00u}; // (1,1,1,1) fp16
+                    for (NSUInteger sl = 0; sl < 6; ++sl) {
+                        [dummy_sky_cubemap_ replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                                              mipmapLevel:0
+                                                    slice:sl
+                                                withBytes:one_half
+                                              bytesPerRow:sizeof(one_half)
+                                            bytesPerImage:sizeof(one_half)];
+                    }
+                }
             }
 
             // Issue #72: 3D Froxel Volumetric Fog textures are lazily allocated on first use; allocate tiny 1x1x1 dummy now
@@ -1214,6 +1232,7 @@ public:
             indirect_encode_arg_buf_phase2_ = nil;
             indirect_vis_cnt_buf_ = nil;
             pbr_indirect_opaque_pso_ = nil;
+            pbr_indirect_masked_pso_ = nil;
             indirect_encode_pbr_pso_ = nil;
             indirect_encode_pbr_phase2_pso_ = nil;
             rvt_feedback_buf_ = nil;
@@ -1313,7 +1332,12 @@ public:
             point_shadow_cube_tex_ = nil;
             dummy_point_shadow_cube_tex_ = nil;
             csm_cache_valid_[0] = csm_cache_valid_[1] = csm_cache_valid_[2] = false;
-            point_shadow_cache_valid_ = false;
+            csm_cache_sig_[0] = csm_cache_sig_[1] = csm_cache_sig_[2] = 0;
+            csm_small_cache_sig_[0] = csm_small_cache_sig_[1] = csm_small_cache_sig_[2] = 0;
+            for (int ps = 0; ps < 4; ++ps) {
+                point_shadow_slot_valid_[ps] = false;
+                point_shadow_slot_sig_[ps] = 0;
+            }
             point_shadow_gpu_bytes_ = 0;
             for (int b = 0; b < 4; ++b) probe_sh_tex_[b] = nil;
             dummy_probe_sh0_tex_ = nil;
@@ -1336,6 +1360,11 @@ public:
             froxel_accum_tex_ = nil;
             dummy_froxel_tex_ = nil;
             rt_out_tex_ = nil;
+            rt_refl_ao_raw_tex_ = nil;
+            rt_refl_ao_hist_[0] = nil;
+            rt_refl_ao_hist_[1] = nil;
+            rt_refl_ao_idx_ = 0;
+            rt_refl_ao_initialized_ = false;
             rt_target_gpu_bytes_ = 0u;
             last_rt_pass_enabled_ = false;
             last_rt_internal_w_ = 0u;
@@ -1390,6 +1419,7 @@ public:
             white_tex_ = nil;
             font_tex_ = nil;
             sky_ibl_cubemap_ = nil;
+            dummy_sky_cubemap_ = nil;
             sky_ibl_mip0_cube_view_ = nil;
             for (int m = 0; m < 5; ++m) sky_ibl_mip_views_[m] = nil;
             brdf_lut_tex_ = nil;
@@ -1413,6 +1443,9 @@ public:
             froxel_integrate_pso_ = nil;
             rt_trace_pso_ = nil;
             rt_multi_bounce_pso_ = nil;
+            rt_diffuse_gi_pso_ = nil;
+            rt_refl_ao_pso_ = nil;
+            rt_refl_ao_denoise_pso_ = nil;
             rt_diag_trace_pso_ = nil;
             rt_diag_multi_bounce_pso_ = nil;
             rt_diag_library_ = nil;
@@ -1448,6 +1481,7 @@ public:
             object_vel_pick_pso_ = nil;
             object_vel_pick_instanced_pso_ = nil;
             meshlet_pbr_pso_ = nil;
+            meshlet_pbr_masked_pso_ = nil;
             depth_opaque_ = nil;
             depth_readonly_ = nil;
             depth_none_ = nil;
@@ -1480,13 +1514,17 @@ public:
             point_shadow_masked_pso_ = nil;
             point_shadow_masked_instanced_pso_ = nil;
             pbr_opaque_pso_ = nil;
+            pbr_masked_pso_ = nil;
             pbr_translucent_pso_ = nil;
             pbr_instanced_opaque_pso_ = nil;
+            pbr_instanced_masked_pso_ = nil;
             pbr_instanced_translucent_pso_ = nil;
             decal_pso_ = nil;
             gtao_pso_ = nil;
             gtao_blur_pso_ = nil;
             viogi_pso_ = nil;
+            viogi_compute_pso_ = nil;
+            viogi_rt_compute_pso_ = nil;
             bloom_thresh_pso_ = nil;
             bloom_down_pso_ = nil;
             bloom_up_pso_ = nil;
@@ -1942,14 +1980,16 @@ public:
     }
 
     void SetRayTracingDiagnosticsEnabled(bool enabled) override {
+        const bool prev = rt_diag_enabled_;
         if (!enabled) {
             rt_diag_enabled_ = false;
-            return;
-        }
-        if (EnsureRtDiagPipelines()) {
+        } else if (EnsureRtDiagPipelines()) {
             rt_diag_enabled_ = true;
         } else {
             rt_diag_enabled_ = false;
+        }
+        if (rt_diag_enabled_ != prev) {
+            ReleaseRtTargets();
         }
     }
 
@@ -1970,6 +2010,10 @@ public:
 
     id<MTLBuffer> EnsureRtScratchBuffer(NSUInteger min_bytes) {
         const NSUInteger need = std::max<NSUInteger>(min_bytes, 65536u);
+        if (need > 4u * 1024u * 1024u) {
+            // One-shot large BLAS/TLAS build scratch: let Metal release it as soon as the build CB completes!
+            return [device_ newBufferWithLength:need options:MTLResourceStorageModePrivate];
+        }
         if (!rt_scratch_buf_ || rt_scratch_buf_.length < need) {
             rt_scratch_buf_ = [device_ newBufferWithLength:need options:MTLResourceStorageModePrivate];
         }
@@ -4165,46 +4209,53 @@ public:
             }
             markPass("VirtualShadowMaps", tp);
 
-            // Compute lightweight shadow-caster signature for static shadow map caching (Issue #133: includes deformation, revision, and instances)
-            uint64_t shadow_caster_sig = 14695981039346656037ULL ^ static_cast<uint64_t>(mesh_cache_.size());
-            {
-                auto mixU64 = [&](uint64_t v) {
-                    shadow_caster_sig ^= v;
-                    shadow_caster_sig *= 1099511628211ULL;
-                };
-                for (const auto& item : draws) {
-                    if (item.translucent || !item.cast_shadow || !item.in_shadow_range) continue;
-                    mixU64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.mesh_id)));
-                    mixU64(item.geometry_revision);
-                    mixU64((static_cast<uint64_t>(item.first_index) << 32) | item.index_count);
-                    if (CachedMeshBuffers* mb = ResolveMesh(item)) {
-                        mixU64(mb->deform_revision);
-                        mixU64(mb->bound_asset_revision);
-                        mixU64((static_cast<uint64_t>(mb->vcount) << 32) | mb->icount);
-                    }
-                    uint64_t mwords[8];
-                    std::memcpy(mwords, item.uniforms.model.m, sizeof(mwords));
-                    for (int w = 0; w < 8; ++w) mixU64(mwords[w]);
-                    uint32_t clip_bits = 0;
-                    std::memcpy(&clip_bits, &item.opacity_mask_clip, sizeof(clip_bits));
-                    mixU64((static_cast<uint64_t>(item.masked ? 1u : 0u) << 32) | clip_bits);
-                    if (item.masked) {
-                        mixU64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.texture_id)));
-                        mixU64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.custom_texture_ids[0])));
-                    }
-                    mixU64(static_cast<uint64_t>(item.instance_count));
-                    if (item.instance_models != nullptr && item.instance_count > 1) {
-                        for (uint32_t ii = 0; ii < item.instance_count; ++ii) {
-                            uint64_t imw[8];
-                            std::memcpy(imw, item.instance_models[ii].m, sizeof(imw));
-                            for (int w = 0; w < 8; ++w) mixU64(imw[w]);
-                        }
-                    }
+            // Order-independent, deduplicated per-caster 64-bit hash (immune to camera-distance sort & multi-section split/collapse;
+            // preserves Issue #133 deformation/asset-swap/index-range/instance invalidation)
+            auto splitMix64 = [](uint64_t x) -> uint64_t {
+                x += 0x9e3779b97f4a7c15ULL;
+                x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+                return x ^ (x >> 31);
+            };
+            auto hashShadowCasterItem = [&](const RenderDrawItem& item) -> uint64_t {
+                uint64_t h = splitMix64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.mesh_id)) ^
+                                        (static_cast<uint64_t>(item.geometry_revision) * 0x9e3779b97f4a7c15ULL));
+                h = splitMix64(h ^ ((static_cast<uint64_t>(item.first_index) << 32) | item.index_count));
+                if (CachedMeshBuffers* mb = ResolveMesh(item)) {
+                    h = splitMix64(h ^ mb->deform_revision);
+                    h = splitMix64(h ^ mb->bound_asset_revision);
+                    h = splitMix64(h ^ ((static_cast<uint64_t>(mb->vcount) << 32) | mb->icount));
                 }
-            }
+                uint64_t mwords[8];
+                std::memcpy(mwords, item.uniforms.model.m, sizeof(mwords));
+                for (int w = 0; w < 8; ++w) h = splitMix64(h ^ mwords[w]);
+                uint32_t clip_bits = 0;
+                std::memcpy(&clip_bits, &item.opacity_mask_clip, sizeof(clip_bits));
+                h = splitMix64(h ^ ((static_cast<uint64_t>(item.masked ? 1u : 0u) << 32) | clip_bits));
+                if (item.masked) {
+                    h = splitMix64(h ^ static_cast<uint64_t>(std::hash<Uuid7>{}(item.texture_id)));
+                    h = splitMix64(h ^ static_cast<uint64_t>(std::hash<Uuid7>{}(item.custom_texture_ids[0])));
+                }
+                h = splitMix64(h ^ static_cast<uint64_t>(item.instance_count));
+                if (item.instance_models != nullptr && item.instance_count > 1u) {
+                    uint64_t ixor = 0u, isum = 0u;
+                    for (uint32_t ii = 0u; ii < item.instance_count; ++ii) {
+                        uint64_t iw[8];
+                        std::memcpy(iw, item.instance_models[ii].m, sizeof(iw));
+                        uint64_t ih = splitMix64(static_cast<uint64_t>(ii));
+                        for (int w = 0; w < 8; ++w) ih = splitMix64(ih ^ iw[w]);
+                        ixor ^= ih;
+                        isum += ih;
+                    }
+                    h = splitMix64(h ^ ixor ^ (isum * 0x9e3779b97f4a7c15ULL));
+                }
+                return h;
+            };
+            dedup_caster_keys_.reserve(draws.size());
+            const bool has_skinned_casters = !skin_dispatches.empty();
 
             // Pass 1: 3-Cascade 2048x2048 Directional Sun Shadow Map Depth Passes
-            // Issues #65/#70: Frustum culling (skip ortho near plane) + caching + PSO/mesh sorting + hardware instancing
+            // Commutative deduplicated per-cascade caching + 5-plane ortho culling + PSO/mesh sorting + instancing
             tp = beginPassTiming();
             if (frame.shadow_params[0] > 0.5f && shadow_depth_tex_ && shadow_pso_) {
                 auto sphereInsideOrthoCsm = [](const float planes[6][4], const float origin[3], float radius) -> bool {
@@ -4216,9 +4267,22 @@ public:
                     }
                     return true;
                 };
+                const bool force_all_csm = (draws.size() <= 64u) || has_skinned_casters;
+                bool cam_stationary = true;
+                for (int k = 0; k < 16; ++k) {
+                    if (std::fabs(frame.view_proj.m[k] - frame.prev_view_proj.m[k]) > 1e-5f) {
+                        cam_stationary = false;
+                        break;
+                    }
+                }
                 const uint32_t start_cidx = vsm_covers_near_cascades ? 2u : 0u;
                 for (uint32_t cidx = start_cidx; cidx < 3u; ++cidx) {
-                    bool vp_same = csm_cache_valid_[cidx] && (csm_cache_sig_[cidx] == shadow_caster_sig);
+                    float cascade_planes[6][4];
+                    ExtractFrustumPlanesFromVP(frame.cascade_view_proj[cidx], cascade_planes);
+                    const float min_offscreen_r = (cidx == 0u) ? 15.f : ((cidx == 1u) ? 40.f : 120.f);
+                    const float max_dist_sq = (cidx == 0u) ? (12000.f * 12000.f) : ((cidx == 1u) ? (24000.f * 24000.f) : (60000.f * 60000.f));
+
+                    bool vp_same = !force_all_csm && csm_cache_valid_[cidx];
                     if (vp_same) {
                         for (int k = 0; k < 16; ++k) {
                             if (std::fabs(frame.cascade_view_proj[cidx].m[k] - csm_cache_vp_[cidx].m[k]) > 1e-5f) {
@@ -4227,10 +4291,49 @@ public:
                             }
                         }
                     }
-                    if (vp_same) continue;
-                    float cascade_planes[6][4];
-                    ExtractFrustumPlanesFromVP(frame.cascade_view_proj[cidx], cascade_planes);
-                    const float max_dist_sq = (cidx == 0u) ? (12000.f * 12000.f) : ((cidx == 1u) ? (24000.f * 24000.f) : (60000.f * 60000.f));
+
+                    // Order-independent deduplicated signature over casters drawn into this cascade.
+                    // Small props (< min_offscreen_r) are tracked in a separate signature invalidated when
+                    // the camera is stationary or a small prop moved, so spawning/destroying small props
+                    // always updates shadows while camera rotation never thrashes the cache on frustum edges.
+                    uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
+                    uint64_t sxor_acc = 0u, ssum_acc = 0u, scnt_acc = 0u;
+                    bool any_moved_in_cascade = false;
+                    dedup_caster_keys_.clear();
+                    if (cam_stationary) dedup_small_keys_.clear();
+                    for (size_t di = 0; di < draws.size(); ++di) {
+                        const auto& item = draws[di];
+                        if (item.translucent || !item.cast_shadow || !item.in_shadow_range) continue;
+                        const bool isInst = (item.instance_models != nullptr && item.instance_count > 1 && slot.instance_ring_buf != nil);
+                        if (!isInst) {
+                            if (cidx < 2u && item.camera_dist_sq > max_dist_sq) continue;
+                            if (cidx == 1u && item.bound_radius > 0.f && item.bound_radius < 35.f && item.camera_dist_sq > (4000.f * 4000.f)) continue;
+                            if (cidx == 2u && item.bound_radius > 0.f && item.bound_radius < 120.f) continue;
+                            if (item.bound_radius > 0.f && !sphereInsideOrthoCsm(cascade_planes, item.bound_origin, item.bound_radius)) continue;
+                        }
+                        if (item.has_prev_model || item.has_skinned_prev_pos) any_moved_in_cascade = true;
+                        if (!isInst && item.bound_radius > 0.f && item.bound_radius < min_offscreen_r) {
+                            if (cam_stationary) {
+                                const uint64_t ch = hashShadowCasterItem(item);
+                                if (dedup_small_keys_.insert(ch).second) {
+                                    sxor_acc ^= ch;
+                                    ssum_acc += ch;
+                                    ++scnt_acc;
+                                }
+                            }
+                        } else {
+                            const uint64_t ch = hashShadowCasterItem(item);
+                            if (dedup_caster_keys_.insert(ch).second) {
+                                xor_acc ^= ch;
+                                sum_acc += ch;
+                                ++cnt_acc;
+                            }
+                        }
+                    }
+                    const uint64_t casc_sig = splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
+                    const uint64_t small_sig = splitMix64(sxor_acc ^ (ssum_acc * 0x9e3779b97f4a7c15ULL) ^ scnt_acc);
+                    const bool small_dirty = cam_stationary && (csm_small_cache_sig_[cidx] != small_sig);
+                    if (vp_same && !any_moved_in_cascade && !small_dirty && csm_cache_sig_[cidx] == casc_sig) continue;
 
                     shadow_list.clear();
                     for (size_t di = 0; di < draws.size(); ++di) {
@@ -4249,7 +4352,8 @@ public:
                     }
                     sortShadowList();
                     csm_cache_vp_[cidx] = frame.cascade_view_proj[cidx];
-                    csm_cache_sig_[cidx] = shadow_caster_sig;
+                    csm_cache_sig_[cidx] = casc_sig;
+                    csm_small_cache_sig_[cidx] = small_sig;
                     csm_cache_valid_[cidx] = true;
 
                     MTLRenderPassDescriptor* spd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -4388,47 +4492,68 @@ public:
             }
             markPass("ShadowLocalSpots", tp);
 
-            // Pass 1b2: Omnidirectional Point-Light Shadow Cubemaps (cached when lights & casters static)
+            // Pass 1b2: Omnidirectional Point-Light Shadow Cubemaps (per-slot commutative deduplicated caching!)
             tp = beginPassTiming();
             const uint32_t point_shadow_cnt = std::min<uint32_t>(
                 static_cast<uint32_t>(std::max(0.f, point_shadow_info_.near_far_cnt[2])), 4u);
             if (point_shadow_cnt > 0u && point_shadow_cube_tex_ && point_shadow_pso_) {
-                uint64_t pt_sig = shadow_caster_sig ^ (static_cast<uint64_t>(point_shadow_cnt) * 0x9e3779b97f4a7c15ULL);
-                for (uint32_t ps = 0; ps < point_shadow_cnt; ++ps) {
-                    uint32_t b[4];
-                    std::memcpy(b, point_shadow_info_.pos_radius[ps], sizeof(b));
-                    for (int k = 0; k < 4; ++k) {
-                        pt_sig ^= static_cast<uint64_t>(b[k]);
-                        pt_sig *= 1099511628211ULL;
-                    }
-                }
-                if (!point_shadow_cache_valid_ || pt_sig != point_shadow_cache_sig_) {
-                    point_shadow_cache_valid_ = true;
-                    point_shadow_cache_sig_ = pt_sig;
-                    for (uint32_t pslot = 0; pslot < point_shadow_cnt; ++pslot) {
+                const bool force_all_pt = (draws.size() <= 64u) || has_skinned_casters;
+                std::vector<uint32_t> slot_casters;
+                slot_casters.reserve(draws.size());
+                for (uint32_t pslot = 0; pslot < point_shadow_cnt; ++pslot) {
                     const float lpx = point_shadow_info_.pos_radius[pslot][0];
                     const float lpy = point_shadow_info_.pos_radius[pslot][1];
                     const float lpz = point_shadow_info_.pos_radius[pslot][2];
                     const float lrad = std::max(point_shadow_info_.pos_radius[pslot][3], 1.0f);
+
+                    bool pos_same = !force_all_pt && point_shadow_slot_valid_[pslot] &&
+                                    (std::memcmp(point_shadow_slot_pos_rad_[pslot], point_shadow_info_.pos_radius[pslot], sizeof(float) * 4u) == 0);
+                    uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
+                    bool any_moved = false;
+                    dedup_caster_keys_.clear();
+                    slot_casters.clear();
+                    for (size_t di = 0; di < draws.size(); ++di) {
+                        const auto& item = draws[di];
+                        if (item.translucent || !item.cast_shadow) continue;
+                        const bool isInst = (item.instance_models != nullptr && item.instance_count > 1 && slot.instance_ring_buf != nil);
+                        if (!isInst && !force_all_pt && item.bound_radius > 0.f && item.bound_radius < 15.f) continue;
+                        if (!isInst && item.bound_radius > 0.f) {
+                            const float dx = item.bound_origin[0] - lpx;
+                            const float dy = item.bound_origin[1] - lpy;
+                            const float dz = item.bound_origin[2] - lpz;
+                            const float rsum = lrad + item.bound_radius;
+                            if (dx * dx + dy * dy + dz * dz > rsum * rsum) continue;
+                        }
+                        if (item.has_prev_model || item.has_skinned_prev_pos) any_moved = true;
+                        const uint64_t ch = hashShadowCasterItem(item);
+                        if (dedup_caster_keys_.insert(ch).second) {
+                            xor_acc ^= ch;
+                            sum_acc += ch;
+                            ++cnt_acc;
+                        }
+                        slot_casters.push_back(static_cast<uint32_t>(di));
+                    }
+                    const uint64_t slot_sig = splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
+                    if (pos_same && !any_moved && point_shadow_slot_sig_[pslot] == slot_sig) continue;
+
+                    point_shadow_slot_valid_[pslot] = true;
+                    point_shadow_slot_sig_[pslot] = slot_sig;
+                    std::memcpy(point_shadow_slot_pos_rad_[pslot], point_shadow_info_.pos_radius[pslot], sizeof(float) * 4u);
+
                     for (uint32_t face = 0; face < 6u; ++face) {
                         float face_planes[6][4];
                         ExtractFrustumPlanesFromVP(point_shadow_mats_.face_vp[pslot][face], face_planes);
                         shadow_list.clear();
-                        for (size_t di = 0; di < draws.size(); ++di) {
+                        for (uint32_t di : slot_casters) {
                             const auto& item = draws[di];
-                            if (item.translucent || !item.cast_shadow) continue;
                             const bool isInst = (item.instance_models != nullptr && item.instance_count > 1 && slot.instance_ring_buf != nil);
-                            if (!isInst && item.bound_radius > 0.f) {
-                                const float dx = item.bound_origin[0] - lpx;
-                                const float dy = item.bound_origin[1] - lpy;
-                                const float dz = item.bound_origin[2] - lpz;
-                                const float rsum = lrad + item.bound_radius;
-                                if (dx * dx + dy * dy + dz * dz > rsum * rsum) continue;
-                                if (!IsSphereInsideFrustumPlanes(face_planes, item.bound_origin, item.bound_radius)) continue;
+                            if (!isInst && item.bound_radius > 0.f &&
+                                !IsSphereInsideFrustumPlanes(face_planes, item.bound_origin, item.bound_radius)) {
+                                continue;
                             }
                             CachedMeshBuffers* mb = ResolveMesh(item);
                             if (!mb || !mb->vbuf || !mb->ibuf) continue;
-                            shadow_list.push_back({static_cast<uint32_t>(di), mb, item.masked, isInst});
+                            shadow_list.push_back({di, mb, item.masked, isInst});
                         }
                         sortShadowList();
 
@@ -4485,7 +4610,6 @@ public:
                         }
                         [penc endEncoding];
                     }
-                    }
                 }
             }
             markPass("ShadowPointCubes", tp);
@@ -4525,6 +4649,20 @@ public:
             IndirectCullUniformsExGpu phase2_cull_u{};
             bool visbuf_ran = false;
             uint32_t frame_vb_total_meshlets = 0u;
+            std::vector<id<MTLResource>> rt_blas_res;
+            const bool rt_tlas_ready = (((aaa_flags & 64u) != 0u) && (rt_tlas_ != nil));
+            if (rt_tlas_ready) {
+                rt_blas_res.reserve(rt_blas_cache_.size());
+                for (const auto& [bid, blas] : rt_blas_cache_) {
+                    if (blas) rt_blas_res.push_back(blas);
+                }
+                if (!rt_instance_meta_buf_) {
+                    GpuRtInstanceMeta fallback_meta{};
+                    rt_instance_meta_buf_ = [device_ newBufferWithBytes:&fallback_meta
+                                                                 length:sizeof(GpuRtInstanceMeta)
+                                                                options:MTLResourceStorageModeShared];
+                }
+            }
 
             tp = beginPassTiming();
             {
@@ -4535,7 +4673,8 @@ public:
                                                      frame.view_proj.m[9] * frame.view_proj.m[9]);
                 const float proj_y_scale = std::max(0.1f, vp_y_row_len) * static_cast<float>(render_h_) * 0.5f;
                 const uint32_t rt_active_bit = (((aaa_flags & 64u) != 0u) && (rt_tlas_ != nil) && (rt_trace_pso_ != nil)) ? 1u : 0u;
-                uint32_t cluster_info_u[4] = {clustered_light_count_, static_cast<uint32_t>(render_w_), static_cast<uint32_t>(render_h_), rt_active_bit};
+                const uint32_t rt_decoupled_bit = (rt_active_bit != 0u && !rt_diag_enabled_ && (rt_refl_ao_pso_ != nil)) ? 2u : 0u;
+                uint32_t cluster_info_u[4] = {clustered_light_count_, static_cast<uint32_t>(render_w_), static_cast<uint32_t>(render_h_), rt_active_bit | rt_decoupled_bit};
                 id<MTLTexture> active_vsm_atlas = (vsm_u.params[0] != 0u && vsm_atlas_tex_) ? vsm_atlas_tex_ : dummy_vsm_atlas_tex_;
                 id<MTLTexture> active_point_shadow = (point_shadow_cnt > 0u && point_shadow_cube_tex_)
                     ? point_shadow_cube_tex_ : dummy_point_shadow_cube_tex_;
@@ -4748,6 +4887,7 @@ public:
                             id<MTLRenderPipelineState> pso = nil;
                             size_t draw_idx = 0;
                             bool is_custom = false;
+                            bool is_masked = false;
                         };
                         std::vector<PendingIndirectEntry> pending_entries;
                         pending_entries.reserve(draws.size());
@@ -4758,7 +4898,11 @@ public:
                             if (item.instance_models != nullptr && item.instance_count > 1) continue;
                             const Uuid7& ml_id_ind = item.meshlet_id.IsValid() ? item.meshlet_id : item.mesh_id;
                             if (item.use_meshlet_shader && meshlet_pbr_pso_ && meshlet_cache_.find(ml_id_ind) != meshlet_cache_.end()) continue;
-                            id<MTLRenderPipelineState> target_pso = pbr_indirect_opaque_pso_;
+                            const bool draw_needs_discard = item.masked || (item.uniforms.extra_params[0] > 0.0f) ||
+                                                            (item.uniforms.material_flags[2] > 3.5f) ||
+                                                            (item.uniforms.base_color[3] < 0.99f);
+                            id<MTLRenderPipelineState> target_pso = (draw_needs_discard && pbr_indirect_masked_pso_)
+                                ? pbr_indirect_masked_pso_ : pbr_indirect_opaque_pso_;
                             bool is_custom = false;
                             if (item.custom_shader_id.IsValid()) {
                                 std::lock_guard<std::mutex> lk(custom_pso_mutex_);
@@ -4776,11 +4920,13 @@ public:
                             uint32_t icount = (item.index_count > 0 && item.first_index + item.index_count <= mb->icount)
                                 ? item.index_count : mb->icount;
                             if (icount < 3u) continue;
-                            pending_entries.push_back({target_pso, di, is_custom});
+                            pending_entries.push_back({target_pso, di, is_custom, draw_needs_discard});
                         }
 
+                        // Sort non-masked HSR opaque PSOs strictly before masked PSOs so opaque depth occludes cutouts!
                         std::stable_sort(pending_entries.begin(), pending_entries.end(),
                                          [](const PendingIndirectEntry& a, const PendingIndirectEntry& b) {
+                                             if (a.is_masked != b.is_masked) return !a.is_masked;
                                              return (__bridge const void*)a.pso < (__bridge const void*)b.pso;
                                          });
 
@@ -4901,7 +5047,7 @@ public:
                             ensureSlotBuf(slot.indirect_occluded_buf, 16384u * sizeof(uint32_t), MTLResourceStorageModePrivate);
                             ensureSlotBuf(slot.indirect_occluded_cnt_buf, 4u * sizeof(uint32_t));
                             ensureSlotBuf(slot.phase2_dispatch_args_buf, 4u * sizeof(uint32_t));
-                            ensureSlotBuf(slot.hiz_refresh_args_buf, 4u * sizeof(uint32_t));
+                            ensureSlotBuf(slot.hiz_refresh_args_buf, 48u * sizeof(uint32_t));
                             ensureSlotBuf(slot.mpc_uniforms_buf, sizeof(GpuMpcUniforms));
                             std::memcpy([slot.mpc_uniforms_buf contents], &mpc_uniforms_, sizeof(GpuMpcUniforms));
 
@@ -4954,12 +5100,12 @@ public:
                             std::memcpy([slot.indirect_counts_buf contents], zeros, sizeof(zeros));
                             std::memcpy([slot.indirect_occluded_cnt_buf contents], zeros, sizeof(zeros));
                             std::memcpy([slot.phase2_dispatch_args_buf contents], init_p2_args, sizeof(init_p2_args));
-                            std::memcpy([slot.hiz_refresh_args_buf contents], zeros, sizeof(zeros));
+                            std::memset([slot.hiz_refresh_args_buf contents], 0, 48u * sizeof(uint32_t));
 
                             id<MTLTexture> ind_point_shadow = (point_shadow_cnt > 0u && point_shadow_cube_tex_)
                                 ? point_shadow_cube_tex_ : dummy_point_shadow_cube_tex_;
                             const bool ind_sc_active = (surface_cache_u_.bounds_min[3] > 0.5f) && (probe_sh_tex_[0] != nil);
-                            id<MTLTexture> ind_ibl = sky_ibl_cubemap_ ? sky_ibl_cubemap_ : white_tex_;
+                            id<MTLTexture> ind_ibl = sky_ibl_cubemap_ ? sky_ibl_cubemap_ : dummy_sky_cubemap_;
                             id<MTLTexture> ind_brdf = brdf_lut_tex_ ? brdf_lut_tex_ : white_tex_;
                             id<MTLTexture> ind_sh0 = ind_sc_active ? probe_sh_tex_[0] : dummy_probe_sh0_tex_;
                             id<MTLTexture> ind_sh1 = ind_sc_active ? probe_sh_tex_[1] : dummy_probe_sh_zero_tex_;
@@ -5276,7 +5422,7 @@ public:
                     [enc setFragmentTexture:sceneColTex atIndex:5];
                     [enc setFragmentTexture:sceneDepthTex atIndex:6];
                     [enc setFragmentTexture:active_vsm_atlas atIndex:7];
-                    [enc setFragmentTexture:(sky_ibl_cubemap_ ? sky_ibl_cubemap_ : white_tex_) atIndex:8];
+                    [enc setFragmentTexture:(sky_ibl_cubemap_ ? sky_ibl_cubemap_ : dummy_sky_cubemap_) atIndex:8];
                     [enc setFragmentTexture:(brdf_lut_tex_ ? brdf_lut_tex_ : white_tex_) atIndex:9];
                     for (NSUInteger s = 10; s <= 16; ++s) {
                         [enc setFragmentTexture:white_tex_ atIndex:s];
@@ -5387,7 +5533,10 @@ public:
                                         pass_meshlet_budget_used += mc.meshlet_count;
                                         frame_gpu_driven_stats.meshlet_direct_draws++;
                                     }
-                                    id<MTLRenderPipelineState> wantMeshPSO = meshlet_pbr_pso_;
+                                    const bool mesh_needs_discard = item.masked || (u.extra_params[0] > 0.0f) ||
+                                                                    (u.material_flags[2] > 3.5f) || (u.base_color[3] < 0.99f);
+                                    id<MTLRenderPipelineState> wantMeshPSO = (mesh_needs_discard && meshlet_pbr_masked_pso_)
+                                        ? meshlet_pbr_masked_pso_ : meshlet_pbr_pso_;
                                     bool meshCustom = false;
                                     if (item.custom_shader_id.IsValid()) {
                                         std::lock_guard<std::mutex> lk(custom_pso_mutex_);
@@ -5519,7 +5668,11 @@ public:
 
                         bool isInst = (item.instance_models != nullptr && item.instance_count > 1 && slot.instance_ring_buf != nil);
                         bool usingCustomPso = false;
-                        id<MTLRenderPipelineState> wantPSO = isInst ? instPSO : stdPSO;
+                        const bool draw_needs_discard = !wantTrans && (item.masked || (u.extra_params[0] > 0.0f) ||
+                                                                       (u.material_flags[2] > 3.5f) || (u.base_color[3] < 0.99f));
+                        id<MTLRenderPipelineState> wantPSO = isInst
+                            ? (draw_needs_discard && pbr_instanced_masked_pso_ ? pbr_instanced_masked_pso_ : instPSO)
+                            : (draw_needs_discard && pbr_masked_pso_ ? pbr_masked_pso_ : stdPSO);
                         if (!isInst && item.custom_shader_id.IsValid()) {
                             std::lock_guard<std::mutex> lk(custom_pso_mutex_);
                             auto cit = custom_material_psos_.find(item.custom_shader_id);
@@ -5691,7 +5844,7 @@ public:
                     vp.max_tasks = max_tasks;
                     vp.proj_scale = proj_y_scale;
                     vp.sw_px_threshold = 10.0f;
-                    vp.rt_flags = rt_active_bit;
+                    vp.rt_flags = rt_active_bit | rt_decoupled_bit;
 
                     if (!visbuf_tile_masks_buf_ || visbuf_tile_masks_buf_.length < static_cast<size_t>(vp.tiles_x) * vp.tiles_y * sizeof(uint32_t)) {
                         visbuf_tile_masks_buf_ = [device_ newBufferWithLength:std::max<size_t>(static_cast<size_t>(vp.tiles_x) * vp.tiles_y * sizeof(uint32_t), 256u)
@@ -5943,7 +6096,8 @@ public:
                 if (item.actor_pick_id != 0u) has_pick_draws = true;
                 if (has_vel_draws && has_pick_draws) break;
             }
-            const bool has_vel_or_pick_draws = has_vel_draws || (has_pick_draws && (draws.size() <= 128u || render_scale_ < 0.99f));
+            const bool need_pick_pass = has_pick_draws && (draws.size() <= 128u || render_scale_ < 0.99f);
+            const bool has_vel_or_pick_draws = has_vel_draws || need_pick_pass;
             bool ran_vel_pass = false;
             if (has_vel_or_pick_draws && object_vel_pick_pso_ && depth_tex_) {
                 EnsureObjectVelTargets();
@@ -5974,7 +6128,7 @@ public:
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
                         if (item.shadow_only || item.translucent) continue;
-                        if (!item.has_prev_model && !item.has_skinned_prev_pos && item.actor_pick_id == 0u) continue;
+                        if (!item.has_prev_model && !item.has_skinned_prev_pos && (!need_pick_pass || item.actor_pick_id == 0u)) continue;
                         CachedMeshBuffers* mb = ResolveMesh(item);
                         if (!mb || !mb->vbuf || !mb->ibuf) continue;
                         const bool isInst = (item.instance_models != nullptr && item.instance_count > 1 &&
@@ -6075,12 +6229,12 @@ public:
                     mh = std::max<NSUInteger>(1, mh >> 1);
                     [cenc setTexture:hiz_mip_views_[mip - 1u] atIndex:0];
                     [cenc setTexture:hiz_mip_views_[mip] atIndex:1];
-                    if (conditional_refresh && refresh_args_buf) {
-                        // Zero GPU work when rescued == 0 (refresh_args_buf == {0,0,0})
+                    if (conditional_refresh && refresh_args_buf && mip < 16u) {
+                        // Exact per-mip indirect args (0 threadgroups when rescued == 0, never over-dispatches!)
                         [cenc dispatchThreadgroupsWithIndirectBuffer:refresh_args_buf
-                                                indirectBufferOffset:0
+                                                indirectBufferOffset:static_cast<NSUInteger>(mip) * 3u * sizeof(uint32_t)
                                                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                    } else {
+                    } else if (!conditional_refresh) {
                         [cenc dispatchThreadgroups:MTLSizeMake((mw + 15u) / 16u, (mh + 15u) / 16u, 1)
                              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                     }
@@ -6260,17 +6414,16 @@ public:
             }
             markPass("GTAO_Bilateral", tp);
 
-            // Pass 3b: Optional Live Metal 3 Hardware Ray Tracing + Multi-Bounce RTGI + ReSTIR GI + SVGF Temporal/À-Trous Denoiser
-            // Issues #64/#72: Lazy RT target allocation + always run rt_copy_gbuffer_history_kernel when ReSTIR OR SVGF is active!
+            // Pass 3b: Decoupled Metal 3 Hardware Ray Tracing (with Issue #123 diagnostic kernel parity)
+            //   - Normal hot path: 1/4-res Diffuse RTGI + ReSTIR + 2-Pass 3x3 SVGF + 1/div-res Sharp Glossy Refl & 2-Ray Sky/Cavity AO
+            //   - Diagnostic mode (SetRayTracingDiagnosticsEnabled(true)): exact per-purpose query-counting kernels at 1/div-res
             tp = beginPassTiming();
             const bool want_rt = ((aaa_flags & 64u) != 0u) && (rt_tlas_ != nil) && (rt_trace_pso_ != nil);
             if (want_rt) {
                 EnsureRtTargets();
             }
-            const bool enable_rt = want_rt && (rt_out_tex_ != nil);
+            const bool enable_rt = want_rt && (rt_out_tex_ != nil) && (rt_refl_ao_raw_tex_ != nil);
             last_rt_pass_enabled_ = enable_rt;
-            last_rt_internal_w_ = enable_rt ? static_cast<uint32_t>(rt_out_tex_.width) : 0u;
-            last_rt_internal_h_ = enable_rt ? static_cast<uint32_t>(rt_out_tex_.height) : 0u;
             const uint32_t eff_max_refl_bounces = rt_dispatch_limits_explicit_
                 ? std::min(rt_dispatch_limits_.max_reflection_bounces, 2u)
                 : (((aaa_flags & 512u) != 0u) ? 2u : 1u);
@@ -6279,20 +6432,29 @@ public:
                 : (((aaa_flags & 512u) != 0u) ? (((aaa_flags & 8192u) != 0u) ? 2u : 1u) : 0u);
             const bool want_rt_multi_kernel = ((aaa_flags & 512u) != 0u) ||
                                               (rt_dispatch_limits_explicit_ && (eff_max_refl_bounces >= 2u || eff_gi_cands > 0u));
-            const bool enable_rt_multibounce = enable_rt && want_rt_multi_kernel && (rt_multi_bounce_pso_ != nil) &&
+            const bool use_rt_diag = rt_diag_enabled_ && EnsureRtDiagPipelines();
+            bool frame_rt_diag_ran = false;
+            id<MTLBuffer> frame_rt_diag_buf = nil;
+            const bool enable_rt_multibounce = enable_rt && want_rt_multi_kernel &&
+                                               ((use_rt_diag ? rt_multi_bounce_pso_ : rt_diffuse_gi_pso_) != nil) &&
                                                (rt_restir_init_rad_ != nil) && (rt_restir_init_meta_ != nil);
+            const bool use_decoupled_rt = enable_rt && !use_rt_diag && (rt_refl_ao_pso_ != nil) &&
+                                          (rt_refl_ao_denoise_pso_ != nil) && rt_refl_ao_raw_tex_ &&
+                                          rt_refl_ao_hist_[0] && rt_refl_ao_hist_[1] &&
+                                          rt_prev_depth_tex_ && rt_prev_normal_tex_;
+            last_rt_internal_w_ = enable_rt ? static_cast<uint32_t>(use_decoupled_rt ? rt_refl_ao_raw_tex_.width : rt_out_tex_.width) : 0u;
+            last_rt_internal_h_ = enable_rt ? static_cast<uint32_t>(use_decoupled_rt ? rt_refl_ao_raw_tex_.height : rt_out_tex_.height) : 0u;
             const bool enable_rt_restir = enable_rt_multibounce && ((aaa_flags & 8192u) != 0u) && (eff_gi_cands > 0u) &&
                                           (rt_restir_temporal_pso_ != nil) && (rt_restir_spatial_pso_ != nil) &&
                                           rt_restir_rad_[0] && rt_restir_rad_[1] && rt_restir_meta_[0] && rt_restir_meta_[1] &&
                                           rt_prev_depth_tex_ && rt_prev_normal_tex_;
-            const bool enable_rt_denoise = enable_rt && ((aaa_flags & 1024u) != 0u) &&
+            const bool enable_rt_denoise = (use_decoupled_rt ? (enable_rt_multibounce && eff_gi_cands > 0u) : enable_rt) &&
+                                           ((aaa_flags & 1024u) != 0u) &&
                                            (rt_svgf_temporal_pso_ != nil) && (rt_svgf_atrous_pso_ != nil) && (rt_copy_gbuf_pso_ != nil) &&
                                            rt_hist_tex_[0] && rt_hist_tex_[1] && rt_moments_tex_[0] && rt_moments_tex_[1] &&
                                            rt_denoise_tex_[0] && rt_denoise_tex_[1] && rt_prev_depth_tex_ && rt_prev_normal_tex_;
-            const bool use_rt_diag = rt_diag_enabled_ && EnsureRtDiagPipelines();
-            bool frame_rt_diag_ran = false;
-            id<MTLBuffer> frame_rt_diag_buf = nil;
             id<MTLTexture> final_rt_tex = rt_out_tex_;
+            id<MTLTexture> final_rt_refl_ao_tex = white_tex_;
             if (enable_rt) {
                 if (use_rt_diag) {
                     if (!slot.rt_diag_counts_buf) {
@@ -6307,42 +6469,107 @@ public:
                 }
                 id<MTLComputeCommandEncoder> cenc = newComputeEncoder(cb);
                 const MTLSize rtTg = MTLSizeMake(8, 8, 1);
-                const MTLSize rtGroups = MTLSizeMake((rt_out_tex_.width + 7u) / 8u, (rt_out_tex_.height + 7u) / 8u, 1);
-                if (enable_rt_multibounce) {
-                    if (!rt_instance_meta_buf_) {
-                        GpuRtInstanceMeta fallback_meta{};
-                        rt_instance_meta_buf_ = [device_ newBufferWithBytes:&fallback_meta
-                                                                     length:sizeof(GpuRtInstanceMeta)
-                                                                    options:MTLResourceStorageModeShared];
+                const MTLSize giGroups = MTLSizeMake((rt_out_tex_.width + 7u) / 8u, (rt_out_tex_.height + 7u) / 8u, 1);
+                const MTLSize raGroups = MTLSizeMake((rt_refl_ao_raw_tex_.width + 7u) / 8u, (rt_refl_ao_raw_tex_.height + 7u) / 8u, 1);
+                uint32_t rt_params[4] = {++rt_frame_counter_, rt_instance_meta_count_, eff_max_refl_bounces, eff_gi_cands};
+
+                if (!rt_blas_res.empty()) {
+                    [cenc useResources:rt_blas_res.data() count:rt_blas_res.size() usage:MTLResourceUsageRead];
+                }
+
+                if (use_decoupled_rt) {
+                    // Step A: Quarter-res Decoupled Infinite-Bounce Diffuse RTGI (prev-frame lit feedback + 3D Surface Cache)
+                    if (enable_rt_multibounce && eff_gi_cands > 0u) {
+                        const bool prev_lit_ok = taa_initialized_ && (taa_hist_tex_[taa_hist_idx_] != nil) && (frame.jitter_params[2] > 0.01f);
+                        uint32_t gi_params[4] = {rt_params[0], rt_params[1], rt_params[2], rt_params[3] | (prev_lit_ok ? 0x10000u : 0u)};
+                        const bool rt_sc_active = (surface_cache_u_.bounds_min[3] > 0.5f) && (probe_sh_tex_[0] != nil);
+                        [cenc setComputePipelineState:rt_diffuse_gi_pso_];
+                        [cenc setBuffer:frame_cb offset:0 atIndex:0];
+                        [cenc setAccelerationStructure:rt_tlas_ atBufferIndex:1];
+                        [cenc setBytes:gi_params length:sizeof(gi_params) atIndex:2];
+                        [cenc setBuffer:rt_instance_meta_buf_ offset:0 atIndex:3];
+                        [cenc setBytes:&surface_cache_u_ length:sizeof(surface_cache_u_) atIndex:4];
+                        [cenc setTexture:depth_tex_ atIndex:0];
+                        [cenc setTexture:normal_rough_tex_ atIndex:1];
+                        [cenc setTexture:hdr_color_tex_ atIndex:2];
+                        [cenc setTexture:rt_out_tex_ atIndex:3];
+                        [cenc setTexture:rt_restir_init_rad_ atIndex:4];
+                        [cenc setTexture:rt_restir_init_meta_ atIndex:5];
+                        [cenc setTexture:(prev_lit_ok ? taa_hist_tex_[taa_hist_idx_] : hdr_color_tex_) atIndex:6];
+                        [cenc setTexture:(rt_sc_active ? probe_sh_tex_[0] : dummy_probe_sh0_tex_) atIndex:7];
+                        [cenc setTexture:(rt_sc_active ? probe_sh_tex_[1] : dummy_probe_sh_zero_tex_) atIndex:8];
+                        [cenc setTexture:(rt_sc_active ? probe_sh_tex_[2] : dummy_probe_sh_zero_tex_) atIndex:9];
+                        [cenc setTexture:(rt_sc_active ? probe_sh_tex_[3] : dummy_probe_sh_zero_tex_) atIndex:10];
+                        [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
+                        [cenc setSamplerState:clamp_linear_sampler_ atIndex:1];
+                        [cenc dispatchThreadgroups:giGroups threadsPerThreadgroup:rtTg];
                     }
-                    uint32_t rt_params[4] = {++rt_frame_counter_, rt_instance_meta_count_, eff_max_refl_bounces, eff_gi_cands};
-                    [cenc setComputePipelineState:(frame_rt_diag_ran ? rt_diag_multi_bounce_pso_ : rt_multi_bounce_pso_)];
+
+                    // Step A2: Half-res (1/div) Sharp Glossy RT Reflections (0.06 <= rough < 0.35) + 2-Ray Sky/Cavity AO
+                    [cenc setComputePipelineState:rt_refl_ao_pso_];
                     [cenc setBuffer:frame_cb offset:0 atIndex:0];
                     [cenc setAccelerationStructure:rt_tlas_ atBufferIndex:1];
                     [cenc setBytes:rt_params length:sizeof(rt_params) atIndex:2];
                     [cenc setBuffer:rt_instance_meta_buf_ offset:0 atIndex:3];
-                    if (frame_rt_diag_ran) {
-                        [cenc setBuffer:frame_rt_diag_buf offset:0 atIndex:4];
-                    }
-                    [cenc setTexture:rt_restir_init_rad_ atIndex:4];
-                    [cenc setTexture:rt_restir_init_meta_ atIndex:5];
-                } else {
-                    [cenc setComputePipelineState:(frame_rt_diag_ran ? rt_diag_trace_pso_ : rt_trace_pso_)];
+                    [cenc setTexture:depth_tex_ atIndex:0];
+                    [cenc setTexture:normal_rough_tex_ atIndex:1];
+                    [cenc setTexture:hdr_color_tex_ atIndex:2];
+                    [cenc setTexture:shadow_depth_tex_ atIndex:3];
+                    [cenc setTexture:(sky_ibl_cubemap_ ? sky_ibl_cubemap_ : dummy_sky_cubemap_) atIndex:4];
+                    [cenc setTexture:rt_refl_ao_raw_tex_ atIndex:5];
+                    [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
+                    [cenc setSamplerState:clamp_linear_sampler_ atIndex:1];
+                    [cenc dispatchThreadgroups:raGroups threadsPerThreadgroup:rtTg];
+                    [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
+
+                    const uint32_t ra_read = rt_refl_ao_idx_;
+                    const uint32_t ra_write = 1u - ra_read;
+                    uint32_t ra_dparams[4] = {(rt_refl_ao_initialized_ && frame.jitter_params[2] > 0.01f) ? 0u : 1u, 0u, 0u, 0u};
+                    [cenc setComputePipelineState:rt_refl_ao_denoise_pso_];
                     [cenc setBuffer:frame_cb offset:0 atIndex:0];
-                    [cenc setAccelerationStructure:rt_tlas_ atBufferIndex:1];
-                    if (frame_rt_diag_ran) {
-                        [cenc setBuffer:frame_rt_diag_buf offset:0 atIndex:2];
+                    [cenc setBytes:ra_dparams length:sizeof(ra_dparams) atIndex:1];
+                    [cenc setTexture:rt_refl_ao_raw_tex_ atIndex:0];
+                    [cenc setTexture:rt_refl_ao_hist_[ra_read] atIndex:1];
+                    [cenc setTexture:depth_tex_ atIndex:2];
+                    [cenc setTexture:normal_rough_tex_ atIndex:3];
+                    [cenc setTexture:rt_prev_depth_tex_ atIndex:4];
+                    [cenc setTexture:rt_prev_normal_tex_ atIndex:5];
+                    [cenc setTexture:rt_refl_ao_hist_[ra_write] atIndex:6];
+                    [cenc setSamplerState:clamp_linear_sampler_ atIndex:0];
+                    [cenc setSamplerState:clamp_nearest_sampler_ atIndex:1];
+                    [cenc dispatchThreadgroups:raGroups threadsPerThreadgroup:rtTg];
+
+                    rt_refl_ao_idx_ = ra_write;
+                    rt_refl_ao_initialized_ = true;
+                    final_rt_refl_ao_tex = rt_refl_ao_hist_[ra_write];
+                } else {
+                    // Legacy / Issue #123 diagnostic exact query-counting path
+                    if (enable_rt_multibounce) {
+                        [cenc setComputePipelineState:(frame_rt_diag_ran ? rt_diag_multi_bounce_pso_ : rt_multi_bounce_pso_)];
+                        [cenc setBuffer:frame_cb offset:0 atIndex:0];
+                        [cenc setAccelerationStructure:rt_tlas_ atBufferIndex:1];
+                        [cenc setBytes:rt_params length:sizeof(rt_params) atIndex:2];
+                        [cenc setBuffer:rt_instance_meta_buf_ offset:0 atIndex:3];
+                        if (frame_rt_diag_ran) {
+                            [cenc setBuffer:frame_rt_diag_buf offset:0 atIndex:4];
+                        }
+                        [cenc setTexture:rt_restir_init_rad_ atIndex:4];
+                        [cenc setTexture:rt_restir_init_meta_ atIndex:5];
+                    } else {
+                        [cenc setComputePipelineState:(frame_rt_diag_ran ? rt_diag_trace_pso_ : rt_trace_pso_)];
+                        [cenc setBuffer:frame_cb offset:0 atIndex:0];
+                        [cenc setAccelerationStructure:rt_tlas_ atBufferIndex:1];
+                        if (frame_rt_diag_ran) {
+                            [cenc setBuffer:frame_rt_diag_buf offset:0 atIndex:2];
+                        }
                     }
+                    [cenc setTexture:depth_tex_ atIndex:0];
+                    [cenc setTexture:normal_rough_tex_ atIndex:1];
+                    [cenc setTexture:hdr_color_tex_ atIndex:2];
+                    [cenc setTexture:rt_out_tex_ atIndex:3];
+                    [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
+                    [cenc dispatchThreadgroups:giGroups threadsPerThreadgroup:rtTg];
                 }
-                for (const auto& [bid, blas] : rt_blas_cache_) {
-                    if (blas) [cenc useResource:blas usage:MTLResourceUsageRead];
-                }
-                [cenc setTexture:depth_tex_ atIndex:0];
-                [cenc setTexture:normal_rough_tex_ atIndex:1];
-                [cenc setTexture:hdr_color_tex_ atIndex:2];
-                [cenc setTexture:rt_out_tex_ atIndex:3];
-                [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
-                [cenc dispatchThreadgroups:rtGroups threadsPerThreadgroup:rtTg];
 
                 if (enable_rt_restir) {
                     [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
@@ -6364,10 +6591,10 @@ public:
                     [cenc setTexture:rt_restir_rad_[r_write] atIndex:8];
                     [cenc setTexture:rt_restir_meta_[r_write] atIndex:9];
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
-                    [cenc dispatchThreadgroups:rtGroups threadsPerThreadgroup:rtTg];
+                    [cenc dispatchThreadgroups:giGroups threadsPerThreadgroup:rtTg];
                     [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
 
-                    uint32_t r_sparams[4] = {rt_frame_counter_, 14u, 0u, 0u};
+                    uint32_t r_sparams[4] = {rt_frame_counter_, use_decoupled_rt ? 10u : 14u, use_decoupled_rt ? 1u : 0u, 0u};
                     [cenc setComputePipelineState:rt_restir_spatial_pso_];
                     [cenc setBytes:r_sparams length:sizeof(r_sparams) atIndex:0];
                     [cenc setTexture:rt_out_tex_ atIndex:0];
@@ -6379,7 +6606,7 @@ public:
                     [cenc setTexture:rt_restir_rad_[r_read] atIndex:6];
                     [cenc setTexture:rt_restir_meta_[r_read] atIndex:7];
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
-                    [cenc dispatchThreadgroups:rtGroups threadsPerThreadgroup:rtTg];
+                    [cenc dispatchThreadgroups:giGroups threadsPerThreadgroup:rtTg];
 
                     rt_restir_idx_ = r_read;
                     rt_restir_initialized_ = true;
@@ -6406,9 +6633,10 @@ public:
                     [cenc setTexture:rt_moments_tex_[write_idx] atIndex:8];
                     [cenc setSamplerState:clamp_linear_sampler_ atIndex:0];
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:1];
-                    [cenc dispatchThreadgroups:rtGroups threadsPerThreadgroup:rtTg];
+                    [cenc dispatchThreadgroups:giGroups threadsPerThreadgroup:rtTg];
                     [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
 
+                    const int atrous_passes = use_decoupled_rt ? 2 : 3;
                     const uint32_t step_sizes[3] = {1u, 2u, 4u};
                     id<MTLTexture> atrous_src[3] = {rt_hist_tex_[write_idx], rt_denoise_tex_[0], rt_denoise_tex_[1]};
                     id<MTLTexture> atrous_dst[3] = {rt_denoise_tex_[0],      rt_denoise_tex_[1], rt_denoise_tex_[0]};
@@ -6417,22 +6645,22 @@ public:
                     [cenc setTexture:depth_tex_ atIndex:2];
                     [cenc setTexture:normal_rough_tex_ atIndex:3];
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
-                    for (int ap = 0; ap < 3; ++ap) {
+                    for (int ap = 0; ap < atrous_passes; ++ap) {
                         uint32_t sinfo[4] = {step_sizes[ap], 0u, 0u, 0u};
                         [cenc setBytes:sinfo length:sizeof(sinfo) atIndex:0];
                         [cenc setTexture:atrous_src[ap] atIndex:0];
                         [cenc setTexture:atrous_dst[ap] atIndex:4];
-                        [cenc dispatchThreadgroups:rtGroups threadsPerThreadgroup:rtTg];
+                        [cenc dispatchThreadgroups:giGroups threadsPerThreadgroup:rtTg];
                         [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
                     }
 
-                    final_rt_tex = rt_denoise_tex_[0];
+                    final_rt_tex = atrous_dst[atrous_passes - 1];
                     rt_svgf_hist_idx_ = write_idx;
                     rt_svgf_initialized_ = true;
                 }
 
-                // Issue #64: ALWAYS update half-res depth/normal history when ReSTIR OR SVGF is active!
-                if ((enable_rt_restir || enable_rt_denoise) && rt_copy_gbuf_pso_ && rt_prev_depth_tex_ && rt_prev_normal_tex_) {
+                // Update 1/div-res depth/normal history for next frame's ReSTIR, SVGF & Refl/AO temporal reprojection
+                if ((use_decoupled_rt || enable_rt_restir || enable_rt_denoise) && rt_copy_gbuf_pso_ && rt_prev_depth_tex_ && rt_prev_normal_tex_) {
                     [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
                     [cenc setComputePipelineState:rt_copy_gbuf_pso_];
                     [cenc setTexture:depth_tex_ atIndex:0];
@@ -6440,13 +6668,13 @@ public:
                     [cenc setTexture:rt_prev_depth_tex_ atIndex:2];
                     [cenc setTexture:rt_prev_normal_tex_ atIndex:3];
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
-                    [cenc dispatchThreadgroups:rtGroups threadsPerThreadgroup:rtTg];
+                    [cenc dispatchThreadgroups:raGroups threadsPerThreadgroup:rtTg];
                 }
                 [cenc endEncoding];
             }
             markPass("HardwareRayTracing", tp);
 
-            // Pass 3c: Optional 3D Froxel Volumetric Fog (Issue #72: lazy allocation)
+            // Pass 3c: Optional 3D Froxel Volumetric Fog (160x90x64, lazy allocation)
             tp = beginPassTiming();
             const bool want_froxel = ((aaa_flags & 128u) != 0u) && froxel_inject_pso_ && froxel_integrate_pso_;
             if (want_froxel) {
@@ -6459,27 +6687,21 @@ public:
                 [cenc setBuffer:frame_cb offset:0 atIndex:0];
                 [cenc setTexture:shadow_depth_tex_ atIndex:0];
                 [cenc setTexture:froxel_scatter_tex_ atIndex:1];
-                [cenc dispatchThreadgroups:MTLSizeMake(16, 9, 12) threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
+                [cenc dispatchThreadgroups:MTLSizeMake(20, 12, 16) threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
                 [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
 
                 [cenc setComputePipelineState:froxel_integrate_pso_];
                 [cenc setTexture:froxel_scatter_tex_ atIndex:0];
                 [cenc setTexture:froxel_accum_tex_ atIndex:1];
-                [cenc dispatchThreadgroups:MTLSizeMake(16, 9, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [cenc dispatchThreadgroups:MTLSizeMake(20, 12, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [cenc endEncoding];
             }
             markPass("VolumetricFogFroxels", tp);
 
-            // Pass 4: VioGI Indirect Bounce + GPU SDF DFAO + Hardware RT + Froxel Fog + SSR + GTAO Composite -> hdr_lit_tex_
+            // Pass 4: Compute VioGI Indirect Bounce + GPU SDF DFAO + Hardware RT (Diffuse GI + Sharp Mirror/Glossy Refl + Sky AO) + Froxel Fog + GTAO -> hdr_lit_tex_
+            // Running VioGI+RT in compute shares Apple Silicon's compute RT stack pool (saves ~1.18 GB peak VRAM vs fragment RT!)
             tp = beginPassTiming();
             {
-                MTLRenderPassDescriptor* vpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                vpd.colorAttachments[0].texture = hdr_lit_tex_;
-                vpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                vpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-                attachRenderTimestamps(vpd);
-                id<MTLRenderCommandEncoder> venc = [cb renderCommandEncoderWithDescriptor:vpd];
-                if (enable_gtao && transient_fence_) [venc waitForFence:transient_fence_ beforeStages:MTLRenderStageFragment];
                 SdfGiUniformsGpu sdf_u{};
                 sdf_u.bounds_min[0] = static_cast<float>(sdf_bounds_min_.X);
                 sdf_u.bounds_min[1] = static_cast<float>(sdf_bounds_min_.Y);
@@ -6488,21 +6710,65 @@ public:
                 sdf_u.bounds_max[0] = static_cast<float>(sdf_bounds_max_.X);
                 sdf_u.bounds_max[1] = static_cast<float>(sdf_bounds_max_.Y);
                 sdf_u.bounds_max[2] = static_cast<float>(sdf_bounds_max_.Z);
-                sdf_u.bounds_max[3] = enable_rt ? 1.0f : 0.0f;
-                [venc setRenderPipelineState:viogi_pso_];
-                [venc setFragmentBuffer:frame_cb offset:0 atIndex:0];
-                [venc setFragmentBytes:&sdf_u length:sizeof(sdf_u) atIndex:1];
-                [venc setFragmentTexture:hdr_color_tex_ atIndex:0];
-                [venc setFragmentTexture:normal_rough_tex_ atIndex:1];
-                [venc setFragmentTexture:depth_tex_ atIndex:2];
-                [venc setFragmentTexture:(enable_gtao ? gtao_blur_tex_ : white_tex_) atIndex:3];
-                [venc setFragmentTexture:(global_sdf_tex_ ? global_sdf_tex_ : dummy_sdf_tex_) atIndex:4];
-                [venc setFragmentTexture:(enable_rt ? final_rt_tex : white_tex_) atIndex:5];
-                [venc setFragmentTexture:(enable_froxel_fog ? froxel_accum_tex_ : dummy_froxel_tex_) atIndex:6];
-                [venc setFragmentTexture:rt_recv_tex_ atIndex:7];
-                [venc setFragmentSamplerState:clamp_linear_sampler_ atIndex:0];
-                [venc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                [venc endEncoding];
+                sdf_u.bounds_max[3] = enable_rt ? (use_decoupled_rt ? 2.0f : 1.0f) : 0.0f;
+                const bool use_viogi_rt = use_decoupled_rt && viogi_rt_compute_pso_ && rt_tlas_ && rt_instance_meta_buf_ && (eff_max_refl_bounces >= 1u);
+                if (viogi_compute_pso_ || use_viogi_rt) {
+                    id<MTLComputeCommandEncoder> venc = newComputeEncoder(cb);
+                    if (enable_gtao && transient_fence_) [venc waitForFence:transient_fence_];
+                    [venc setComputePipelineState:(use_viogi_rt ? viogi_rt_compute_pso_ : viogi_compute_pso_)];
+                    [venc setBuffer:frame_cb offset:0 atIndex:0];
+                    [venc setBytes:&sdf_u length:sizeof(sdf_u) atIndex:1];
+                    if (use_viogi_rt) {
+                        uint32_t rt_meta_u[4] = {rt_instance_meta_count_, eff_max_refl_bounces, 0u, 0u};
+                        [venc setBytes:rt_meta_u length:sizeof(rt_meta_u) atIndex:2];
+                        [venc setAccelerationStructure:rt_tlas_ atBufferIndex:3];
+                        [venc setBuffer:rt_instance_meta_buf_ offset:0 atIndex:4];
+                        [venc setTexture:shadow_depth_tex_ atIndex:9];
+                        [venc setTexture:(sky_ibl_cubemap_ ? sky_ibl_cubemap_ : dummy_sky_cubemap_) atIndex:10];
+                        if (!rt_blas_res.empty()) {
+                            [venc useResources:rt_blas_res.data()
+                                         count:rt_blas_res.size()
+                                         usage:MTLResourceUsageRead];
+                        }
+                    }
+                    [venc setTexture:hdr_color_tex_ atIndex:0];
+                    [venc setTexture:normal_rough_tex_ atIndex:1];
+                    [venc setTexture:depth_tex_ atIndex:2];
+                    [venc setTexture:(enable_gtao ? gtao_blur_tex_ : white_tex_) atIndex:3];
+                    [venc setTexture:(global_sdf_tex_ ? global_sdf_tex_ : dummy_sdf_tex_) atIndex:4];
+                    [venc setTexture:(enable_rt ? final_rt_tex : white_tex_) atIndex:5];
+                    [venc setTexture:(enable_froxel_fog ? froxel_accum_tex_ : dummy_froxel_tex_) atIndex:6];
+                    [venc setTexture:rt_recv_tex_ atIndex:7];
+                    [venc setTexture:(use_decoupled_rt ? final_rt_refl_ao_tex : white_tex_) atIndex:8];
+                    [venc setTexture:hdr_lit_tex_ atIndex:11];
+                    [venc setSamplerState:clamp_linear_sampler_ atIndex:0];
+                    [venc dispatchThreadgroups:MTLSizeMake((hdr_lit_tex_.width + 7u) / 8u, (hdr_lit_tex_.height + 7u) / 8u, 1)
+                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [venc endEncoding];
+                } else {
+                    MTLRenderPassDescriptor* vpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    vpd.colorAttachments[0].texture = hdr_lit_tex_;
+                    vpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    vpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    attachRenderTimestamps(vpd);
+                    id<MTLRenderCommandEncoder> venc = [cb renderCommandEncoderWithDescriptor:vpd];
+                    if (enable_gtao && transient_fence_) [venc waitForFence:transient_fence_ beforeStages:MTLRenderStageFragment];
+                    [venc setRenderPipelineState:viogi_pso_];
+                    [venc setFragmentBuffer:frame_cb offset:0 atIndex:0];
+                    [venc setFragmentBytes:&sdf_u length:sizeof(sdf_u) atIndex:1];
+                    [venc setFragmentTexture:hdr_color_tex_ atIndex:0];
+                    [venc setFragmentTexture:normal_rough_tex_ atIndex:1];
+                    [venc setFragmentTexture:depth_tex_ atIndex:2];
+                    [venc setFragmentTexture:(enable_gtao ? gtao_blur_tex_ : white_tex_) atIndex:3];
+                    [venc setFragmentTexture:(global_sdf_tex_ ? global_sdf_tex_ : dummy_sdf_tex_) atIndex:4];
+                    [venc setFragmentTexture:(enable_rt ? final_rt_tex : white_tex_) atIndex:5];
+                    [venc setFragmentTexture:(enable_froxel_fog ? froxel_accum_tex_ : dummy_froxel_tex_) atIndex:6];
+                    [venc setFragmentTexture:rt_recv_tex_ atIndex:7];
+                    [venc setFragmentTexture:(use_decoupled_rt ? final_rt_refl_ao_tex : white_tex_) atIndex:8];
+                    [venc setFragmentSamplerState:clamp_linear_sampler_ atIndex:0];
+                    [venc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [venc endEncoding];
+                }
             }
             markPass("VioGI_SSR_Composite", tp);
 
@@ -8375,6 +8641,11 @@ private:
         froxel_integrate_pso_           = makeComputePSO(@"volumetric_fog_integrate_kernel", true);
         rt_trace_pso_                   = makeComputePSO(@"rt_shadows_reflections_gi_kernel", true);
         rt_multi_bounce_pso_            = makeComputePSO(@"rt_multi_bounce_gi_kernel", true);
+        rt_diffuse_gi_pso_              = makeComputePSO(@"rt_diffuse_gi_kernel", true);
+        rt_refl_ao_pso_                 = makeComputePSO(@"rt_refl_ao_kernel", true);
+        rt_refl_ao_denoise_pso_         = makeComputePSO(@"rt_refl_ao_denoise_kernel", true);
+        viogi_compute_pso_              = makeComputePSO(@"viogi_composite_kernel", true);
+        viogi_rt_compute_pso_           = makeComputePSO(@"viogi_composite_rt_kernel", true);
         rt_restir_temporal_pso_         = makeComputePSO(@"rt_restir_temporal_kernel", true);
         rt_restir_spatial_pso_          = makeComputePSO(@"rt_restir_spatial_kernel", true);
         rt_svgf_temporal_pso_           = makeComputePSO(@"rt_svgf_temporal_kernel", true);
@@ -8466,22 +8737,30 @@ private:
         };
 
         id<MTLFunction> pbrFs = [library_ newFunctionWithName:@"pbr_fs"];
+        id<MTLFunction> pbrOpaqueFs = [library_ newFunctionWithName:@"pbr_opaque_fs"];
+        id<MTLFunction> pbrOpaqueFn = pbrOpaqueFs ? pbrOpaqueFs : pbrFs;
         id<MTLFunction> skyFs = [library_ newFunctionWithName:@"sky_atmosphere_fs"];
         sky_pso_ = makeMRTPSO(@"fullscreen_vs", skyFs, false);
-        pbr_opaque_pso_ = makeMRTPSO(@"pbr_vs", pbrFs, false);
+        pbr_opaque_pso_ = makeMRTPSO(@"pbr_vs", pbrOpaqueFn, false);
+        pbr_masked_pso_ = makeMRTPSO(@"pbr_vs", pbrFs, false);
         {
             MTLRenderPipelineDescriptor* idesc = [[MTLRenderPipelineDescriptor alloc] init];
             idesc.vertexFunction = [library_ newFunctionWithName:@"pbr_indirect_vs"];
-            idesc.fragmentFunction = [library_ newFunctionWithName:@"pbr_indirect_fs"];
+            id<MTLFunction> indOpaqueFs = [library_ newFunctionWithName:@"pbr_indirect_opaque_fs"];
+            id<MTLFunction> indMaskedFs = [library_ newFunctionWithName:@"pbr_indirect_fs"];
+            idesc.fragmentFunction = indOpaqueFs ? indOpaqueFs : indMaskedFs;
             idesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             idesc.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
             idesc.colorAttachments[2].pixelFormat = MTLPixelFormatRG8Unorm;
             idesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             idesc.supportIndirectCommandBuffers = YES;
             pbr_indirect_opaque_pso_ = (idesc.vertexFunction && idesc.fragmentFunction) ? buildRenderPSO(idesc) : nil;
+            idesc.fragmentFunction = indMaskedFs;
+            pbr_indirect_masked_pso_ = (idesc.vertexFunction && idesc.fragmentFunction) ? buildRenderPSO(idesc) : nil;
         }
         pbr_translucent_pso_ = makeMRTPSO(@"pbr_vs", pbrFs, true);
-        pbr_instanced_opaque_pso_ = makeMRTPSO(@"pbr_instanced_vs", pbrFs, false);
+        pbr_instanced_opaque_pso_ = makeMRTPSO(@"pbr_instanced_vs", pbrOpaqueFn, false);
+        pbr_instanced_masked_pso_ = makeMRTPSO(@"pbr_instanced_vs", pbrFs, false);
         pbr_instanced_translucent_pso_ = makeMRTPSO(@"pbr_instanced_vs", pbrFs, true);
         decal_pso_ = makeSinglePSO(@"decal_vs", @"decal_fs", MTLPixelFormatRGBA16Float, true, false);
         gtao_pso_ = makeSinglePSO(@"fullscreen_vs", @"gtao_fs", MTLPixelFormatR8Unorm, false, false);
@@ -8593,7 +8872,7 @@ private:
                 MTLMeshRenderPipelineDescriptor* md = [[MTLMeshRenderPipelineDescriptor alloc] init];
                 md.objectFunction = meshlet_object_fn_;
                 md.meshFunction = meshlet_mesh_fn_;
-                md.fragmentFunction = pbrFs;
+                md.fragmentFunction = pbrOpaqueFn;
                 md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
                 md.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
                 md.colorAttachments[2].pixelFormat = MTLPixelFormatRG8Unorm;
@@ -8607,6 +8886,17 @@ private:
                                                                           reflection:nil
                                                                                error:&merr];
                 if (meshlet_pbr_pso_ && binary_archive_) {
+                    NSError* addErr = nil;
+                    if ([binary_archive_ addMeshRenderPipelineFunctionsWithDescriptor:md error:&addErr]) {
+                        binary_archive_dirty_ = true;
+                    }
+                }
+                md.fragmentFunction = pbrFs;
+                meshlet_pbr_masked_pso_ = [device_ newRenderPipelineStateWithMeshDescriptor:md
+                                                                                    options:MTLPipelineOptionNone
+                                                                                 reflection:nil
+                                                                                      error:&merr];
+                if (meshlet_pbr_masked_pso_ && binary_archive_) {
                     NSError* addErr = nil;
                     if ([binary_archive_ addMeshRenderPipelineFunctionsWithDescriptor:md error:&addErr]) {
                         binary_archive_dirty_ = true;
@@ -8648,6 +8938,10 @@ private:
         visbuf_resolved_depth_tex_ = nil;
         visbuf_sw_vis64_buf_ = nil;
         rt_out_tex_ = nil;
+        rt_refl_ao_raw_tex_ = nil;
+        rt_refl_ao_hist_[0] = nil; rt_refl_ao_hist_[1] = nil;
+        rt_refl_ao_idx_ = 0;
+        rt_refl_ao_initialized_ = false;
         rt_target_gpu_bytes_ = 0u;
         rt_restir_init_rad_ = nil;
         rt_restir_init_meta_ = nil;
@@ -8870,14 +9164,14 @@ private:
         MTLTextureDescriptor* f3d = [[MTLTextureDescriptor alloc] init];
         f3d.textureType = MTLTextureType3D;
         f3d.pixelFormat = MTLPixelFormatRGBA16Float;
-        f3d.width = 128; f3d.height = 72; f3d.depth = 48;
+        f3d.width = 160; f3d.height = 90; f3d.depth = 64;
         f3d.mipmapLevelCount = 1;
         f3d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         f3d.storageMode = MTLStorageModePrivate;
         froxel_scatter_tex_ = [device_ newTextureWithDescriptor:f3d];
         froxel_accum_tex_   = [device_ newTextureWithDescriptor:f3d];
         if (froxel_scatter_tex_ && froxel_accum_tex_) {
-            const uint64_t bytes = 128ULL * 72ULL * 48ULL * 8ULL * 2ULL;
+            const uint64_t bytes = 160ULL * 90ULL * 64ULL * 8ULL * 2ULL;
             target_gpu_bytes_ += bytes;
             allocated_gpu_bytes_ += bytes;
         }
@@ -8916,6 +9210,10 @@ private:
         if (allocated_gpu_bytes_ >= rt_target_gpu_bytes_) allocated_gpu_bytes_ -= rt_target_gpu_bytes_;
         rt_target_gpu_bytes_ = 0u;
         rt_out_tex_ = nil;
+        rt_refl_ao_raw_tex_ = nil;
+        rt_refl_ao_hist_[0] = nil; rt_refl_ao_hist_[1] = nil;
+        rt_refl_ao_idx_ = 0;
+        rt_refl_ao_initialized_ = false;
         rt_restir_init_rad_ = nil;
         rt_restir_init_meta_ = nil;
         rt_restir_rad_[0] = nil; rt_restir_rad_[1] = nil;
@@ -8932,24 +9230,31 @@ private:
     }
 
     void EnsureRtTargets() {
-        if (rt_out_tex_) return;
+        if (rt_out_tex_ && rt_refl_ao_raw_tex_) return;
         const int div = (rt_res_divisor_ >= 4u) ? 4 : 2;
         const int rhw = std::max(1, render_w_ / div);
         const int rhh = std::max(1, render_h_ / div);
+        const int giw = rt_diag_enabled_ ? rhw : std::max(1, render_w_ / 4);
+        const int gih = rt_diag_enabled_ ? rhh : std::max(1, render_h_ / 4);
         const uint64_t bytes_before = target_gpu_bytes_;
-        rt_out_tex_          = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_restir_init_rad_  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_restir_init_meta_ = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_restir_rad_[0]    = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_restir_rad_[1]    = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_restir_meta_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_restir_meta_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_hist_tex_[0]      = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_hist_tex_[1]      = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_moments_tex_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_moments_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_denoise_tex_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_denoise_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
+        // Quarter-res diffuse Multi-Bounce RTGI + ReSTIR + 2-pass 3x3 SVGF (or 1/div-res in Issue #123 diagnostic mode)
+        rt_out_tex_          = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_restir_init_rad_  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_restir_init_meta_ = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_restir_rad_[0]    = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_restir_rad_[1]    = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_restir_meta_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_restir_meta_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_hist_tex_[0]      = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_hist_tex_[1]      = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_moments_tex_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_moments_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_denoise_tex_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        rt_denoise_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+        // Half-res (1/div) Sharp Specular Reflections + 2-Ray Sky/Cavity AO + G-Buffer History
+        rt_refl_ao_raw_tex_  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
+        rt_refl_ao_hist_[0]  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
+        rt_refl_ao_hist_[1]  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
         rt_prev_depth_tex_   = MakeLazyTarget2D(MTLPixelFormatR32Float,    rhw, rhh, 4, MTLTextureUsageShaderWrite);
         rt_prev_normal_tex_  = MakeLazyTarget2D(MTLPixelFormatRGBA8Unorm,  rhw, rhh, 4, MTLTextureUsageShaderWrite);
         rt_target_gpu_bytes_ = (target_gpu_bytes_ >= bytes_before) ? (target_gpu_bytes_ - bytes_before) : 0u;
@@ -8957,6 +9262,8 @@ private:
         rt_restir_idx_ = 0;
         rt_svgf_initialized_ = false;
         rt_svgf_hist_idx_ = 0;
+        rt_refl_ao_initialized_ = false;
+        rt_refl_ao_idx_ = 0;
     }
 
     void EnsureVisBufTargets() {
@@ -9136,6 +9443,7 @@ private:
     id<MTLComputePipelineState> froxel_integrate_pso_ = nil;
     id<MTLComputePipelineState> rt_trace_pso_ = nil;
     id<MTLRenderPipelineState> meshlet_pbr_pso_ = nil;
+    id<MTLRenderPipelineState> meshlet_pbr_masked_pso_ = nil;
     id<MTLBinaryArchive> binary_archive_ = nil;
     mutable std::mutex custom_pso_mutex_;
     std::string shader_cache_path_;
@@ -9272,6 +9580,9 @@ private:
     uint32_t ocean_fft_alloc_n_ = 0u;
 
     id<MTLComputePipelineState> rt_multi_bounce_pso_ = nil;
+    id<MTLComputePipelineState> rt_diffuse_gi_pso_ = nil;
+    id<MTLComputePipelineState> rt_refl_ao_pso_ = nil;
+    id<MTLComputePipelineState> rt_refl_ao_denoise_pso_ = nil;
     id<MTLLibrary> rt_diag_library_ = nil;
     id<MTLComputePipelineState> rt_diag_trace_pso_ = nil;
     id<MTLComputePipelineState> rt_diag_multi_bounce_pso_ = nil;
@@ -9285,7 +9596,9 @@ private:
     id<MTLComputePipelineState> rt_svgf_atrous_pso_ = nil;
     id<MTLComputePipelineState> rt_copy_gbuf_pso_ = nil;
     id<MTLRenderPipelineState> pbr_opaque_pso_ = nil;
+    id<MTLRenderPipelineState> pbr_masked_pso_ = nil;
     id<MTLRenderPipelineState> pbr_indirect_opaque_pso_ = nil;
+    id<MTLRenderPipelineState> pbr_indirect_masked_pso_ = nil;
     id<MTLComputePipelineState> indirect_encode_pbr_pso_ = nil;
     id<MTLComputePipelineState> indirect_encode_pbr_phase2_pso_ = nil;
     id<MTLComputePipelineState> rvt_feedback_pso_ = nil;
@@ -9293,11 +9606,14 @@ private:
     id<MTLFunction> meshlet_mesh_fn_ = nil;
     id<MTLRenderPipelineState> pbr_translucent_pso_ = nil;
     id<MTLRenderPipelineState> pbr_instanced_opaque_pso_ = nil;
+    id<MTLRenderPipelineState> pbr_instanced_masked_pso_ = nil;
     id<MTLRenderPipelineState> pbr_instanced_translucent_pso_ = nil;
     id<MTLRenderPipelineState> decal_pso_ = nil;
     id<MTLRenderPipelineState> gtao_pso_ = nil;
     id<MTLRenderPipelineState> gtao_blur_pso_ = nil;
     id<MTLRenderPipelineState> viogi_pso_ = nil;
+    id<MTLComputePipelineState> viogi_compute_pso_ = nil;
+    id<MTLComputePipelineState> viogi_rt_compute_pso_ = nil;
     id<MTLRenderPipelineState> bloom_thresh_pso_ = nil;
     id<MTLRenderPipelineState> bloom_down_pso_ = nil;
     id<MTLRenderPipelineState> bloom_up_pso_ = nil;
@@ -9329,6 +9645,10 @@ private:
     id<MTLTexture> froxel_accum_tex_ = nil;
     id<MTLTexture> dummy_froxel_tex_ = nil;
     id<MTLTexture> rt_out_tex_ = nil;
+    id<MTLTexture> rt_refl_ao_raw_tex_ = nil;
+    id<MTLTexture> rt_refl_ao_hist_[2] = {nil, nil};
+    uint32_t rt_refl_ao_idx_ = 0u;
+    bool rt_refl_ao_initialized_ = false;
     uint32_t rt_res_divisor_ = 2u;
     uint64_t rt_target_gpu_bytes_ = 0u;
     bool last_rt_pass_enabled_ = false;
@@ -9388,6 +9708,7 @@ private:
     id<MTLTexture> white_tex_ = nil;
     id<MTLTexture> font_tex_ = nil;
     id<MTLTexture> sky_ibl_cubemap_ = nil;
+    id<MTLTexture> dummy_sky_cubemap_ = nil;
     id<MTLTexture> sky_ibl_mip0_cube_view_ = nil;
     id<MTLTexture> sky_ibl_mip_views_[5] = {nil, nil, nil, nil, nil};
     id<MTLTexture> brdf_lut_tex_ = nil;
@@ -9440,8 +9761,12 @@ private:
     bool csm_cache_valid_[3] = {false, false, false};
     GpuMat4 csm_cache_vp_[3]{};
     uint64_t csm_cache_sig_[3] = {0, 0, 0};
-    bool point_shadow_cache_valid_ = false;
-    uint64_t point_shadow_cache_sig_ = 0;
+    uint64_t csm_small_cache_sig_[3] = {0, 0, 0};
+    std::unordered_set<uint64_t> dedup_caster_keys_;
+    std::unordered_set<uint64_t> dedup_small_keys_;
+    bool point_shadow_slot_valid_[4] = {false, false, false, false};
+    uint64_t point_shadow_slot_sig_[4] = {0, 0, 0, 0};
+    float point_shadow_slot_pos_rad_[4][4]{};
     uint32_t rt_svgf_hist_idx_ = 0;
     uint32_t rt_frame_counter_ = 0;
     bool rt_svgf_initialized_ = false;

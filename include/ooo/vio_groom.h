@@ -81,6 +81,8 @@ public:
                                    std::vector<uint32>& out_idx) const;
 
     virtual void UpdateBounds() override;
+    // Conservative world-space motion bounds without triggering GPU->CPU readback (Issue #141).
+    FBoxSphereBounds GetConservativeBoundsNoGpuSync() const;
 
     const std::vector<std::vector<FVector3f>>& GetRestPositions() const { return RestPositions_; }
     const std::vector<std::vector<float>>& GetRestSegmentLengths() const { return RestSegmentLengths_; }
@@ -89,5 +91,7 @@ public:
 private:
     std::vector<std::vector<FVector3f>> RestPositions_;
     std::vector<std::vector<float>> RestSegmentLengths_;
+    FBox RestRootLocalBox_;
+    float MaxStrandLengthCm_ = 0.0f;
     float SimTime_ = 0.0f;
 };

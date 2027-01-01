@@ -2584,12 +2584,14 @@ static inline PbrMRTOut CustomShadeFullPbr(PbrVSOut in,
     float3 radiance = frame.sun_color.rgb * frame.sun_dir.w * 1.35f;
     float shadow = 1.0f;
     bool vsm_hit = false;
-    if (vsm_u.params.x != 0u && frame.shadow_params.x > 0.5f) {
-        shadow = SampleVirtualShadowMap(vsm_atlas_tex, vsm_page_table, vsm_u, in.world_pos, ndl, in.position.xy, vsm_hit);
-    }
-    if (!vsm_hit) {
-        uint min_c = ((vsm_u.params.w & 1u) != 0u) ? 2u : 0u;
-        shadow = SampleCascadeShadowPCF(shadow_arr, frame, in.world_pos, N, dist_cm, ndl, in.position.xy, min_c);
+    if ()" << (graph.shading_model == EMaterialShadingModel::Subsurface ? "true" : "ndl > 0.0001f") << R"() {
+        if (vsm_u.params.x != 0u && frame.shadow_params.x > 0.5f) {
+            shadow = SampleVirtualShadowMap(vsm_atlas_tex, vsm_page_table, vsm_u, in.world_pos, ndl, in.position.xy, vsm_hit);
+        }
+        if (!vsm_hit) {
+            uint min_c = ((vsm_u.params.w & 1u) != 0u) ? 2u : 0u;
+            shadow = SampleCascadeShadowPCF(shadow_arr, frame, in.world_pos, N, dist_cm, ndl, in.position.xy, min_c);
+        }
     }
     float3 color = (kD * albedo / 3.14159265f + spec) * radiance * ndl * shadow;
 )";
@@ -2863,7 +2865,7 @@ static inline PbrMRTOut CustomShadeFullPbr(PbrVSOut in,
         ss << "    color = albedo + mo.emissive;\n"
            << "    o.rt_recv = float2(0.0f, 0.0f);\n";
     } else {
-        ss << "    o.rt_recv = PackRecvRgb565ToRG8(ComputeIntrinsicRtReceiverResponse(albedo, metallic, rough, mo.ambient_occlusion, ndv, half2(brdf), half3(F_ibl)));\n";
+        ss << "    o.rt_recv = ComputeAndPackRtReceiverRG8(albedo, metallic, mo.ambient_occlusion, half2(brdf), half3(F_ibl));\n";
     }
     ss << R"(    o.hdr_color = float4(color, clamp(mo.opacity * draw.base_color.a, 0.0f, 1.0f));
     o.normal_rough = float4(N * 0.5f + 0.5f, rough);
@@ -3154,7 +3156,7 @@ void main() {
     vec3 FmsEms = (Ems * Favg) / max(vec3(1.0) - Favg * Ems, vec3(0.05));
     spec *= (1.0 + FmsEms);
     vec3 kD = (1.0 - F) * (1.0 - metallic);
-    float shadow = VkMatSampleCsmPCF(v_world_pos, N, dist_cm, ndl);
+    float shadow = (ndl > 0.0001) ? VkMatSampleCsmPCF(v_world_pos, N, dist_cm, ndl) : 1.0;
     vec3 sun_rad = u_frame.sun_color.rgb * max(u_frame.sun_dir.w, 0.1) * 1.35;
     vec3 color = (kD * albedo / 3.14159265 + spec) * sun_rad * ndl * shadow;
 
@@ -3416,7 +3418,7 @@ static CustomPbrMRTOut EvaluateCustomMaterialHDR(PbrVSOut input, bool is_front) 
     float3 FmsEms = (Ems * Favg) / max(float3(1.0, 1.0, 1.0) - Favg * Ems, float3(0.05, 0.05, 0.05));
     spec *= (1.0 + FmsEms);
     float3 kD = (1.0 - F) * (1.0 - metallic);
-    float shadow = HlslMatSampleCsmPCF(input.world_pos, N, dist_cm, ndl);
+    float shadow = (ndl > 0.0001) ? HlslMatSampleCsmPCF(input.world_pos, N, dist_cm, ndl) : 1.0;
     float3 sun_rad = g_frame.sun_color.rgb * max(g_frame.sun_dir.w, 0.1) * 1.35;
     float3 color = (kD * albedo / 3.14159265 + spec) * sun_rad * ndl * shadow;
 

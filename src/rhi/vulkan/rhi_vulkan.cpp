@@ -19,6 +19,7 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1270,6 +1271,10 @@ public:
                         const std::vector<GpuDecalItem>& decals,
                         const std::vector<GpuHudQuad>& hud_quads,
                         void* drawable_layer) override {
+        if (!skin_dispatches.empty()) {
+            for (int i = 0; i < 3; ++i) csm_valid_[i] = false;
+            for (int i = 0; i < 4; ++i) pt_shadow_valid_[i] = false;
+        }
         for (const auto& sd : skin_dispatches) {
             auto sit = skin_meshes_.find(sd.asset_id);
             if (sit == skin_meshes_.end() || sit->second.verts.empty()) continue;
@@ -1481,107 +1486,188 @@ public:
                     VioVkDescriptorSet base_set = AllocateAndWriteDrawDescriptorSet(
                         default_white_tex_.view, default_normal_tex_.view, default_white_tex_.view, shadow_csm_.view);
 
-                    const bool force_all_csm = (draws.size() <= 64u) || (frame_counter_ <= 2u);
-                    bool csm_dirty[3] = {
-                        true,
-                        force_all_csm || !csm_valid_[1] || (std::memcmp(last_csm_vp_[1], frame.cascade_view_proj[1].m, 64u) != 0),
-                        force_all_csm || !csm_valid_[2] || (std::memcmp(last_csm_vp_[2], frame.cascade_view_proj[2].m, 64u) != 0)
+                    // Order-independent, deduplicated per-caster 64-bit hash (immune to camera-distance sort & multi-section split/collapse)
+                    auto splitMix64 = [](uint64_t x) -> uint64_t {
+                        x += 0x9e3779b97f4a7c15ULL;
+                        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+                        return x ^ (x >> 31);
                     };
-
-                    // Transition 3-cascade shadow array to DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                    if (vk_.fn.vkCmdPipelineBarrier) {
-                        VioVkImageMemoryBarrier sb{};
-                        sb.srcAccessMask = csm_any_rendered_ ? 0x00000020u : 0u;
-                        sb.dstAccessMask = 0x00000600u;
-                        sb.oldLayout = csm_any_rendered_ ? 5u : 0u;
-                        sb.newLayout = 3u;
-                        sb.image = shadow_csm_.image;
-                        sb.subresourceRange.aspectMask = 2u;
-                        sb.subresourceRange.layerCount = 3u;
-                        vk_.fn.vkCmdPipelineBarrier(cmd_buf_, csm_any_rendered_ ? 0x00000080u : 0x00000001u, 0x00000100u, 0u, 0u, nullptr, 0u, nullptr, 1u, &sb);
-                    }
-
-                    if (shadow_pipeline_ != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBeginRendering && vk_.fn.vkCmdEndRendering) {
-                        for (uint32_t c = 0u; c < 3u; ++c) {
-                            if (!csm_dirty[c] || shadow_cascade_views_[c] == VIO_VK_NULL_HANDLE) continue;
-                            float c_planes[6][4]{};
-                            ExtractFrustumPlanesFromMatrix(frame.cascade_view_proj[c], c_planes);
-                            VioVkRenderingAttachmentInfo sd_att{};
-                            sd_att.imageView = shadow_cascade_views_[c];
-                            sd_att.imageLayout = 3u;
-                            sd_att.loadOp = 1u;  // CLEAR
-                            sd_att.storeOp = 0u; // STORE
-                            sd_att.clearValue[0] = 1.0f;
-
-                            VioVkRenderingInfo sri{};
-                            sri.renderArea.extent = {kVkShadowMapSize, kVkShadowMapSize};
-                            sri.layerCount = 1u;
-                            sri.colorAttachmentCount = 0u;
-                            sri.pDepthAttachment = &sd_att;
-                            vk_.fn.vkCmdBeginRendering(cmd_buf_, &sri);
-
-                            if (vk_.fn.vkCmdSetViewport) {
-                                VioVkViewport svp{0.f, static_cast<float>(kVkShadowMapSize),
-                                                  static_cast<float>(kVkShadowMapSize), -static_cast<float>(kVkShadowMapSize),
-                                                  0.f, 1.f};
-                                vk_.fn.vkCmdSetViewport(cmd_buf_, 0u, 1u, &svp);
-                            }
-                            if (vk_.fn.vkCmdSetScissor) {
-                                VioVkRect2D ssc{{0, 0}, {kVkShadowMapSize, kVkShadowMapSize}};
-                                vk_.fn.vkCmdSetScissor(cmd_buf_, 0u, 1u, &ssc);
-                            }
-                            vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointGraphics, shadow_pipeline_);
-                            if (base_set != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindDescriptorSets) {
-                                vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointGraphics, shadow_pipeline_layout_, 0u, 1u, &base_set, 0u, nullptr);
-                            }
-                            struct ShadowPushCpu { GpuMat4 model; uint32_t cidx; uint32_t pad[3]; } sp{};
-                            sp.cidx = c;
-                            VioVkBuffer active_svb = VIO_VK_NULL_HANDLE;
-                            VioVkBuffer active_sib = VIO_VK_NULL_HANDLE;
-                            auto inOrthoShadow = [](const float pl[6][4], const float o[3], float r) {
-                                for (int p = 0; p < 6; ++p) {
-                                    if (p == 4) continue; // Keep shadow casters closer to sun than near plane
-                                    if (pl[p][0] * o[0] + pl[p][1] * o[1] + pl[p][2] * o[2] + pl[p][3] < -r) return false;
-                                }
-                                return true;
-                            };
-                            for (const auto& d : draws) {
-                                if (!d.cast_shadow || d.translucent) continue;
-                                if (d.bound_radius > 0.f && !inOrthoShadow(c_planes, d.bound_origin, d.bound_radius)) continue;
-                                if (c == 2u && !force_all_csm && d.bound_radius > 0.f && d.bound_radius < 20.f) continue;
-                                auto mit = meshes_.find(d.mesh_id);
-                                if (mit == meshes_.end() || mit->second.vb.buffer == VIO_VK_NULL_HANDLE) continue;
-                                sp.model = d.uniforms.model;
-                                if (vk_.fn.vkCmdPushConstants) {
-                                    vk_.fn.vkCmdPushConstants(cmd_buf_, shadow_pipeline_layout_, kVkStageVertexBit, 0u, sizeof(sp), &sp);
-                                }
-                                if (mit->second.vb.buffer != active_svb) {
-                                    VioVkDeviceSize zoff = 0;
-                                    vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zoff);
-                                    active_svb = mit->second.vb.buffer;
-                                }
-                                if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer) {
-                                    if (mit->second.ib.buffer != active_sib) {
-                                        vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
-                                        active_sib = mit->second.ib.buffer;
-                                    }
-                                    vk_.fn.vkCmdDrawIndexed(cmd_buf_, d.index_count > 0 ? d.index_count : static_cast<uint32_t>(mit->second.indices.size()), 1u, d.first_index, 0, 0u);
-                                }
-                            }
-                            vk_.fn.vkCmdEndRendering(cmd_buf_);
-                            csm_valid_[c] = true;
-                            std::memcpy(last_csm_vp_[c], frame.cascade_view_proj[c].m, 64u);
-                            csm_any_rendered_ = true;
+                    auto hashShadowCasterItem = [&](const RenderDrawItem& item) -> uint64_t {
+                        uint64_t h = splitMix64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.mesh_id)) ^
+                                                (static_cast<uint64_t>(item.geometry_revision) * 0x9e3779b97f4a7c15ULL));
+                        h = splitMix64(h ^ ((static_cast<uint64_t>(item.first_index) << 32) |
+                                            static_cast<uint64_t>(item.index_count)));
+                        auto mit_h = meshes_.find(item.mesh_id);
+                        if (mit_h != meshes_.end()) {
+                            h = splitMix64(h ^ ((static_cast<uint64_t>(mit_h->second.verts.size()) << 32) ^
+                                                static_cast<uint64_t>(mit_h->second.indices.size())));
+                            h = splitMix64(h ^ mit_h->second.revision);
                         }
-                        stats_.shadow_passes++;
+                        uint64_t mwords[8];
+                        std::memcpy(mwords, item.uniforms.model.m, sizeof(mwords));
+                        for (int w = 0; w < 8; ++w) h = splitMix64(h ^ mwords[w]);
+                        uint32_t clip_bits = 0u;
+                        std::memcpy(&clip_bits, &item.opacity_mask_clip, sizeof(clip_bits));
+                        h = splitMix64(h ^ ((static_cast<uint64_t>(item.masked ? 1u : 0u) << 32) | clip_bits));
+                        if (item.masked) {
+                            const Uuid7 tex_id = item.custom_texture_ids[0].IsValid() ? item.custom_texture_ids[0] : item.texture_id;
+                            h = splitMix64(h ^ static_cast<uint64_t>(std::hash<Uuid7>{}(tex_id)));
+                        }
+                        h = splitMix64(h ^ static_cast<uint64_t>(item.instance_count));
+                        if (item.instance_models != nullptr && item.instance_count > 1u) {
+                            uint64_t ixor = 0u, isum = 0u;
+                            for (uint32_t ii = 0u; ii < item.instance_count; ++ii) {
+                                uint64_t iw[8];
+                                std::memcpy(iw, item.instance_models[ii].m, sizeof(iw));
+                                uint64_t ih = splitMix64(static_cast<uint64_t>(ii));
+                                for (int w = 0; w < 8; ++w) ih = splitMix64(ih ^ iw[w]);
+                                ixor ^= ih;
+                                isum += ih;
+                            }
+                            h = splitMix64(h ^ ixor ^ (isum * 0x9e3779b97f4a7c15ULL));
+                        }
+                        return h;
+                    };
+                    auto inOrthoShadow = [](const float pl[6][4], const float o[3], float r) {
+                        for (int p = 0; p < 6; ++p) {
+                            if (p == 4) continue; // Keep shadow casters closer to sun than near plane
+                            if (pl[p][0] * o[0] + pl[p][1] * o[1] + pl[p][2] * o[2] + pl[p][3] < -r) return false;
+                        }
+                        return true;
+                    };
+                    dedup_caster_keys_.reserve(draws.size());
+
+                    const bool force_all_csm = (draws.size() <= 64u) || (frame_counter_ <= 2u);
+                    bool csm_dirty[3] = {false, false, false};
+                    uint64_t csm_sigs[3] = {0u, 0u, 0u};
+                    float csm_planes[3][6][4]{};
+                    bool any_csm_dirty = !csm_any_rendered_;
+                    for (uint32_t c = 0u; c < 3u; ++c) {
+                        ExtractFrustumPlanesFromMatrix(frame.cascade_view_proj[c], csm_planes[c]);
+                        uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
+                        bool any_moved = false;
+                        dedup_caster_keys_.clear();
+                        for (const auto& d : draws) {
+                            if (!d.cast_shadow || d.translucent) continue;
+                            if (d.bound_radius > 0.f && !inOrthoShadow(csm_planes[c], d.bound_origin, d.bound_radius)) continue;
+                            if (c == 2u && !force_all_csm && d.bound_radius > 0.f && d.bound_radius < 20.f) continue;
+                            if (d.has_prev_model || d.has_skinned_prev_pos) any_moved = true;
+                            const uint64_t ch = hashShadowCasterItem(d);
+                            if (dedup_caster_keys_.insert(ch).second) {
+                                xor_acc ^= ch;
+                                sum_acc += ch;
+                                ++cnt_acc;
+                            }
+                        }
+                        csm_sigs[c] = splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
+                        const bool vp_same = csm_valid_[c] &&
+                                             (std::memcmp(last_csm_vp_[c], frame.cascade_view_proj[c].m, 64u) == 0);
+                        csm_dirty[c] = force_all_csm || !vp_same || any_moved || (csm_cache_sig_[c] != csm_sigs[c]);
+                        any_csm_dirty = any_csm_dirty || csm_dirty[c];
                     }
 
-                    // === Wave 7 Track 4b: Omnidirectional Point-Light Shadow Cubemaps (24-layer 256x256 D32, cached & sphere/face-culled) ===
+                    if (any_csm_dirty) {
+                        // Transition 3-cascade shadow array to DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                        if (vk_.fn.vkCmdPipelineBarrier) {
+                            VioVkImageMemoryBarrier sb{};
+                            sb.srcAccessMask = csm_any_rendered_ ? 0x00000020u : 0u;
+                            sb.dstAccessMask = 0x00000600u;
+                            sb.oldLayout = csm_any_rendered_ ? 5u : 0u;
+                            sb.newLayout = 3u;
+                            sb.image = shadow_csm_.image;
+                            sb.subresourceRange.aspectMask = 2u;
+                            sb.subresourceRange.layerCount = 3u;
+                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, csm_any_rendered_ ? 0x00000080u : 0x00000001u, 0x00000100u, 0u, 0u, nullptr, 0u, nullptr, 1u, &sb);
+                        }
+
+                        if (shadow_pipeline_ != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBeginRendering && vk_.fn.vkCmdEndRendering) {
+                            for (uint32_t c = 0u; c < 3u; ++c) {
+                                if (!csm_dirty[c] || shadow_cascade_views_[c] == VIO_VK_NULL_HANDLE) continue;
+                                VioVkRenderingAttachmentInfo sd_att{};
+                                sd_att.imageView = shadow_cascade_views_[c];
+                                sd_att.imageLayout = 3u;
+                                sd_att.loadOp = 1u;  // CLEAR
+                                sd_att.storeOp = 0u; // STORE
+                                sd_att.clearValue[0] = 1.0f;
+
+                                VioVkRenderingInfo sri{};
+                                sri.renderArea.extent = {kVkShadowMapSize, kVkShadowMapSize};
+                                sri.layerCount = 1u;
+                                sri.colorAttachmentCount = 0u;
+                                sri.pDepthAttachment = &sd_att;
+                                vk_.fn.vkCmdBeginRendering(cmd_buf_, &sri);
+
+                                if (vk_.fn.vkCmdSetViewport) {
+                                    VioVkViewport svp{0.f, static_cast<float>(kVkShadowMapSize),
+                                                      static_cast<float>(kVkShadowMapSize), -static_cast<float>(kVkShadowMapSize),
+                                                      0.f, 1.f};
+                                    vk_.fn.vkCmdSetViewport(cmd_buf_, 0u, 1u, &svp);
+                                }
+                                if (vk_.fn.vkCmdSetScissor) {
+                                    VioVkRect2D ssc{{0, 0}, {kVkShadowMapSize, kVkShadowMapSize}};
+                                    vk_.fn.vkCmdSetScissor(cmd_buf_, 0u, 1u, &ssc);
+                                }
+                                vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointGraphics, shadow_pipeline_);
+                                if (base_set != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindDescriptorSets) {
+                                    vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointGraphics, shadow_pipeline_layout_, 0u, 1u, &base_set, 0u, nullptr);
+                                }
+                                struct ShadowPushCpu { GpuMat4 model; uint32_t cidx; uint32_t pad[3]; } sp{};
+                                sp.cidx = c;
+                                VioVkBuffer active_svb = VIO_VK_NULL_HANDLE;
+                                VioVkBuffer active_sib = VIO_VK_NULL_HANDLE;
+                                for (const auto& d : draws) {
+                                    if (!d.cast_shadow || d.translucent) continue;
+                                    if (d.bound_radius > 0.f && !inOrthoShadow(csm_planes[c], d.bound_origin, d.bound_radius)) continue;
+                                    if (c == 2u && !force_all_csm && d.bound_radius > 0.f && d.bound_radius < 20.f) continue;
+                                    auto mit = meshes_.find(d.mesh_id);
+                                    if (mit == meshes_.end() || mit->second.vb.buffer == VIO_VK_NULL_HANDLE) continue;
+                                    sp.model = d.uniforms.model;
+                                    if (vk_.fn.vkCmdPushConstants) {
+                                        vk_.fn.vkCmdPushConstants(cmd_buf_, shadow_pipeline_layout_, kVkStageVertexBit, 0u, sizeof(sp), &sp);
+                                    }
+                                    if (mit->second.vb.buffer != active_svb) {
+                                        VioVkDeviceSize zoff = 0;
+                                        vk_.fn.vkCmdBindVertexBuffers(cmd_buf_, 0, 1, &mit->second.vb.buffer, &zoff);
+                                        active_svb = mit->second.vb.buffer;
+                                    }
+                                    if (mit->second.ib.buffer != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBindIndexBuffer) {
+                                        if (mit->second.ib.buffer != active_sib) {
+                                            vk_.fn.vkCmdBindIndexBuffer(cmd_buf_, mit->second.ib.buffer, 0, 1u);
+                                            active_sib = mit->second.ib.buffer;
+                                        }
+                                        vk_.fn.vkCmdDrawIndexed(cmd_buf_, d.index_count > 0 ? d.index_count : static_cast<uint32_t>(mit->second.indices.size()), 1u, d.first_index, 0, 0u);
+                                    }
+                                }
+                                vk_.fn.vkCmdEndRendering(cmd_buf_);
+                                csm_valid_[c] = true;
+                                csm_cache_sig_[c] = csm_sigs[c];
+                                std::memcpy(last_csm_vp_[c], frame.cascade_view_proj[c].m, 64u);
+                            }
+                            stats_.shadow_passes++;
+                        }
+
+                        // Transition 3-cascade shadow array to SHADER_READ_ONLY_OPTIMAL (matches point shadow pattern)
+                        if (vk_.fn.vkCmdPipelineBarrier) {
+                            VioVkImageMemoryBarrier sb{};
+                            sb.srcAccessMask = 0x00000400u; // DEPTH_STENCIL_WRITE
+                            sb.dstAccessMask = 0x00000020u; // SHADER_READ
+                            sb.oldLayout = 3u;
+                            sb.newLayout = 5u; // SHADER_READ_ONLY_OPTIMAL
+                            sb.image = shadow_csm_.image;
+                            sb.subresourceRange.aspectMask = 2u;
+                            sb.subresourceRange.layerCount = 3u;
+                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000200u, 0x00000080u, 0u, 0u, nullptr, 0u, nullptr, 1u, &sb);
+                        }
+                        csm_any_rendered_ = true;
+                    }
+
+                    // === Wave 7 Track 4b: Omnidirectional Point-Light Shadow Cubemaps (per-slot commutative deduplicated caching!) ===
                     const uint32_t pl_cnt = std::min(static_cast<uint32_t>(std::max(0.0f, point_shadow_info_.near_far_cnt[2])), 4u);
                     if (pl_cnt > 0u && point_shadow_pipeline_ != VIO_VK_NULL_HANDLE &&
                         point_shadow_array_.image != VIO_VK_NULL_HANDLE && vk_.fn.vkCmdBeginRendering && vk_.fn.vkCmdEndRendering) {
-                        const bool force_all_pt = (draws.size() <= 64u);
-                        uint32_t slot_cand_cnt[4] = {0u, 0u, 0u, 0u};
+                        const bool force_all_pt = (draws.size() <= 64u) || (frame_counter_ <= 2u);
+                        uint64_t slot_sigs[4] = {0u, 0u, 0u, 0u};
                         bool slot_dirty[4] = {false, false, false, false};
                         bool any_pt_dirty = false;
                         for (uint32_t li = 0u; li < pl_cnt; ++li) {
@@ -1589,6 +1675,9 @@ public:
                             const float ly = point_shadow_info_.pos_radius[li][1];
                             const float lz = point_shadow_info_.pos_radius[li][2];
                             const float lr = point_shadow_info_.pos_radius[li][3];
+                            uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
+                            bool any_moved = false;
+                            dedup_caster_keys_.clear();
                             for (const auto& d : draws) {
                                 if (d.translucent || !d.cast_shadow) continue;
                                 if (!force_all_pt && d.bound_radius > 0.f && d.bound_radius < 15.f) continue;
@@ -1599,11 +1688,18 @@ public:
                                     const float max_r = lr + d.bound_radius;
                                     if (dx * dx + dy * dy + dz * dz > max_r * max_r) continue;
                                 }
-                                slot_cand_cnt[li]++;
+                                if (d.has_prev_model || d.has_skinned_prev_pos) any_moved = true;
+                                const uint64_t ch = hashShadowCasterItem(d);
+                                if (dedup_caster_keys_.insert(ch).second) {
+                                    xor_acc ^= ch;
+                                    sum_acc += ch;
+                                    ++cnt_acc;
+                                }
                             }
-                            slot_dirty[li] = force_all_pt || !pt_shadow_valid_[li] ||
-                                             (std::memcmp(last_pt_shadow_pos_radius_[li], point_shadow_info_.pos_radius[li], 16u) != 0) ||
-                                             (slot_cand_cnt[li] != last_pt_shadow_draw_cnt_[li]);
+                            slot_sigs[li] = splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
+                            const bool pos_same = pt_shadow_valid_[li] &&
+                                                  (std::memcmp(last_pt_shadow_pos_radius_[li], point_shadow_info_.pos_radius[li], 16u) == 0);
+                            slot_dirty[li] = force_all_pt || !pos_same || any_moved || (pt_shadow_slot_sig_[li] != slot_sigs[li]);
                             any_pt_dirty = any_pt_dirty || slot_dirty[li];
                         }
                         if (any_pt_dirty) {
@@ -1698,7 +1794,7 @@ public:
                                     vk_.fn.vkCmdEndRendering(cmd_buf_);
                                 }
                                 std::memcpy(last_pt_shadow_pos_radius_[li], point_shadow_info_.pos_radius[li], 16u);
-                                last_pt_shadow_draw_cnt_[li] = slot_cand_cnt[li];
+                                pt_shadow_slot_sig_[li] = slot_sigs[li];
                                 pt_shadow_valid_[li] = true;
                                 pt_shadow_any_rendered_ = true;
                             }
@@ -1832,31 +1928,23 @@ public:
                         }
                     }
 
-                    // Transition shadow map to SHADER_READ_ONLY_OPTIMAL & HDR + depth to attachment layouts
+                    // Transition HDR + depth to attachment layouts (CSM already transitioned in Pass 1 when dirty)
                     if (vk_.fn.vkCmdPipelineBarrier) {
-                        VioVkImageMemoryBarrier bars[3]{};
-                        bars[0].srcAccessMask = 0x00000400u; // DEPTH_STENCIL_WRITE
-                        bars[0].dstAccessMask = 0x00000020u; // SHADER_READ
-                        bars[0].oldLayout = 3u;
-                        bars[0].newLayout = 5u; // SHADER_READ_ONLY_OPTIMAL
-                        bars[0].image = shadow_csm_.image;
-                        bars[0].subresourceRange.aspectMask = 2u;
-                        bars[0].subresourceRange.layerCount = 3u;
+                        VioVkImageMemoryBarrier bars[2]{};
+                        bars[0].srcAccessMask = 0u;
+                        bars[0].dstAccessMask = 0x00000180u;
+                        bars[0].oldLayout = 0u;
+                        bars[0].newLayout = 2u;
+                        bars[0].image = offscreen_hdr_.image;
+                        bars[0].subresourceRange.aspectMask = 1u;
 
                         bars[1].srcAccessMask = 0u;
-                        bars[1].dstAccessMask = 0x00000180u;
+                        bars[1].dstAccessMask = 0x00000600u;
                         bars[1].oldLayout = 0u;
-                        bars[1].newLayout = 2u;
-                        bars[1].image = offscreen_hdr_.image;
-                        bars[1].subresourceRange.aspectMask = 1u;
-
-                        bars[2].srcAccessMask = 0u;
-                        bars[2].dstAccessMask = 0x00000600u;
-                        bars[2].oldLayout = 0u;
-                        bars[2].newLayout = 3u;
-                        bars[2].image = offscreen_depth_.image;
-                        bars[2].subresourceRange.aspectMask = 2u;
-                        vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000200u, 0x00000580u, 0u, 0u, nullptr, 0u, nullptr, 3u, bars);
+                        bars[1].newLayout = 3u;
+                        bars[1].image = offscreen_depth_.image;
+                        bars[1].subresourceRange.aspectMask = 2u;
+                        vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000001u, 0x00000500u, 0u, 0u, nullptr, 0u, nullptr, 2u, bars);
                     }
 
                     // === LIVE AAA PASS 2: HDR Sky + Textured & Custom-Material PBR (RGBA16F) ===
@@ -2005,8 +2093,14 @@ public:
                             auto mit = meshes_.find(d->mesh_id);
                             if (mit == meshes_.end() || mit->second.vb.buffer == VIO_VK_NULL_HANDLE) continue;
 
-                            VioVkPipeline target_pipe = want_translucent && translucent_pipeline_ != VIO_VK_NULL_HANDLE
-                                ? translucent_pipeline_ : graphics_pipeline_;
+                            VioVkPipeline target_pipe = graphics_pipeline_;
+                            if (want_translucent && translucent_pipeline_ != VIO_VK_NULL_HANDLE) {
+                                target_pipe = translucent_pipeline_;
+                            } else if (!want_translucent && !d->masked && d->uniforms.extra_params[0] <= 0.001f &&
+                                       d->uniforms.base_color[3] >= 0.30f &&
+                                       graphics_opaque_pipeline_ != VIO_VK_NULL_HANDLE) {
+                                target_pipe = graphics_opaque_pipeline_;
+                            }
                             if (d->custom_shader_id.IsValid()) {
                                 auto cit = custom_material_pipelines_.find(d->custom_shader_id);
                                 if (cit != custom_material_pipelines_.end() && cit->second != VIO_VK_NULL_HANDLE) {
@@ -2483,8 +2577,12 @@ public:
                     const bool can_pv = pick_pipeline_ != VIO_VK_NULL_HANDLE && vel_pipeline_ != VIO_VK_NULL_HANDLE &&
                         offscreen_pick_.view != VIO_VK_NULL_HANDLE && offscreen_vel_.view != VIO_VK_NULL_HANDLE &&
                         offscreen_pick_depth_.view != VIO_VK_NULL_HANDLE && base_set != VIO_VK_NULL_HANDLE;
+                    bool any_moved_vel_draw = false;
+                    for (const RenderDrawItem* d : visible_draws) {
+                        if (d && d->has_prev_model) { any_moved_vel_draw = true; break; }
+                    }
                     const bool run_pick = can_pv && ((draws.size() <= 64u) || (frame_counter_ == 1u) || pick_readback_requested_);
-                    const bool run_vel  = can_pv && (use_taau || (draws.size() <= 64u) || (frame_counter_ == 1u) || vel_readback_requested_);
+                    const bool run_vel  = can_pv && (use_taau || any_moved_vel_draw || (draws.size() <= 64u) || (frame_counter_ == 1u) || vel_readback_requested_);
                     bool pick_rendered = false;
                     bool vel_rendered = false;
                     if (run_pick || run_vel) {
@@ -4700,7 +4798,7 @@ private:
                 }
             }
 
-            std::vector<uint32_t> spv_sky_vs, spv_sky_fs, spv_pbr_vs, spv_pbr_fs;
+            std::vector<uint32_t> spv_sky_vs, spv_sky_fs, spv_pbr_vs, spv_pbr_fs, spv_pbr_opaque_fs;
             std::vector<uint32_t> spv_sh_vs, spv_sh_fs, spv_post_vs, spv_post_fs;
             std::vector<uint32_t> spv_skin_cs, spv_cull_cs;
             const bool spv_ok =
@@ -4712,6 +4810,8 @@ private:
                 CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_SHADOW_FS", spv_sh_fs) &&
                 CompileGlslStageToSpirv("vert", "OOO_STAGE_LIVE_POST_VS", spv_post_vs) &&
                 CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_POST_FS", spv_post_fs);
+            const bool spv_opaque_ok = spv_ok &&
+                CompileGlslStageToSpirv("frag", "OOO_STAGE_LIVE_PBR_OPAQUE_FS", spv_pbr_opaque_fs);
             if (spv_ok) {
                 auto makeMod = [&](const std::vector<uint32_t>& code, VioVkShaderModule& out_m) -> bool {
                     VioVkShaderModuleCreateInfo ci{};
@@ -4880,9 +4980,13 @@ private:
                             }
                         }
 
-                        // 3. Opaque & Translucent HDR PBR pipelines (32B GpuVertex -> RGBA16F)
+                        // 3. Opaque (Early-Z), Masked & Translucent HDR PBR pipelines (32B GpuVertex -> RGBA16F)
                         graphics_pipeline_ = CreateLivePbrGraphicsPipeline(fs_module_, false);
                         if (graphics_pipeline_ != VIO_VK_NULL_HANDLE) stats_.pipelines_created++;
+                        if (spv_opaque_ok && makeMod(spv_pbr_opaque_fs, fs_opaque_module_)) {
+                            graphics_opaque_pipeline_ = CreateLivePbrGraphicsPipeline(fs_opaque_module_, false);
+                            if (graphics_opaque_pipeline_ != VIO_VK_NULL_HANDLE) stats_.pipelines_created++;
+                        }
                         translucent_pipeline_ = CreateLivePbrGraphicsPipeline(fs_module_, true);
                         if (translucent_pipeline_ != VIO_VK_NULL_HANDLE) stats_.pipelines_created++;
 
@@ -6351,6 +6455,7 @@ private:
             if (shadow_sampler_ != VIO_VK_NULL_HANDLE && fn.vkDestroySampler) fn.vkDestroySampler(device_, shadow_sampler_, nullptr);
             if (compute_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, compute_pipeline_, nullptr);
             if (graphics_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, graphics_pipeline_, nullptr);
+            if (graphics_opaque_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, graphics_opaque_pipeline_, nullptr);
             if (translucent_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, translucent_pipeline_, nullptr);
             if (sky_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, sky_pipeline_, nullptr);
             if (shadow_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, shadow_pipeline_, nullptr);
@@ -6458,6 +6563,7 @@ private:
             if (cs_module_ != VIO_VK_NULL_HANDLE && fn.vkDestroyShaderModule) fn.vkDestroyShaderModule(device_, cs_module_, nullptr);
             if (vs_module_ != VIO_VK_NULL_HANDLE && fn.vkDestroyShaderModule) fn.vkDestroyShaderModule(device_, vs_module_, nullptr);
             if (fs_module_ != VIO_VK_NULL_HANDLE && fn.vkDestroyShaderModule) fn.vkDestroyShaderModule(device_, fs_module_, nullptr);
+            if (fs_opaque_module_ != VIO_VK_NULL_HANDLE && fn.vkDestroyShaderModule) fn.vkDestroyShaderModule(device_, fs_opaque_module_, nullptr);
             if (sky_vs_module_ != VIO_VK_NULL_HANDLE && fn.vkDestroyShaderModule) fn.vkDestroyShaderModule(device_, sky_vs_module_, nullptr);
             if (sky_fs_module_ != VIO_VK_NULL_HANDLE && fn.vkDestroyShaderModule) fn.vkDestroyShaderModule(device_, sky_fs_module_, nullptr);
             if (shadow_vs_module_ != VIO_VK_NULL_HANDLE && fn.vkDestroyShaderModule) fn.vkDestroyShaderModule(device_, shadow_vs_module_, nullptr);
@@ -6494,7 +6600,7 @@ private:
         }
         surface_ = VIO_VK_NULL_HANDLE;
         linear_sampler_ = shadow_sampler_ = VIO_VK_NULL_HANDLE;
-        compute_pipeline_ = graphics_pipeline_ = translucent_pipeline_ = sky_pipeline_ = VIO_VK_NULL_HANDLE;
+        compute_pipeline_ = graphics_pipeline_ = graphics_opaque_pipeline_ = translucent_pipeline_ = sky_pipeline_ = VIO_VK_NULL_HANDLE;
         shadow_pipeline_ = decal_pipeline_ = gtao_gi_pipeline_ = post_pipeline_ = hud_pipeline_ = VIO_VK_NULL_HANDLE;
         live_skin_pipeline_ = live_cull_pipeline_ = live_particle_pipeline_ = live_ocean_pipeline_ = pick_pipeline_ = vel_pipeline_ = VIO_VK_NULL_HANDLE;
         clouds_3d_pipeline_ = fluid3d_pipeline_ = taau_pipeline_ = VIO_VK_NULL_HANDLE;
@@ -6504,7 +6610,7 @@ private:
         compute_cloud_noise_layout_ = compute_ocean_fft_spec_layout_ = compute_ocean_fft_pass_layout_ = compute_ocean_fft_final_layout_ = VIO_VK_NULL_HANDLE;
         desc_pool_ = compute_desc_pool_ = desc_set_layout_ = decal_dsl_ = compute_skin_dsl_ = compute_cull_dsl_ = compute_particle_dsl_ = compute_ocean_dsl_ = desc_set_ = VIO_VK_NULL_HANDLE;
         compute_cloud_noise_dsl_ = compute_ocean_fft_spec_dsl_ = compute_ocean_fft_pass_dsl_ = compute_ocean_fft_final_dsl_ = VIO_VK_NULL_HANDLE;
-        cs_module_ = vs_module_ = fs_module_ = sky_vs_module_ = sky_fs_module_ = VIO_VK_NULL_HANDLE;
+        cs_module_ = vs_module_ = fs_module_ = fs_opaque_module_ = sky_vs_module_ = sky_fs_module_ = VIO_VK_NULL_HANDLE;
         shadow_vs_module_ = shadow_fs_module_ = decal_vs_module_ = decal_fs_module_ = gtao_gi_fs_module_ = VIO_VK_NULL_HANDLE;
         post_vs_module_ = post_fs_module_ = hud_vs_module_ = hud_fs_module_ = live_skin_cs_module_ = live_cull_cs_module_ = live_particle_cs_module_ = live_ocean_cs_module_ = VIO_VK_NULL_HANDLE;
         pick_vs_module_ = pick_fs_module_ = vel_vs_module_ = vel_fs_module_ = VIO_VK_NULL_HANDLE;
@@ -6517,12 +6623,12 @@ private:
         compute_ae_hist_dsl_ = compute_ae_adapt_dsl_ = VIO_VK_NULL_HANDLE;
         compute_ae_hist_layout_ = compute_ae_adapt_layout_ = VIO_VK_NULL_HANDLE;
         live_ae_hist_pipeline_ = live_ae_adapt_pipeline_ = VIO_VK_NULL_HANDLE;
-        for (int i = 0; i < 3; ++i) csm_valid_[i] = false;
+        for (int i = 0; i < 3; ++i) { csm_valid_[i] = false; csm_cache_sig_[i] = 0u; }
         std::memset(last_csm_vp_, 0, sizeof(last_csm_vp_));
         csm_any_rendered_ = false;
         for (int i = 0; i < 4; ++i) {
             pt_shadow_valid_[i] = false;
-            last_pt_shadow_draw_cnt_[i] = 0u;
+            pt_shadow_slot_sig_[i] = 0u;
             std::memset(last_pt_shadow_pos_radius_[i], 0, 16u);
         }
         pt_shadow_any_rendered_ = false;
@@ -6585,6 +6691,7 @@ private:
     VioVkShaderModule cs_module_ = VIO_VK_NULL_HANDLE;
     VioVkShaderModule vs_module_ = VIO_VK_NULL_HANDLE;
     VioVkShaderModule fs_module_ = VIO_VK_NULL_HANDLE;
+    VioVkShaderModule fs_opaque_module_ = VIO_VK_NULL_HANDLE;
     VioVkShaderModule sky_vs_module_ = VIO_VK_NULL_HANDLE;
     VioVkShaderModule sky_fs_module_ = VIO_VK_NULL_HANDLE;
     VioVkShaderModule shadow_vs_module_ = VIO_VK_NULL_HANDLE;
@@ -6651,12 +6758,14 @@ private:
     bool supports_bc_ = false;
     bool supports_astc_ = false;
     bool csm_valid_[3] = {false, false, false};
+    uint64_t csm_cache_sig_[3] = {0u, 0u, 0u};
+    std::unordered_set<uint64_t> dedup_caster_keys_;
     float last_csm_vp_[3][16] = {};
     bool csm_any_rendered_ = false;
     bool pt_shadow_valid_[4] = {false, false, false, false};
     bool pt_shadow_any_rendered_ = false;
     float last_pt_shadow_pos_radius_[4][4] = {};
-    uint32_t last_pt_shadow_draw_cnt_[4] = {};
+    uint64_t pt_shadow_slot_sig_[4] = {0u, 0u, 0u, 0u};
     uint64_t color_readback_frame_ = 0u;
     uint64_t pick_valid_frame_ = 0u;
     uint64_t vel_valid_frame_ = 0u;
@@ -6700,6 +6809,7 @@ private:
     VioVkPipelineLayout compute_ocean_fft_final_layout_ = VIO_VK_NULL_HANDLE;
     VioVkPipeline compute_pipeline_ = VIO_VK_NULL_HANDLE;
     VioVkPipeline graphics_pipeline_ = VIO_VK_NULL_HANDLE;
+    VioVkPipeline graphics_opaque_pipeline_ = VIO_VK_NULL_HANDLE;
     VioVkPipeline translucent_pipeline_ = VIO_VK_NULL_HANDLE;
     VioVkPipeline sky_pipeline_ = VIO_VK_NULL_HANDLE;
     VioVkPipeline shadow_pipeline_ = VIO_VK_NULL_HANDLE;

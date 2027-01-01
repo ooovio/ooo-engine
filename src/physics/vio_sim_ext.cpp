@@ -126,6 +126,7 @@ void UVioClothComponent::InitClothGrid(int Nx, int Ny, double SpacingCm, bool bP
     ++CpuStateRevision;
     ++SimStepRevision;
     LastMeshSyncRevision = SimStepRevision;
+    RefreshConservativeBoundsFromCpu();
 }
 
 void UVioClothComponent::SetWind(const FVector& Wind) {
@@ -136,6 +137,7 @@ void UVioClothComponent::SetPin(size_t Index, bool bPinned) {
     SyncFromGpuIfNeeded();
     Sim.SetPin(Index, bPinned);
     ++CpuStateRevision;
+    RefreshConservativeBoundsFromCpu();
 }
 
 ooo::Uuid7 UVioClothComponent::AddSphereCollider(const FVector& Center, double Radius) {
@@ -159,6 +161,92 @@ void UVioClothComponent::SyncMeshSectionFromSim() {
     UpdateMeshSection(0, localVerts, localNormals, CachedUVs_, CachedColors_, tangents);
     ++GeometryRevision;
     LastMeshSyncRevision = SimStepRevision;
+    RefreshConservativeBoundsFromCpu();
+}
+
+void UVioClothComponent::RefreshConservativeBoundsFromCpu() {
+    const auto& pts = Sim.RawPositionsNoSync();
+    const auto& vels = Sim.RawVelocitiesNoSync();
+    const auto& inv_m = Sim.InvMasses();
+    ConservativeWorldBox_ = FBox();
+    PinnedAnchorWorldBox_ = FBox();
+    HasPinnedParticles_ = false;
+    MaxPinnedReachCm_ = 0.0;
+    PendingMaxSpeedCmS_ = 0.0;
+
+    std::vector<FVector> pinned_pts;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        ConservativeWorldBox_ += pts[i];
+        if (i < vels.size()) {
+            PendingMaxSpeedCmS_ = std::max(PendingMaxSpeedCmS_, vels[i].Size());
+        }
+        if (i < inv_m.size() && inv_m[i] <= 0.0) {
+            HasPinnedParticles_ = true;
+            PinnedAnchorWorldBox_ += pts[i];
+            pinned_pts.push_back(pts[i]);
+        }
+    }
+    if (HasPinnedParticles_ && !pinned_pts.empty()) {
+        // Upper bound on graph stretch reach from any pinned anchor
+        double max_reach = 0.0;
+        for (const FVector& p : pts) {
+            double best_d2 = 1e30;
+            for (const FVector& a : pinned_pts) {
+                const double d2 = (p - a).SizeSquared();
+                if (d2 < best_d2) best_d2 = d2;
+            }
+            max_reach = std::max(max_reach, std::sqrt(best_d2));
+        }
+        // Account for grid diagonal + structural sag + collision offset
+        const double diag = ConservativeWorldBox_.IsValid ? (ConservativeWorldBox_.Max - ConservativeWorldBox_.Min).Size() : 0.0;
+        MaxPinnedReachCm_ = std::max(max_reach, diag) * 1.35 + Sim.ClothThickness + 8.0;
+    }
+}
+
+void UVioClothComponent::ExpandConservativeBoundsForGpuStep(float Dt) {
+    if (Dt <= 0.0f) return;
+    if (!ConservativeWorldBox_.IsValid) {
+        RefreshConservativeBoundsFromCpu();
+        if (!ConservativeWorldBox_.IsValid) return;
+    }
+    const double dt = static_cast<double>(std::min(Dt, 0.1f));
+    const FVector wind = Sim.GetWind();
+    const double a_max = Sim.Gravity.Size() + wind.Size() * 1.65 + Sim.TurbulenceStrength * 2.0;
+    PendingMaxSpeedCmS_ = std::min(PendingMaxSpeedCmS_ + a_max * dt, 5000.0);
+    const double disp = PendingMaxSpeedCmS_ * dt + 0.5 * a_max * dt * dt + 1.0;
+
+    ConservativeWorldBox_.Min -= FVector(disp, disp, disp);
+    ConservativeWorldBox_.Max += FVector(disp, disp, disp);
+
+    if (HasPinnedParticles_ && PinnedAnchorWorldBox_.IsValid) {
+        const FVector pad(MaxPinnedReachCm_, MaxPinnedReachCm_, MaxPinnedReachCm_);
+        FBox cap_box(PinnedAnchorWorldBox_.Min - pad, PinnedAnchorWorldBox_.Max + pad);
+        for (const auto& sc : Sim.SphereColliders()) {
+            const double sr = sc.radius + Sim.ClothThickness + 2.0;
+            const FBox sbox(sc.center - FVector(sr, sr, sr), sc.center + FVector(sr, sr, sr));
+            if (cap_box.Min.X <= sbox.Max.X && cap_box.Max.X >= sbox.Min.X &&
+                cap_box.Min.Y <= sbox.Max.Y && cap_box.Max.Y >= sbox.Min.Y &&
+                cap_box.Min.Z <= sbox.Max.Z && cap_box.Max.Z >= sbox.Min.Z) {
+                cap_box += sbox;
+            }
+        }
+        ConservativeWorldBox_.Min.X = std::max(ConservativeWorldBox_.Min.X, cap_box.Min.X);
+        ConservativeWorldBox_.Min.Y = std::max(ConservativeWorldBox_.Min.Y, cap_box.Min.Y);
+        ConservativeWorldBox_.Min.Z = std::max(ConservativeWorldBox_.Min.Z, cap_box.Min.Z);
+        ConservativeWorldBox_.Max.X = std::min(ConservativeWorldBox_.Max.X, cap_box.Max.X);
+        ConservativeWorldBox_.Max.Y = std::min(ConservativeWorldBox_.Max.Y, cap_box.Max.Y);
+        ConservativeWorldBox_.Max.Z = std::min(ConservativeWorldBox_.Max.Z, cap_box.Max.Z);
+    }
+}
+
+FBoxSphereBounds UVioClothComponent::GetConservativeBoundsNoGpuSync() const {
+    if (ConservativeWorldBox_.IsValid) {
+        return FBoxSphereBounds(ConservativeWorldBox_);
+    }
+    if (bBoundsValid && Bounds.SphereRadius > 0.0) {
+        return Bounds;
+    }
+    return FBoxSphereBounds(GetComponentLocation(), FVector(100.0, 100.0, 100.0), 174.0);
 }
 
 void UVioClothComponent::UpdateBounds() {
@@ -171,6 +259,7 @@ void UVioClothComponent::UpdateBounds() {
         if (box.IsValid) {
             Bounds = FBoxSphereBounds(box);
             bBoundsValid = true;
+            RefreshConservativeBoundsFromCpu();
             return;
         }
     }

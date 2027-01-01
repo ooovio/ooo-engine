@@ -130,6 +130,8 @@ static void SolveOrientationLock(FVioArticulatedBody& A, FVioArticulatedBody& B,
 struct BodyContact {
     Uuid7 id_a;
     Uuid7 id_b;
+    size_t idx_a = SIZE_MAX;
+    size_t idx_b = SIZE_MAX;
     bool is_static_world = false;
     bool is_box_manifold = false;
     FVector normal = FVector::UpVector; // A -> B (for static world: points from body into surface)
@@ -329,6 +331,30 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
     for (const auto& kv : joints_) joint_ids.push_back(kv.first);
     std::sort(joint_ids.begin(), joint_ids.end());
 
+    struct ResolvedJoint {
+        const JointRuntime* rt = nullptr;
+        size_t idx_a = SIZE_MAX;
+        size_t idx_b = SIZE_MAX;
+    };
+    std::vector<ResolvedJoint> resolved_joints;
+    resolved_joints.reserve(joint_ids.size());
+    std::unordered_set<uint64_t> joined_index_pairs;
+    joined_index_pairs.reserve(joint_ids.size() * 2u + 1u);
+    auto makeIdxPairKey = [](size_t a, size_t b) -> uint64_t {
+        size_t lo = (a < b) ? a : b;
+        size_t hi = (a < b) ? b : a;
+        return (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+    };
+    for (const auto& jid : joint_ids) {
+        const auto& rt = joints_[jid];
+        auto ia = id_to_idx.find(rt.desc.body_a);
+        auto ib = id_to_idx.find(rt.desc.body_b);
+        if (ia != id_to_idx.end() && ib != id_to_idx.end()) {
+            resolved_joints.push_back({&rt, ia->second, ib->second});
+            joined_index_pairs.insert(makeIdxPairKey(ia->second, ib->second));
+        }
+    }
+
     std::vector<FVector> prev_pos(n_bodies);
     std::vector<FQuat> prev_rot(n_bodies);
     std::vector<FVector> pre_solve_vel(n_bodies);
@@ -336,9 +362,14 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
 
     struct ConstraintIsland {
         std::vector<size_t> body_indices;
-        std::vector<const JointRuntime*> joints;
+        std::vector<ResolvedJoint> joints;
         std::vector<BodyContact> contacts;
         std::vector<double> accum_jn;
+        std::vector<double> pos_lambda_n;
+        std::vector<double> accum_jt1;
+        std::vector<double> accum_jt2;
+        std::vector<FVector> tangent1;
+        std::vector<FVector> tangent2;
         bool all_sleeping = true;
         bool has_active_motor = false;
         uint32_t warm_started = 0;
@@ -351,7 +382,7 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
         if (A.type != VioBodyType::Dynamic && B.type != VioBodyType::Dynamic) return;
         if (A.ragdoll_group_id.IsValid() && A.ragdoll_group_id == B.ragdoll_group_id) return;
         if (IsCollisionDisabled(A.body_id, B.body_id)) return;
-        if (AreDirectlyJoined(A.body_id, B.body_id)) return;
+        if (!joined_index_pairs.empty() && joined_index_pairs.find(makeIdxPairKey(i, j)) != joined_index_pairs.end()) return;
 
         double sum_r = A.shape.BoundingRadius() + B.shape.BoundingRadius();
         if ((B.position - A.position).SizeSquared() > sum_r * sum_r) return;
@@ -396,6 +427,8 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                             BodyContact bc;
                             bc.id_a = A.body_id;
                             bc.id_b = B.body_id;
+                            bc.idx_a = i;
+                            bc.idx_b = j;
                             bc.is_static_world = false;
                             bc.is_box_manifold = true;
                             bc.normal = m.normal;
@@ -418,6 +451,8 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                 BodyContact bc;
                 bc.id_a = A.body_id;
                 bc.id_b = B.body_id;
+                bc.idx_a = i;
+                bc.idx_b = j;
                 bc.is_static_world = false;
                 bc.normal = m.normal; // A -> B
                 bc.point_a = m.point_a;
@@ -453,6 +488,7 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                             if (pen > 0.0) {
                                 BodyContact bc;
                                 bc.id_a = b.body_id;
+                                bc.idx_a = idx;
                                 bc.is_static_world = true;
                                 bc.is_box_manifold = true;
                                 bc.normal = -n; // A -> Static surface
@@ -475,6 +511,7 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                 if (pen > 0.0) {
                     BodyContact bc;
                     bc.id_a = b.body_id;
+                    bc.idx_a = idx;
                     bc.is_static_world = true;
                     bc.normal = -n; // A -> Static surface
                     bc.point_a = support_in;
@@ -581,19 +618,59 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
             }
         }
 
-        // 2. Contact detection: skip sleeping-vs-sleeping pairs & sleeping-vs-static checks
+        // 2. Contact detection via max-variance 1D Sweep-and-Prune (SAP) broadphase (skip sleeping-vs-sleeping)
         std::vector<BodyContact> contacts;
         contacts.reserve(n_bodies * 2);
 
-        for (size_t i = 0; i < n_bodies; ++i) {
-            const auto& A = *body_ptrs[i];
-            for (size_t j = i + 1; j < n_bodies; ++j) {
-                const auto& B = *body_ptrs[j];
-                if (A.type != VioBodyType::Dynamic && B.type != VioBodyType::Dynamic) continue;
+        if (n_bodies >= 12u) {
+            FVector mean = FVector::ZeroVector;
+            FVector m2 = FVector::ZeroVector;
+            for (size_t i = 0; i < n_bodies; ++i) {
+                const FVector& p = body_ptrs[i]->position;
+                const double inv_k = 1.0 / static_cast<double>(i + 1u);
+                const FVector d1 = p - mean;
+                mean += d1 * inv_k;
+                const FVector d2 = p - mean;
+                m2.X += d1.X * d2.X; m2.Y += d1.Y * d2.Y; m2.Z += d1.Z * d2.Z;
+            }
+            const int axis = (m2.X >= m2.Y && m2.X >= m2.Z) ? 0 : ((m2.Y >= m2.Z) ? 1 : 2);
+            struct SapBox { double min_v; double max_v; size_t idx; };
+            std::vector<SapBox> sap(n_bodies);
+            for (size_t i = 0; i < n_bodies; ++i) {
+                const double r = body_ptrs[i]->shape.BoundingRadius();
+                const double c = (axis == 0) ? body_ptrs[i]->position.X : ((axis == 1) ? body_ptrs[i]->position.Y : body_ptrs[i]->position.Z);
+                sap[i] = {c - r, c + r, i};
+            }
+            std::sort(sap.begin(), sap.end(), [](const SapBox& a, const SapBox& b) {
+                return a.min_v < b.min_v;
+            });
+            for (size_t si = 0; si < n_bodies; ++si) {
+                const size_t i = sap[si].idx;
+                const double max_i = sap[si].max_v;
+                const auto& A = *body_ptrs[i];
                 const bool a_asleep = (A.type != VioBodyType::Dynamic) || A.is_sleeping;
-                const bool b_asleep = (B.type != VioBodyType::Dynamic) || B.is_sleeping;
-                if (a_asleep && b_asleep) continue;
-                detectPairContacts(i, j, contacts);
+                for (size_t sj = si + 1; sj < n_bodies; ++sj) {
+                    if (sap[sj].min_v > max_i) break;
+                    const size_t j = sap[sj].idx;
+                    const auto& B = *body_ptrs[j];
+                    if (A.type != VioBodyType::Dynamic && B.type != VioBodyType::Dynamic) continue;
+                    const bool b_asleep = (B.type != VioBodyType::Dynamic) || B.is_sleeping;
+                    if (a_asleep && b_asleep) continue;
+                    if (i < j) detectPairContacts(i, j, contacts);
+                    else detectPairContacts(j, i, contacts);
+                }
+            }
+        } else {
+            for (size_t i = 0; i < n_bodies; ++i) {
+                const auto& A = *body_ptrs[i];
+                for (size_t j = i + 1; j < n_bodies; ++j) {
+                    const auto& B = *body_ptrs[j];
+                    if (A.type != VioBodyType::Dynamic && B.type != VioBodyType::Dynamic) continue;
+                    const bool a_asleep = (A.type != VioBodyType::Dynamic) || A.is_sleeping;
+                    const bool b_asleep = (B.type != VioBodyType::Dynamic) || B.is_sleeping;
+                    if (a_asleep && b_asleep) continue;
+                    detectPairContacts(i, j, contacts);
+                }
             }
         }
 
@@ -625,17 +702,12 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
             }
         };
 
-        for (const auto& jid : joint_ids) {
-            const auto& d = joints_[jid].desc;
-            auto ia = id_to_idx.find(d.body_a);
-            auto ib = id_to_idx.find(d.body_b);
-            if (ia != id_to_idx.end() && ib != id_to_idx.end()) ufUnion(ia->second, ib->second);
+        for (const auto& rj : resolved_joints) {
+            ufUnion(rj.idx_a, rj.idx_b);
         }
         for (const auto& c : contacts) {
             if (c.is_static_world) continue;
-            auto ia = id_to_idx.find(c.id_a);
-            auto ib = id_to_idx.find(c.id_b);
-            if (ia != id_to_idx.end() && ib != id_to_idx.end()) ufUnion(ia->second, ib->second);
+            if (c.idx_a < n_bodies && c.idx_b < n_bodies) ufUnion(c.idx_a, c.idx_b);
         }
         // Keep sleeping stacks unified via cached manifold pairs so waking one box wakes the whole stack
         for (const auto& kv : manifold_cache_) {
@@ -664,35 +736,29 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
             if (!body_ptrs[i]->is_sleeping) islands[isl_idx].all_sleeping = false;
         }
 
-        // Assign joints to islands & check active motors
-        for (const auto& jid : joint_ids) {
-            const auto& rt = joints_[jid];
-            const auto& d = rt.desc;
-            auto ia = id_to_idx.find(d.body_a);
-            auto ib = id_to_idx.find(d.body_b);
-            if (ia == id_to_idx.end() || ib == id_to_idx.end()) continue;
-            size_t dyn_idx = (body_ptrs[ia->second]->type == VioBodyType::Dynamic) ? ia->second
-                           : ((body_ptrs[ib->second]->type == VioBodyType::Dynamic) ? ib->second : n_bodies);
+        // Assign pre-resolved joints to islands & check active motors
+        for (const auto& rj : resolved_joints) {
+            const auto& d = rj.rt->desc;
+            size_t dyn_idx = (body_ptrs[rj.idx_a]->type == VioBodyType::Dynamic) ? rj.idx_a
+                           : ((body_ptrs[rj.idx_b]->type == VioBodyType::Dynamic) ? rj.idx_b : n_bodies);
             if (dyn_idx >= n_bodies) continue;
             auto it = root_to_island.find(ufFind(dyn_idx));
             if (it == root_to_island.end()) continue;
             auto& isl = islands[it->second];
-            isl.joints.push_back(&rt);
+            isl.joints.push_back(rj);
             if (d.enable_motor && (std::fabs(d.motor_target_vel) > 1e-4 || d.motor_stiffness > 1e-6)) {
                 isl.has_active_motor = true;
                 isl.all_sleeping = false;
             }
         }
 
-        // Assign contacts to islands
+        // Assign contacts to islands (direct index lookup, zero hash queries)
         for (const auto& c : contacts) {
-            auto ia = id_to_idx.find(c.id_a);
             size_t dyn_idx = n_bodies;
-            if (ia != id_to_idx.end() && body_ptrs[ia->second]->type == VioBodyType::Dynamic) {
-                dyn_idx = ia->second;
-            } else if (!c.is_static_world) {
-                auto ib = id_to_idx.find(c.id_b);
-                if (ib != id_to_idx.end() && body_ptrs[ib->second]->type == VioBodyType::Dynamic) dyn_idx = ib->second;
+            if (c.idx_a < n_bodies && body_ptrs[c.idx_a]->type == VioBodyType::Dynamic) {
+                dyn_idx = c.idx_a;
+            } else if (!c.is_static_world && c.idx_b < n_bodies && body_ptrs[c.idx_b]->type == VioBodyType::Dynamic) {
+                dyn_idx = c.idx_b;
             }
             if (dyn_idx >= n_bodies) continue;
             auto it = root_to_island.find(ufFind(dyn_idx));
@@ -723,28 +789,35 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                     }
                 }
             }
-            isl.accum_jn.assign(isl.contacts.size(), 0.0);
+            const size_t n_c = isl.contacts.size();
+            isl.accum_jn.assign(n_c, 0.0);
+            isl.pos_lambda_n.assign(n_c, 0.0);
+            isl.accum_jt1.assign(n_c, 0.0);
+            isl.accum_jt2.assign(n_c, 0.0);
+            isl.tangent1.resize(n_c);
+            isl.tangent2.resize(n_c);
+            for (size_t ci = 0; ci < n_c; ++ci) {
+                const FVector n_ref = isl.contacts[ci].is_static_world ? -isl.contacts[ci].normal : isl.contacts[ci].normal;
+                const FVector t1 = MakePerpUnit(n_ref);
+                isl.tangent1[ci] = t1;
+                isl.tangent2[ci] = FVector::CrossProduct(n_ref, t1).GetSafeNormal(1e-12, FVector::RightVector);
+            }
             active_island_indices.push_back(ii);
         }
 
-        // 3-6. Parallel Per-Island XPBD + Warm-Started Sequential Impulse Solver
+        // 3-6. Parallel Per-Island XPBD + Warm-Started Sequential Impulse Solver (zero inner-loop hash lookups!)
         const double solve_t0 = FPlatformTime::Seconds();
         auto solveIsland = [&](size_t isl_idx) {
             auto& isl = islands[isl_idx];
-            auto lookupBody = [&](const Uuid7& bid) -> FVioArticulatedBody* {
-                auto it = id_to_idx.find(bid);
-                return (it != id_to_idx.end()) ? body_ptrs[it->second] : nullptr;
-            };
 
             // 3. Iterative XPBD Joint + Contact Solver
             for (int iter = 0; iter < solver_iters; ++iter) {
                 // 3a. Joint constraints
-                for (const JointRuntime* rtp : isl.joints) {
-                    const auto& rt = *rtp;
+                for (const auto& rj : isl.joints) {
+                    const auto& rt = *rj.rt;
                     const auto& d = rt.desc;
-                    auto* A = lookupBody(d.body_a);
-                    auto* B = lookupBody(d.body_b);
-                    if (!A || !B) continue;
+                    auto* A = body_ptrs[rj.idx_a];
+                    auto* B = body_ptrs[rj.idx_b];
                     if (A->type != VioBodyType::Dynamic && B->type != VioBodyType::Dynamic) continue;
 
                     const double compliance = ComplianceFromStiffness(d.stiffness);
@@ -888,10 +961,11 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                     }
                 }
 
-                // 3b. Contact positional projection
-                for (const auto& c : isl.contacts) {
-                    auto* A = lookupBody(c.id_a);
-                    if (!A) continue;
+                // 3b. Contact positional projection + XPBD positional normal impulse accumulation (Müller 2020 Eq. 29)
+                for (size_t ci = 0; ci < isl.contacts.size(); ++ci) {
+                    const auto& c = isl.contacts[ci];
+                    if (c.idx_a >= n_bodies) continue;
+                    auto* A = body_ptrs[c.idx_a];
                     const double inv_cnt = 1.0 / static_cast<double>(std::max<uint32_t>(1u, c.manifold_size));
                     if (c.is_static_world) {
                         if (A->type != VioBodyType::Dynamic) continue;
@@ -901,18 +975,23 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                             const FVector pa = A->position + ra;
                             const double pen = FVector::DotProduct(c.point_b - pa, n_out);
                             if (pen > 0.0) {
-                                A->position += n_out * (pen * std::min(1.0, inv_cnt * 1.5));
+                                const double dp = pen * std::min(1.0, inv_cnt * 1.5);
+                                A->position += n_out * dp;
+                                if (A->inv_mass > 1e-12) isl.pos_lambda_n[ci] += dp / A->inv_mass;
                                 const FVector torque_arm = FVector::CrossProduct(ra, n_out * (pen * 0.15 * inv_cnt));
                                 A->rotation = IntegrateDeltaRotation(A->rotation, A->InvInertiaWorld(torque_arm * A->mass));
                             }
                         } else {
                             FVector sup = A->shape.SupportWorld(-n_out, A->position, A->rotation);
                             double pen = FVector::DotProduct(c.point_b - sup, n_out);
-                            if (pen > 0.0) A->position += n_out * pen;
+                            if (pen > 0.0) {
+                                A->position += n_out * pen;
+                                if (A->inv_mass > 1e-12) isl.pos_lambda_n[ci] += pen / A->inv_mass;
+                            }
                         }
                     } else {
-                        auto* B = lookupBody(c.id_b);
-                        if (!B) continue;
+                        if (c.idx_b >= n_bodies) continue;
+                        auto* B = body_ptrs[c.idx_b];
                         if (c.is_box_manifold) {
                             const FVector ra = A->rotation.RotateVector(c.local_a);
                             const FVector rb = B->rotation.RotateVector(c.local_b);
@@ -923,6 +1002,7 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                                 const double w_sum = A->inv_mass + B->inv_mass;
                                 if (w_sum > 1e-12) {
                                     const double corr = pen * std::min(1.0, inv_cnt * 1.5) / w_sum;
+                                    isl.pos_lambda_n[ci] += corr;
                                     if (A->type == VioBodyType::Dynamic) A->position -= c.normal * (corr * A->inv_mass);
                                     if (B->type == VioBodyType::Dynamic) B->position += c.normal * (corr * B->inv_mass);
                                 }
@@ -934,6 +1014,8 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                             if (pen > 0.0) {
                                 FVector ra = c.point_a - A->position;
                                 FVector rb = c.point_b - B->position;
+                                const double w_lin = A->inv_mass + B->inv_mass;
+                                if (w_lin > 1e-12) isl.pos_lambda_n[ci] += pen / w_lin;
                                 SolvePositionalCorrection(*A, *B, ra, rb, -c.normal * pen, 0.0, h);
                             }
                         }
@@ -961,9 +1043,9 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
             // 4b. Persistent Contact Impulse Warm-Starting from manifold_cache_ (read-only thread-safe lookup)
             for (size_t ci = 0; ci < isl.contacts.size(); ++ci) {
                 const auto& c = isl.contacts[ci];
-                auto* A = lookupBody(c.id_a);
-                if (!A) continue;
-                auto* B = c.is_static_world ? nullptr : lookupBody(c.id_b);
+                if (c.idx_a >= n_bodies) continue;
+                auto* A = body_ptrs[c.idx_a];
+                auto* B = (!c.is_static_world && c.idx_b < n_bodies) ? body_ptrs[c.idx_b] : nullptr;
                 const Uuid7 id_b = B ? B->body_id : Uuid7::Nil();
                 const auto mit = manifold_cache_.find(MakeCanonicalPair(A->body_id, id_b));
                 if (mit == manifold_cache_.end()) continue;
@@ -1003,13 +1085,12 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                 }
             }
 
-            // 5. Velocity-level contact restitution & Coulomb friction (4 Gauss-Seidel iterations)
+            // 5a. Velocity-level normal restitution & non-penetration (4 Gauss-Seidel iterations)
             for (int viter = 0; viter < 4; ++viter) {
                 for (size_t ci = 0; ci < isl.contacts.size(); ++ci) {
                     const auto& c = isl.contacts[ci];
-                    auto ia_it = id_to_idx.find(c.id_a);
-                    if (ia_it == id_to_idx.end()) continue;
-                    const size_t ia = ia_it->second;
+                    if (c.idx_a >= n_bodies) continue;
+                    const size_t ia = c.idx_a;
                     auto* A = body_ptrs[ia];
                     if (c.is_static_world) {
                         if (A->type != VioBodyType::Dynamic) continue;
@@ -1033,26 +1114,10 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                                 A->linear_velocity += n * (dj * A->inv_mass);
                                 A->angular_velocity += A->InvInertiaWorld(rn * dj);
                             }
-                            if (viter == 3 && new_j > 0.0) {
-                                FVector v_post = A->linear_velocity + FVector::CrossProduct(A->angular_velocity, ra);
-                                FVector vt = v_post - n * FVector::DotProduct(v_post, n);
-                                double vt_len = vt.Size();
-                                if (vt_len > 1e-6) {
-                                    FVector t = vt / vt_len;
-                                    FVector rt = FVector::CrossProduct(ra, t);
-                                    double wt = A->inv_mass + FVector::DotProduct(rt, A->InvInertiaWorld(rt));
-                                    if (wt > 1e-12) {
-                                        double jt = std::min(vt_len / wt, A->friction * std::max(new_j, A->mass * 980.0 * h));
-                                        A->linear_velocity -= t * (jt * A->inv_mass);
-                                        A->angular_velocity -= A->InvInertiaWorld(rt * jt);
-                                    }
-                                }
-                            }
                         }
                     } else {
-                        auto ib_it = id_to_idx.find(c.id_b);
-                        if (ib_it == id_to_idx.end()) continue;
-                        const size_t ib = ib_it->second;
+                        if (c.idx_b >= n_bodies) continue;
+                        const size_t ib = c.idx_b;
                         auto* B = body_ptrs[ib];
                         FVector n = c.normal;
                         FVector ra = c.is_box_manifold ? A->rotation.RotateVector(c.local_a) : (c.point_a - A->position);
@@ -1089,44 +1154,132 @@ void VioArticulatedWorld::Step(double dt, const CollisionWorld* static_world, in
                                     B->angular_velocity += B->InvInertiaWorld(rnb * dj);
                                 }
                             }
-                            if (viter == 3 && new_j > 0.0) {
-                                FVector va2 = A->linear_velocity + FVector::CrossProduct(A->angular_velocity, ra);
-                                FVector vb2 = B->linear_velocity + FVector::CrossProduct(B->angular_velocity, rb);
-                                FVector vr2 = vb2 - va2;
-                                FVector vt = vr2 - n * FVector::DotProduct(vr2, n);
-                                double vt_len = vt.Size();
-                                if (vt_len > 1e-6) {
-                                    FVector t = vt / vt_len;
-                                    FVector rta = FVector::CrossProduct(ra, t);
-                                    FVector rtb = FVector::CrossProduct(rb, t);
-                                    double wt = A->inv_mass + B->inv_mass +
-                                                FVector::DotProduct(rta, A->InvInertiaWorld(rta)) +
-                                                FVector::DotProduct(rtb, B->InvInertiaWorld(rtb));
-                                    if (wt > 1e-12) {
-                                        double mu = std::sqrt(A->friction * B->friction);
-                                        double jt = std::min(vt_len / wt, mu * new_j);
-                                        if (A->type == VioBodyType::Dynamic) {
-                                            A->linear_velocity += t * (jt * A->inv_mass);
-                                            A->angular_velocity += A->InvInertiaWorld(rta * jt);
-                                        }
-                                        if (B->type == VioBodyType::Dynamic) {
-                                            B->linear_velocity -= t * (jt * B->inv_mass);
-                                            B->angular_velocity -= B->InvInertiaWorld(rtb * jt);
-                                        }
-                                    }
-                                }
+                        }
+                    }
+                }
+            }
+
+            // 5b. Decoupled 2-axis exact SPD Coulomb friction pass (Müller 2020 Eq. 29-30: pure dissipation, never excites normal warm-start!)
+            for (int fiter = 0; fiter < 2; ++fiter) {
+                for (size_t ci = 0; ci < isl.contacts.size(); ++ci) {
+                    const auto& c = isl.contacts[ci];
+                    if (c.idx_a >= n_bodies) continue;
+                    const size_t ia = c.idx_a;
+                    auto* A = body_ptrs[ia];
+                    const FVector& t1 = isl.tangent1[ci];
+                    const FVector& t2 = isl.tangent2[ci];
+                    const double eff_jn = std::max(isl.accum_jn[ci], isl.pos_lambda_n[ci] / h);
+                    if (eff_jn <= 1e-12) continue;
+
+                    if (c.is_static_world) {
+                        if (A->type != VioBodyType::Dynamic) continue;
+                        const double max_ft = A->friction * eff_jn;
+                        if (max_ft <= 1e-9) continue;
+                        FVector ra = c.is_box_manifold ? A->rotation.RotateVector(c.local_a) : (c.point_a - A->position);
+                        FVector v_post = A->linear_velocity + FVector::CrossProduct(A->angular_velocity, ra);
+                        const FVector rt1 = FVector::CrossProduct(ra, t1);
+                        const FVector rt2 = FVector::CrossProduct(ra, t2);
+                        const FVector irt1 = A->InvInertiaWorld(rt1);
+                        const FVector irt2 = A->InvInertiaWorld(rt2);
+                        const double k11 = A->inv_mass + FVector::DotProduct(rt1, irt1);
+                        const double k22 = A->inv_mass + FVector::DotProduct(rt2, irt2);
+                        const double k12 = FVector::DotProduct(rt1, irt2);
+                        const double det = k11 * k22 - k12 * k12;
+                        const double vt1 = FVector::DotProduct(v_post, t1);
+                        const double vt2 = FVector::DotProduct(v_post, t2);
+                        double dj1 = 0.0, dj2 = 0.0;
+                        if (det > 1e-12) {
+                            dj1 = -(k22 * vt1 - k12 * vt2) / det;
+                            dj2 = -(-k12 * vt1 + k11 * vt2) / det;
+                        } else {
+                            if (k11 > 1e-12) dj1 = -vt1 / k11;
+                            if (k22 > 1e-12) dj2 = -vt2 / k22;
+                        }
+                        double cand1 = isl.accum_jt1[ci] + dj1;
+                        double cand2 = isl.accum_jt2[ci] + dj2;
+                        const double mag = std::sqrt(cand1 * cand1 + cand2 * cand2);
+                        if (mag > max_ft) {
+                            const double sc = max_ft / mag;
+                            cand1 *= sc;
+                            cand2 *= sc;
+                        }
+                        const double djt1 = cand1 - isl.accum_jt1[ci];
+                        const double djt2 = cand2 - isl.accum_jt2[ci];
+                        isl.accum_jt1[ci] = cand1;
+                        isl.accum_jt2[ci] = cand2;
+                        const FVector imp_t = t1 * djt1 + t2 * djt2;
+                        if (!imp_t.IsNearlyZero(1e-12)) {
+                            A->linear_velocity += imp_t * A->inv_mass;
+                            A->angular_velocity += A->InvInertiaWorld(FVector::CrossProduct(ra, imp_t));
+                        }
+                    } else {
+                        if (c.idx_b >= n_bodies) continue;
+                        const size_t ib = c.idx_b;
+                        auto* B = body_ptrs[ib];
+                        const double mu = std::sqrt(std::max(0.0, A->friction * B->friction));
+                        const double max_ft = mu * eff_jn;
+                        if (max_ft <= 1e-9) continue;
+                        FVector ra = c.is_box_manifold ? A->rotation.RotateVector(c.local_a) : (c.point_a - A->position);
+                        FVector rb = c.is_box_manifold ? B->rotation.RotateVector(c.local_b) : (c.point_b - B->position);
+                        FVector va2 = A->linear_velocity + FVector::CrossProduct(A->angular_velocity, ra);
+                        FVector vb2 = B->linear_velocity + FVector::CrossProduct(B->angular_velocity, rb);
+                        FVector vr2 = vb2 - va2;
+                        const FVector rt1a = FVector::CrossProduct(ra, t1);
+                        const FVector rt1b = FVector::CrossProduct(rb, t1);
+                        const FVector rt2a = FVector::CrossProduct(ra, t2);
+                        const FVector rt2b = FVector::CrossProduct(rb, t2);
+                        const FVector irt1a = A->InvInertiaWorld(rt1a);
+                        const FVector irt1b = B->InvInertiaWorld(rt1b);
+                        const FVector irt2a = A->InvInertiaWorld(rt2a);
+                        const FVector irt2b = B->InvInertiaWorld(rt2b);
+                        const double k11 = A->inv_mass + B->inv_mass +
+                                           FVector::DotProduct(rt1a, irt1a) + FVector::DotProduct(rt1b, irt1b);
+                        const double k22 = A->inv_mass + B->inv_mass +
+                                           FVector::DotProduct(rt2a, irt2a) + FVector::DotProduct(rt2b, irt2b);
+                        const double k12 = FVector::DotProduct(rt1a, irt2a) + FVector::DotProduct(rt1b, irt2b);
+                        const double det = k11 * k22 - k12 * k12;
+                        const double vt1 = FVector::DotProduct(vr2, t1);
+                        const double vt2 = FVector::DotProduct(vr2, t2);
+                        double dj1 = 0.0, dj2 = 0.0;
+                        if (det > 1e-12) {
+                            dj1 = -(k22 * vt1 - k12 * vt2) / det;
+                            dj2 = -(-k12 * vt1 + k11 * vt2) / det;
+                        } else {
+                            if (k11 > 1e-12) dj1 = -vt1 / k11;
+                            if (k22 > 1e-12) dj2 = -vt2 / k22;
+                        }
+                        double cand1 = isl.accum_jt1[ci] + dj1;
+                        double cand2 = isl.accum_jt2[ci] + dj2;
+                        const double mag = std::sqrt(cand1 * cand1 + cand2 * cand2);
+                        if (mag > max_ft) {
+                            const double sc = max_ft / mag;
+                            cand1 *= sc;
+                            cand2 *= sc;
+                        }
+                        const double djt1 = cand1 - isl.accum_jt1[ci];
+                        const double djt2 = cand2 - isl.accum_jt2[ci];
+                        isl.accum_jt1[ci] = cand1;
+                        isl.accum_jt2[ci] = cand2;
+                        const FVector imp_t = t1 * djt1 + t2 * djt2;
+                        if (!imp_t.IsNearlyZero(1e-12)) {
+                            if (A->type == VioBodyType::Dynamic) {
+                                A->linear_velocity -= imp_t * A->inv_mass;
+                                A->angular_velocity -= A->InvInertiaWorld(FVector::CrossProduct(ra, imp_t));
+                            }
+                            if (B->type == VioBodyType::Dynamic) {
+                                B->linear_velocity += imp_t * B->inv_mass;
+                                B->angular_velocity += B->InvInertiaWorld(FVector::CrossProduct(rb, imp_t));
                             }
                         }
                     }
                 }
             }
 
-            // 6. Joint Motors & Velocity Damping
-            for (const JointRuntime* rtp : isl.joints) {
-                const auto& d = rtp->desc;
-                auto* A = lookupBody(d.body_a);
-                auto* B = lookupBody(d.body_b);
-                if (!A || !B) continue;
+            // 6. Joint Motors & Velocity Damping (pre-resolved body indices)
+            for (const auto& rj : isl.joints) {
+                const auto& d = rj.rt->desc;
+                auto* A = body_ptrs[rj.idx_a];
+                auto* B = body_ptrs[rj.idx_b];
                 if (A->type != VioBodyType::Dynamic && B->type != VioBodyType::Dynamic) continue;
 
                 if (d.enable_motor) {

@@ -1164,8 +1164,8 @@ public:
         last_use_hdr_post_ = false;
         last_ibl_sun_valid_ = false;
         frame_ts_passes_.clear();
-        for (int i = 0; i < 4; ++i) { pt_shadow_valid_[i] = false; last_pt_shadow_draw_cnt_[i] = 0u; }
-        for (int i = 0; i < 3; ++i) csm_valid_[i] = false;
+        for (int i = 0; i < 4; ++i) { pt_shadow_valid_[i] = false; pt_shadow_slot_sig_[i] = 0u; }
+        for (int i = 0; i < 3; ++i) { csm_valid_[i] = false; csm_cache_sig_[i] = 0u; }
         white_tex_.Reset(); flat_normal_tex_.Reset(); font_tex_.Reset(); default_depth_tex_.Reset();
         zero_rgba8_tex_.Reset(); zero_hdr_tex_.Reset(); default_3d_tex_.Reset();
         shadow_arr_tex_.Reset(); point_shadow_cube_tex_.Reset();
@@ -1195,7 +1195,7 @@ public:
         vsm_mark_pso_.Reset(); clustered_cull_pso_.Reset(); meshlet_cull_pso_.Reset(); meshlet_hw_pso_.Reset();
         clouds_3d_pso_.Reset(); fluid_comp_pso_.Reset(); sdf_gi_pso_.Reset(); particle_billboard_pso_.Reset();
         pbr_wpo_mrt_pso_.Reset(); pbr_substrate_mrt_pso_.Reset();
-        sky_mrt_pso_.Reset(); pbr_mrt_opaque_pso_.Reset(); pbr_mrt_instanced_pso_.Reset(); pbr_mrt_translucent_pso_.Reset();
+        sky_mrt_pso_.Reset(); pbr_mrt_opaque_pso_.Reset(); pbr_mrt_masked_pso_.Reset(); pbr_mrt_instanced_pso_.Reset(); pbr_mrt_instanced_masked_pso_.Reset(); pbr_mrt_translucent_pso_.Reset();
         gtao_pso_.Reset(); gtao_blur_pso_.Reset(); viogi_pso_.Reset();
         bloom_thresh_pso_.Reset(); bloom_down_pso_.Reset(); bloom_up_pso_.Reset(); taa_tonemap_pso_.Reset();
         skin_pso_.Reset(); sky_pso_.Reset(); shadow_pso_.Reset(); decal_pso_.Reset();
@@ -1791,8 +1791,12 @@ public:
 
         const bool run_visbuf = visbuf_enabled_ && visbuf_clear_pso_ && visbuf_sw_raster_pso_ &&
                                 visbuf_classify_pso_ && visbuf_shade_pso_ && !draws.empty() && !meshlet_cache_.empty();
+        bool any_moved_draw = false;
+        for (const auto& d : draws) {
+            if (!d.shadow_only && (d.has_prev_model || d.has_skinned_prev_pos)) { any_moved_draw = true; break; }
+        }
         const bool run_aux_mrt = aux_mrt_pso_ && !draws.empty() &&
-                                 (draws.size() <= 256u || cur_frame <= 1u || !skin_dispatches.empty() || run_visbuf);
+                                 (draws.size() <= 256u || cur_frame <= 1u || !skin_dispatches.empty() || any_moved_draw || run_visbuf);
 
         const size_t draw_stride = (sizeof(GpuDrawUniforms) + 255u) & ~255u;
         const size_t pick_stride = (sizeof(PickVelCBData) + 255u) & ~255u;
@@ -2385,15 +2389,87 @@ public:
         cmd_list_->SetGraphicsRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
         cmd_list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        // Pass 1: 3-Cascade Directional CSM Shadow Pass (cached & frustum-culled, opaque + alpha-cutout masked)
+        // Order-independent, deduplicated per-caster 64-bit hash (immune to camera-distance sort & multi-section split/collapse)
+        auto splitMix64 = [](uint64_t x) -> uint64_t {
+            x += 0x9e3779b97f4a7c15ULL;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            return x ^ (x >> 31);
+        };
+        auto hashShadowCasterItem = [&](const RenderDrawItem& item) -> uint64_t {
+            uint64_t h = splitMix64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.mesh_id)) ^
+                                    (static_cast<uint64_t>(item.geometry_revision) * 0x9e3779b97f4a7c15ULL));
+            h = splitMix64(h ^ ((static_cast<uint64_t>(item.first_index) << 32) | item.index_count));
+            if (auto mit = mesh_cache_.find(item.mesh_id); mit != mesh_cache_.end()) {
+                h = splitMix64(h ^ mit->second.deform_revision);
+                h = splitMix64(h ^ mit->second.bound_asset_revision);
+                h = splitMix64(h ^ ((static_cast<uint64_t>(mit->second.vertex_count) << 32) | mit->second.index_count));
+            }
+            uint64_t mwords[8];
+            std::memcpy(mwords, item.uniforms.model.m, sizeof(mwords));
+            for (int w = 0; w < 8; ++w) h = splitMix64(h ^ mwords[w]);
+            uint32_t clip_bits = 0u;
+            std::memcpy(&clip_bits, &item.opacity_mask_clip, sizeof(clip_bits));
+            h = splitMix64(h ^ ((static_cast<uint64_t>(item.masked ? 1u : 0u) << 32) | clip_bits));
+            if (item.masked) {
+                const Uuid7 tex_id = item.custom_texture_ids[0].IsValid() ? item.custom_texture_ids[0] : item.texture_id;
+                h = splitMix64(h ^ static_cast<uint64_t>(std::hash<Uuid7>{}(tex_id)));
+            }
+            h = splitMix64(h ^ static_cast<uint64_t>(item.instance_count));
+            if (item.instance_models != nullptr && item.instance_count > 1u) {
+                uint64_t ixor = 0u, isum = 0u;
+                for (uint32_t ii = 0u; ii < item.instance_count; ++ii) {
+                    uint64_t iw[8];
+                    std::memcpy(iw, item.instance_models[ii].m, sizeof(iw));
+                    uint64_t ih = splitMix64(static_cast<uint64_t>(ii));
+                    for (int w = 0; w < 8; ++w) ih = splitMix64(ih ^ iw[w]);
+                    ixor ^= ih;
+                    isum += ih;
+                }
+                h = splitMix64(h ^ ixor ^ (isum * 0x9e3779b97f4a7c15ULL));
+            }
+            return h;
+        };
+        dedup_caster_keys_.reserve(draws.size());
+
+        // Pass 1: 3-Cascade Directional CSM Shadow Pass (commutative deduplicated caching + frustum culling)
         int ts_csm = -1;
         if (frame.shadow_params[0] > 0.5f && shadow_arr_tex_ && shadow_pso_) {
             const bool force_all_csm = (draws.size() <= 64u) || !skin_dispatches.empty();
             bool csm_dirty[3] = {false, false, false};
+            uint64_t csm_sigs[3] = {0u, 0u, 0u};
             bool any_csm_dirty = false;
             for (uint32_t ci = 0; ci < 3u; ++ci) {
-                csm_dirty[ci] = force_all_csm || !csm_valid_[ci] ||
-                                (std::memcmp(&last_csm_vp_[ci], &frame.cascade_view_proj[ci], sizeof(GpuMat4)) != 0);
+                const float max_dist_sq = (ci == 0u) ? (12000.f * 12000.f) : ((ci == 1u) ? (24000.f * 24000.f) : (60000.f * 60000.f));
+                const float* cm = frame.cascade_view_proj[ci].m;
+                const float inv_c_ext = 1.0f / std::max(frame.cascade_splits[ci], 100.f);
+                uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
+                bool any_moved = false;
+                dedup_caster_keys_.clear();
+                for (size_t i = 0; i < draws.size(); ++i) {
+                    const auto& d = draws[i];
+                    if (d.translucent || !d.cast_shadow || !d.in_shadow_range) continue;
+                    if (ci < 2u && d.camera_dist_sq > max_dist_sq) continue;
+                    if (ci == 1u && d.bound_radius > 0.f && d.bound_radius < 25.f) continue;
+                    if (ci == 2u && d.bound_radius > 0.f && d.bound_radius < 80.f) continue;
+                    if (d.bound_radius > 0.f) {
+                        const float cx = cm[0]*d.bound_origin[0] + cm[4]*d.bound_origin[1] + cm[8]*d.bound_origin[2] + cm[12];
+                        const float cy = cm[1]*d.bound_origin[0] + cm[5]*d.bound_origin[1] + cm[9]*d.bound_origin[2] + cm[13];
+                        const float r_ndc = d.bound_radius * inv_c_ext + 0.05f;
+                        if (std::fabs(cx) > 1.0f + r_ndc || std::fabs(cy) > 1.0f + r_ndc) continue;
+                    }
+                    if (d.has_prev_model || d.has_skinned_prev_pos) any_moved = true;
+                    const uint64_t ch = hashShadowCasterItem(d);
+                    if (dedup_caster_keys_.insert(ch).second) {
+                        xor_acc ^= ch;
+                        sum_acc += ch;
+                        ++cnt_acc;
+                    }
+                }
+                csm_sigs[ci] = splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
+                const bool vp_same = csm_valid_[ci] &&
+                                     (std::memcmp(&last_csm_vp_[ci], &frame.cascade_view_proj[ci], sizeof(GpuMat4)) == 0);
+                csm_dirty[ci] = force_all_csm || !vp_same || any_moved || (csm_cache_sig_[ci] != csm_sigs[ci]);
                 any_csm_dirty = any_csm_dirty || csm_dirty[ci];
             }
             if (any_csm_dirty) {
@@ -2466,6 +2542,7 @@ public:
                         cmd_list_->DrawIndexedInstanced(icount, 1, fidx, 0, 0);
                     }
                     last_csm_vp_[cidx] = frame.cascade_view_proj[cidx];
+                    csm_cache_sig_[cidx] = csm_sigs[cidx];
                     csm_valid_[cidx] = true;
                 }
                 auto toSrv = MakeTransition(shadow_arr_tex_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2474,19 +2551,25 @@ public:
             }
         }
 
-        // Pass 1b: Omnidirectional Point Light Shadow Cubemap Array (up to 4 lights x 6 faces, cached & sphere-culled)
+        // Pass 1b: Omnidirectional Point Light Shadow Cubemap Array (per-slot commutative deduplicated caching + sphere culling)
         const uint32_t pt_shadow_cnt = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, point_shadow_info_.near_far_cnt[2])), 4u);
         if (pt_shadow_cnt > 0u && point_shadow_cube_tex_ && point_shadow_pso_ && !draws.empty()) {
             const bool force_all_pt = (draws.size() <= 64u) || !skin_dispatches.empty();
-            uint32_t slot_cand_cnt[4] = {0u, 0u, 0u, 0u};
+            uint64_t slot_sigs[4] = {0u, 0u, 0u, 0u};
+            bool slot_dirty[4] = {false, false, false, false};
+            bool any_dirty = false;
             for (uint32_t s = 0; s < pt_shadow_cnt; ++s) {
                 const float lx = point_shadow_info_.pos_radius[s][0];
                 const float ly = point_shadow_info_.pos_radius[s][1];
                 const float lz = point_shadow_info_.pos_radius[s][2];
                 const float lr = point_shadow_info_.pos_radius[s][3];
+                uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
+                bool any_moved = false;
+                dedup_caster_keys_.clear();
                 for (size_t i = 0; i < draws.size(); ++i) {
                     const auto& d = draws[i];
                     if (d.translucent || !d.cast_shadow) continue;
+                    if (!force_all_pt && d.bound_radius > 0.f && d.bound_radius < 15.f) continue;
                     if (lr > 0.f && d.bound_radius > 0.f) {
                         const float dx = d.bound_origin[0] - lx;
                         const float dy = d.bound_origin[1] - ly;
@@ -2494,15 +2577,18 @@ public:
                         const float max_r = lr + d.bound_radius;
                         if (dx * dx + dy * dy + dz * dz > max_r * max_r) continue;
                     }
-                    slot_cand_cnt[s]++;
+                    if (d.has_prev_model || d.has_skinned_prev_pos) any_moved = true;
+                    const uint64_t ch = hashShadowCasterItem(d);
+                    if (dedup_caster_keys_.insert(ch).second) {
+                        xor_acc ^= ch;
+                        sum_acc += ch;
+                        ++cnt_acc;
+                    }
                 }
-            }
-            bool slot_dirty[4] = {false, false, false, false};
-            bool any_dirty = false;
-            for (uint32_t s = 0; s < pt_shadow_cnt; ++s) {
-                slot_dirty[s] = force_all_pt || !pt_shadow_valid_[s] ||
-                                (slot_cand_cnt[s] != last_pt_shadow_draw_cnt_[s]) ||
-                                (std::memcmp(last_pt_shadow_pos_radius_[s], point_shadow_info_.pos_radius[s], sizeof(float) * 4u) != 0);
+                slot_sigs[s] = splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
+                const bool pos_same = pt_shadow_valid_[s] &&
+                                      (std::memcmp(last_pt_shadow_pos_radius_[s], point_shadow_info_.pos_radius[s], sizeof(float) * 4u) == 0);
+                slot_dirty[s] = force_all_pt || !pos_same || any_moved || (pt_shadow_slot_sig_[s] != slot_sigs[s]);
                 any_dirty = any_dirty || slot_dirty[s];
             }
             if (any_dirty) {
@@ -2602,7 +2688,7 @@ public:
                             }
                         }
                         std::memcpy(last_pt_shadow_pos_radius_[s], point_shadow_info_.pos_radius[s], sizeof(float) * 4u);
-                        last_pt_shadow_draw_cnt_[s] = slot_cand_cnt[s];
+                        pt_shadow_slot_sig_[s] = slot_sigs[s];
                         pt_shadow_valid_[s] = true;
                     }
                     auto toSrv = MakeTransition(point_shadow_cube_tex_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -3291,9 +3377,11 @@ public:
                 if (it == mesh_cache_.end() || !it->second.vb || !it->second.ib) continue;
 
                 bool use_inst = (!translucent_pass && d.instance_models && d.instance_count > 1 && inst_buf && pbr_instanced_pso_);
+                bool need_discard_ps = d.masked || (d.uniforms.extra_params[0] > 0.001f) || (d.uniforms.material_flags[2] > 3.5f) || (d.uniforms.base_color[3] < 0.30f);
                 ID3D12PipelineState* draw_pso = use_hdr_post
-                    ? (use_inst ? pbr_mrt_instanced_pso_.Get()
-                                : (translucent_pass ? pbr_mrt_translucent_pso_.Get() : pbr_mrt_opaque_pso_.Get()))
+                    ? (use_inst ? ((need_discard_ps && pbr_mrt_instanced_masked_pso_) ? pbr_mrt_instanced_masked_pso_.Get() : pbr_mrt_instanced_pso_.Get())
+                                : (translucent_pass ? pbr_mrt_translucent_pso_.Get()
+                                                    : ((need_discard_ps && pbr_mrt_masked_pso_) ? pbr_mrt_masked_pso_.Get() : pbr_mrt_opaque_pso_.Get())))
                     : (use_inst ? pbr_instanced_pso_.Get()
                                 : (translucent_pass ? pbr_translucent_pso_.Get() : pbr_opaque_pso_.Get()));
                 if (!use_hdr_post && !use_inst && d.custom_shader_id.IsValid()) {
@@ -3497,7 +3585,7 @@ public:
                 tsEnd(ts_hiz);
             }
 
-            // Pass 2c: Real 128x72x48 3D Froxel Volumetric Fog (inject -> integrate)
+            // Pass 2c: Real 160x90x64 3D Froxel Volumetric Fog (inject -> integrate)
             const bool run_froxels = ((aaa_flags & 128u) != 0u) && froxel_rs_ && froxel_inject_pso_ && froxel_integrate_pso_ && froxel_scatter_tex_ && froxel_accum_tex_;
             if (run_froxels) {
                 const int ts_frox = tsBegin("VolumetricFogFroxels");
@@ -3507,7 +3595,7 @@ public:
                 cmd_list_->ResourceBarrier(1, &fsToUav);
                 cmd_list_->SetPipelineState(froxel_inject_pso_.Get());
                 cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(froxel_scatter_uav_index_));
-                cmd_list_->Dispatch(16u, 9u, 12u);
+                cmd_list_->Dispatch(20u, 12u, 16u);
                 D3D12_RESOURCE_BARRIER fbs[2] = {
                     MakeTransition(froxel_scatter_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     MakeTransition(froxel_accum_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -3516,7 +3604,7 @@ public:
                 cmd_list_->SetPipelineState(froxel_integrate_pso_.Get());
                 cmd_list_->SetComputeRootDescriptorTable(1, srvGpuHandle(froxel_scatter_srv_index_));
                 cmd_list_->SetComputeRootDescriptorTable(3, srvGpuHandle(froxel_accum_uav_index_));
-                cmd_list_->Dispatch(16u, 9u, 1u);
+                cmd_list_->Dispatch(20u, 12u, 1u);
                 auto faToPsr = MakeTransition(froxel_accum_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 cmd_list_->ResourceBarrier(1, &faToPsr);
                 tsEnd(ts_frox);
@@ -7128,9 +7216,10 @@ PSOut aux_skin_ps(VSOut i) {
 
         // 9. HDR MRT Geometry PSOs + Fullscreen Post-Processing RS & PSOs (CLAMP samplers!)
         {
-            std::vector<uint8_t> skyMrtPS, pbrMrtPS, gtaoPS, gtaoBlurPS, viogiPS, bloomThreshPS, bloomBlurPS, taaMrtPS;
+            std::vector<uint8_t> skyMrtPS, pbrMrtPS, pbrMrtOpaquePS, gtaoPS, gtaoBlurPS, viogiPS, bloomThreshPS, bloomBlurPS, taaMrtPS;
             if (CompileShaderCached(hlsl_source_, "sky_atmosphere_mrt_ps", "ps_6_5", skyMrtPS, false) &&
                 CompileShaderCached(hlsl_source_, "pbr_mrt_ps", "ps_6_5", pbrMrtPS, false)) {
+                const bool has_early_z_ps = CompileShaderCached(hlsl_source_, "pbr_mrt_opaque_ps", "ps_6_5", pbrMrtOpaquePS, false);
                 auto dm = makeBase();
                 dm.NumRenderTargets = 3;
                 dm.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -7145,14 +7234,25 @@ PSOut aux_skin_ps(VSOut i) {
 
                 auto dp = dm;
                 dp.InputLayout = {pbrLayout, 5};
-                dp.VS = {pbrVS.data(), pbrVS.size()}; dp.PS = {pbrMrtPS.data(), pbrMrtPS.size()};
+                dp.VS = {pbrVS.data(), pbrVS.size()};
+                dp.PS = {pbrMrtPS.data(), pbrMrtPS.size()};
                 dp.DepthStencilState.DepthEnable = TRUE;
                 dp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
                 dp.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-                if (FAILED(device_->CreateGraphicsPipelineState(&dp, IID_PPV_ARGS(&pbr_mrt_opaque_pso_))))
+                if (FAILED(device_->CreateGraphicsPipelineState(&dp, IID_PPV_ARGS(&pbr_mrt_masked_pso_))))
+                    std::fprintf(stderr, "[DX12] pbr_mrt_masked_pso failed\n");
+
+                auto dp_ez = dp;
+                if (has_early_z_ps) dp_ez.PS = {pbrMrtOpaquePS.data(), pbrMrtOpaquePS.size()};
+                if (FAILED(device_->CreateGraphicsPipelineState(&dp_ez, IID_PPV_ARGS(&pbr_mrt_opaque_pso_))))
                     std::fprintf(stderr, "[DX12] pbr_mrt_opaque_pso failed\n");
 
-                auto dpi = dp;
+                auto dpi_m = dp;
+                dpi_m.VS = {pbrInstVS.data(), pbrInstVS.size()};
+                if (FAILED(device_->CreateGraphicsPipelineState(&dpi_m, IID_PPV_ARGS(&pbr_mrt_instanced_masked_pso_))))
+                    std::fprintf(stderr, "[DX12] pbr_mrt_instanced_masked_pso failed\n");
+
+                auto dpi = dp_ez;
                 dpi.VS = {pbrInstVS.data(), pbrInstVS.size()};
                 if (FAILED(device_->CreateGraphicsPipelineState(&dpi, IID_PPV_ARGS(&pbr_mrt_instanced_pso_))))
                     std::fprintf(stderr, "[DX12] pbr_mrt_instanced_pso failed\n");
@@ -8075,7 +8175,7 @@ PSOut aux_skin_ps(VSOut i) {
         {
             D3D12_RESOURCE_DESC fd{};
             fd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-            fd.Width = 128; fd.Height = 72; fd.DepthOrArraySize = 48;
+            fd.Width = 160; fd.Height = 90; fd.DepthOrArraySize = 64;
             fd.MipLevels = 1; fd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             fd.SampleDesc.Count = 1;
             fd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -8098,7 +8198,7 @@ PSOut aux_skin_ps(VSOut i) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
                 u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-                u.Texture3D.WSize = 48;
+                u.Texture3D.WSize = 64;
                 D3D12_CPU_DESCRIPTOR_HANDLE uh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
                 uh.ptr += static_cast<SIZE_T>(uav_i) * srv_step_;
                 device_->CreateUnorderedAccessView(tex, nullptr, &u, uh);
@@ -8309,7 +8409,7 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<ID3D12RootSignature> meshlet_cull_rs_, meshlet_hw_rs_, sparse_gi_rs_, fluid_rs_, sdf_gi_rs_, particle_billboard_rs_;
 
     ComPtr<ID3D12PipelineState> skin_pso_, sky_pso_, decal_pso_, shadow_pso_, shadow_masked_pso_, point_shadow_pso_, point_shadow_masked_pso_;
-    ComPtr<ID3D12PipelineState> sky_mrt_pso_, pbr_mrt_opaque_pso_, pbr_mrt_instanced_pso_, pbr_mrt_translucent_pso_, pbr_wpo_mrt_pso_, pbr_substrate_mrt_pso_;
+    ComPtr<ID3D12PipelineState> sky_mrt_pso_, pbr_mrt_opaque_pso_, pbr_mrt_masked_pso_, pbr_mrt_instanced_pso_, pbr_mrt_instanced_masked_pso_, pbr_mrt_translucent_pso_, pbr_wpo_mrt_pso_, pbr_substrate_mrt_pso_;
     ComPtr<ID3D12PipelineState> gtao_pso_, gtao_blur_pso_, viogi_pso_, bloom_thresh_pso_, bloom_down_pso_, bloom_up_pso_, taa_tonemap_pso_;
     ComPtr<ID3D12PipelineState> clouds_3d_pso_, fluid_comp_pso_, sdf_gi_pso_, particle_billboard_pso_;
     ComPtr<ID3D12PipelineState> rt_basic_pso_, rt_multibounce_pso_, rt_refl_ao_pso_, rt_refl_ao_denoise_pso_, rt_restir_temporal_pso_, rt_restir_spatial_pso_, rt_svgf_temporal_pso_, rt_svgf_atrous_pso_;
@@ -8602,9 +8702,11 @@ PSOut aux_skin_ps(VSOut i) {
     std::array<uint8_t, FVioVirtualShadowMap::kMaxPhysicalPages> vsm_phys_rendered_{};
     bool vsm_has_unrendered_ = false;
     bool pt_shadow_valid_[4] = {false, false, false, false};
-    uint32_t last_pt_shadow_draw_cnt_[4] = {0u, 0u, 0u, 0u};
+    uint64_t pt_shadow_slot_sig_[4] = {0u, 0u, 0u, 0u};
     float last_pt_shadow_pos_radius_[4][4] = {};
     bool csm_valid_[3] = {false, false, false};
+    uint64_t csm_cache_sig_[3] = {0u, 0u, 0u};
+    std::unordered_set<uint64_t> dedup_caster_keys_;
     GpuMat4 last_csm_vp_[3] = {};
 
     ComPtr<ID3D12Resource> white_tex_, flat_normal_tex_, font_tex_, default_depth_tex_, zero_rgba8_tex_, zero_hdr_tex_, default_3d_tex_;

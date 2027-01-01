@@ -38,12 +38,15 @@ public:
     Uuid7 cloth_id;
     FVector Gravity = FVector(0.0, 0.0, -980.0); // cm/s^2
     double DragCoefficient = 2.0e-6;             // 0.5 * rho_air * Cd in kg/cm^3
+    double LiftCoefficient = 0.65e-6;            // Aerodynamic lift coefficient (flutter/billow ripples)
+    double FrictionCoefficient = 0.35;           // Coulomb surface friction against spheres/capsules/BVH
     double StretchCompliance = 1.0e-5;           // XPBD compliance for structural/shear edges
     double BendCompliance = 5.0e-3;              // XPBD compliance for bending constraints
     double LinearDamping = 0.02;
     double ParticleMass = 0.25;
     double ClothThickness = 1.5;                 // cm collision offset
     double TurbulenceStrength = 0.0;             // cm/s turbulent wind gust amplitude
+    bool EnableSelfCollision = true;             // O(N) spatial-hash non-adjacent self-collision repulsion
     int ConstraintIterations = 4;
 
     FVioClothSim() : cloth_id(Uuid7::New()) {}
@@ -82,6 +85,7 @@ public:
     }
     const std::vector<FVector>& RawPositionsNoSync() const { return positions_; }
     const std::vector<FVector>& RawPrevPositionsNoSync() const { return prev_positions_; }
+    const std::vector<FVector>& RawVelocitiesNoSync() const { return velocities_; }
     const std::vector<double>& InvMasses() const { return inv_masses_; }
     const std::vector<uint32_t>& TriangleIndices() const { return tri_indices_; }
     const std::vector<FVioClothSphereCollider>& SphereColliders() const { return sphere_colliders_; }
@@ -152,6 +156,7 @@ private:
     std::vector<uint32_t> tri_indices_;
     std::vector<FVioClothSphereCollider> sphere_colliders_;
     std::vector<FVioClothCapsuleCollider> capsule_colliders_;
+    std::vector<FVector> forces_scratch_;
     double sim_time_ = 0.0;
 };
 

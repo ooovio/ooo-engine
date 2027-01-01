@@ -80,30 +80,71 @@ void VioPhysicsWorld::Step(double dt, const CollisionWorld* static_world, int su
     const double h = dt / static_cast<double>(substeps);
     static const std::unordered_set<const void*> kEmpty;
 
-    std::vector<Uuid7> ids;
-    ids.reserve(bodies_.size());
-    for (const auto& kv : bodies_) ids.push_back(kv.first);
+    const size_t n_bodies = bodies_.size();
+    std::vector<VioRigidBody*> ptrs;
+    ptrs.reserve(n_bodies);
+    std::unordered_map<Uuid7, size_t> id_to_idx;
+    id_to_idx.reserve(n_bodies);
+    for (auto& kv : bodies_) {
+        id_to_idx[kv.first] = ptrs.size();
+        ptrs.push_back(&kv.second);
+    }
+
+    // Pre-resolve constraint body pointers once per Step (zero hash lookups inside substep loop)
+    struct ResolvedConstraint {
+        VioRigidBody* a;
+        VioRigidBody* b;
+        double rest_length;
+        double stiffness;
+    };
+    std::vector<ResolvedConstraint> resolved_constraints;
+    resolved_constraints.reserve(constraints_.size());
+    for (const auto& c : constraints_) {
+        auto ia = id_to_idx.find(c.body_a);
+        auto ib = id_to_idx.find(c.body_b);
+        if (ia != id_to_idx.end() && ib != id_to_idx.end()) {
+            resolved_constraints.push_back({ptrs[ia->second], ptrs[ib->second], c.rest_length, c.stiffness});
+        }
+    }
+
+    struct SapEntry {
+        double min_v;
+        double max_v;
+        double rad;
+        uint32_t idx;
+    };
+    std::vector<SapEntry> sap(n_bodies);
 
     for (int sub = 0; sub < substeps; ++sub) {
-        // 1. Symplectic Euler integration
-        for (const auto& id : ids) {
-            auto& b = bodies_[id];
-            if (b.type != VioBodyType::Dynamic) continue;
-            FVector acc = Gravity + b.force_accum * b.inv_mass;
-            b.linear_velocity += acc * h;
-            b.linear_velocity *= std::max(0.0, 1.0 - b.linear_damping * h);
-            b.position += b.linear_velocity * h;
-            if (!b.angular_velocity.IsNearlyZero(1e-6)) {
-                double ang = b.angular_velocity.Size() * h;
-                FQuat dq(b.angular_velocity.GetSafeNormal(), ang);
-                b.rotation = (dq * b.rotation).GetNormalized();
+        // 1. Symplectic Euler integration + compute axis variance for optimal 1D SAP broadphase
+        FVector mean = FVector::ZeroVector;
+        FVector m2 = FVector::ZeroVector;
+        for (size_t i = 0; i < n_bodies; ++i) {
+            auto& b = *ptrs[i];
+            if (b.type == VioBodyType::Dynamic) {
+                FVector acc = Gravity + b.force_accum * b.inv_mass;
+                b.linear_velocity += acc * h;
+                b.linear_velocity *= std::max(0.0, 1.0 - b.linear_damping * h);
+                b.position += b.linear_velocity * h;
+                if (!b.angular_velocity.IsNearlyZero(1e-6)) {
+                    double ang = b.angular_velocity.Size() * h;
+                    FQuat dq(b.angular_velocity.GetSafeNormal(), ang);
+                    b.rotation = (dq * b.rotation).GetNormalized();
+                }
             }
+            const double inv_k = 1.0 / static_cast<double>(i + 1u);
+            const FVector delta = b.position - mean;
+            mean += delta * inv_k;
+            const FVector delta2 = b.position - mean;
+            m2.X += delta.X * delta2.X;
+            m2.Y += delta.Y * delta2.Y;
+            m2.Z += delta.Z * delta2.Z;
         }
 
         // 2. Dynamic body vs Static CollisionWorld (BVH) contacts
         if (static_world) {
-            for (const auto& id : ids) {
-                auto& b = bodies_[id];
+            for (size_t i = 0; i < n_bodies; ++i) {
+                auto& b = *ptrs[i];
                 if (b.type != VioBodyType::Dynamic) continue;
                 double halfZ = EffectiveRadius(b.shape);
                 BVHRayHit hit;
@@ -131,57 +172,79 @@ void VioPhysicsWorld::Step(double dt, const CollisionWorld* static_world, int su
             }
         }
 
-        // 3. Pairwise dynamic/static rigid-body sphere/bounding collision & impulse resolution
-        for (size_t i = 0; i < ids.size(); ++i) {
-            auto& A = bodies_[ids[i]];
-            for (size_t j = i + 1; j < ids.size(); ++j) {
-                auto& B = bodies_[ids[j]];
+        // 3. Pairwise rigid-body collision via max-variance 1D Sweep-and-Prune (SAP) broadphase + Coulomb friction
+        const int axis = (m2.X >= m2.Y && m2.X >= m2.Z) ? 0 : ((m2.Y >= m2.Z) ? 1 : 2);
+        for (size_t i = 0; i < n_bodies; ++i) {
+            const auto& b = *ptrs[i];
+            const double r = HorizontalRadius(b.shape);
+            const double c = (axis == 0) ? b.position.X : ((axis == 1) ? b.position.Y : b.position.Z);
+            sap[i] = {c - r, c + r, r, static_cast<uint32_t>(i)};
+        }
+        std::sort(sap.begin(), sap.end(), [](const SapEntry& a, const SapEntry& b) {
+            return a.min_v < b.min_v;
+        });
+
+        for (size_t i = 0; i < n_bodies; ++i) {
+            const double max_i = sap[i].max_v;
+            const double ra = sap[i].rad;
+            auto& A = *ptrs[sap[i].idx];
+            for (size_t j = i + 1; j < n_bodies; ++j) {
+                if (sap[j].min_v > max_i) break;
+                auto& B = *ptrs[sap[j].idx];
                 if (A.inv_mass == 0.0 && B.inv_mass == 0.0) continue;
-                double ra = HorizontalRadius(A.shape);
-                double rb = HorizontalRadius(B.shape);
-                FVector delta = B.position - A.position;
-                double distSq = delta.SizeSquared();
-                double minDist = ra + rb;
+                const double rb = sap[j].rad;
+                const FVector delta = B.position - A.position;
+                const double distSq = delta.SizeSquared();
+                const double minDist = ra + rb;
                 if (distSq < minDist * minDist) {
-                    double dist = std::sqrt(std::max(distSq, 1e-12));
-                    FVector n = (dist > 1e-6) ? (delta / dist) : FVector::UpVector;
-                    double pen = minDist - dist;
-                    double invSum = A.inv_mass + B.inv_mass;
+                    const double dist = std::sqrt(std::max(distSq, 1e-12));
+                    const FVector n = (dist > 1e-6) ? (delta / dist) : FVector::UpVector;
+                    const double pen = minDist - dist;
+                    const double invSum = A.inv_mass + B.inv_mass;
                     A.position -= n * (pen * (A.inv_mass / invSum));
                     B.position += n * (pen * (B.inv_mass / invSum));
 
-                    FVector rv = B.linear_velocity - A.linear_velocity;
-                    double velAlongNormal = FVector::DotProduct(rv, n);
+                    const FVector rv = B.linear_velocity - A.linear_velocity;
+                    const double velAlongNormal = FVector::DotProduct(rv, n);
                     if (velAlongNormal < 0.0) {
-                        double e = std::min(A.restitution, B.restitution);
-                        double imp = -(1.0 + e) * velAlongNormal / invSum;
+                        const double e = std::min(A.restitution, B.restitution);
+                        const double imp = -(1.0 + e) * velAlongNormal / invSum;
                         A.linear_velocity -= n * (imp * A.inv_mass);
                         B.linear_velocity += n * (imp * B.inv_mass);
+
+                        // Pairwise tangential Coulomb friction (geometric mean mu)
+                        const FVector rv_post = B.linear_velocity - A.linear_velocity;
+                        const FVector vt = rv_post - n * FVector::DotProduct(rv_post, n);
+                        const double vt_len = vt.Size();
+                        if (vt_len > 1e-6) {
+                            const double mu = std::sqrt(std::max(0.0, A.friction * B.friction));
+                            const double jt = std::min(vt_len / invSum, mu * std::fabs(imp));
+                            const FVector t_dir = vt / vt_len;
+                            A.linear_velocity += t_dir * (jt * A.inv_mass);
+                            B.linear_velocity -= t_dir * (jt * B.inv_mass);
+                        }
                     }
                 }
             }
         }
 
-        // 4. Distance constraints (position-based relaxation)
-        for (const auto& c : constraints_) {
-            auto* A = FindBody(c.body_a);
-            auto* B = FindBody(c.body_b);
-            if (!A || !B) continue;
-            double invSum = A->inv_mass + B->inv_mass;
+        // 4. Distance constraints (pre-resolved position-based relaxation)
+        for (const auto& c : resolved_constraints) {
+            const double invSum = c.a->inv_mass + c.b->inv_mass;
             if (invSum <= 0.0) continue;
-            FVector delta = B->position - A->position;
-            double dist = delta.Size();
+            const FVector delta = c.b->position - c.a->position;
+            const double dist = delta.Size();
             if (dist < 1e-6) continue;
-            double diff = (dist - c.rest_length) * c.stiffness;
-            FVector corr = (delta / dist) * diff;
-            A->position += corr * (A->inv_mass / invSum);
-            B->position -= corr * (B->inv_mass / invSum);
+            const double diff = (dist - c.rest_length) * c.stiffness;
+            const FVector corr = (delta / dist) * diff;
+            c.a->position += corr * (c.a->inv_mass / invSum);
+            c.b->position -= corr * (c.b->inv_mass / invSum);
         }
     }
 
     // Clear per-step force accumulators
-    for (const auto& id : ids) {
-        bodies_[id].force_accum = FVector::ZeroVector;
+    for (size_t i = 0; i < n_bodies; ++i) {
+        ptrs[i]->force_accum = FVector::ZeroVector;
     }
 }
 

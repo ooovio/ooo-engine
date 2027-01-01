@@ -119,6 +119,8 @@ void UVioGroomComponent::SetGroomAsset(UVioGroomAsset* InAsset) {
     SimStrands.clear();
     RestPositions_.clear();
     RestSegmentLengths_.clear();
+    RestRootLocalBox_ = FBox();
+    MaxStrandLengthCm_ = 0.0f;
     SimTime_ = 0.0f;
 
     if (GroomAsset) {
@@ -132,14 +134,19 @@ void UVioGroomComponent::SetGroomAsset(UVioGroomAsset* InAsset) {
             }
             RestPositions_[s] = st.points;
             const size_t n = st.points.size();
+            if (n >= 1) {
+                RestRootLocalBox_ += FVector(st.points[0].X, st.points[0].Y, st.points[0].Z);
+            }
             if (n >= 2) {
                 RestSegmentLengths_[s].resize(n - 1);
+                float total_len = 0.0f;
                 for (size_t i = 0; i + 1 < n; ++i) {
-                    FVector3f d(st.points[i + 1].X - st.points[i].X,
-                                st.points[i + 1].Y - st.points[i].Y,
-                                st.points[i + 1].Z - st.points[i].Z);
-                    RestSegmentLengths_[s][i] = std::max(Vec3fLen(d), 1e-3f);
+                    const FVector3f d = st.points[i + 1] - st.points[i];
+                    const float seg = std::max(Vec3fLen(d), 1e-3f);
+                    RestSegmentLengths_[s][i] = seg;
+                    total_len += seg;
                 }
+                MaxStrandLengthCm_ = std::max(MaxStrandLengthCm_, total_len);
             }
         }
     }
@@ -175,7 +182,9 @@ void UVioGroomComponent::TickGroom(float dt, const FVector& wind_cm_s) {
     const float wz = static_cast<float>(local_wind.Z);
     const float wind_mag = std::sqrt(wx * wx + wy * wy + wz * wz);
 
-    const int iters = std::clamp(ConstraintIterations, 1, 12);
+    // Dynamic Follow-The-Leader (FTL) with velocity correction damping (Müller et al., 2012):
+    // guarantees exact rest segment inextensibility in a single O(n) pass with silky natural swing inertia!
+    const float ftl_vel_damp = std::clamp(0.68f + 0.02f * static_cast<float>(std::clamp(ConstraintIterations, 1, 12)), 0.50f, 0.90f);
 
     for (size_t s = 0; s < SimStrands.size(); ++s) {
         auto& st = SimStrands[s];
@@ -189,26 +198,35 @@ void UVioGroomComponent::TickGroom(float dt, const FVector& wind_cm_s) {
         st.points[0] = rest[0];
         st.prev_points[0] = rest[0];
 
-        // 1. Verlet integration for movable vertices (1..n-1)
+        // 1. Verlet integration + 3D divergence-free curl wind turbulence + rest-pose elastic attraction
         const float phase = static_cast<float>(s) * 0.73f;
+        const float inv_nm1 = 1.0f / static_cast<float>(n - 1);
         for (size_t i = 1; i < n; ++i) {
             const FVector3f cur = st.points[i];
             const FVector3f prev = st.prev_points[i];
-            const float t = static_cast<float>(i) / static_cast<float>(n - 1);
+            const float t = static_cast<float>(i) * inv_nm1;
 
             const float vx = (cur.X - prev.X) * damp;
             const float vy = (cur.Y - prev.Y) * damp;
             const float vz = (cur.Z - prev.Z) * damp;
 
-            // Flutter wind force scales smoothly toward tips
-            const float flutter = (wind_mag > 1e-3f)
-                ? (1.0f + 0.30f * std::sin(SimTime_ * 6.5f + phase + t * 3.14159f))
-                : 0.0f;
-            const float wind_drag = (0.35f + 0.65f * t) * 3.5f * flutter;
-
-            const float ax = gx + wx * wind_drag;
-            const float ay = gy + wy * wind_drag;
-            const float az = gz + wz * wind_drag;
+            // Smooth 3D swirling curl wind gusts scaling cleanly toward tips
+            float ax = gx;
+            float ay = gy;
+            float az = gz;
+            if (wind_mag > 1e-3f) {
+                const float wt = SimTime_ * 5.8f + phase + t * 3.14159f;
+                const float sp = cur.X * 0.045f + cur.Y * 0.038f + cur.Z * 0.032f;
+                const float flutter = 1.0f + 0.28f * std::sin(wt + sp);
+                const float wind_drag = (0.35f + 0.65f * t) * 3.5f * flutter;
+                const float curl_amp = wind_mag * (0.18f * t);
+                const float swirl_x = std::cos(wt * 1.13f + cur.Y * 0.06f) * curl_amp;
+                const float swirl_y = std::sin(wt * 0.91f + cur.Z * 0.06f) * curl_amp;
+                const float swirl_z = std::sin(wt * 1.37f + cur.X * 0.05f) * (curl_amp * 0.45f);
+                ax += wx * wind_drag + swirl_x;
+                ay += wy * wind_drag + swirl_y;
+                az += wz * wind_drag + swirl_z;
+            }
 
             FVector3f next(cur.X + vx + ax * dt2,
                            cur.Y + vy + ay * dt2,
@@ -227,35 +245,46 @@ void UVioGroomComponent::TickGroom(float dt, const FVector& wind_cm_s) {
             st.points[i] = next;
         }
 
-        // 2. Iterative distance constraint solver preserving exact rest segment lengths
-        for (int it = 0; it < iters; ++it) {
-            st.points[0] = rest[0];
-            for (size_t i = 0; i + 1 < n; ++i) {
-                FVector3f& p0 = st.points[i];
-                FVector3f& p1 = st.points[i + 1];
-                const float dx = p1.X - p0.X;
-                const float dy = p1.Y - p0.Y;
-                const float dz = p1.Z - p0.Z;
-                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                if (dist < 1e-6f) continue;
-                const float target = seg_lens[i];
-                const float diff = (dist - target) / dist;
+        // 2. Dynamic Follow-The-Leader (FTL) single-pass exact inextensibility + curvature bending + velocity correction
+        const float bend_alpha = std::clamp(stiff * 0.22f, 0.0f, 0.22f);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const FVector3f& p0 = st.points[i];
+            FVector3f p1_old = st.points[i + 1];
+            float dx = p1_old.X - p0.X;
+            float dy = p1_old.Y - p0.Y;
+            float dz = p1_old.Z - p0.Z;
 
-                if (i == 0) {
-                    // Vertex 0 is pinned (infinite mass): move only vertex 1
-                    p1.X -= dx * diff;
-                    p1.Y -= dy * diff;
-                    p1.Z -= dz * diff;
-                } else {
-                    const float w0 = 0.35f;
-                    const float w1 = 0.65f;
-                    p0.X += dx * diff * w0;
-                    p0.Y += dy * diff * w0;
-                    p0.Z += dz * diff * w0;
-                    p1.X -= dx * diff * w1;
-                    p1.Y -= dy * diff * w1;
-                    p1.Z -= dz * diff * w1;
-                }
+            // Gentle local curvature preservation toward rest segment direction
+            if (bend_alpha > 1e-4f) {
+                const float rdx = rest[i + 1].X - rest[i].X;
+                const float rdy = rest[i + 1].Y - rest[i].Y;
+                const float rdz = rest[i + 1].Z - rest[i].Z;
+                const float seg_w = bend_alpha * (1.0f - 0.5f * static_cast<float>(i) * inv_nm1);
+                dx += (rdx - dx) * seg_w;
+                dy += (rdy - dy) * seg_w;
+                dz += (rdz - dz) * seg_w;
+            }
+
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float target = seg_lens[i];
+            FVector3f p1_new;
+            if (dist > 1e-6f) {
+                const float scale = target / dist;
+                p1_new = FVector3f(p0.X + dx * scale, p0.Y + dy * scale, p0.Z + dz * scale);
+            } else {
+                p1_new = FVector3f(p0.X, p0.Y, p0.Z - target);
+            }
+            st.points[i + 1] = p1_new;
+
+            // FTL Müller velocity correction: propagate constraint pull back into parent's previous position
+            // so energy isn't artificially injected into child segments (eliminates stiff snapping!)
+            if (i > 0) {
+                const float corr_x = (p1_new.X - p1_old.X) * ftl_vel_damp;
+                const float corr_y = (p1_new.Y - p1_old.Y) * ftl_vel_damp;
+                const float corr_z = (p1_new.Z - p1_old.Z) * ftl_vel_damp;
+                st.prev_points[i].X += corr_x;
+                st.prev_points[i].Y += corr_y;
+                st.prev_points[i].Z += corr_z;
             }
         }
         st.points[0] = rest[0];
@@ -399,4 +428,34 @@ void UVioGroomComponent::UpdateBounds() {
     } else {
         USceneComponent::UpdateBounds();
     }
+}
+
+FBoxSphereBounds UVioGroomComponent::GetConservativeBoundsNoGpuSync() const {
+    if (RestRootLocalBox_.IsValid) {
+        const FTransform xf = GetComponentTransform();
+        const FVector corners[8] = {
+            FVector(RestRootLocalBox_.Min.X, RestRootLocalBox_.Min.Y, RestRootLocalBox_.Min.Z),
+            FVector(RestRootLocalBox_.Max.X, RestRootLocalBox_.Min.Y, RestRootLocalBox_.Min.Z),
+            FVector(RestRootLocalBox_.Min.X, RestRootLocalBox_.Max.Y, RestRootLocalBox_.Min.Z),
+            FVector(RestRootLocalBox_.Max.X, RestRootLocalBox_.Max.Y, RestRootLocalBox_.Min.Z),
+            FVector(RestRootLocalBox_.Min.X, RestRootLocalBox_.Min.Y, RestRootLocalBox_.Max.Z),
+            FVector(RestRootLocalBox_.Max.X, RestRootLocalBox_.Min.Y, RestRootLocalBox_.Max.Z),
+            FVector(RestRootLocalBox_.Min.X, RestRootLocalBox_.Max.Y, RestRootLocalBox_.Max.Z),
+            FVector(RestRootLocalBox_.Max.X, RestRootLocalBox_.Max.Y, RestRootLocalBox_.Max.Z),
+        };
+        FBox world_box;
+        for (const FVector& c : corners) {
+            world_box += xf.TransformPosition(c);
+        }
+        const FVector sc = xf.GetScale3D();
+        const double max_scale = std::max({std::fabs(sc.X), std::fabs(sc.Y), std::fabs(sc.Z), 1.0});
+        const double pad = static_cast<double>(MaxStrandLengthCm_) * max_scale + 4.0;
+        world_box.Min -= FVector(pad, pad, pad);
+        world_box.Max += FVector(pad, pad, pad);
+        return FBoxSphereBounds(world_box);
+    }
+    if (bBoundsValid && Bounds.SphereRadius > 0.0) {
+        return Bounds;
+    }
+    return FBoxSphereBounds(GetComponentLocation(), FVector(50.0, 50.0, 50.0), 87.0);
 }

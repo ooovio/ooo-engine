@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <limits>
+#include <locale>
 #include <sstream>
 
 namespace ooo {
@@ -132,7 +134,8 @@ std::string FormatWorldSnapshotJson(const AgentWorldSnapshot& snap) {
               });
 
     std::ostringstream Oss;
-    Oss << std::setprecision(9);
+    Oss.imbue(std::locale::classic());
+    Oss << std::setprecision(std::numeric_limits<double>::max_digits10);
     Oss << "{"
         << "\"snapshot_id\":\"" << snap.snapshot_id.ToString() << "\","
         << "\"world_id\":\"" << snap.world_id.ToString() << "\","
@@ -251,7 +254,8 @@ std::string AgentSceneController::RaycastJson(UWorld* world,
     }
 
     std::ostringstream Oss;
-    Oss << std::setprecision(9);
+    Oss.imbue(std::locale::classic());
+    Oss << std::setprecision(std::numeric_limits<double>::max_digits10);
     Oss << "{"
         << "\"hit\":" << (bHit ? "true" : "false") << ","
         << "\"distance\":" << SafeFinite(Hit.Distance) << ","

@@ -99,6 +99,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
+#include <locale>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -220,11 +222,13 @@ static std::string SerializeJsonValueRaw(const TSharedPtr<FJsonValue>& v) {
         case EJson::Boolean: return v->AsBool() ? "true" : "false";
         case EJson::Number: {
             double d = v->AsNumber();
+            if (!std::isfinite(d)) return "0";
             if (std::floor(d) == d && std::fabs(d) < 9e15) {
                 return std::to_string(static_cast<int64_t>(d));
             }
             std::ostringstream ss;
-            ss << d;
+            ss.imbue(std::locale::classic());
+            ss << std::setprecision(std::numeric_limits<double>::max_digits10) << d;
             return ss.str();
         }
         case EJson::String:
@@ -1040,17 +1044,17 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
             return MakeJsonRpcError(id_raw, -32602, "Invalid params: missing tool name in tools/call");
         }
         const std::string tool_name = name_val->AsString().Std();
-        std::string args_json = "{}";
+        TSharedPtr<FJsonObject> args_obj = MakeShared<FJsonObject>();
         if (params->HasField(TEXT("arguments"))) {
             auto av = FindJsonField(params, "arguments");
             if (!av.IsValid() || av->Type != EJson::Object) {
                 return MakeJsonRpcError(id_raw, -32602, "Invalid params: arguments must be an object");
             }
-            args_json = SerializeJsonValueRaw(av);
+            args_obj = av->AsObject();
         }
         bool is_err = false;
         std::string img_b64;
-        std::string text = DispatchToolCall(tool_name, args_json, is_err, img_b64);
+        std::string text = DispatchToolCallObject(tool_name, args_obj, is_err, img_b64);
         std::ostringstream ss;
         ss << "{\"content\":[{\"type\":\"text\",\"text\":\"" << EscapeJsonStr(text) << "\"}";
         if (!img_b64.empty()) {
@@ -1222,14 +1226,22 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
 
 std::string McpServer::DispatchToolCall(const std::string& tool_name, const std::string& args_json,
                                         bool& out_is_error, std::string& out_image_base64) {
-    out_is_error = false;
-    out_image_base64.clear();
-
     TSharedPtr<FJsonObject> args;
     auto reader = TJsonReaderFactory<>::Create(FString(args_json));
     if (!FJsonSerializer::Deserialize(reader, args) || !args.IsValid()) {
         args = MakeShared<FJsonObject>();
     }
+    return DispatchToolCallObject(tool_name, args, out_is_error, out_image_base64);
+}
+
+std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
+                                              const TSharedPtr<FJsonObject>& args_obj,
+                                              bool& out_is_error,
+                                              std::string& out_image_base64) {
+    out_is_error = false;
+    out_image_base64.clear();
+
+    TSharedPtr<FJsonObject> args = args_obj.IsValid() ? args_obj : MakeShared<FJsonObject>();
 
     auto fail = [&](const std::string& msg) -> std::string {
         out_is_error = true;
@@ -1298,6 +1310,8 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
             }
         }
         std::ostringstream ss;
+        ss.imbue(std::locale::classic());
+        ss << std::setprecision(std::numeric_limits<double>::max_digits10);
         ss << "{\"ok\":true,\"steps\":" << steps << ",\"dt\":" << dt
            << ",\"world_time\":" << world_->GetTimeSeconds()
            << ",\"rigid_bodies\":" << articulated_physics_.BodyCount()
@@ -1634,6 +1648,8 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
         FVector cl = cam_actor->GetActorLocation();
         FRotator cr = cam_actor->GetActorRotation();
         std::ostringstream ss;
+        ss.imbue(std::locale::classic());
+        ss << std::setprecision(std::numeric_limits<double>::max_digits10);
         ss << "{\"ok\":true,\"camera_id\":\"" << cam_actor->ObjectId.ToString()
            << "\",\"location\":[" << cl.X << "," << cl.Y << "," << cl.Z
            << "],\"rotation\":[" << cr.Pitch << "," << cr.Yaw << "," << cr.Roll << "]}";
@@ -1811,46 +1827,70 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
                 break;
             }
         }
+        auto spawnStaticMeshActor = [&](UStaticMesh* sm, const FTransform& world_xf, const std::string& label) -> Uuid7 {
+            AActor* a = world_->SpawnActor<AActor>();
+            if (!label.empty()) a->NamePrivate = FName(label.c_str());
+            auto* smc = NewObject<UStaticMeshComponent>(a, TEXT("ImportedMesh"));
+            smc->SetStaticMesh(sm);
+            if (fallback_mat) {
+                const auto* rd = sm->GetRenderData();
+                const bool has_sections = (rd && !rd->LODResources.IsEmpty() && !rd->LODResources[0].Sections.IsEmpty());
+                if (has_sections) {
+                    for (const auto& sec : rd->LODResources[0].Sections) {
+                        const int32 slot = static_cast<int32>(sec.MaterialIndex);
+                        if (!smc->GetMaterial(slot)) {
+                            smc->SetMaterial(slot, fallback_mat);
+                        }
+                    }
+                } else if (sm->StaticMaterials.IsEmpty()) {
+                    smc->SetMaterial(0, fallback_mat);
+                } else {
+                    for (int32 slot = 0; slot < sm->StaticMaterials.Num(); ++slot) {
+                        if (!smc->GetMaterial(slot)) {
+                            smc->SetMaterial(slot, fallback_mat);
+                        }
+                    }
+                }
+            }
+            smc->RegisterComponent();
+            a->RootComponent = smc;
+            a->SetActorTransform(world_xf);
+            return a->ObjectId;
+        };
+
         std::vector<Uuid7> spawned_actors;
         for (size_t i = 0; i < res.static_meshes.size(); ++i) {
             if (i > 0) ss << ",";
             UStaticMesh* sm = res.static_meshes[i];
             imported_meshes_[sm->ObjectId] = sm;
             ss << "\"" << sm->ObjectId.ToString() << "\"";
-            if (spawn) {
-                AActor* a = world_->SpawnActor<AActor>();
-                auto* smc = NewObject<UStaticMeshComponent>(a, TEXT("ImportedMesh"));
-                smc->SetStaticMesh(sm);
-                if (fallback_mat) {
-                    const auto* rd = sm->GetRenderData();
-                    const bool has_sections = (rd && !rd->LODResources.IsEmpty() && !rd->LODResources[0].Sections.IsEmpty());
-                    if (has_sections) {
-                        for (const auto& sec : rd->LODResources[0].Sections) {
-                            const int32 slot = static_cast<int32>(sec.MaterialIndex);
-                            if (!smc->GetMaterial(slot)) {
-                                smc->SetMaterial(slot, fallback_mat);
-                            }
-                        }
-                    } else if (sm->StaticMaterials.IsEmpty()) {
-                        smc->SetMaterial(0, fallback_mat);
-                    } else {
-                        for (int32 slot = 0; slot < sm->StaticMaterials.Num(); ++slot) {
-                            if (!smc->GetMaterial(slot)) {
-                                smc->SetMaterial(slot, fallback_mat);
-                            }
-                        }
+        }
+        if (spawn) {
+            if (res.has_scene_nodes) {
+                const FTransform root_offset(spawn_loc);
+                for (const auto& sn : res.scene_nodes) {
+                    if (sn.static_mesh_index >= 0 &&
+                        static_cast<size_t>(sn.static_mesh_index) < res.static_meshes.size()) {
+                        UStaticMesh* sm = res.static_meshes[static_cast<size_t>(sn.static_mesh_index)];
+                        const FTransform final_xf = sn.world_transform * root_offset;
+                        spawned_actors.push_back(spawnStaticMeshActor(sm, final_xf, sn.name));
                     }
                 }
-                smc->RegisterComponent();
-                a->RootComponent = smc;
-                a->SetActorLocation(spawn_loc);
-                spawned_actors.push_back(a->ObjectId);
+            } else {
+                const FTransform root_offset(spawn_loc);
+                for (size_t i = 0; i < res.static_meshes.size(); ++i) {
+                    spawned_actors.push_back(spawnStaticMeshActor(res.static_meshes[i], root_offset, ""));
+                }
             }
         }
         ss << "],\"skeletal_meshes\":" << res.skeletal_meshes.size()
            << ",\"materials\":" << res.materials.size()
-           << ",\"animations\":" << res.animations.size()
-           << ",\"spawned_actor_ids\":[";
+           << ",\"animations\":" << res.animations.size();
+        if (res.has_scene_nodes) {
+            ss << ",\"active_scene_index\":" << res.active_scene_index
+               << ",\"scene_node_count\":" << res.scene_nodes.size();
+        }
+        ss << ",\"spawned_actor_ids\":[";
         for (size_t i = 0; i < spawned_actors.size(); ++i) {
             if (i > 0) ss << ",";
             ss << "\"" << spawned_actors[i].ToString() << "\"";
@@ -3941,20 +3981,18 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
             const double t0 = FPlatformTime::Seconds();
             bool step_ok = true;
             std::string detail;
-            std::string step_json_args = SerializeJsonValueRaw(steps[si]);
-
             if (op == "world_tick" || op == "input_key" || op == "mouse_move" ||
-                op == "actor_spawn" || op == "console_command") {
+                op == "actor_spawn" || op == "console_command" || op == "camera_set_view") {
                 bool sub_err = false;
                 std::string dummy_img;
                 const std::string mapped_tool = (op == "input_key" || op == "mouse_move")
                     ? "input_send" : op;
-                detail = DispatchToolCall(mapped_tool, step_json_args, sub_err, dummy_img);
+                detail = DispatchToolCallObject(mapped_tool, sobj, sub_err, dummy_img);
                 step_ok = !sub_err;
             } else if (op == "capture") {
                 bool sub_err = false;
                 std::string dummy_img;
-                detail = DispatchToolCall("render_frame_and_capture", step_json_args, sub_err, dummy_img);
+                detail = DispatchToolCallObject("render_frame_and_capture", sobj, sub_err, dummy_img);
                 step_ok = !sub_err;
             } else if (op == "assert_actor") {
                 Uuid7 aid;

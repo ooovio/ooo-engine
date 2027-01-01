@@ -354,6 +354,12 @@ struct GltfNode {
     int32_t parent = -1;
     std::vector<int32_t> children;
     FTransform local_transform = FTransform::Identity;
+    double local_matrix[16] = {
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    };
 };
 
 struct GltfSkin {
@@ -411,6 +417,30 @@ FTransform DecomposeGltfColumnMajorMat4(const double m[16]) {
 
     FMatrix rot_mat(rx, ry, rz, FVector::ZeroVector);
     return FTransform(rot_mat.ToQuat(), trans, FVector(sx, sy, sz));
+}
+
+void BuildGltfColumnMajorMat4(const FTransform& xf, double out_m[16]) {
+    const FVector c0 = xf.Rotation.RotateVector(FVector(xf.Scale3D.X, 0.0, 0.0));
+    const FVector c1 = xf.Rotation.RotateVector(FVector(0.0, xf.Scale3D.Y, 0.0));
+    const FVector c2 = xf.Rotation.RotateVector(FVector(0.0, 0.0, xf.Scale3D.Z));
+    out_m[0] = c0.X; out_m[1] = c0.Y; out_m[2] = c0.Z; out_m[3] = 0.0;
+    out_m[4] = c1.X; out_m[5] = c1.Y; out_m[6] = c1.Z; out_m[7] = 0.0;
+    out_m[8] = c2.X; out_m[9] = c2.Y; out_m[10] = c2.Z; out_m[11] = 0.0;
+    out_m[12] = xf.Translation.X; out_m[13] = xf.Translation.Y; out_m[14] = xf.Translation.Z; out_m[15] = 1.0;
+}
+
+void MulGltfColumnMajorMat4(const double a[16], const double b[16], double out_m[16]) {
+    double r[16]{};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            double sum = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            r[col * 4 + row] = sum;
+        }
+    }
+    std::memcpy(out_m, r, sizeof(r));
 }
 
 bool ReadGltfAccessorAsFloats(const std::vector<std::vector<uint8_t>>& buffers,
@@ -993,9 +1023,8 @@ bool ImportGltfFile(const std::string& path, FImportedSceneResult& out) {
 
         const TArray<TSharedPtr<FJsonValue>>* mat_arr = nullptr;
         if (jn->TryGetArrayField(TEXT("matrix"), mat_arr) && mat_arr && mat_arr->Num() == 16) {
-            double m[16]{};
-            for (int k = 0; k < 16; ++k) m[k] = (*mat_arr)[k]->AsNumber();
-            nd.local_transform = DecomposeGltfColumnMajorMat4(m);
+            for (int k = 0; k < 16; ++k) nd.local_matrix[k] = (*mat_arr)[k]->AsNumber();
+            nd.local_transform = DecomposeGltfColumnMajorMat4(nd.local_matrix);
         } else {
             FVector trans = FVector::ZeroVector;
             FQuat rot = FQuat::Identity;
@@ -1015,6 +1044,7 @@ bool ImportGltfFile(const std::string& path, FImportedSceneResult& out) {
                 scale = FVector((*s_arr)[0]->AsNumber(), (*s_arr)[1]->AsNumber(), (*s_arr)[2]->AsNumber());
             }
             nd.local_transform = FTransform(rot, trans, scale);
+            BuildGltfColumnMajorMat4(nd.local_transform, nd.local_matrix);
         }
 
         const TArray<TSharedPtr<FJsonValue>>* ch_arr = nullptr;
@@ -1064,6 +1094,8 @@ bool ImportGltfFile(const std::string& path, FImportedSceneResult& out) {
 
     // 7. Parse meshes -> UStaticMesh or USkeletalMesh
     const auto& j_meshes = root->GetArrayField(TEXT("meshes"));
+    std::vector<int32_t> mesh_to_static_idx(static_cast<size_t>(j_meshes.Num()), -1);
+    std::vector<int32_t> mesh_to_skeletal_idx(static_cast<size_t>(j_meshes.Num()), -1);
     for (int32 m_idx = 0; m_idx < j_meshes.Num(); ++m_idx) {
         const auto& jm = j_meshes[m_idx]->AsObject();
         if (!jm.IsValid()) continue;
@@ -1354,6 +1386,7 @@ bool ImportGltfFile(const std::string& path, FImportedSceneResult& out) {
             sk->RawVertexCount = static_cast<uint32>(sk->BasePositions.Num());
             sk->CachedVertexCount = static_cast<uint32>(sk->BasePositions.Num());
             sk->CachedIndexCount = static_cast<uint32>(sk->Indices.Num());
+            mesh_to_skeletal_idx[static_cast<size_t>(m_idx)] = static_cast<int32_t>(out.skeletal_meshes.size());
             out.skeletal_meshes.push_back(sk);
         } else {
             auto* sm = NewObject<UStaticMesh>(nullptr, FName(mesh_name.c_str()));
@@ -1395,7 +1428,64 @@ bool ImportGltfFile(const std::string& path, FImportedSceneResult& out) {
             lod.CachedVertexCount = static_cast<uint32>(lod.Positions.Num());
             lod.CachedIndexCount = static_cast<uint32>(lod.Indices.Num());
             sm->RenderData->Bounds = bounds;
+            mesh_to_static_idx[static_cast<size_t>(m_idx)] = static_cast<int32_t>(out.static_meshes.size());
             out.static_meshes.push_back(sm);
+        }
+    }
+
+    // 7b. Traverse active glTF scene graph to preserve repeated mesh nodes and composed transforms
+    const auto& j_scenes = root->GetArrayField(TEXT("scenes"));
+    if (!j_scenes.IsEmpty()) {
+        int32 active_scene = 0;
+        root->TryGetNumberField(TEXT("scene"), active_scene);
+        if (active_scene >= 0 && active_scene < j_scenes.Num() &&
+            j_scenes[active_scene].IsValid() && j_scenes[active_scene]->Type == EJson::Object) {
+            out.active_scene_index = active_scene;
+            out.has_scene_nodes = true;
+            const auto& js = j_scenes[active_scene]->AsObject();
+            const TArray<TSharedPtr<FJsonValue>>* root_nodes = nullptr;
+            if (js->TryGetArrayField(TEXT("nodes"), root_nodes) && root_nodes) {
+                std::vector<uint8_t> visiting(nodes.size(), 0u);
+                const double kIdentityM[16] = {
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0
+                };
+                auto walkNode = [&](auto&& self, int32_t node_idx, const double parent_m[16]) -> void {
+                    if (node_idx < 0 || static_cast<size_t>(node_idx) >= nodes.size()) return;
+                    if (visiting[static_cast<size_t>(node_idx)]) return;
+                    visiting[static_cast<size_t>(node_idx)] = 1u;
+
+                    const auto& nd = nodes[static_cast<size_t>(node_idx)];
+                    double world_m[16]{};
+                    MulGltfColumnMajorMat4(parent_m, nd.local_matrix, world_m);
+
+                    if (nd.mesh >= 0 && static_cast<size_t>(nd.mesh) < mesh_to_static_idx.size()) {
+                        const int32_t sm_i = mesh_to_static_idx[static_cast<size_t>(nd.mesh)];
+                        const int32_t sk_i = mesh_to_skeletal_idx[static_cast<size_t>(nd.mesh)];
+                        if (sm_i >= 0 || sk_i >= 0) {
+                            FImportedSceneNode placed;
+                            placed.name = nd.name;
+                            placed.node_index = node_idx;
+                            placed.static_mesh_index = sm_i;
+                            placed.skeletal_mesh_index = sk_i;
+                            placed.world_transform = DecomposeGltfColumnMajorMat4(world_m);
+                            out.scene_nodes.push_back(std::move(placed));
+                        }
+                    }
+
+                    for (int32_t ch : nd.children) {
+                        self(self, ch, world_m);
+                    }
+                    visiting[static_cast<size_t>(node_idx)] = 0u;
+                };
+                for (int32 ri = 0; ri < root_nodes->Num(); ++ri) {
+                    if ((*root_nodes)[ri].IsValid()) {
+                        walkNode(walkNode, static_cast<int32_t>((*root_nodes)[ri]->AsNumber()), kIdentityM);
+                    }
+                }
+            }
         }
     }
 

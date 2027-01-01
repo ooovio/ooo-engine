@@ -32,6 +32,8 @@
 #include <unordered_map>
 #include <vector>
 
+class FJsonObject;
+
 namespace ooo {
 
 struct McpDecodedFrame {
@@ -117,6 +119,10 @@ private:
 
     std::string DispatchToolCall(const std::string& tool_name, const std::string& args_json,
                                  bool& out_is_error, std::string& out_image_base64);
+    std::string DispatchToolCallObject(const std::string& tool_name,
+                                       const TSharedPtr<FJsonObject>& args_obj,
+                                       bool& out_is_error,
+                                       std::string& out_image_base64);
     std::string ReadResourceUri(const std::string& uri, bool& out_ok);
     std::string BuildToolsListJson() const;
     std::string BuildResourcesListJson() const;

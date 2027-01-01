@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ooo/uuid7.h"
+#include "ue/CoreMinimal.h"
 #include "ue/Animation/AnimSequence.h"
 #include "ue/Engine/SkeletalMesh.h"
 #include "ue/Engine/StaticMesh.h"
@@ -13,6 +14,14 @@
 
 namespace ooo {
 
+struct FImportedSceneNode {
+    std::string name;
+    int32_t node_index = -1;
+    int32_t static_mesh_index = -1;
+    int32_t skeletal_mesh_index = -1;
+    FTransform world_transform = FTransform::Identity;
+};
+
 struct FImportedSceneResult {
     Uuid7 import_id;
     bool ok = false;
@@ -23,6 +32,10 @@ struct FImportedSceneResult {
     std::vector<UMaterialInterface*> materials;
     std::vector<UAnimSequence*> animations;
     std::vector<UTexture2D*> textures;
+
+    int32_t active_scene_index = -1;
+    bool has_scene_nodes = false;
+    std::vector<FImportedSceneNode> scene_nodes;
 };
 
 struct FCookPakStats {

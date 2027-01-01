@@ -542,6 +542,7 @@ struct AsyncMeshletManager {
 struct RendererCacheState {
     std::unordered_map<Uuid7, SkinnedRefPoseCache> skinned_refs;
     std::unordered_set<Uuid7> skinned_inst_ready;
+    std::unordered_map<Uuid7, Uuid7> skinned_bound_asset;
     std::unordered_map<Uuid7, uint64_t> skinned_last_used_frame;
     std::unordered_map<Uuid7, uint64_t> static_revisions;
     std::unordered_map<Uuid7, PublishedMeshletState> meshlet_publish_state;
@@ -1248,6 +1249,7 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     }
     cs.skinned_refs.clear();
     cs.skinned_inst_ready.clear();
+    cs.skinned_bound_asset.clear();
     cs.skinned_last_used_frame.clear();
     cs.static_revisions.clear();
     cs.meshlet_publish_state.clear();
@@ -1304,6 +1306,7 @@ void Renderer::Shutdown() {
     StopAsyncMeshletWorkers(cs.async_meshlets);
     cs.skinned_refs.clear();
     cs.skinned_inst_ready.clear();
+    cs.skinned_bound_asset.clear();
     cs.skinned_last_used_frame.clear();
     cs.static_revisions.clear();
     cs.meshlet_publish_state.clear();
@@ -3217,6 +3220,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         uint32_t bone_count;
         size_t delta_offset;
         uint32_t delta_count;
+        bool reset_motion_history;
     };
     struct PendingInstRef {
         size_t draw_index;
@@ -4813,7 +4817,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
 
                 // Upload shared base GpuSkinVertex + Indices to GPU ONCE per USkinnedAsset (streaming from DDC if lazy-loaded!)
                 auto& sa_ref = cs.skinned_refs[sa->ObjectId];
-                if (sa_ref.vertex_count != static_cast<uint32_t>(nv) || !device_->HasSkinnedAsset(sa->ObjectId)) {
+                if (sa_ref.vertex_count != static_cast<uint32_t>(nv) ||
+                    sa_ref.index_count != static_cast<uint32_t>(sa_ni) ||
+                    !device_->HasSkinnedAsset(sa->ObjectId)) {
                     const double t_sk0 = profile_frame1 ? FPlatformTime::Seconds() : 0.0;
                     sa_ref.ref_cs.resize(static_cast<size_t>(nb));
                     sa_ref.ref_inv_cs.resize(static_cast<size_t>(nb));
@@ -4942,11 +4948,21 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 // Mark last visible frame for LRU GPU buffer residency management
                 cs.skinned_last_used_frame[skc->ObjectId] = cs.frame_counter;
 
-                // Dispatch batched zero-copy GPU skinning with per-bone previous pose matrices for exact motion vectors!
+                // Issue #131/#132: Detect asset swaps on the same component and reset incompatible motion history.
+                auto bait = cs.skinned_bound_asset.find(skc->ObjectId);
+                const bool asset_swapped = (bait != cs.skinned_bound_asset.end() && bait->second != sa->ObjectId);
+                if (asset_swapped) {
+                    cs.skinned_inst_ready.erase(skc->ObjectId);
+                    cs.prev_comp_bones.erase(skc->ObjectId);
+                    cs.prev_comp_bones_moved.erase(skc->ObjectId);
+                }
+                cs.skinned_bound_asset[skc->ObjectId] = sa->ObjectId;
+
+                // Dispatch batched zero-copy GPU skinning with retained previous deformed local positions!
                 bool first_visible = (cs.skinned_inst_ready.find(skc->ObjectId) == cs.skinned_inst_ready.end());
                 bool need_settle_vel = (!skc->bRenderDynamicDataDirty && !first_visible &&
                                         cs.prev_comp_bones_moved.erase(skc->ObjectId) > 0u);
-                if (skc->bRenderDynamicDataDirty || first_visible || need_settle_vel) {
+                if (skc->bRenderDynamicDataDirty || first_visible || asset_swapped || need_settle_vel) {
                     size_t bone_off = frame_bone_pool.size();
                     frame_bone_pool.reserve(bone_off + static_cast<size_t>(nb));
                     for (int32 b = 0; b < nb; ++b) {
@@ -4960,7 +4976,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     bool has_prev_bones = false;
                     if (nb > 0) {
                         auto pbit = cs.prev_comp_bones.find(skc->ObjectId);
-                        if (!first_visible && !need_settle_vel && pbit != cs.prev_comp_bones.end() &&
+                        if (!first_visible && !asset_swapped && !need_settle_vel && pbit != cs.prev_comp_bones.end() &&
                             pbit->second.size() == static_cast<size_t>(nb)) {
                             frame_prev_bone_pool.insert(frame_prev_bone_pool.end(), pbit->second.begin(), pbit->second.end());
                             has_prev_bones = true;
@@ -4973,9 +4989,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         auto& stored = cs.prev_comp_bones[skc->ObjectId];
                         stored.assign(frame_bone_pool.begin() + static_cast<std::ptrdiff_t>(bone_off),
                                       frame_bone_pool.end());
-                        if (skc->bRenderDynamicDataDirty) {
-                            cs.prev_comp_bones_moved.insert(skc->ObjectId);
-                        }
+                    }
+                    if (skc->bRenderDynamicDataDirty) {
+                        cs.prev_comp_bones_moved.insert(skc->ObjectId);
                     }
 
                     size_t delta_off = frame_delta_pool.size();
@@ -5001,7 +5017,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     uint32_t delta_cnt = static_cast<uint32_t>(frame_delta_pool.size() - delta_off);
                     pending_skins.push_back({sa->ObjectId, skc->ObjectId, static_cast<uint32_t>(nv),
                                              bone_off, prev_bone_off, has_prev_bones,
-                                             static_cast<uint32_t>(nb), delta_off, delta_cnt});
+                                             static_cast<uint32_t>(nb), delta_off, delta_cnt,
+                                             (first_visible || asset_swapped)});
                     cs.skinned_inst_ready.insert(skc->ObjectId);
                     skc->bRenderDynamicDataDirty = false;
                     skinned_cnt++;
@@ -5464,6 +5481,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         sd.bone_count = ps.bone_count;
         sd.morph_deltas = (ps.delta_count > 0) ? (frame_delta_pool.data() + ps.delta_offset) : nullptr;
         sd.morph_delta_count = ps.delta_count;
+        sd.reset_motion_history = ps.reset_motion_history;
         skin_dispatches.push_back(sd);
     }
 
@@ -6000,6 +6018,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         for (const Uuid7& id : to_evict) {
             device_->ReleaseMeshBuffer(id);
             cs.skinned_inst_ready.erase(id);
+            cs.skinned_bound_asset.erase(id);
             cs.skinned_last_used_frame.erase(id);
         }
     }

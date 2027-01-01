@@ -96,6 +96,13 @@ kernel void skin_and_morph_kernel(
     uint vid [[thread_position_in_grid]])
 {
     if (vid >= params.vertex_count) return;
+    // Issue #131: params.pad encodes prev_mode:
+    //   0 = reset/no prior pose (out_prev_pos = current deformed p)
+    //   1 = explicit prev_bones mode (single-frame synthetic bone velocity when no retained prior pose)
+    //   2 = retain previous deformed local position from out_verts[vid].pos before overwriting (morph + bone parity)
+    const uint prev_mode = params.pad;
+    const float3 retained_prev_p = (prev_mode == 2u) ? float3(out_verts[vid].pos) : float3(0.0f);
+
     GpuSkinVertex sv = in_verts[vid];
     float3 base_p = float3(sv.pos);
     float3 p = base_p;
@@ -110,7 +117,7 @@ kernel void skin_and_morph_kernel(
         n += float3(d.norm_delta);
     }
 
-    const bool do_prev = (params.pad != 0u);
+    const bool eval_prev_bones = (prev_mode == 1u);
     float3 skinned_p = float3(0.0);
     float3 prev_skinned_p = float3(0.0);
     float3 skinned_n = float3(0.0);
@@ -124,7 +131,7 @@ kernel void skin_and_morph_kernel(
             float4x4 m = bones[bi];
             float3x3 rm = float3x3(m[0].xyz, m[1].xyz, m[2].xyz);
             skinned_p += (m * float4(p, 1.0)).xyz * w;
-            if (do_prev) {
+            if (eval_prev_bones) {
                 float4x4 pm = prev_bones[bi];
                 prev_skinned_p += (pm * float4(p, 1.0)).xyz * w;
             }
@@ -137,11 +144,17 @@ kernel void skin_and_morph_kernel(
     if (total_w > 1e-5) {
         float inv_w = 1.0 / total_w;
         p = skinned_p * inv_w;
-        final_prev_p = do_prev ? (prev_skinned_p * inv_w) : p;
+        if (prev_mode == 2u) {
+            final_prev_p = retained_prev_p;
+        } else if (eval_prev_bones) {
+            final_prev_p = prev_skinned_p * inv_w;
+        } else {
+            final_prev_p = p;
+        }
         n = normalize(skinned_n * inv_w);
         if (has_tan) t_vec = skinned_t * inv_w;
     } else {
-        final_prev_p = p;
+        final_prev_p = (prev_mode == 2u) ? retained_prev_p : p;
         n = normalize(n);
     }
 
@@ -153,7 +166,7 @@ kernel void skin_and_morph_kernel(
     ov.v = sv.v;
     ov.color = sv.color;
     out_verts[vid] = ov;
-    if (do_prev) {
+    if (prev_mode != 0u) {
         out_prev_pos[vid] = float4(final_prev_p, 1.0f);
     }
 }

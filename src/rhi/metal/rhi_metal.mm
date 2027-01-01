@@ -258,6 +258,13 @@ struct CachedMeshBuffers {
     bool use_16bit_indices = false;
     bool is_skinned_inst = false;
     bool has_prev_pos = false;
+    bool prev_pose_valid = false;
+    Uuid7 bound_asset_id;
+    uint64_t bound_asset_revision = 0;
+    uint64_t last_skinned_frame = 0;
+    uint64_t last_drawn_frame = 0;
+    uint64_t deform_revision = 0;
+    uint64_t last_pose_morph_hash = 0;
     std::string dedup_key;
 };
 
@@ -266,6 +273,7 @@ struct CachedSkinnedAsset {
     id<MTLBuffer> ibuf = nil;
     uint32_t vcount = 0;
     uint32_t icount = 0;
+    uint64_t upload_revision = 0;
     uint64_t gpu_bytes = 0;
     bool use_16bit_indices = false;
     std::string dedup_key;
@@ -2771,6 +2779,7 @@ public:
                 entry.vcount = vertex_count;
                 entry.icount = index_count;
                 entry.use_16bit_indices = use16;
+                entry.upload_revision++;
                 entry.dedup_key = payload_hash;
                 entry.gpu_bytes = 0u;
                 return true;
@@ -2799,6 +2808,7 @@ public:
             entry.vcount = vertex_count;
             entry.icount = index_count;
             entry.use_16bit_indices = use16;
+            entry.upload_revision++;
             const uint64_t bytes_alloc = static_cast<uint64_t>(vbytes + ibytes);
             entry.gpu_bytes = bytes_alloc;
             allocated_gpu_bytes_ += bytes_alloc;
@@ -3406,7 +3416,7 @@ public:
                     uint32_t bone_offset;
                     uint32_t bone_count;
                     uint32_t prev_bone_offset;
-                    uint32_t has_prev_bones;
+                    uint32_t prev_mode;
                     uint32_t delta_offset;
                     uint32_t delta_count;
                 };
@@ -3424,17 +3434,23 @@ public:
                     if (sa.vcount == 0) continue;
 
                     auto& inst = mesh_cache_[sd.instance_mesh_id];
-                    if (!inst.vbuf || inst.vcount != sa.vcount) {
+                    const bool had_prior_binding = inst.prev_pose_valid;
+                    const bool was_drawn_last_frame = had_prior_binding && (inst.last_drawn_frame + 1u == this_frame_seq);
+                    const bool need_vbuf_alloc = (!inst.vbuf || inst.vcount != sa.vcount);
+                    const bool asset_or_topo_changed = need_vbuf_alloc ||
+                        (inst.bound_asset_id != sd.asset_id) ||
+                        (inst.bound_asset_revision != sa.upload_revision) ||
+                        (inst.ibuf != sa.ibuf) ||
+                        (inst.icount != sa.icount) ||
+                        (inst.use_16bit_indices != sa.use_16bit_indices);
+
+                    if (need_vbuf_alloc) {
                         allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, inst.gpu_bytes);
                         size_t vbytes = sizeof(GpuVertex) * sa.vcount;
                         size_t pbytes = sizeof(float) * 4u * sa.vcount;
                         inst.vbuf = [device_ newBufferWithLength:vbytes options:MTLResourceStorageModePrivate];
                         inst.prev_pos_buf = [device_ newBufferWithLength:pbytes options:MTLResourceStorageModePrivate];
-                        inst.ibuf = sa.ibuf;
                         inst.vcount = sa.vcount;
-                        inst.icount = sa.icount;
-                        inst.use_16bit_indices = sa.use_16bit_indices;
-                        inst.is_skinned_inst = true;
                         inst.gpu_bytes = vbytes + pbytes;
                         allocated_gpu_bytes_ += (vbytes + pbytes);
                     }
@@ -3443,6 +3459,26 @@ public:
                         inst.prev_pos_buf = [device_ newBufferWithLength:pbytes options:MTLResourceStorageModePrivate];
                         inst.gpu_bytes += pbytes;
                         allocated_gpu_bytes_ += pbytes;
+                    }
+                    // Issue #132: Always update index binding, count, and index width independently of vertex buffer reuse.
+                    inst.ibuf = sa.ibuf;
+                    inst.icount = sa.icount;
+                    inst.use_16bit_indices = sa.use_16bit_indices;
+                    inst.is_skinned_inst = true;
+
+                    if (asset_or_topo_changed) {
+                        inst.bound_asset_id = sd.asset_id;
+                        inst.bound_asset_revision = sa.upload_revision;
+                        inst.prev_pose_valid = false;
+                        inst.has_prev_pos = false;
+                        // Clear incompatible RT BLAS cache for this instance mesh ID
+                        auto bgit = rt_blas_gpu_bytes_.find(sd.instance_mesh_id);
+                        if (bgit != rt_blas_gpu_bytes_.end()) {
+                            allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, bgit->second);
+                            rt_blas_gpu_bytes_.erase(bgit);
+                        }
+                        rt_blas_cache_.erase(sd.instance_mesh_id);
+                        rt_blas_tri_counts_.erase(sd.instance_mesh_id);
                     }
 
                     uint32_t boff = static_cast<uint32_t>(bone_scratch_.size());
@@ -3454,15 +3490,28 @@ public:
                     }
 
                     uint32_t pboff = static_cast<uint32_t>(prev_bone_scratch_.size());
-                    const bool has_prev = (bcnt > 0 && sd.prev_bone_matrices != nullptr);
-                    if (has_prev) {
+                    const bool has_explicit_prev_bones = (bcnt > 0 && sd.prev_bone_matrices != nullptr);
+                    if (has_explicit_prev_bones) {
                         prev_bone_scratch_.insert(prev_bone_scratch_.end(), sd.prev_bone_matrices, sd.prev_bone_matrices + bcnt);
                     } else if (bcnt > 0 && sd.bone_matrices) {
                         prev_bone_scratch_.insert(prev_bone_scratch_.end(), sd.bone_matrices, sd.bone_matrices + bcnt);
                     } else {
                         prev_bone_scratch_.push_back(identity);
                     }
-                    inst.has_prev_pos = has_prev;
+
+                    // Issue #131: Retain previous deformed local position from inst.vbuf across continuous visibility
+                    // so morph-only and combined bone+morph animations emit exact motion vectors.
+                    uint32_t prev_mode = 0u;
+                    if (!asset_or_topo_changed && !sd.reset_motion_history && was_drawn_last_frame) {
+                        prev_mode = 2u;
+                        inst.has_prev_pos = true;
+                    } else if (!had_prior_binding && !sd.reset_motion_history && has_explicit_prev_bones) {
+                        prev_mode = 1u;
+                        inst.has_prev_pos = true;
+                    } else {
+                        prev_mode = 0u;
+                        inst.has_prev_pos = false;
+                    }
 
                     uint32_t doff = static_cast<uint32_t>(delta_scratch_.size());
                     uint32_t dcnt = 0;
@@ -3491,8 +3540,37 @@ public:
                     } else {
                         delta_scratch_.push_back(zero_delta);
                     }
+
+                    // Hash current bone + morph payload to advance deform_revision only when pose actually changes
+                    uint64_t pm_hash = 14695981039346656037ULL;
+                    auto mixPm = [&](uint64_t v) { pm_hash ^= v; pm_hash *= 1099511628211ULL; };
+                    mixPm(static_cast<uint64_t>(std::hash<Uuid7>{}(sd.asset_id)));
+                    mixPm(sa.upload_revision);
+                    mixPm(static_cast<uint64_t>(bcnt));
+                    if (bcnt > 0 && sd.bone_matrices) {
+                        for (uint32_t bi = 0; bi < bcnt; ++bi) {
+                            uint64_t mw[8];
+                            std::memcpy(mw, sd.bone_matrices[bi].m, sizeof(mw));
+                            for (int w = 0; w < 8; ++w) mixPm(mw[w]);
+                        }
+                    }
+                    mixPm(static_cast<uint64_t>(dcnt));
+                    for (uint32_t di = 0; di < dcnt; ++di) {
+                        const auto& d = delta_scratch_[doff + di];
+                        if (d.weight == 0.f && d.pos_delta[0] == 0.f && d.pos_delta[1] == 0.f && d.pos_delta[2] == 0.f) continue;
+                        uint64_t dw[4];
+                        std::memcpy(dw, &d, sizeof(dw));
+                        for (int w = 0; w < 4; ++w) mixPm(dw[w]);
+                    }
+                    if (asset_or_topo_changed || pm_hash != inst.last_pose_morph_hash) {
+                        inst.last_pose_morph_hash = pm_hash;
+                        inst.deform_revision++;
+                    }
+                    inst.prev_pose_valid = true;
+                    inst.last_skinned_frame = this_frame_seq;
+
                     resolved.push_back({sa.base_vbuf, inst.vbuf, inst.prev_pos_buf, sa.vcount,
-                                        boff, bcnt, pboff, has_prev ? 1u : 0u, doff, dcnt});
+                                        boff, bcnt, pboff, prev_mode, doff, dcnt});
                 }
 
                 if (!resolved.empty()) {
@@ -3512,7 +3590,7 @@ public:
                     [cenc setComputePipelineState:skin_pso_];
                     NSUInteger tg = std::min<NSUInteger>(skin_pso_.maxTotalThreadsPerThreadgroup, 256);
                     for (const auto& rd : resolved) {
-                        SkinParamsGpu params{rd.vertex_count, rd.bone_count, rd.delta_count, rd.has_prev_bones};
+                        SkinParamsGpu params{rd.vertex_count, rd.bone_count, rd.delta_count, rd.prev_mode};
                         [cenc setBuffer:rd.in_vbuf offset:0 atIndex:0];
                         [cenc setBuffer:slot.bone_ring_buf offset:sizeof(GpuMat4) * rd.bone_offset atIndex:1];
                         [cenc setBuffer:slot.delta_ring_buf offset:sizeof(GpuMorphDelta) * rd.delta_offset atIndex:2];
@@ -5573,6 +5651,14 @@ public:
             }
             markPass("HdrGeometryMRT", tp);
 
+            // Issue #131: Track continuous visibility of drawn skinned instances for motion-history validation
+            for (const auto& item : draws) {
+                if (item.shadow_only) continue;
+                if (CachedMeshBuffers* mb = ResolveMesh(item); mb && mb->is_skinned_inst) {
+                    mb->last_drawn_frame = this_frame_seq;
+                }
+            }
+
             // Pass 2d: Per-Object Motion Vectors (RGBA16F: xy=vel, z=valid_mask) + Semantic Actor Pick ID (R32Uint)
             // Skip on large static scenes (>128 draws) when no dynamic motion & native res (preserves small-scene unit tests)
             tp = beginPassTiming();
@@ -5580,7 +5666,7 @@ public:
             bool has_pick_draws = false;
             for (const auto& item : draws) {
                 if (item.shadow_only || item.translucent) continue;
-                if (item.has_prev_model) has_vel_draws = true;
+                if (item.has_prev_model || item.has_skinned_prev_pos) has_vel_draws = true;
                 if (item.actor_pick_id != 0u) has_pick_draws = true;
                 if (has_vel_draws && has_pick_draws) break;
             }
@@ -5615,7 +5701,7 @@ public:
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
                         if (item.shadow_only || item.translucent) continue;
-                        if (!item.has_prev_model && item.actor_pick_id == 0u) continue;
+                        if (!item.has_prev_model && !item.has_skinned_prev_pos && item.actor_pick_id == 0u) continue;
                         CachedMeshBuffers* mb = ResolveMesh(item);
                         if (!mb || !mb->vbuf || !mb->ibuf) continue;
                         const bool isInst = (item.instance_models != nullptr && item.instance_count > 1 &&
@@ -5632,7 +5718,8 @@ public:
                         ovp.model = item.uniforms.model;
                         ovp.prev_model = item.has_prev_model ? item.prev_model : item.uniforms.model;
                         ovp.id_flags[0] = item.actor_pick_id;
-                        const bool use_prev_skin = (mb->has_prev_pos && mb->prev_pos_buf != nil);
+                        const bool use_prev_skin = (mb->has_prev_pos && mb->prev_pos_buf != nil &&
+                                                    mb->last_skinned_frame == this_frame_seq);
                         ovp.id_flags[1] = use_prev_skin ? 1u : 0u;
                         [vpenc setVertexBuffer:mb->vbuf offset:0 atIndex:0];
                         [vpenc setVertexBytes:&ovp length:sizeof(ovp) atIndex:2];

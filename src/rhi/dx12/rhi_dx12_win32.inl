@@ -433,6 +433,15 @@ struct CachedDX12Mesh {
     uint32_t index_stride = 4;
     bool owns_ib = true;
     bool dedup_shared = false;
+    bool is_skinned_inst = false;
+    bool has_prev_pos = false;
+    bool prev_pose_valid = false;
+    Uuid7 bound_asset_id;
+    uint64_t bound_asset_revision = 0;
+    uint64_t last_skinned_frame = 0;
+    uint64_t last_drawn_frame = 0;
+    uint64_t deform_revision = 0;
+    uint64_t last_pose_morph_hash = 0;
 };
 
 struct CachedDX12SkinnedAsset {
@@ -440,6 +449,9 @@ struct CachedDX12SkinnedAsset {
     ComPtr<ID3D12Resource> ib;
     uint32_t vertex_count = 0;
     uint32_t index_count = 0;
+    DXGI_FORMAT index_format = DXGI_FORMAT_R32_UINT;
+    uint32_t index_stride = 4;
+    uint64_t upload_revision = 0;
     uint64_t gpu_bytes = 0;
     bool dedup_shared = false;
 };
@@ -1386,16 +1398,30 @@ public:
         if (!sa.dedup_shared) {
             allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, sa.gpu_bytes);
         }
+        const bool use16 = (vertex_count <= 65535u);
+        const DXGI_FORMAT idx_fmt = use16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+        const uint32_t idx_stride = use16 ? 2u : 4u;
+        std::vector<uint16_t> idx16;
+        const void* idx_ptr = indices;
+        if (use16) {
+            idx16.resize(index_count);
+            for (uint32_t i = 0; i < index_count; ++i) idx16[i] = static_cast<uint16_t>(indices[i]);
+            idx_ptr = idx16.data();
+        }
         const UINT64 vbytes = sizeof(GpuSkinVertex) * vertex_count;
-        const UINT64 ibytes = sizeof(uint32_t) * index_count;
+        const UINT64 ibytes = static_cast<UINT64>(idx_stride) * index_count;
         const std::string key = ComputeContentHashHex(base_verts, static_cast<size_t>(vbytes),
-                                                      indices, static_cast<size_t>(ibytes));
+                                                      idx_ptr, static_cast<size_t>(ibytes)) + (use16 ? "_i16" : "_i32");
         auto dit = skinned_asset_dedup_.find(key);
-        if (dit != skinned_asset_dedup_.end() && dit->second.vb && dit->second.ib) {
+        if (dit != skinned_asset_dedup_.end() && dit->second.vb && dit->second.ib &&
+            dit->second.index_format == idx_fmt && dit->second.index_stride == idx_stride) {
             sa.base_vb = dit->second.vb;
             sa.ib = dit->second.ib;
             sa.vertex_count = vertex_count;
             sa.index_count = index_count;
+            sa.index_format = idx_fmt;
+            sa.index_stride = idx_stride;
+            sa.upload_revision++;
             sa.gpu_bytes = dit->second.vbytes + dit->second.ibytes;
             sa.dedup_shared = true;
             return true;
@@ -1410,13 +1436,16 @@ public:
         void* vp = nullptr;
         if (SUCCEEDED(sa.base_vb->Map(0, nullptr, &vp))) { std::memcpy(vp, base_verts, static_cast<size_t>(vbytes)); sa.base_vb->Unmap(0, nullptr); }
         void* ip = nullptr;
-        if (SUCCEEDED(sa.ib->Map(0, nullptr, &ip))) { std::memcpy(ip, indices, static_cast<size_t>(ibytes)); sa.ib->Unmap(0, nullptr); }
+        if (SUCCEEDED(sa.ib->Map(0, nullptr, &ip))) { std::memcpy(ip, idx_ptr, static_cast<size_t>(ibytes)); sa.ib->Unmap(0, nullptr); }
         sa.vertex_count = vertex_count;
         sa.index_count = index_count;
+        sa.index_format = idx_fmt;
+        sa.index_stride = idx_stride;
+        sa.upload_revision++;
         sa.gpu_bytes = vbytes + ibytes;
         sa.dedup_shared = false;
         allocated_gpu_bytes_ += sa.gpu_bytes;
-        skinned_asset_dedup_[key] = {sa.base_vb, sa.ib, vbytes, ibytes, DXGI_FORMAT_R32_UINT, 4u};
+        skinned_asset_dedup_[key] = {sa.base_vb, sa.ib, vbytes, ibytes, idx_fmt, idx_stride};
         return true;
     }
 
@@ -1738,7 +1767,8 @@ public:
             UploadStaticMesh(d.mesh_id, d.vertices, d.vertex_count, d.indices, d.index_count, d.geometry_revision);
         }
 
-        // Batched GPU skinning setup
+        // Batched GPU skinning setup (Issues #131 & #132: retained previous deformed positions + full index/history/BLAS invalidation)
+        const uint64_t frame_seq = cur_frame + 1u;
         std::vector<ComPtr<ID3D12Resource>> transient_bufs;
         struct ReadySkinDX12 {
             ID3D12Resource* base_vb;
@@ -1750,6 +1780,7 @@ public:
             uint32_t vertex_count;
             uint32_t bone_count;
             uint32_t dense_delta_count;
+            uint32_t prev_mode; // 0=reset/none, 1=prev_bones compute, 2=retain previous out_vb via CopyResource
         };
         std::vector<ReadySkinDX12> ready_skins;
         if (!skin_dispatches.empty()) {
@@ -1761,9 +1792,21 @@ public:
             for (const auto& sd : skin_dispatches) {
                 auto sait = skinned_assets_.find(sd.asset_id);
                 if (sait == skinned_assets_.end() || !sait->second.base_vb || !sait->second.ib) continue;
-                const uint32_t vcnt = sd.vertex_count ? sd.vertex_count : sait->second.vertex_count;
+                const auto& sa = sait->second;
+                const uint32_t vcnt = sd.vertex_count ? sd.vertex_count : sa.vertex_count;
                 auto& inst = mesh_cache_[sd.instance_mesh_id];
-                if (!inst.vb || inst.vertex_count != vcnt) {
+                const bool had_prior_binding = inst.prev_pose_valid;
+                const bool was_drawn_last_frame = had_prior_binding && (inst.last_drawn_frame + 1u == frame_seq);
+                const bool need_vb_alloc = (!inst.vb || inst.vertex_count != vcnt);
+                const bool asset_or_topo_changed = need_vb_alloc ||
+                    (inst.bound_asset_id != sd.asset_id) ||
+                    (inst.bound_asset_revision != sa.upload_revision) ||
+                    (inst.ib.Get() != sa.ib.Get()) ||
+                    (inst.index_count != sa.index_count) ||
+                    (inst.index_format != sa.index_format) ||
+                    (inst.index_stride != sa.index_stride);
+
+                if (need_vb_alloc) {
                     if (!inst.dedup_shared) {
                         allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, inst.gpu_bytes);
                     }
@@ -1773,25 +1816,59 @@ public:
                                                                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
                                                                 nullptr, IID_PPV_ARGS(&inst.vb)))) continue;
                     inst.prev_vb.Reset();
-                    inst.ib = sait->second.ib;
                     inst.vertex_count = vcnt;
-                    inst.index_count = sait->second.index_count;
-                    inst.index_format = DXGI_FORMAT_R32_UINT;
-                    inst.index_stride = 4u;
                     inst.owns_ib = false;
                     inst.dedup_shared = false;
                     inst.gpu_bytes = obytes;
                     allocated_gpu_bytes_ += obytes;
                 }
+                // Issue #132: Always update index binding, count, and index width independently of vertex allocation reuse.
+                inst.ib = sa.ib;
+                inst.index_count = sa.index_count;
+                inst.index_format = sa.index_format;
+                inst.index_stride = sa.index_stride;
+                inst.is_skinned_inst = true;
+
+                if (asset_or_topo_changed) {
+                    inst.bound_asset_id = sd.asset_id;
+                    inst.bound_asset_revision = sa.upload_revision;
+                    inst.prev_pose_valid = false;
+                    inst.has_prev_pos = false;
+                    rt_blas_cache_.erase(sd.instance_mesh_id);
+                }
+
+                uint32_t prev_mode = 0u;
                 ID3D12Resource* prev_out_ptr = nullptr;
                 ComPtr<ID3D12Resource> prev_bone_buf;
-                if (sd.prev_bone_matrices && sd.bone_count > 0) {
+                if (!asset_or_topo_changed && !sd.reset_motion_history && was_drawn_last_frame) {
                     if (!inst.prev_vb) {
                         const UINT64 obytes = sizeof(GpuVertex) * vcnt;
                         auto ord = MakeBufferDesc(obytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-                        device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &ord,
-                                                         D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                         nullptr, IID_PPV_ARGS(&inst.prev_vb));
+                        if (SUCCEEDED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &ord,
+                                                                       D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                                       nullptr, IID_PPV_ARGS(&inst.prev_vb)))) {
+                            inst.gpu_bytes += obytes;
+                            allocated_gpu_bytes_ += obytes;
+                        }
+                    }
+                    if (inst.prev_vb) {
+                        prev_mode = 2u;
+                        prev_out_ptr = inst.prev_vb.Get();
+                        inst.has_prev_pos = true;
+                    } else {
+                        inst.has_prev_pos = false;
+                    }
+                } else if (!had_prior_binding && !sd.reset_motion_history &&
+                           sd.prev_bone_matrices && sd.bone_count > 0) {
+                    if (!inst.prev_vb) {
+                        const UINT64 obytes = sizeof(GpuVertex) * vcnt;
+                        auto ord = MakeBufferDesc(obytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                        if (SUCCEEDED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &ord,
+                                                                       D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                                       nullptr, IID_PPV_ARGS(&inst.prev_vb)))) {
+                            inst.gpu_bytes += obytes;
+                            allocated_gpu_bytes_ += obytes;
+                        }
                     }
                     auto pbrd = MakeBufferDesc(sizeof(GpuMat4) * std::max(1u, sd.bone_count));
                     if (inst.prev_vb && SUCCEEDED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &pbrd,
@@ -1802,8 +1879,15 @@ public:
                             std::memcpy(pbp, sd.prev_bone_matrices, sizeof(GpuMat4) * sd.bone_count);
                             prev_bone_buf->Unmap(0, nullptr);
                         }
+                        prev_mode = 1u;
                         prev_out_ptr = inst.prev_vb.Get();
+                        inst.has_prev_pos = true;
+                    } else {
+                        inst.has_prev_pos = false;
                     }
+                } else {
+                    prev_mode = 0u;
+                    inst.has_prev_pos = false;
                 }
                 ComPtr<ID3D12Resource> bone_buf, delta_buf;
                 auto brd = MakeBufferDesc(sizeof(GpuMat4) * std::max(1u, sd.bone_count));
@@ -1844,8 +1928,10 @@ public:
                     std::memcpy(dp, dcnt > 0 ? dense.data() : &dummy_delta, sizeof(GpuMorphDelta) * std::max(1u, dcnt));
                     delta_buf->Unmap(0, nullptr);
                 }
-                ready_skins.push_back({sait->second.base_vb.Get(), bone_buf.Get(), prev_bone_buf.Get(),
-                                       delta_buf.Get(), inst.vb.Get(), prev_out_ptr, vcnt, sd.bone_count, dcnt});
+                inst.prev_pose_valid = true;
+                inst.last_skinned_frame = frame_seq;
+                ready_skins.push_back({sa.base_vb.Get(), bone_buf.Get(), prev_bone_buf.Get(),
+                                       delta_buf.Get(), inst.vb.Get(), prev_out_ptr, vcnt, sd.bone_count, dcnt, prev_mode});
                 transient_bufs.push_back(std::move(bone_buf));
                 if (prev_bone_buf) transient_bufs.push_back(std::move(prev_bone_buf));
                 transient_bufs.push_back(std::move(delta_buf));
@@ -2119,8 +2205,23 @@ public:
             cmd_list_->SetComputeRootSignature(compute_skin_rs_.Get());
             cmd_list_->SetPipelineState(skin_pso_.Get());
             for (const auto& rs : ready_skins) {
-                auto toUav = MakeTransition(rs.out_vb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                cmd_list_->ResourceBarrier(1, &toUav);
+                if (rs.prev_mode == 2u && rs.prev_out_vb) {
+                    // Issue #131: Retain previous deformed local vertices (bones + morphs) before overwriting out_vb
+                    D3D12_RESOURCE_BARRIER copyPre[2] = {
+                        MakeTransition(rs.out_vb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        MakeTransition(rs.prev_out_vb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST)
+                    };
+                    cmd_list_->ResourceBarrier(2, copyPre);
+                    cmd_list_->CopyResource(rs.prev_out_vb, rs.out_vb);
+                    D3D12_RESOURCE_BARRIER copyPost[2] = {
+                        MakeTransition(rs.out_vb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        MakeTransition(rs.prev_out_vb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
+                    };
+                    cmd_list_->ResourceBarrier(2, copyPost);
+                } else {
+                    auto toUav = MakeTransition(rs.out_vb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    cmd_list_->ResourceBarrier(1, &toUav);
+                }
                 SkinParamsCB params{rs.vertex_count, rs.bone_count, rs.dense_delta_count, 0};
                 cmd_list_->SetComputeRoot32BitConstants(0, 4, &params, 0);
                 cmd_list_->SetComputeRootShaderResourceView(1, rs.base_vb->GetGPUVirtualAddress());
@@ -2130,7 +2231,7 @@ public:
                 cmd_list_->Dispatch((rs.vertex_count + 255u) / 256u, 1, 1);
                 auto toVb = MakeTransition(rs.out_vb, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
                 cmd_list_->ResourceBarrier(1, &toVb);
-                if (rs.prev_out_vb && rs.prev_bone_buf) {
+                if (rs.prev_mode == 1u && rs.prev_out_vb && rs.prev_bone_buf) {
                     auto pToUav = MakeTransition(rs.prev_out_vb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     cmd_list_->ResourceBarrier(1, &pToUav);
                     cmd_list_->SetComputeRootShaderResourceView(2, rs.prev_bone_buf->GetGPUVirtualAddress());
@@ -3785,6 +3886,15 @@ public:
         last_indirect_stats_.meshlet_groups_tested = meshlet_groups;
         last_indirect_stats_.meshlet_indirect_dispatches = (meshlet_draws > 0u) ? 1u : 0u;
 
+        // Issue #131: Record continuous visibility for drawn skinned instances
+        for (size_t i = 0; i < draws.size(); ++i) {
+            if (!draw_visible[i]) continue;
+            auto it = mesh_cache_.find(draws[i].mesh_id);
+            if (it != mesh_cache_.end() && it->second.is_skinned_inst) {
+                it->second.last_drawn_frame = frame_seq;
+            }
+        }
+
         // Record G-buffer auxiliary targets (normals/velocity/semantic pick) cleanly into GPU MRTs
         if (run_aux_mrt && pick_cb_ring_) {
             if (use_hdr_post) {
@@ -3799,7 +3909,9 @@ public:
                 if (d.translucent || !draw_visible[i]) continue;
                 auto it = mesh_cache_.find(d.mesh_id);
                 if (it == mesh_cache_.end() || !it->second.vb || !it->second.ib) continue;
-                const bool use_skin_vel = d.has_skinned_prev_pos && it->second.prev_vb != nullptr && aux_mrt_skin_pso_ != nullptr;
+                const bool use_skin_vel = d.has_skinned_prev_pos && it->second.has_prev_pos &&
+                                          it->second.last_skinned_frame == frame_seq &&
+                                          it->second.prev_vb != nullptr && aux_mrt_skin_pso_ != nullptr;
                 cmd_list_->SetPipelineState(use_skin_vel ? aux_mrt_skin_pso_.Get() : aux_mrt_pso_.Get());
                 D3D12_VERTEX_BUFFER_VIEW vbvs[2] = {
                     {it->second.vb->GetGPUVirtualAddress(),

@@ -1284,6 +1284,7 @@ public:
             metalfx_scaler_ = nil;
             hdr_color_tex_ = nil;
             normal_rough_tex_ = nil;
+            rt_recv_tex_ = nil;
             hdr_lit_tex_ = nil;
             taa_hist_tex_[0] = nil;
             taa_hist_tex_[1] = nil;
@@ -1471,6 +1472,7 @@ public:
             d.fragmentFunction = fsFn;
             d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            d.colorAttachments[2].pixelFormat = MTLPixelFormatRG8Unorm;
             if (translucent) {
                 d.colorAttachments[0].blendingEnabled = YES;
                 d.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
@@ -1480,6 +1482,7 @@ public:
                 d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
                 d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+                d.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
             }
             d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             if (@available(macOS 11.0, *)) {
@@ -1499,6 +1502,7 @@ public:
                     idesc.fragmentFunction = indFs;
                     idesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
                     idesc.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                    idesc.colorAttachments[2].pixelFormat = MTLPixelFormatRG8Unorm;
                     idesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
                     idesc.supportIndirectCommandBuffers = YES;
                     if (@available(macOS 11.0, *)) {
@@ -1527,6 +1531,7 @@ public:
                     md.fragmentFunction = fsFn;
                     md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
                     md.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                    md.colorAttachments[2].pixelFormat = MTLPixelFormatRG8Unorm;
                     md.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
                     md.maxTotalThreadsPerObjectThreadgroup = 32;
                     md.maxTotalThreadsPerMeshThreadgroup = 64;
@@ -4231,7 +4236,7 @@ public:
                                           visbuf_sw_raster_pso_ && visbuf_shade_pso_ && visbuf_hw_pso_ &&
                                           visbuf_hw_icb_ && visbuf_hw_icb_arg_buf_ &&
                                           visbuf_hw_id_tex_ && visbuf_resolved_depth_tex_ && visbuf_sw_vis64_buf_ &&
-                                          sky_ibl_cubemap_ && brdf_lut_tex_;
+                                          rt_recv_tex_ && sky_ibl_cubemap_ && brdf_lut_tex_;
                 if (visbuf_ready) {
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
@@ -5243,6 +5248,10 @@ public:
                     rpd.colorAttachments[1].loadAction = MTLLoadActionClear;
                     rpd.colorAttachments[1].storeAction = MTLStoreActionStore;
                     rpd.colorAttachments[1].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+                    rpd.colorAttachments[2].texture = rt_recv_tex_;
+                    rpd.colorAttachments[2].loadAction = MTLLoadActionClear;
+                    rpd.colorAttachments[2].storeAction = MTLStoreActionStore;
+                    rpd.colorAttachments[2].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
                     rpd.depthAttachment.texture = depth_tex_;
                     rpd.depthAttachment.loadAction = MTLLoadActionClear;
                     rpd.depthAttachment.storeAction = MTLStoreActionStore;
@@ -5484,6 +5493,7 @@ public:
                         [ce setTexture:(sc_active ? probe_sh_tex_[1] : dummy_probe_sh_zero_tex_) atIndex:12];
                         [ce setTexture:(sc_active ? probe_sh_tex_[2] : dummy_probe_sh_zero_tex_) atIndex:13];
                         [ce setTexture:(sc_active ? probe_sh_tex_[3] : dummy_probe_sh_zero_tex_) atIndex:14];
+                        [ce setTexture:rt_recv_tex_ atIndex:15];
                         [ce dispatchThreadgroups:MTLSizeMake((vp.width + 15u) / 16u, (vp.height + 15u) / 16u, 1)
                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                         if (transient_fence_) [ce updateFence:transient_fence_];
@@ -5545,6 +5555,9 @@ public:
                     trpd.colorAttachments[1].texture = normal_rough_tex_;
                     trpd.colorAttachments[1].loadAction = MTLLoadActionLoad;
                     trpd.colorAttachments[1].storeAction = MTLStoreActionStore;
+                    trpd.colorAttachments[2].texture = rt_recv_tex_;
+                    trpd.colorAttachments[2].loadAction = MTLLoadActionLoad;
+                    trpd.colorAttachments[2].storeAction = MTLStoreActionStore;
                     trpd.depthAttachment.texture = depth_tex_;
                     trpd.depthAttachment.loadAction = MTLLoadActionLoad;
                     trpd.depthAttachment.storeAction = MTLStoreActionStore;
@@ -5752,6 +5765,9 @@ public:
                 p2rpd.colorAttachments[1].texture = normal_rough_tex_;
                 p2rpd.colorAttachments[1].loadAction = MTLLoadActionLoad;
                 p2rpd.colorAttachments[1].storeAction = MTLStoreActionStore;
+                p2rpd.colorAttachments[2].texture = rt_recv_tex_;
+                p2rpd.colorAttachments[2].loadAction = MTLLoadActionLoad;
+                p2rpd.colorAttachments[2].storeAction = MTLStoreActionStore;
                 p2rpd.depthAttachment.texture = depth_tex_;
                 p2rpd.depthAttachment.loadAction = MTLLoadActionLoad;
                 p2rpd.depthAttachment.storeAction = MTLStoreActionStore;
@@ -6122,6 +6138,7 @@ public:
                 [venc setFragmentTexture:(global_sdf_tex_ ? global_sdf_tex_ : dummy_sdf_tex_) atIndex:4];
                 [venc setFragmentTexture:(enable_rt ? final_rt_tex : white_tex_) atIndex:5];
                 [venc setFragmentTexture:(enable_froxel_fog ? froxel_accum_tex_ : dummy_froxel_tex_) atIndex:6];
+                [venc setFragmentTexture:rt_recv_tex_ atIndex:7];
                 [venc setFragmentSamplerState:clamp_linear_sampler_ atIndex:0];
                 [venc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [venc endEncoding];
@@ -7768,6 +7785,7 @@ private:
             d.fragmentFunction = fsFn;
             d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            d.colorAttachments[2].pixelFormat = MTLPixelFormatRG8Unorm;
             if (blend) {
                 d.colorAttachments[0].blendingEnabled = YES;
                 d.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
@@ -7777,6 +7795,7 @@ private:
                 d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
                 d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+                d.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
             }
             d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             return buildRenderPSO(d);
@@ -7810,6 +7829,7 @@ private:
             idesc.fragmentFunction = [library_ newFunctionWithName:@"pbr_indirect_fs"];
             idesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             idesc.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            idesc.colorAttachments[2].pixelFormat = MTLPixelFormatRG8Unorm;
             idesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             idesc.supportIndirectCommandBuffers = YES;
             pbr_indirect_opaque_pso_ = (idesc.vertexFunction && idesc.fragmentFunction) ? buildRenderPSO(idesc) : nil;
@@ -7930,6 +7950,7 @@ private:
                 md.fragmentFunction = pbrFs;
                 md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
                 md.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                md.colorAttachments[2].pixelFormat = MTLPixelFormatRG8Unorm;
                 md.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
                 md.maxTotalThreadsPerObjectThreadgroup = 32;
                 md.maxTotalThreadsPerMeshThreadgroup = 64;
@@ -8014,6 +8035,7 @@ private:
         depth_tex_        = makeTex(MTLPixelFormatDepth32Float, render_w_, render_h_, MTLStorageModePrivate, 4);
         hdr_color_tex_    = makeTex(MTLPixelFormatRGBA16Float, render_w_, render_h_, MTLStorageModePrivate, 8, MTLTextureUsageShaderWrite);
         normal_rough_tex_ = makeTex(MTLPixelFormatRGBA8Unorm,  render_w_, render_h_, MTLStorageModePrivate, 4, MTLTextureUsageShaderWrite);
+        rt_recv_tex_      = makeTex(MTLPixelFormatRG8Unorm,    render_w_, render_h_, MTLStorageModePrivate, 2, MTLTextureUsageShaderWrite);
         hdr_lit_tex_      = makeTex(MTLPixelFormatRGBA16Float, render_w_, render_h_, MTLStorageModePrivate, 8, MTLTextureUsageShaderWrite);
 
         // MetalFX temporal upscaler targets when render_scale_ < 1.0
@@ -8670,6 +8692,7 @@ private:
     id<MTLFXTemporalScaler> metalfx_scaler_ = nil;
     id<MTLTexture> hdr_color_tex_ = nil;
     id<MTLTexture> normal_rough_tex_ = nil;
+    id<MTLTexture> rt_recv_tex_ = nil;
     id<MTLTexture> hdr_lit_tex_ = nil;
     id<MTLTexture> taa_hist_tex_[2] = {nil, nil};
     id<MTLTexture> gtao_tex_ = nil;

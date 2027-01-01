@@ -2854,7 +2854,10 @@ static inline PbrMRTOut CustomShadeFullPbr(PbrVSOut in,
     PbrMRTOut o;
 )";
     if (graph.shading_model == EMaterialShadingModel::Unlit) {
-        ss << "    color = albedo + mo.emissive;\n";
+        ss << "    color = albedo + mo.emissive;\n"
+           << "    o.rt_recv = float2(0.0f, 0.0f);\n";
+    } else {
+        ss << "    o.rt_recv = PackRecvRgb565ToRG8(ComputeIntrinsicRtReceiverResponse(albedo, metallic, rough, mo.ambient_occlusion, ndv, half2(brdf), half3(F_ibl)));\n";
     }
     ss << R"(    o.hdr_color = float4(color, clamp(mo.opacity * draw.base_color.a, 0.0f, 1.0f));
     o.normal_rough = float4(N * 0.5f + 0.5f, rough);

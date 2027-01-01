@@ -3763,14 +3763,9 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
 
     // 58. introspect_runtime
     if (tool_name == "introspect_runtime") {
-        uint32_t point_lights = 0, spot_lights = 0, dir_lights = 0, bp_runtimes = 0;
+        const FWorldLightInventory light_inv = Renderer::InspectWorldLights(world_);
+        uint32_t bp_runtimes = 0;
         if (world_) {
-            for (USceneComponent* sc : world_->SceneComponents) {
-                if (!sc) continue;
-                if (Cast<UPointLightComponent>(sc)) point_lights++;
-                else if (Cast<USpotLightComponent>(sc)) spot_lights++;
-                else if (Cast<UDirectionalLightComponent>(sc)) dir_lights++;
-            }
             for (AActor* a : world_->Actors) {
                 if (!a) continue;
                 for (UActorComponent* c : a->OwnedComponents) {
@@ -3784,7 +3779,18 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"actors\":" << (world_ ? world_->Actors.Num() : 0)
            << ",\"scene_components\":" << (world_ ? world_->SceneComponents.Num() : 0)
            << ",\"primitive_components\":" << (world_ ? world_->PrimitiveComponents.Num() : 0)
-           << ",\"lights\":{\"directional\":" << dir_lights << ",\"point\":" << point_lights << ",\"spot\":" << spot_lights << "}"
+           << ",\"lights\":{\"directional\":" << light_inv.world.directional
+           << ",\"point\":" << light_inv.world.point
+           << ",\"spot\":" << light_inv.world.spot
+           << ",\"rect\":" << light_inv.world.rect
+           << ",\"sky\":" << light_inv.world.sky
+           << ",\"total\":" << light_inv.world.Total() << "}"
+           << ",\"active_render_lights\":{\"directional\":" << light_inv.active_render.directional
+           << ",\"point\":" << light_inv.active_render.point
+           << ",\"spot\":" << light_inv.active_render.spot
+           << ",\"rect\":" << light_inv.active_render.rect
+           << ",\"sky\":" << light_inv.active_render.sky
+           << ",\"total\":" << light_inv.active_render.Total() << "}"
            << ",\"blueprint_runtimes\":" << bp_runtimes
            << ",\"vioscript_natives\":" << VioScriptVM::Get().RegisteredNativeCount()
            << ",\"pending_async_shaders\":" << (renderer_ ? renderer_->PendingAsyncShaderCount() : 0u)
@@ -7603,7 +7609,7 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"render_visual_diff","description":"Compare two PNG captures and return SSIM, PSNR (dB), MAE, and max channel delta.","inputSchema":{"type":"object","required":["image_a","image_b"],"properties":{"image_a":{"type":"string"},"image_b":{"type":"string"}}}},
     {"name":"hot_reload_poll","description":"Poll watched files/directories via mtime + BLAKE3 content hash and hot-reload changed GPU shaders live.","inputSchema":{"type":"object","properties":{"watch_path":{"type":"string"},"force_reload_shaders":{"type":"boolean"}}}},
     {"name":"project_package","description":"Resolve fresh runtime modules and bundle a project into a standalone package directory with launcher, runtime binaries, full shader dependencies, IoStore (.utoc/.ucas) archive, and verified BLAKE3 manifest.","inputSchema":{"type":"object","required":["uproject_path","output_dir"],"properties":{"uproject_path":{"type":"string"},"output_dir":{"type":"string"},"module_dir":{"type":"string"},"build_iostore":{"type":"boolean"},"compress_iostore":{"type":"boolean"},"create_app_bundle":{"type":"boolean"},"max_content_files":{"type":"integer"},"max_content_file_bytes":{"type":"integer"}}}},
-    {"name":"introspect_runtime","description":"Inspect live world actors/components/lights, Blueprint runtimes, VioScript natives, and RHI hardware capabilities (MetalFX, Hardware RT, Indirect Draw, Mesh Shaders, PSO cache).","inputSchema":{"type":"object","properties":{}}},
+    {"name":"introspect_runtime","description":"Inspect live world actors/components, world light inventory (directional, point, spot, rect, sky, total) and visibility/limit-filtered active_render_lights, Blueprint runtimes, VioScript natives, and RHI hardware capabilities (MetalFX, Hardware RT, Indirect Draw, Mesh Shaders, PSO cache).","inputSchema":{"type":"object","properties":{}}},
     {"name":"render_hardware_benchmark","description":"Render N frames and report avg/min/p95 CPU ms, hardware GPU ms, FPS, draw/triangle counts, VRAM/RSS, and per-pass timings.","inputSchema":{"type":"object","properties":{"frames":{"type":"integer"},"warmup_frames":{"type":"integer"}}}},
     {"name":"hot_reload_module","description":"Live C++ game-module hot-reload: stage UUIDv7 copy, refresh UClass factories, and migrate live actors preserving UUIDv7 ObjectIds.","inputSchema":{"type":"object","required":["module_lib_path"],"properties":{"module_lib_path":{"type":"string"},"migrate_actors":{"type":"boolean"}}}},
     {"name":"profiler_export_trace","description":"Export Perfetto / chrome://tracing JSON flamegraph with CPU spans, GPU pass spans, and RSS/VRAM memory counters.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},

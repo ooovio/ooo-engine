@@ -11,8 +11,31 @@
 
 namespace ooo {
 
+struct FLightTypeCounts {
+    uint32_t directional = 0u;
+    uint32_t sky         = 0u;
+    uint32_t point       = 0u;
+    uint32_t spot        = 0u;
+    uint32_t rect        = 0u;
+    uint32_t Total() const { return directional + sky + point + spot + rect; }
+};
+
+struct FWorldLightInventory {
+    FLightTypeCounts world{};         // All registered light components in world->SceneComponents
+    FLightTypeCounts active_render{}; // Visible light components accepted within renderer pass limits
+};
+
 class Renderer {
 public:
+    static constexpr uint32_t kMaxRenderDirectionalLights = 1u;
+    static constexpr uint32_t kMaxRenderSkyLights         = 1u;
+    static constexpr uint32_t kMaxRenderDirectPointLights = 16u;
+    static constexpr uint32_t kMaxRenderDirectSpotLights  = 8u;
+    static constexpr uint32_t kMaxRenderRectLights        = 4u;
+    static constexpr uint32_t kMaxRenderClusteredLights   = 1024u;
+
+    static FWorldLightInventory InspectWorldLights(const UWorld* world);
+
     Renderer() = default;
     ~Renderer();
 

@@ -193,6 +193,11 @@ struct alignas(16) GpuFrameConstants {
 };
 static_assert(sizeof(GpuFrameConstants) == 2240, "GpuFrameConstants layout must match Metal and HLSL shaders");
 
+// Diagnostic AAA flag bit (stored in GpuFrameConstants::jitter_params[3]):
+// When set, PBR graphics (direct/indirect) and VisBuf resolve output pre-lighting decoded material
+// values directly to hdr_color as linear float4(roughness, metallic, mat_ao, 1.0) without lighting.
+static constexpr uint32_t kRhiAaaFlagDebugMaterialDecode = 32768u;
+
 struct alignas(16) GpuDecalUniforms {
     GpuMat4 inv_model;     // world -> decal unit box [-1,1]^3
     float   color_tint[4]; // rgb = tint, a = opacity
@@ -705,6 +710,7 @@ struct alignas(16) GpuHairStepParams {
 static_assert(sizeof(GpuHairStepParams) == 64, "GpuHairStepParams must be 64 bytes");
 
 struct GpuIndirectStats {
+    uint32_t direct_submitted = 0;
     uint32_t indirect_submitted = 0;
     uint32_t indirect_visible = 0;
     uint32_t indirect_culled = 0;
@@ -1204,6 +1210,10 @@ public:
     }
     virtual bool ReadbackActorPickIds(std::vector<uint32_t>& out_ids, int& out_w, int& out_h) {
         out_ids.clear(); out_w = 0; out_h = 0; return false;
+    }
+    // Readback pre-tonemap linear HDR color target (RGBA16F unpacked to float4 RGBA) via on-demand blit.
+    virtual bool ReadbackHdrColorRGBA16F(std::vector<float>& out_rgba, int& out_w, int& out_h) {
+        out_rgba.clear(); out_w = 0; out_h = 0; return false;
     }
 
     // Wave 7 Track 2: GPU-Resident Sparse 3D Brick SDF & World-Space Radiance Cache

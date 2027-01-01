@@ -592,4 +592,53 @@ static inline float3 EvaluateRectLightLTC(float3 P, float3 N, float3 V, float ro
     return (kD * albedo * diff_ff + F * spec_ff * mix(1.0f, 0.35f, rough)) * rad_col;
 }
 
+// Shared roughness/metallic/AO packing decoder used by Metal graphics (direct/indirect) and VisBuf resolve.
+// Texture sampling (filtering, explicit gradients, color-space) stays in each caller so texture-read count is unchanged.
+struct DecodedRoughMetal {
+    float roughness;
+    float metallic;
+    float mat_ao;
+};
+
+static inline DecodedRoughMetal DecodePackedRoughMetal(
+    float4 tex_sample,
+    float pack_flag,
+    float scalar_rough,
+    float scalar_metallic,
+    float wet,
+    bool is_water)
+{
+    DecodedRoughMetal out_m;
+    float base_rough = scalar_rough;
+    float metallic = clamp(scalar_metallic, 0.0f, 1.0f);
+    float mat_ao = 1.0f;
+    if (pack_flag > 4.5f) {
+        // Mode 4: glTF 2.0 metallicRoughnessTexture (G=Roughness*roughnessFactor, B=Metallic*metallicFactor, R/A unused, AO=1.0)
+        base_rough = clamp(tex_sample.g * max(base_rough, 0.03f), 0.03f, 0.98f);
+        metallic = clamp(tex_sample.b * metallic, 0.0f, 0.98f);
+    } else if (pack_flag > 3.5f) {
+        // Mode 3: Packed RM (R=Roughness, G=Metallic)
+        base_rough = clamp(tex_sample.r, 0.20f, 0.98f);
+        metallic = clamp(tex_sample.g, 0.0f, 0.90f);
+    } else if (pack_flag > 2.5f) {
+        // Mode 2: Packed ORM (R=AO, G=Roughness, B=Metallic)
+        mat_ao = clamp(tex_sample.r, 0.15f, 1.0f);
+        base_rough = clamp(tex_sample.g, 0.20f, 0.98f);
+        metallic = clamp(tex_sample.b, 0.0f, 0.90f);
+    } else if (pack_flag > 1.5f) {
+        // Mode 1: Packed MRA (R=Metallic, G=Roughness, B=AO); brushed satin finish avoiding mirror-chrome artifacts
+        float met_scale = (scalar_metallic > 0.01f) ? scalar_metallic : 0.38f;
+        metallic = clamp(tex_sample.r * met_scale, 0.0f, 0.55f);
+        base_rough = clamp(max(tex_sample.g, 0.36f), 0.36f, 0.98f);
+        mat_ao = clamp(tex_sample.b, 0.15f, 1.0f);
+    } else if (pack_flag > 0.5f) {
+        // Mode 0: Standalone roughness map in G
+        base_rough = clamp(tex_sample.g, 0.16f, 0.98f);
+    }
+    out_m.roughness = clamp(mix(base_rough, 0.14f, is_water ? 0.92f : wet), 0.03f, 0.98f);
+    out_m.metallic = metallic;
+    out_m.mat_ao = mat_ao;
+    return out_m;
+}
+
 #endif // OOO_METAL_COMMON_INCLUDED

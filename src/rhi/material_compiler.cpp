@@ -2527,7 +2527,11 @@ static inline PbrMRTOut CustomShadeFullPbr(PbrVSOut in,
 )";
     if (!graph.Metallic.IsValid() && !graph.Roughness.IsValid()) {
         ss << R"(
-    if (draw.material_flags.y > 3.5f) {
+    if (draw.material_flags.y > 4.5f) {
+        float2 gm = rough_tex.sample(linear_samp, in.uv).gb;
+        rough = clamp(gm.x * max(mo.roughness, 0.03f), 0.03f, 0.98f);
+        metallic = clamp(gm.y * clamp(mo.metallic, 0.0f, 1.0f), 0.0f, 0.98f);
+    } else if (draw.material_flags.y > 3.5f) {
         float2 rm = rough_tex.sample(linear_samp, in.uv).rg;
         rough = clamp(rm.r, 0.20f, 0.98f);
         metallic = clamp(rm.g, 0.0f, 0.90f);

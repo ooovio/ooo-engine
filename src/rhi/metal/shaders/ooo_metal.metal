@@ -989,37 +989,23 @@ static inline PbrMRTOut EvaluatePbrShading(
     }
 
     float wet = clamp(draw.material_params.z, 0.0f, 1.0f);
-    float base_rough = draw.material_params.x;
-    float metallic = clamp(draw.material_params.y, 0.0f, 1.0f);
-    float mat_ao = 1.0f;
-    if (draw.material_flags.y > 4.5f) {
-        // glTF 2.0 MetallicRoughnessTexture: G=Roughness * RoughnessFactor, B=Metallic * MetallicFactor
-        float2 gm = rough_tex.sample(linear_samp, in.uv).gb;
-        base_rough = clamp(gm.x * max(base_rough, 0.03f), 0.03f, 0.98f);
-        metallic = clamp(gm.y * metallic, 0.0f, 0.98f);
-    } else if (draw.material_flags.y > 3.5f) {
-        // Packed RM (R=Roughness, G=Metallic)
-        float2 rm = rough_tex.sample(linear_samp, in.uv).rg;
-        base_rough = clamp(rm.r, 0.20f, 0.98f);
-        metallic = clamp(rm.g, 0.0f, 0.90f);
-    } else if (draw.material_flags.y > 2.5f) {
-        // Packed ORM (R=AO, G=Roughness, B=Metallic)
-        float3 orm = rough_tex.sample(linear_samp, in.uv).rgb;
-        mat_ao = clamp(orm.r, 0.15f, 1.0f);
-        base_rough = clamp(orm.g, 0.20f, 0.98f);
-        metallic = clamp(orm.b, 0.0f, 0.90f);
-    } else if (draw.material_flags.y > 1.5f) {
-        // Packed MRA (R=Metallic, G=Roughness, B=AO); brushed satin finish avoiding mirror-chrome artifacts
-        float3 mra = rough_tex.sample(linear_samp, in.uv).rgb;
-        float met_scale = (draw.material_params.y > 0.01f) ? draw.material_params.y : 0.38f;
-        metallic = clamp(mra.r * met_scale, 0.0f, 0.55f);
-        base_rough = clamp(max(mra.g, 0.36f), 0.36f, 0.98f);
-        mat_ao = clamp(mra.b, 0.15f, 1.0f);
-    } else if (draw.material_flags.y > 0.5f) {
-        base_rough = clamp(rough_tex.sample(linear_samp, in.uv).g, 0.16f, 0.98f);
+    float pack_flag = draw.material_flags.y;
+    float4 packed_sample = float4(1.0f);
+    if (pack_flag > 0.5f) {
+        packed_sample = rough_tex.sample(linear_samp, in.uv);
+    }
+    DecodedRoughMetal decoded_rm = DecodePackedRoughMetal(
+        packed_sample, pack_flag, draw.material_params.x, draw.material_params.y, wet, is_water);
+    float rough = decoded_rm.roughness;
+    float metallic = decoded_rm.metallic;
+    float mat_ao = decoded_rm.mat_ao;
+    if ((uint(frame.jitter_params.w) & 32768u) != 0u) {
+        PbrMRTOut dbg;
+        dbg.hdr_color = float4(rough, metallic, mat_ao, 1.0f);
+        dbg.normal_rough = float4(N * 0.5f + 0.5f, rough);
+        return dbg;
     }
     albedo *= mix(1.0f, mat_ao, 0.55f);
-    float rough = clamp(mix(base_rough, 0.14f, is_water ? 0.92f : wet), 0.03f, 0.98f);
     half3 albedo_h = half3(albedo);
     half rough_h = half(rough);
     half metallic_h = half(metallic);
@@ -5153,7 +5139,7 @@ struct GpuVisBufDrawDescMsl {
     float4   emissive_params; // x=emissive_strength, y=packed_emissive_rgb_bits, z=vcol_mode, w=hw_srgb_flag
     uint4    mesh_offsets;    // x=vert_offset, y=meshlet_offset, z=meshlet_vert_offset, w=meshlet_tri_offset
     uint4    tex_indices;     // x=albedo_tex_slot (0=none), y=normal_slot, z=mra_slot, w=material_class_id
-    uint4    meshlet_range;   // x=meshlet_count, y=first_task_base, z=flags, w=pad
+    uint4    meshlet_range;   // x=meshlet_count, y=first_task_base, z=rough_pack_mode (0=none,1=standalone,2=MRA,3=ORM,4=RM,5=glTF), w=pad
 };
 
 struct VisBufBindlessTextures {
@@ -5728,16 +5714,25 @@ kernel void visbuf_shade_kernel(
                             tex_albedo = (d.emissive_params.w > 0.5f) ? ts.rgb : SRGBToLinear(ts.rgb);
                         }
 
-                        // Issue #59: Correct PBR parameter mapping: x=roughness, y=metallic, z=wet
-                        float roughness = clamp(d.mat_params.x, 0.05f, 1.0f);
-                        float metallic = clamp(d.mat_params.y, 0.0f, 1.0f);
+                        // Shared roughness/metallic/AO packing decoder (Issue #118); keeps single explicit-gradient sample
                         float wet = clamp(d.mat_params.z, 0.0f, 1.0f);
-                        if (d.tex_indices.z > 0u && d.tex_indices.z < 32u) {
-                            float4 mra = tex_table.textures[d.tex_indices.z].sample(vb_samp, uv, gradient2d(duv_dx, duv_dy));
-                            roughness = clamp(roughness * mra.g, 0.05f, 1.0f);
+                        bool has_mra_tex = (d.tex_indices.z > 0u && d.tex_indices.z < 32u && d.meshlet_range.z > 0u);
+                        float pack_flag = has_mra_tex ? float(d.meshlet_range.z) : 0.0f;
+                        float4 packed_sample = float4(1.0f);
+                        if (has_mra_tex) {
+                            packed_sample = tex_table.textures[d.tex_indices.z].sample(vb_samp, uv, gradient2d(duv_dx, duv_dy));
                         }
-                        roughness = clamp(mix(roughness, 0.14f, wet), 0.05f, 0.98f);
+                        DecodedRoughMetal decoded_rm = DecodePackedRoughMetal(
+                            packed_sample, pack_flag, d.mat_params.x, d.mat_params.y, wet, false);
+                        float roughness = decoded_rm.roughness;
+                        float metallic = decoded_rm.metallic;
+                        float mat_ao = decoded_rm.mat_ao;
 
+                        if ((uint(frame.jitter_params.w) & 32768u) != 0u) {
+                            hdr_out.write(float4(roughness, metallic, mat_ao, 1.0f), gid);
+                            norm_out.write(float4(wn * 0.5f + 0.5f, roughness), gid);
+                            shaded = true;
+                        } else {
                         float3 vc0 = float3(gv0.color.rgb) / 255.0f;
                         float3 vc1 = float3(gv1.color.rgb) / 255.0f;
                         float3 vc2 = float3(gv2.color.rgb) / 255.0f;
@@ -5745,6 +5740,7 @@ kernel void visbuf_shade_kernel(
                         float3 albedo = (d.emissive_params.z < 0.5f)
                             ? (d.base_color.rgb * tex_albedo)
                             : (d.base_color.rgb * vcol_lin * tex_albedo);
+                        albedo *= mix(1.0f, mat_ao, 0.55f);
 
                         float3 L = normalize(frame.sun_dir.xyz);
                         float3 H = normalize(V + L);
@@ -5829,6 +5825,7 @@ kernel void visbuf_shade_kernel(
                         hdr_out.write(float4(lit, 1.0f), gid);
                         norm_out.write(float4(wn * 0.5f + 0.5f, roughness), gid);
                         shaded = true;
+                        }
                     }
                 }
             }

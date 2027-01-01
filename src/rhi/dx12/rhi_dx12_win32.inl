@@ -2666,7 +2666,8 @@ public:
                 break;
             }
         }
-        const bool use_hdr_post = !has_ldr_only_custom_shader && ((aaa_flags & 15u) != 0u) &&
+        const bool use_hdr_post = !has_ldr_only_custom_shader &&
+                                  (((aaa_flags & 15u) != 0u) || ((aaa_flags & kRhiAaaFlagDebugMaterialDecode) != 0u)) &&
                                   hdr_color_ && hdr_post_ && albedo_metal_rt_ && gtao_raw_ && gtao_blur_ &&
                                   bloom_m0_ && bloom_m1_ && bloom_m2_ && taa_hist_[0] && taa_hist_[1] &&
                                   post_root_sig_ && sky_mrt_pso_ && pbr_mrt_opaque_pso_ &&
@@ -3761,6 +3762,7 @@ public:
             drawSubset(true);
             tsEnd(ts_geom);
         }
+        last_indirect_stats_.direct_submitted = submitted_draws;
         last_indirect_stats_.indirect_submitted = static_cast<uint32_t>(draws.size());
         last_indirect_stats_.indirect_visible = submitted_draws;
         last_indirect_stats_.indirect_culled = culled_draws;
@@ -5775,6 +5777,95 @@ public:
                         row, static_cast<size_t>(width_) * sizeof(uint32_t));
         }
         pick_rb_->Unmap(0, nullptr);
+        return true;
+    }
+
+    bool ReadbackHdrColorRGBA16F(std::vector<float>& out_rgba, int& out_w, int& out_h) override {
+        if (!initialized_ || !device_ || !queue_ || !cmd_alloc_ || !cmd_list_ || !hdr_color_) return false;
+        WaitForGpu();
+        out_w = width_;
+        out_h = height_;
+        D3D12_RESOURCE_DESC desc = hdr_color_->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT num_rows = 0;
+        UINT64 row_bytes = 0, total_bytes = 0;
+        device_->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &num_rows, &row_bytes, &total_bytes);
+        if (total_bytes == 0) return false;
+
+        D3D12_HEAP_PROPERTIES rb_hp{};
+        rb_hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rb_desc{};
+        rb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rb_desc.Width = total_bytes;
+        rb_desc.Height = 1;
+        rb_desc.DepthOrArraySize = 1;
+        rb_desc.MipLevels = 1;
+        rb_desc.Format = DXGI_FORMAT_UNKNOWN;
+        rb_desc.SampleDesc.Count = 1;
+        rb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> staging;
+        if (FAILED(device_->CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &rb_desc,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(&staging))) || !staging) {
+            return false;
+        }
+
+        const D3D12_RESOURCE_STATES srv_state =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        cmd_alloc_->Reset();
+        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER to_src = MakeTransition(hdr_color_.Get(), srv_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd_list_->ResourceBarrier(1, &to_src);
+        D3D12_TEXTURE_COPY_LOCATION src{hdr_color_.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION dst{staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dst.PlacedFootprint = fp;
+        cmd_list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        D3D12_RESOURCE_BARRIER to_srv = MakeTransition(hdr_color_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, srv_state);
+        cmd_list_->ResourceBarrier(1, &to_srv);
+        cmd_list_->Close();
+        ID3D12CommandList* lists[] = {cmd_list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+
+        const uint8_t* mapped = nullptr;
+        if (FAILED(staging->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&mapped)))) || !mapped) {
+            return false;
+        }
+        auto halfToFloat = [](uint16_t h) -> float {
+            uint32_t s = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+            uint32_t e = (h >> 10) & 0x1Fu;
+            uint32_t m = h & 0x03FFu;
+            uint32_t f = 0u;
+            if (e == 0u) {
+                if (m != 0u) {
+                    int exp = -14;
+                    while ((m & 0x0400u) == 0u) { m <<= 1; --exp; }
+                    m &= 0x03FFu;
+                    f = s | (static_cast<uint32_t>(exp + 127) << 23) | (m << 13);
+                } else {
+                    f = s;
+                }
+            } else if (e == 31u) {
+                f = s | 0x7F800000u | (m << 13);
+            } else {
+                f = s | ((e + 112u) << 23) | (m << 13);
+            }
+            float res = 0.0f;
+            std::memcpy(&res, &f, sizeof(float));
+            return res;
+        };
+        out_rgba.resize(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u);
+        for (int y = 0; y < height_; ++y) {
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(mapped + static_cast<size_t>(y) * fp.Footprint.RowPitch);
+            float* dst_row = out_rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(width_) * 4u;
+            for (int x = 0; x < width_; ++x) {
+                dst_row[x * 4 + 0] = halfToFloat(row[x * 4 + 0]);
+                dst_row[x * 4 + 1] = halfToFloat(row[x * 4 + 1]);
+                dst_row[x * 4 + 2] = halfToFloat(row[x * 4 + 2]);
+                dst_row[x * 4 + 3] = halfToFloat(row[x * 4 + 3]);
+            }
+        }
+        staging->Unmap(0, nullptr);
         return true;
     }
 

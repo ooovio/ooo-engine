@@ -1246,6 +1246,13 @@ PbrMRTOut pbr_mrt_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
         base_rough = clamp(g_rough_tex.Sample(g_linear_samp, input.uv).g, 0.16, 0.98);
     }
     float rough = clamp(lerp(base_rough, 0.14, is_water ? 0.92 : wet), 0.03, 0.98);
+    if ((((uint)g_frame.jitter_params.w) & 32768u) != 0u) {
+        PbrMRTOut dbg;
+        dbg.hdr_color = float4(rough, metallic, mat_ao, 1.0);
+        dbg.normal_rough = float4(N * 0.5 + 0.5, rough);
+        dbg.albedo_metal = float4(sqrt(saturate(albedo)), metallic);
+        return dbg;
+    }
     albedo *= lerp(1.0, mat_ao, 0.55);
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
 

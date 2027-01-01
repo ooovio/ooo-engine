@@ -2104,23 +2104,27 @@ void PartitionMeshletMeshByMaterial(const FVioMeshletMesh& combined,
     out_slots.clear();
     if (combined.meshlets.empty()) return;
 
-    std::map<uint32_t, std::vector<FVioMeshlet>> by_slot;
-    for (const FVioMeshlet& ml : combined.meshlets) {
-        by_slot[static_cast<uint32_t>(ml.material_index)].push_back(ml);
+    std::map<uint32_t, std::vector<uint32_t>> by_slot;
+    for (uint32_t mi = 0u; mi < static_cast<uint32_t>(combined.meshlets.size()); ++mi) {
+        by_slot[static_cast<uint32_t>(combined.meshlets[mi].material_index)].push_back(mi);
     }
 
     out_slots.reserve(by_slot.size());
-    for (auto& [slot_idx, slot_mls] : by_slot) {
-        std::stable_sort(slot_mls.begin(), slot_mls.end(),
-                         [](const FVioMeshlet& a, const FVioMeshlet& b) {
-                             return a.lod_level < b.lod_level;
+    for (auto& [slot_idx, slot_indices] : by_slot) {
+        std::stable_sort(slot_indices.begin(), slot_indices.end(),
+                         [&](uint32_t a, uint32_t b) {
+                             return combined.meshlets[a].lod_level < combined.meshlets[b].lod_level;
                          });
 
+        std::vector<FVioMeshlet> slot_mls;
+        slot_mls.reserve(slot_indices.size());
         uint32_t slot_lod0_tris = 0u;
         uint32_t slot_all_tris  = 0u;
-        for (const FVioMeshlet& ml : slot_mls) {
+        for (uint32_t mi : slot_indices) {
+            const FVioMeshlet& ml = combined.meshlets[mi];
             slot_all_tris += ml.triangle_count;
             if (ml.lod_level == 0u) slot_lod0_tris += ml.triangle_count;
+            slot_mls.push_back(ml);
         }
 
         FVioMultiMaterialSlotMesh entry;

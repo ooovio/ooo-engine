@@ -325,6 +325,7 @@ struct RenderDrawItem {
     static constexpr uint32_t kMaxCustomMaterialTextures = 8;
 
     Uuid7            mesh_id;
+    Uuid7            meshlet_id;         // optional meshlet cache override (defaults to mesh_id when nil)
     Uuid7            texture_id;
     Uuid7            normal_texture_id;
     Uuid7            roughness_texture_id;
@@ -517,6 +518,8 @@ struct GpuIndirectStats {
     uint32_t meshlet_custom_pso_draws = 0;
     uint32_t meshlet_groups_tested = 0;
     uint32_t meshlet_indirect_dispatches = 0;
+    uint32_t meshlet_direct_draws = 0;
+    uint32_t meshlet_budget_fallback_draws = 0;
 };
 
 struct GpuRtStats {
@@ -709,6 +712,13 @@ public:
     virtual bool WasLastShaderCacheHit() const { return false; }
     virtual bool ReloadShaders() { return false; }
     virtual double LastFrameGpuMs() const { return 0.0; }
+    virtual uint64_t SubmittedFrameSequence() const { return 0; }
+    virtual bool CollectCompletedGpuFrameTimes(uint64_t first_seq_inclusive,
+                                               uint64_t last_seq_inclusive,
+                                               std::vector<double>& out_gpu_ms) {
+        (void)first_seq_inclusive; (void)last_seq_inclusive; (void)out_gpu_ms;
+        return false;
+    }
     virtual std::vector<GpuMemoryEntry> GetGpuMemoryBreakdown() const { return {}; }
 
     // 3D Clustered Forward+ Dynamic Lights (up to 1024 lights) & GPU-Driven Indirect Culling

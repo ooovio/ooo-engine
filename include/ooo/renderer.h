@@ -28,6 +28,12 @@ public:
     uint32_t PrewarmWorldMaterials(UWorld* world, bool allow_async = false);
     size_t PendingAsyncShaderCount() const;
     void WaitForAsyncShaders();
+    size_t PendingAsyncMeshletCount() const;
+    uint64_t PublishedAsyncMeshletCount() const;
+    uint64_t CancelledAsyncMeshletCount() const;
+    void WaitForAsyncMeshlets();
+    void CancelPendingMeshletJobs();
+    void EvictMesh(const Uuid7& mesh_id);
     uint64_t TrimCpuStagingMemory(UWorld* world);
     class FVioTextureStreamingPool& TextureStreamingPool();
 

@@ -44,7 +44,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <tuple>
@@ -445,12 +447,104 @@ struct ReadyAsyncShader {
     std::vector<FCompiledMaterialParamSlot> param_slots;
 };
 
+struct AsyncMeshletJobInput {
+    Uuid7 asset_id;           // UStaticMesh::ObjectId or procedural section key
+    Uuid7 owner_component_id; // UProceduralMeshComponent::ObjectId for procedural meshes
+    int32_t proc_section_index = -1;
+    Uuid7 world_id;
+    uint64_t world_epoch = 0;
+    uint64_t revision = 0;
+    uint64_t job_token = 0;
+    bool is_procedural = false;
+    bool is_multi_material = false;
+    bool ddc_enabled = true;
+    FVioMeshletBuildSettings settings{};
+
+    // Immutable geometry snapshot (copied on render thread, or loaded from DDC/disk by worker if empty)
+    std::vector<FVector3f> positions;
+    std::vector<FVector3f> normals;
+    std::vector<FVector2f> uvs;
+    std::vector<FColor>    colors;
+    std::vector<uint32_t>  indices;
+    std::vector<VioMeshletMaterialSection> sections; // material_slot holds section_index (0..N-1)
+    std::vector<uint32_t> section_mat_slots;         // maps section_index -> FMeshSectionRange::MaterialIndex
+
+    // Optional immutable reload locators when CPU render streams were already released
+    std::string ddc_mesh_key;
+    std::string source_disk_path;
+
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
+};
+
+struct AsyncMeshletJobResult {
+    Uuid7 asset_id;
+    Uuid7 owner_component_id;
+    int32_t proc_section_index = -1;
+    Uuid7 world_id;
+    uint64_t world_epoch = 0;
+    uint64_t revision = 0;
+    uint64_t job_token = 0;
+    bool is_procedural = false;
+    bool is_multi_material = false;
+    bool ok = false;
+    bool from_ddc = false;
+    std::string ddc_key;
+    FVioMeshletMesh single_mesh;
+    struct MultiSlotMesh {
+        uint32_t section_index = 0;
+        uint32_t material_slot = 0;
+        uint32_t first_index = 0;
+        uint32_t index_count = 0;
+        FVioMeshletMesh mesh;
+    };
+    std::vector<MultiSlotMesh> multi_slots;
+};
+
+struct ActiveAsyncMeshletJob {
+    uint64_t revision = 0;
+    uint64_t job_token = 0;
+    uint64_t world_epoch = 0;
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
+};
+
+struct PublishedMeshletState {
+    uint64_t revision = 0;
+    std::string ddc_key;
+    bool failed = false;
+};
+
+struct MultiMatMeshletSlotEntry {
+    uint32_t section_index = 0;
+    uint32_t material_slot = 0;
+    Uuid7    meshlet_id;
+    uint32_t first_index = 0;
+    uint32_t index_count = 0;
+};
+
+struct AsyncMeshletManager {
+    mutable std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable idle_cv;
+    std::vector<std::thread> workers;
+    std::deque<AsyncMeshletJobInput> pending_queue;
+    std::unordered_map<Uuid7, ActiveAsyncMeshletJob> active_jobs;
+    std::deque<AsyncMeshletJobResult> ready_results;
+    size_t in_flight_workers = 0;
+    uint64_t next_job_token = 1;
+    uint64_t world_epoch = 1;
+    bool stopping = false;
+    std::atomic<uint64_t> published_count{0};
+    std::atomic<uint64_t> cancelled_count{0};
+};
+
 struct RendererCacheState {
     std::unordered_map<Uuid7, SkinnedRefPoseCache> skinned_refs;
     std::unordered_set<Uuid7> skinned_inst_ready;
     std::unordered_map<Uuid7, uint64_t> skinned_last_used_frame;
     std::unordered_map<Uuid7, uint64_t> static_revisions;
-    std::unordered_set<Uuid7> auto_meshlet_attempted;
+    std::unordered_map<Uuid7, PublishedMeshletState> meshlet_publish_state;
+    AsyncMeshletManager async_meshlets;
+    Uuid7 last_world_id;
     std::unordered_set<Uuid7> failed_custom_shaders;
     std::mutex async_shader_mu;
     std::vector<std::thread> async_shader_threads;
@@ -469,7 +563,7 @@ struct RendererCacheState {
     std::unordered_map<Uuid7, GpuMat4> prev_comp_models;
     std::unordered_map<Uuid7, std::vector<GpuMat4>> prev_comp_bones;
     std::unordered_set<Uuid7> prev_comp_bones_moved;
-    std::unordered_map<Uuid7, std::vector<std::tuple<uint32_t, Uuid7, uint32_t>>> multi_mat_meshlet_keys;
+    std::unordered_map<Uuid7, std::vector<MultiMatMeshletSlotEntry>> multi_mat_meshlet_keys;
     std::unordered_map<uint32_t, Uuid7> pick_id_to_actor;
     std::unordered_map<Uuid7, uint32_t> actor_to_pick_id;
     FVioTextureStreamingPool streaming_pool{1024};
@@ -641,6 +735,446 @@ static void JoinAsyncShaderThreads(RendererCacheState& cs, bool mark_shutdown) {
     }
 }
 
+static void ExecuteAsyncMeshletJob(AsyncMeshletJobInput& job, AsyncMeshletJobResult& out) {
+    out.asset_id           = job.asset_id;
+    out.owner_component_id = job.owner_component_id;
+    out.proc_section_index = job.proc_section_index;
+    out.world_id           = job.world_id;
+    out.world_epoch        = job.world_epoch;
+    out.revision           = job.revision;
+    out.job_token          = job.job_token;
+    out.is_procedural      = job.is_procedural;
+    out.is_multi_material  = job.is_multi_material;
+    out.ok                 = false;
+
+    const std::atomic<bool>* cflag = job.cancel_flag.get();
+    auto isCancelled = [&]() -> bool {
+        return cflag && cflag->load(std::memory_order_acquire);
+    };
+    if (isCancelled()) return;
+
+    // Reload streams off the render thread if CPU buffers were already trimmed before enqueue
+    if (job.positions.empty() && (!job.ddc_mesh_key.empty() || !job.source_disk_path.empty())) {
+        ParsedUAsset streamed;
+        if (LoadMeshFromDdcOrDisk(job.ddc_mesh_key, job.source_disk_path, streamed) &&
+            !streamed.mesh.positions.empty() && streamed.mesh.indices.size() >= 3u) {
+            job.positions = std::move(streamed.mesh.positions);
+            job.normals   = std::move(streamed.mesh.normals);
+            job.uvs       = std::move(streamed.mesh.uvs);
+            job.colors    = std::move(streamed.mesh.colors);
+            job.indices   = std::move(streamed.mesh.indices);
+            if (job.is_multi_material && job.sections.empty() && !streamed.mesh.sections.empty()) {
+                for (size_t si = 0; si < streamed.mesh.sections.size(); ++si) {
+                    const auto& s = streamed.mesh.sections[si];
+                    if (s.index_count >= 3u) {
+                        job.sections.push_back({static_cast<uint32_t>(si), s.first_index, s.index_count});
+                        job.section_mat_slots.push_back(s.material_index);
+                    }
+                }
+            }
+        }
+    }
+    if (isCancelled() || job.positions.empty() || job.indices.size() < 3u) return;
+
+    const uint32_t nv = static_cast<uint32_t>(job.positions.size());
+    const uint32_t ni = static_cast<uint32_t>(job.indices.size());
+    const char* domain = job.is_procedural
+        ? "proc_meshlet_v2"
+        : (job.is_multi_material ? "meshlet_multi_dag_v3" : "meshlet_dag_v3");
+
+    out.ddc_key = ComputeMeshletDdcKey(
+        domain,
+        job.positions.data(), nv,
+        job.normals.empty() ? nullptr : job.normals.data(), static_cast<uint32_t>(job.normals.size()),
+        job.uvs.empty() ? nullptr : job.uvs.data(), static_cast<uint32_t>(job.uvs.size()),
+        job.colors.empty() ? nullptr : job.colors.data(), static_cast<uint32_t>(job.colors.size()),
+        job.indices.data(), ni,
+        job.sections.empty() ? nullptr : job.sections.data(), static_cast<uint32_t>(job.sections.size()),
+        job.settings);
+
+    if (isCancelled()) return;
+
+    FVioMeshletMesh built;
+    bool ready = false;
+    if (job.ddc_enabled && !out.ddc_key.empty()) {
+        std::vector<uint8_t> blob;
+        if (DerivedDataCache::Get().Get(out.ddc_key, blob)) {
+            ready = DeserializeMeshletMesh(blob.data(), blob.size(), built);
+            if (ready) out.from_ddc = true;
+        }
+    }
+
+    if (isCancelled()) return;
+
+    if (!ready) {
+        if (job.is_multi_material && !job.sections.empty()) {
+            std::vector<GpuVertex> gverts(nv);
+            for (uint32_t i = 0u; i < nv; ++i) {
+                auto& g = gverts[i];
+                g.pos[0] = job.positions[i].X; g.pos[1] = job.positions[i].Y; g.pos[2] = job.positions[i].Z;
+                g.u = i < job.uvs.size() ? job.uvs[i].X : 0.f;
+                g.v = i < job.uvs.size() ? job.uvs[i].Y : 0.f;
+                FVector3f n = i < job.normals.size() ? job.normals[i] : FVector3f(0.f, 0.f, 1.f);
+                g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z);
+                g.normal[3] = 0;
+                FColor c = i < job.colors.size() ? job.colors[i] : FColor::White;
+                g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
+            }
+            VioMeshletHierarchy hier = BuildMultiMaterialMeshletLodHierarchy(
+                gverts, job.indices, job.sections, job.settings.max_lods, cflag);
+            if (isCancelled()) return;
+            built = std::move(hier.gpu_mesh);
+        } else {
+            BuildMeshletLodHierarchy(
+                job.positions.data(),
+                job.normals.size() >= nv ? job.normals.data() : nullptr,
+                job.uvs.size() >= nv ? job.uvs.data() : nullptr,
+                nv,
+                job.indices.data(),
+                ni,
+                built,
+                job.settings.max_lods,
+                job.colors.size() >= nv ? job.colors.data() : nullptr,
+                cflag);
+            if (isCancelled()) return;
+        }
+        ready = !built.meshlets.empty();
+        if (ready && job.ddc_enabled && !out.ddc_key.empty() && !isCancelled()) {
+            std::vector<uint8_t> blob;
+            if (SerializeMeshletMesh(built, blob) && !isCancelled()) {
+                DerivedDataCache::Get().Put(out.ddc_key, blob.data(), blob.size());
+            }
+        }
+    }
+
+    if (isCancelled() || !ready) return;
+
+    if (job.is_multi_material) {
+        std::vector<FVioMultiMaterialSlotMesh> slots;
+        PartitionMeshletMeshByMaterial(built, slots);
+        if (isCancelled() || slots.empty()) return;
+        out.multi_slots.reserve(slots.size());
+        for (auto& smSlot : slots) {
+            const uint32_t sec_idx = smSlot.material_slot;
+            if (sec_idx >= job.sections.size()) continue;
+            AsyncMeshletJobResult::MultiSlotMesh entry;
+            entry.section_index = sec_idx;
+            entry.material_slot = (sec_idx < job.section_mat_slots.size())
+                ? job.section_mat_slots[sec_idx] : sec_idx;
+            entry.first_index   = job.sections[sec_idx].first_index;
+            entry.index_count   = job.sections[sec_idx].index_count;
+            entry.mesh          = std::move(smSlot.mesh);
+            out.multi_slots.push_back(std::move(entry));
+        }
+        out.ok = !out.multi_slots.empty();
+    } else {
+        out.single_mesh = std::move(built);
+        out.ok = true;
+    }
+}
+
+static void EnsureAsyncMeshletWorkersStarted(AsyncMeshletManager& mgr) {
+    // Caller holds mgr.mu
+    if (!mgr.workers.empty() || mgr.stopping) return;
+    int worker_cnt = 2;
+    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.AsyncWorkers"))) {
+        worker_cnt = std::clamp(cv->GetInt(), 1, 4);
+    }
+    mgr.workers.reserve(static_cast<size_t>(worker_cnt));
+    for (int w = 0; w < worker_cnt; ++w) {
+        mgr.workers.emplace_back([&mgr]() {
+            while (true) {
+                AsyncMeshletJobInput job;
+                {
+                    std::unique_lock<std::mutex> lk(mgr.mu);
+                    mgr.cv.wait(lk, [&]() { return mgr.stopping || !mgr.pending_queue.empty(); });
+                    if (mgr.stopping) break;
+                    job = std::move(mgr.pending_queue.front());
+                    mgr.pending_queue.pop_front();
+                    if (job.cancel_flag && job.cancel_flag->load(std::memory_order_acquire)) {
+                        mgr.cancelled_count.fetch_add(1u, std::memory_order_relaxed);
+                        if (mgr.pending_queue.empty() && mgr.in_flight_workers == 0u) {
+                            mgr.idle_cv.notify_all();
+                        }
+                        continue;
+                    }
+                    mgr.in_flight_workers++;
+                }
+
+                AsyncMeshletJobResult res;
+                ExecuteAsyncMeshletJob(job, res);
+
+                {
+                    std::lock_guard<std::mutex> lk(mgr.mu);
+                    if (mgr.in_flight_workers > 0u) mgr.in_flight_workers--;
+                    const bool was_cancelled = (job.cancel_flag && job.cancel_flag->load(std::memory_order_acquire));
+                    auto ait = mgr.active_jobs.find(job.asset_id);
+                    const bool still_current = (!mgr.stopping && !was_cancelled &&
+                                                job.world_epoch == mgr.world_epoch &&
+                                                ait != mgr.active_jobs.end() &&
+                                                ait->second.job_token == job.job_token);
+                    if (still_current) {
+                        mgr.ready_results.push_back(std::move(res));
+                    } else {
+                        if (was_cancelled || job.world_epoch != mgr.world_epoch) {
+                            mgr.cancelled_count.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        if (ait != mgr.active_jobs.end() && ait->second.job_token == job.job_token) {
+                            mgr.active_jobs.erase(ait);
+                        }
+                    }
+                    if (mgr.pending_queue.empty() && mgr.in_flight_workers == 0u) {
+                        mgr.idle_cv.notify_all();
+                    }
+                }
+            }
+        });
+    }
+}
+
+static bool EnqueueAsyncMeshletJob(AsyncMeshletManager& mgr, AsyncMeshletJobInput&& job) {
+    int max_q = 64;
+    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.MaxQueueSize"))) {
+        max_q = std::clamp(cv->GetInt(), 4, 512);
+    }
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    if (mgr.stopping) return false;
+
+    auto ait = mgr.active_jobs.find(job.asset_id);
+    if (ait != mgr.active_jobs.end()) {
+        if (ait->second.revision == job.revision && ait->second.world_epoch == mgr.world_epoch) {
+            return false; // Deduplicated: identical asset/revision already queued, in-flight, or ready
+        }
+        // Revision changed or stale epoch: cancel the superseded job immediately
+        if (ait->second.cancel_flag) ait->second.cancel_flag->store(true, std::memory_order_release);
+        const uint64_t old_tok = ait->second.job_token;
+        mgr.active_jobs.erase(ait);
+        for (auto it = mgr.pending_queue.begin(); it != mgr.pending_queue.end(); ) {
+            if (it->asset_id == job.asset_id && it->job_token == old_tok) {
+                mgr.cancelled_count.fetch_add(1u, std::memory_order_relaxed);
+                it = mgr.pending_queue.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = mgr.ready_results.begin(); it != mgr.ready_results.end(); ) {
+            if (it->asset_id == job.asset_id && it->job_token == old_tok) {
+                mgr.cancelled_count.fetch_add(1u, std::memory_order_relaxed);
+                it = mgr.ready_results.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    if (mgr.pending_queue.size() >= static_cast<size_t>(max_q)) {
+        return false; // Bounded queue full; asset continues rendering via indexed path and retries next frame
+    }
+
+    EnsureAsyncMeshletWorkersStarted(mgr);
+    job.world_epoch = mgr.world_epoch;
+    job.job_token = mgr.next_job_token++;
+    job.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    mgr.active_jobs[job.asset_id] = ActiveAsyncMeshletJob{job.revision, job.job_token, job.world_epoch, job.cancel_flag};
+    mgr.pending_queue.push_back(std::move(job));
+    mgr.cv.notify_one();
+    return true;
+}
+
+static void CancelAllAsyncMeshletJobs(AsyncMeshletManager& mgr) {
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    mgr.world_epoch++;
+    for (auto& [id, aj] : mgr.active_jobs) {
+        if (aj.cancel_flag) aj.cancel_flag->store(true, std::memory_order_release);
+    }
+    const size_t dropped_pending = mgr.pending_queue.size();
+    const size_t dropped_ready = mgr.ready_results.size();
+    mgr.pending_queue.clear();
+    mgr.ready_results.clear();
+    mgr.active_jobs.clear();
+    if (dropped_pending + dropped_ready > 0u) {
+        mgr.cancelled_count.fetch_add(static_cast<uint64_t>(dropped_pending + dropped_ready), std::memory_order_relaxed);
+    }
+}
+
+static void CancelAsyncMeshletJobForAsset(AsyncMeshletManager& mgr, const Uuid7& asset_id) {
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    auto ait = mgr.active_jobs.find(asset_id);
+    if (ait != mgr.active_jobs.end()) {
+        if (ait->second.cancel_flag) ait->second.cancel_flag->store(true, std::memory_order_release);
+        mgr.active_jobs.erase(ait);
+    }
+    for (auto it = mgr.pending_queue.begin(); it != mgr.pending_queue.end(); ) {
+        if (it->asset_id == asset_id) {
+            mgr.cancelled_count.fetch_add(1u, std::memory_order_relaxed);
+            it = mgr.pending_queue.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = mgr.ready_results.begin(); it != mgr.ready_results.end(); ) {
+        if (it->asset_id == asset_id) {
+            mgr.cancelled_count.fetch_add(1u, std::memory_order_relaxed);
+            it = mgr.ready_results.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+static void StopAsyncMeshletWorkers(AsyncMeshletManager& mgr) {
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lk(mgr.mu);
+        mgr.stopping = true;
+        mgr.world_epoch++;
+        for (auto& [id, aj] : mgr.active_jobs) {
+            if (aj.cancel_flag) aj.cancel_flag->store(true, std::memory_order_release);
+        }
+        mgr.pending_queue.clear();
+        mgr.ready_results.clear();
+        mgr.active_jobs.clear();
+        to_join.swap(mgr.workers);
+    }
+    mgr.cv.notify_all();
+    for (auto& th : to_join) {
+        if (th.joinable()) th.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(mgr.mu);
+        mgr.stopping = false;
+        mgr.in_flight_workers = 0;
+    }
+}
+
+static void ReleaseMultiMatSlotMeshlets(RendererCacheState& cs, IRHIDevice* dev, const Uuid7& asset_id) {
+    auto it = cs.multi_mat_meshlet_keys.find(asset_id);
+    if (it == cs.multi_mat_meshlet_keys.end()) return;
+    if (dev) {
+        for (const auto& entry : it->second) {
+            if (entry.meshlet_id.IsValid()) dev->ReleaseMeshBuffer(entry.meshlet_id);
+        }
+    }
+    cs.multi_mat_meshlet_keys.erase(it);
+}
+
+static void DrainReadyAsyncMeshlets(RendererCacheState& cs, UWorld* world, IRHIDevice* dev, int max_pub_per_frame) {
+    if (!world || !dev) return;
+    auto& mgr = cs.async_meshlets;
+
+    // Detect world reload / switch: cancel any in-flight work from previous worlds immediately
+    if (cs.last_world_id.IsValid() && cs.last_world_id != world->ObjectId) {
+        CancelAllAsyncMeshletJobs(mgr);
+        for (const auto& [aid, entries] : cs.multi_mat_meshlet_keys) {
+            for (const auto& e : entries) {
+                if (e.meshlet_id.IsValid()) dev->ReleaseMeshBuffer(e.meshlet_id);
+            }
+        }
+        cs.multi_mat_meshlet_keys.clear();
+        cs.meshlet_publish_state.clear();
+    }
+    cs.last_world_id = world->ObjectId;
+
+    // Fast path: 0 overhead when nothing is ready
+    {
+        std::lock_guard<std::mutex> lk(mgr.mu);
+        if (mgr.ready_results.empty()) return;
+    }
+
+    // Build live reference sets for the current world only when ready results exist
+    std::unordered_set<Uuid7> live_static_meshes;
+    std::unordered_set<Uuid7> live_proc_comps;
+    for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
+        if (!pc || !IsValid(pc)) continue;
+        if (pc->PrimitiveKind == EPrimitiveKind::StaticMesh) {
+            if (auto* smc = static_cast<UStaticMeshComponent*>(pc); smc->GetStaticMesh()) {
+                live_static_meshes.insert(smc->GetStaticMesh()->ObjectId);
+            }
+        } else if (pc->PrimitiveKind == EPrimitiveKind::ProceduralMesh) {
+            live_proc_comps.insert(pc->ObjectId);
+        }
+    }
+
+    int published_this_frame = 0;
+    const int budget = std::max(1, max_pub_per_frame);
+    while (published_this_frame < budget) {
+        AsyncMeshletJobResult res;
+        uint64_t cur_epoch = 0;
+        {
+            std::lock_guard<std::mutex> lk(mgr.mu);
+            if (mgr.ready_results.empty()) break;
+            res = std::move(mgr.ready_results.front());
+            mgr.ready_results.pop_front();
+            cur_epoch = mgr.world_epoch;
+            auto ait = mgr.active_jobs.find(res.asset_id);
+            if (ait != mgr.active_jobs.end() && ait->second.job_token == res.job_token) {
+                mgr.active_jobs.erase(ait);
+            }
+        }
+
+        // Strict epoch, world, liveness, and revision validation before accepting GPU publication
+        bool valid_target = (res.world_epoch == cur_epoch && res.world_id == world->ObjectId);
+        if (valid_target) {
+            if (!res.is_procedural) {
+                auto* sm = Cast<UStaticMesh>(ObjectRegistry::Get().FindObjectById(res.asset_id));
+                if (!sm || !IsValid(sm) || live_static_meshes.find(res.asset_id) == live_static_meshes.end()) {
+                    valid_target = false;
+                } else {
+                    const uint64_t cur_rev = std::max<uint64_t>(1u, sm->GeometryRevision);
+                    if (cur_rev != res.revision) valid_target = false;
+                }
+            } else {
+                auto* pmc = Cast<UProceduralMeshComponent>(ObjectRegistry::Get().FindObjectById(res.owner_component_id));
+                if (!pmc || !IsValid(pmc) || live_proc_comps.find(res.owner_component_id) == live_proc_comps.end() ||
+                    res.proc_section_index < 0 || res.proc_section_index >= pmc->GetNumSections()) {
+                    valid_target = false;
+                } else if ((pmc->GeometryRevision + 1u) != res.revision) {
+                    valid_target = false;
+                }
+            }
+        }
+
+        if (!valid_target) {
+            mgr.cancelled_count.fetch_add(1u, std::memory_order_relaxed);
+            continue; // Discarded stale result does not consume per-frame publication budget
+        }
+
+        if (!res.ok) {
+            cs.meshlet_publish_state[res.asset_id] = PublishedMeshletState{res.revision, res.ddc_key, true};
+            continue;
+        }
+
+        if (res.is_multi_material) {
+            ReleaseMultiMatSlotMeshlets(cs, dev, res.asset_id);
+            std::vector<MultiMatMeshletSlotEntry> entries;
+            entries.reserve(res.multi_slots.size());
+            for (const auto& s : res.multi_slots) {
+                Uuid7 skey = Uuid7::New();
+                if (dev->UploadMeshletMesh(skey, s.mesh)) {
+                    entries.push_back(MultiMatMeshletSlotEntry{
+                        s.section_index, s.material_slot, skey, s.first_index, s.index_count});
+                }
+            }
+            if (!entries.empty()) {
+                cs.multi_mat_meshlet_keys[res.asset_id] = std::move(entries);
+                cs.meshlet_publish_state[res.asset_id] = PublishedMeshletState{res.revision, res.ddc_key, false};
+                mgr.published_count.fetch_add(1u, std::memory_order_relaxed);
+                published_this_frame++;
+            } else {
+                cs.meshlet_publish_state[res.asset_id] = PublishedMeshletState{res.revision, res.ddc_key, true};
+            }
+        } else {
+            if (dev->UploadMeshletMesh(res.asset_id, res.single_mesh)) {
+                cs.meshlet_publish_state[res.asset_id] = PublishedMeshletState{res.revision, res.ddc_key, false};
+                mgr.published_count.fetch_add(1u, std::memory_order_relaxed);
+                published_this_frame++;
+            } else {
+                cs.meshlet_publish_state[res.asset_id] = PublishedMeshletState{res.revision, res.ddc_key, true};
+            }
+        }
+    }
+}
+
 static void AppendTextQuads(std::vector<GpuHudQuad>& out, const FString& text,
                             float x, float y, float scale, const FLinearColor& color) {
     const auto& atlas = FVioFontAtlas::GetDefault();
@@ -668,6 +1202,7 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     last_init_error_.clear();
     auto& cs = CacheState();
     JoinAsyncShaderThreads(cs, true);
+    StopAsyncMeshletWorkers(cs.async_meshlets);
     cs.shutting_down.store(false, std::memory_order_release);
     width_ = width;
     height_ = height;
@@ -707,8 +1242,11 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.skinned_inst_ready.clear();
     cs.skinned_last_used_frame.clear();
     cs.static_revisions.clear();
-    cs.auto_meshlet_attempted.clear();
+    cs.meshlet_publish_state.clear();
     cs.multi_mat_meshlet_keys.clear();
+    cs.last_world_id = Uuid7::Nil();
+    cs.async_meshlets.published_count.store(0u, std::memory_order_release);
+    cs.async_meshlets.cancelled_count.store(0u, std::memory_order_release);
     cs.prev_comp_models.clear();
     cs.prev_comp_bones.clear();
     cs.prev_comp_bones_moved.clear();
@@ -727,48 +1265,6 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.prev_frame_tris = 0;
     cs.has_prev_vp = false;
 
-    static bool s_aaa_cvars_registered = false;
-    if (!s_aaa_cvars_registered) {
-        s_aaa_cvars_registered = true;
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.GTAO"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioGI"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioGI.SurfaceCache"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Bloom"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioTAA"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VolumetricFog"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Shadow.Enable"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioMeshlet"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioMeshlet.AutoBuild"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioMeshlet.AutoThresholdTris"), 4096);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioMeshlet.ScreenErrorPx"), 1.5f);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Primitive.MinScreenRadiusPx"), 6.0f);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.AutoExposure"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioGI.DynamicSDF"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Texture.GpuCompression"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.DDC.Enable"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Streaming.PoolSizeMB"), 1024);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.ClusteredLights"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing.MaxNewBlasPerFrame"), 8);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing.MaxNewBlasTrisPerFrame"), 120000);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing.MaxBlasBuildMs"), 4.0f);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing.MaxTlasInstances"), 256);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing.MaxBlasDistCm"), 18000.0f);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing.Denoise"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing.MultiBounce"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.RayTracing.ReSTIR"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Shadow.Virtual"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Shadow.Virtual.MaxPagesPerFrame"), 12);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.GpuDriven.IndirectDraw"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VolumetricFog.Froxels"), 0);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VolumetricClouds"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.ScreenPercentage"), 100);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.MetalFX"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.ShaderPrewarmAsync"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioVisBuf"), 0);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioGI.SparseBricks"), 1);
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Physics.GpuClothHair"), 1);
-    }
     if (!device_->Initialize(width, height, headless, native_handle)) {
         last_init_error_ = device_->LastInitError();
         if (last_init_error_.empty()) {
@@ -789,12 +1285,14 @@ void Renderer::Resize(int width, int height) {
 void Renderer::Shutdown() {
     auto& cs = CacheState();
     JoinAsyncShaderThreads(cs, true);
+    StopAsyncMeshletWorkers(cs.async_meshlets);
     cs.skinned_refs.clear();
     cs.skinned_inst_ready.clear();
     cs.skinned_last_used_frame.clear();
     cs.static_revisions.clear();
-    cs.auto_meshlet_attempted.clear();
+    cs.meshlet_publish_state.clear();
     cs.multi_mat_meshlet_keys.clear();
+    cs.last_world_id = Uuid7::Nil();
     cs.prev_comp_models.clear();
     cs.prev_comp_bones.clear();
     cs.prev_comp_bones_moved.clear();
@@ -827,6 +1325,13 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     double t0 = FPlatformTime::Seconds();
     auto& cs = CacheState();
     DrainReadyAsyncShaders(cs);
+    {
+        int max_ml_pub = 1;
+        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.MaxPublicationsPerFrame"))) {
+            max_ml_pub = std::clamp(cv->GetInt(), 1, 16);
+        }
+        DrainReadyAsyncMeshlets(cs, world, device_.get(), max_ml_pub);
+    }
     cs.frame_counter++;
 
     // Wave 8 Track 5: Incrementally sync persistent UUIDv7-keyed GPU-Resident Scene SoA table
@@ -834,10 +1339,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     if (device_ && gpu_scene_.DirtyCount() > 0u) {
         device_->SyncGpuSceneBuffer(gpu_scene_);
     }
-    static std::once_flag reg_gpu_cloth_hair_cv;
-    std::call_once(reg_gpu_cloth_hair_cv, []() {
-        IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Physics.GpuClothHair"), 1);
-    });
     bool gpu_cloth_hair_enabled = true;
     if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Physics.GpuClothHair"))) {
         gpu_cloth_hair_enabled = (cv->GetInt() != 0);
@@ -901,27 +1402,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
         return r;
     };
-    const bool camera_cut = !cs.has_prev_vp ||
-        ((cam_pos - cs.prev_cam_pos).SizeSquared() > 250000.0) ||
-        (std::fabs(cam_rot.Yaw - cs.prev_cam_rot.Yaw) > 25.0) ||
-        (std::fabs(cam_rot.Pitch - cs.prev_cam_rot.Pitch) > 25.0);
-    if (camera_cut) {
-        frame.prev_view_proj = frame.view_proj;
-        frame.jitter_params[0] = 0.f;
-        frame.jitter_params[1] = 0.f;
-        frame.jitter_params[2] = 0.f; // Reset temporal history on frame 0 / teleport / cut
-    } else {
-        frame.prev_view_proj = cs.prev_view_proj;
-        uint32_t hidx = static_cast<uint32_t>((cs.frame_counter % 16u) + 1u);
-        const float rscale = device_ ? std::clamp(device_->GetRenderScale(), 0.25f, 1.0f) : 1.0f;
-        const float rw = std::max(1.f, std::floor(static_cast<float>(width_) * rscale + 0.5f));
-        const float rh = std::max(1.f, std::floor(static_cast<float>(height_) * rscale + 0.5f));
-        float jx = (halton(hidx, 2u) - 0.5f) * (2.f / rw);
-        float jy = (halton(hidx, 3u) - 0.5f) * (2.f / rh);
-        frame.jitter_params[0] = jx;
-        frame.jitter_params[1] = jy;
-        frame.jitter_params[2] = 0.78f;
-    }
     auto cvarInt = [](const TCHAR* name, int fallback) -> int {
         auto* cv = IConsoleManager::Get().FindConsoleVariable(name);
         return cv ? cv->GetInt() : fallback;
@@ -933,6 +1413,33 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     auto cvarEnabled = [&](const TCHAR* name) -> bool {
         return cvarInt(name, 1) != 0;
     };
+
+    const bool camera_cut = !cs.has_prev_vp ||
+        ((cam_pos - cs.prev_cam_pos).SizeSquared() > 250000.0) ||
+        (std::fabs(cam_rot.Yaw - cs.prev_cam_rot.Yaw) > 25.0) ||
+        (std::fabs(cam_rot.Pitch - cs.prev_cam_rot.Pitch) > 25.0);
+    if (camera_cut) {
+        frame.prev_view_proj = frame.view_proj;
+        frame.jitter_params[0] = 0.f;
+        frame.jitter_params[1] = 0.f;
+        frame.jitter_params[2] = 0.f; // Reset temporal history on frame 0 / teleport / cut
+    } else {
+        frame.prev_view_proj = cs.prev_view_proj;
+        if (cvarEnabled(TEXT("r.VioTAA"))) {
+            uint32_t hidx = static_cast<uint32_t>((cs.frame_counter % 16u) + 1u);
+            const float rscale = device_ ? std::clamp(device_->GetRenderScale(), 0.25f, 1.0f) : 1.0f;
+            const float rw = std::max(1.f, std::floor(static_cast<float>(width_) * rscale + 0.5f));
+            const float rh = std::max(1.f, std::floor(static_cast<float>(height_) * rscale + 0.5f));
+            float jx = (halton(hidx, 2u) - 0.5f) * (2.f / rw);
+            float jy = (halton(hidx, 3u) - 0.5f) * (2.f / rh);
+            frame.jitter_params[0] = jx;
+            frame.jitter_params[1] = jy;
+        } else {
+            frame.jitter_params[0] = 0.f;
+            frame.jitter_params[1] = 0.f;
+        }
+        frame.jitter_params[2] = 0.78f;
+    }
     const int rt_mode = cvarInt(TEXT("r.RayTracing"), 1);
     const int vsm_mode = cvarInt(TEXT("r.Shadow.Virtual"), 1);
     const bool within_auto_budget = (cs.prev_frame_tris <= 2000000u);
@@ -2185,55 +2692,53 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                                              static_cast<uint32_t>(sec->ProcIndexBuffer.Num()), rev);
                         if (profile_frame1) pf_proc_ms += (FPlatformTime::Seconds() - t_p0) * 1000.0;
                     }
-                    // Auto-build & DDC-cache Meshlet LOD DAG for dense single-section procedural/dynamic meshes (>= 4096 tris)
+                    // Async DDC-cached Meshlet LOD DAG for dense single-section procedural/dynamic meshes (>= 4096 tris)
+                    // Off the render thread: first visibility displays full indexed triangles immediately; worker builds & caches ("proc_meshlet_v2").
                     bool use_proc_meshlet = false;
                     if (cvarEnabled(TEXT("r.VioMeshlet")) && cvarInt(TEXT("r.VioMeshlet.AutoBuild"), 1) != 0 &&
                         device_->SupportsMeshShaders()) {
                         const uint32_t auto_thresh = static_cast<uint32_t>(std::max(1024, cvarInt(TEXT("r.VioMeshlet.AutoThresholdTris"), 4096)));
                         if (sec_icount / 3u >= auto_thresh) {
-                            if (!device_->HasMeshletMesh(key) && !sec->ProcVertexBuffer.IsEmpty() && !sec->ProcIndexBuffer.IsEmpty() &&
-                                cs.auto_meshlet_attempted.insert(key).second) {
-                                const int32 nvp = sec->ProcVertexBuffer.Num();
-                                std::vector<FVector3f> ppos(static_cast<size_t>(nvp));
-                                std::vector<FVector3f> pnrm(static_cast<size_t>(nvp));
-                                std::vector<FVector2f> puv(static_cast<size_t>(nvp));
-                                std::vector<FColor> pcol(static_cast<size_t>(nvp));
-                                std::vector<uint32> pidx(static_cast<size_t>(sec->ProcIndexBuffer.Num()));
-                                for (int32 vi = 0; vi < nvp; ++vi) {
-                                    const auto& pv = sec->ProcVertexBuffer[vi];
-                                    ppos[static_cast<size_t>(vi)] = FVector3f(static_cast<float>(pv.Position.X), static_cast<float>(pv.Position.Y), static_cast<float>(pv.Position.Z));
-                                    pnrm[static_cast<size_t>(vi)] = FVector3f(static_cast<float>(pv.Normal.X), static_cast<float>(pv.Normal.Y), static_cast<float>(pv.Normal.Z));
-                                    puv[static_cast<size_t>(vi)] = FVector2f(static_cast<float>(pv.UV0.X), static_cast<float>(pv.UV0.Y));
-                                    pcol[static_cast<size_t>(vi)] = pv.Color;
+                            auto pub_it = cs.meshlet_publish_state.find(key);
+                            if (pub_it != cs.meshlet_publish_state.end() &&
+                                pub_it->second.revision == rev &&
+                                !pub_it->second.failed &&
+                                device_->HasMeshletMesh(key)) {
+                                use_proc_meshlet = true;
+                            } else {
+                                if (pub_it != cs.meshlet_publish_state.end() &&
+                                    (pub_it->second.revision != rev || !device_->HasMeshletMesh(key))) {
+                                    cs.meshlet_publish_state.erase(pub_it);
                                 }
-                                for (int32 ii = 0; ii < sec->ProcIndexBuffer.Num(); ++ii) {
-                                    pidx[static_cast<size_t>(ii)] = static_cast<uint32>(sec->ProcIndexBuffer[ii]);
-                                }
-                                FVioMeshletMesh mm;
-                                bool ml_ready = false;
-                                std::string ml_key;
-                                if (ddc_enabled) {
-                                    const uint64_t s0 = (static_cast<uint64_t>(nvp) << 32) | static_cast<uint32_t>(pidx.size());
-                                    const size_t sb = std::min<size_t>(ppos.size() * sizeof(FVector3f), 16384u);
-                                    ml_key = DerivedDataCache::ComputeKey("proc_meshlet_v1", ppos.data(), sb, s0, rev);
-                                    std::vector<uint8_t> blob;
-                                    if (DerivedDataCache::Get().Get(ml_key, blob)) {
-                                        ml_ready = DeserializeMeshletMesh(blob.data(), blob.size(), mm);
+                                if (!sec->ProcVertexBuffer.IsEmpty() && !sec->ProcIndexBuffer.IsEmpty()) {
+                                    const int32 nvp = sec->ProcVertexBuffer.Num();
+                                    AsyncMeshletJobInput job;
+                                    job.asset_id = key;
+                                    job.owner_component_id = pmc->ObjectId;
+                                    job.proc_section_index = s;
+                                    job.world_id = world->ObjectId;
+                                    job.revision = rev;
+                                    job.is_procedural = true;
+                                    job.is_multi_material = false;
+                                    job.ddc_enabled = ddc_enabled;
+                                    job.positions.resize(static_cast<size_t>(nvp));
+                                    job.normals.resize(static_cast<size_t>(nvp));
+                                    job.uvs.resize(static_cast<size_t>(nvp));
+                                    job.colors.resize(static_cast<size_t>(nvp));
+                                    job.indices.resize(static_cast<size_t>(sec->ProcIndexBuffer.Num()));
+                                    for (int32 vi = 0; vi < nvp; ++vi) {
+                                        const auto& pv = sec->ProcVertexBuffer[vi];
+                                        job.positions[static_cast<size_t>(vi)] = FVector3f(static_cast<float>(pv.Position.X), static_cast<float>(pv.Position.Y), static_cast<float>(pv.Position.Z));
+                                        job.normals[static_cast<size_t>(vi)]   = FVector3f(static_cast<float>(pv.Normal.X), static_cast<float>(pv.Normal.Y), static_cast<float>(pv.Normal.Z));
+                                        job.uvs[static_cast<size_t>(vi)]       = FVector2f(static_cast<float>(pv.UV0.X), static_cast<float>(pv.UV0.Y));
+                                        job.colors[static_cast<size_t>(vi)]    = pv.Color;
                                     }
-                                }
-                                if (!ml_ready) {
-                                    BuildMeshletLodHierarchy(ppos.data(), pnrm.data(), puv.data(),
-                                                             static_cast<uint32_t>(nvp), pidx.data(),
-                                                             static_cast<uint32_t>(pidx.size()), mm, 4u, pcol.data());
-                                    ml_ready = !mm.meshlets.empty();
-                                    if (ml_ready && ddc_enabled && !ml_key.empty()) {
-                                        std::vector<uint8_t> blob;
-                                        if (SerializeMeshletMesh(mm, blob)) DerivedDataCache::Get().Put(ml_key, blob.data(), blob.size());
+                                    for (int32 ii = 0; ii < sec->ProcIndexBuffer.Num(); ++ii) {
+                                        job.indices[static_cast<size_t>(ii)] = static_cast<uint32_t>(sec->ProcIndexBuffer[ii]);
                                     }
+                                    EnqueueAsyncMeshletJob(cs.async_meshlets, std::move(job));
                                 }
-                                if (ml_ready) device_->UploadMeshletMesh(key, mm);
                             }
-                            use_proc_meshlet = device_->HasMeshletMesh(key);
                         }
                     }
 
@@ -2307,354 +2812,327 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 UStaticMesh* sm = smc->GetStaticMesh();
                 if (!sm || !sm->GetRenderData() || sm->GetRenderData()->LODResources.IsEmpty()) break;
 
-                // Auto-build & DDC-cache Meshlet LOD DAG for dense static meshes (single & multi-material seam-stitched)
-                if (in_view && cvarEnabled(TEXT("r.VioMeshlet")) && cvarInt(TEXT("r.VioMeshlet.AutoBuild"), 1) != 0 &&
-                    device_->SupportsMeshShaders()) {
-                    auto& lod0_auto = sm->GetRenderData()->LODResources[0];
-                    const uint32_t auto_tris = static_cast<uint32_t>(lod0_auto.GetNumTriangles());
-                    const uint32_t auto_thresh = static_cast<uint32_t>(std::max(1024, cvarInt(TEXT("r.VioMeshlet.AutoThresholdTris"), 4096)));
-                    const bool has_override_col_auto = !smc->LODData.IsEmpty() && smc->LODData[0].OverrideVertexColors != nullptr;
-                    const bool has_complete_cpu_auto = lod0_auto.HasCompleteRenderCpuBuffers();
-                    const bool can_reload_auto = !sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty();
-                    if (!has_override_col_auto && lod0_auto.Sections.Num() > 1 && auto_tris >= auto_thresh &&
-                        cs.multi_mat_meshlet_keys.find(sm->ObjectId) == cs.multi_mat_meshlet_keys.end() &&
-                        !sm->MeshletData && (has_complete_cpu_auto || can_reload_auto) &&
-                        cs.auto_meshlet_attempted.insert(sm->ObjectId).second) {
-                        std::vector<GpuVertex> gverts;
-                        std::vector<uint32_t> gidx;
-                        std::vector<VioMeshletMaterialSection> msects;
-                        if (has_complete_cpu_auto) {
-                            const int32 nv0 = lod0_auto.Positions.Num();
-                            gverts.resize(static_cast<size_t>(nv0));
-                            const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
-                            for (int32 i = 0; i < nv0; ++i) {
-                                auto& g = gverts[static_cast<size_t>(i)];
-                                g.pos[0] = lod0_auto.Positions[i].X; g.pos[1] = lod0_auto.Positions[i].Y; g.pos[2] = lod0_auto.Positions[i].Z;
-                                g.u = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].X : 0.f;
-                                g.v = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].Y : 0.f;
-                                FVector3f n = i < lod0_auto.Normals.Num() ? lod0_auto.Normals[i] : FVector3f(0, 0, 1);
+                // 1. Prebuilt / content-cooked VioMeshlet Clustered LOD DAG Rendering Path (0 ms build stall on Frame 1!)
+                const bool has_override_col_auto = !smc->LODData.IsEmpty() && smc->LODData[0].OverrideVertexColors != nullptr;
+                auto& lod0_auto = sm->GetRenderData()->LODResources[0];
+                const uint64_t sm_rev = std::max<uint64_t>(1u, sm->GeometryRevision);
+                auto ensureParentStaticMeshUploaded = [&]() {
+                    if (device_->HasStaticMesh(sm->ObjectId, sm_rev)) return;
+                    if (lod0_auto.HasCompleteRenderCpuBuffers()) {
+                        const int32 nv0 = lod0_auto.Positions.Num();
+                        cs.tmp_verts.resize(static_cast<size_t>(nv0));
+                        const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
+                        for (int32 i = 0; i < nv0; ++i) {
+                            auto& g = cs.tmp_verts[static_cast<size_t>(i)];
+                            g.pos[0] = lod0_auto.Positions[i].X; g.pos[1] = lod0_auto.Positions[i].Y; g.pos[2] = lod0_auto.Positions[i].Z;
+                            g.u = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].X : 0.f;
+                            g.v = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].Y : 0.f;
+                            FVector3f n = i < lod0_auto.Normals.Num() ? lod0_auto.Normals[i] : FVector3f(0.f, 0.f, 1.f);
+                            g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z);
+                            g.normal[3] = lod0_auto.Tangents.IsValidIndex(i)
+                                ? PackTangentAngleSNorm16(n.X, n.Y, n.Z,
+                                                          lod0_auto.Tangents[i].X, lod0_auto.Tangents[i].Y, lod0_auto.Tangents[i].Z, 1.f)
+                                : 0;
+                            FColor c = (static_cast<int32>(cbuf.GetNumVertices()) > i) ? cbuf.VertexColor(static_cast<uint32>(i)) : FColor::White;
+                            g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
+                        }
+                        if (device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv0),
+                                                      lod0_auto.Indices.GetData(), static_cast<uint32_t>(lod0_auto.Indices.Num()), sm_rev) &&
+                            nv0 >= 256 && (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty())) {
+                            lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
+                        }
+                    } else if (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty()) {
+                        ParsedUAsset streamed;
+                        if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed) &&
+                            !streamed.mesh.positions.empty() && streamed.mesh.indices.size() >= 3u) {
+                            const size_t nv0 = streamed.mesh.positions.size();
+                            cs.tmp_verts.resize(nv0);
+                            for (size_t i = 0; i < nv0; ++i) {
+                                auto& g = cs.tmp_verts[i];
+                                g.pos[0] = streamed.mesh.positions[i].X; g.pos[1] = streamed.mesh.positions[i].Y; g.pos[2] = streamed.mesh.positions[i].Z;
+                                g.u = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].X : 0.f;
+                                g.v = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].Y : 0.f;
+                                FVector3f n = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i] : FVector3f(0.f, 0.f, 1.f);
                                 g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z);
-                                g.normal[3] = lod0_auto.Tangents.IsValidIndex(i)
+                                g.normal[3] = i < streamed.mesh.tangents.size()
                                     ? PackTangentAngleSNorm16(n.X, n.Y, n.Z,
-                                                              lod0_auto.Tangents[i].X, lod0_auto.Tangents[i].Y, lod0_auto.Tangents[i].Z, 1.f)
+                                                              streamed.mesh.tangents[i].X, streamed.mesh.tangents[i].Y, streamed.mesh.tangents[i].Z, 1.f)
                                     : 0;
-                                FColor c = (static_cast<int32>(cbuf.GetNumVertices()) > i) ? cbuf.VertexColor(static_cast<uint32>(i)) : FColor::White;
+                                FColor c = i < streamed.mesh.colors.size() ? streamed.mesh.colors[i] : FColor::White;
                                 g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
                             }
-                            gidx.assign(lod0_auto.Indices.GetData(), lod0_auto.Indices.GetData() + lod0_auto.Indices.Num());
-                            msects.reserve(static_cast<size_t>(lod0_auto.Sections.Num()));
-                            for (const auto& s : lod0_auto.Sections) {
-                                if (s.IndexCount >= 3u) msects.push_back({s.MaterialIndex, s.FirstIndex, s.IndexCount});
-                            }
-                        } else {
-                            ParsedUAsset streamed;
-                            if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed) &&
-                                !streamed.mesh.positions.empty() && streamed.mesh.indices.size() >= 3u) {
-                                const size_t nv0 = streamed.mesh.positions.size();
-                                gverts.resize(nv0);
-                                for (size_t i = 0; i < nv0; ++i) {
-                                    auto& g = gverts[i];
-                                    g.pos[0] = streamed.mesh.positions[i].X; g.pos[1] = streamed.mesh.positions[i].Y; g.pos[2] = streamed.mesh.positions[i].Z;
-                                    g.u = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].X : 0.f;
-                                    g.v = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].Y : 0.f;
-                                    FVector3f n = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i] : FVector3f(0, 0, 1);
-                                    g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z);
-                                    g.normal[3] = i < streamed.mesh.tangents.size()
-                                        ? PackTangentAngleSNorm16(n.X, n.Y, n.Z,
-                                                                  streamed.mesh.tangents[i].X, streamed.mesh.tangents[i].Y, streamed.mesh.tangents[i].Z, 1.f)
-                                        : 0;
-                                    FColor c = i < streamed.mesh.colors.size() ? streamed.mesh.colors[i] : FColor::White;
-                                    g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
-                                }
-                                gidx = std::move(streamed.mesh.indices);
-                                if (!streamed.mesh.sections.empty()) {
-                                    msects.reserve(streamed.mesh.sections.size());
-                                    for (const auto& s : streamed.mesh.sections) {
-                                        if (s.index_count >= 3u) msects.push_back({s.material_index, s.first_index, s.index_count});
-                                    }
-                                } else {
-                                    msects.reserve(static_cast<size_t>(lod0_auto.Sections.Num()));
-                                    for (const auto& s : lod0_auto.Sections) {
-                                        if (s.IndexCount >= 3u) msects.push_back({s.MaterialIndex, s.FirstIndex, s.IndexCount});
-                                    }
-                                }
-                            }
-                        }
-                        if (!gverts.empty() && gidx.size() >= 3u && !msects.empty()) {
-                            VioMeshletHierarchy hier = BuildMultiMaterialMeshletLodHierarchy(gverts, gidx, msects, 4u);
-                            if (!hier.gpu_mesh.meshlets.empty()) {
-                                if (!device_->HasStaticMesh(sm->ObjectId, 1u)) {
-                                    if (device_->UploadStaticMesh(sm->ObjectId, gverts.data(), static_cast<uint32_t>(gverts.size()),
-                                                                  gidx.data(), static_cast<uint32_t>(gidx.size()), 1u) &&
-                                        has_complete_cpu_auto && can_reload_auto) {
-                                        lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
-                                    }
-                                }
-                                // Upload seam-stitched meshlets partitioned cleanly by material slot so every section keeps its exact PBR material
-                                std::unordered_map<uint32_t, std::vector<FVioMeshlet>> by_slot;
-                                for (const auto& ml : hier.gpu_mesh.meshlets) by_slot[ml.material_index].push_back(ml);
-                                std::vector<std::tuple<uint32_t, Uuid7, uint32_t>> slot_keys;
-                                for (auto& [slot_idx, slot_mls] : by_slot) {
-                                    uint32_t slot_lod0_tris = 0u;
-                                    uint32_t slot_all_tris = 0u;
-                                    for (const auto& ml : slot_mls) {
-                                        slot_all_tris += ml.triangle_count;
-                                        if (ml.lod_level == 0u) slot_lod0_tris += ml.triangle_count;
-                                    }
-                                    const uint32_t slot_idx_cnt = (slot_lod0_tris > 0u ? slot_lod0_tris : slot_all_tris) * 3u;
-                                    FVioMeshletMesh sub;
-                                    sub.lod_positions = hier.gpu_mesh.lod_positions;
-                                    sub.lod_normals = hier.gpu_mesh.lod_normals;
-                                    sub.lod_uvs = hier.gpu_mesh.lod_uvs;
-                                    sub.lod_colors = hier.gpu_mesh.lod_colors;
-                                    sub.meshlet_vertices = hier.gpu_mesh.meshlet_vertices;
-                                    sub.meshlet_triangles = hier.gpu_mesh.meshlet_triangles;
-                                    sub.meshlets = std::move(slot_mls);
-                                    sub.lod_count = hier.lod_count;
-                                    Uuid7 skey = Uuid7::New();
-                                    if (device_->UploadMeshletMesh(skey, sub)) {
-                                        slot_keys.emplace_back(slot_idx, skey, slot_idx_cnt);
-                                    }
-                                }
-                                if (!slot_keys.empty()) cs.multi_mat_meshlet_keys[sm->ObjectId] = std::move(slot_keys);
-                            }
+                            device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv0),
+                                                      streamed.mesh.indices.data(), static_cast<uint32_t>(streamed.mesh.indices.size()), sm_rev);
                         }
                     }
-                    if (!has_override_col_auto) {
-                        auto mmit = cs.multi_mat_meshlet_keys.find(sm->ObjectId);
-                        if (mmit != cs.multi_mat_meshlet_keys.end() && !mmit->second.empty()) {
-                            const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
-                            for (const auto& [slot_idx, skey, slot_idx_cnt] : mmit->second) {
+                };
+
+                if (in_view && !has_override_col_auto && sm->MeshletData && !sm->MeshletData->meshlets.empty() && cvarEnabled(TEXT("r.VioMeshlet"))) {
+                    if (device_->SupportsMeshShaders()) {
+                        ensureParentStaticMeshUploaded();
+                        if (lod0_auto.Sections.Num() > 1) {
+                            auto mmit = cs.multi_mat_meshlet_keys.find(sm->ObjectId);
+                            if (mmit == cs.multi_mat_meshlet_keys.end() || mmit->second.empty()) {
+                                std::vector<FVioMultiMaterialSlotMesh> slots;
+                                PartitionMeshletMeshByMaterial(*sm->MeshletData, slots);
+                                std::vector<MultiMatMeshletSlotEntry> entries;
+                                entries.reserve(slots.size());
+                                for (const auto& s : slots) {
+                                    const uint32_t sec_idx = s.material_slot;
+                                    if (sec_idx >= static_cast<uint32_t>(lod0_auto.Sections.Num())) continue;
+                                    const auto& sec = lod0_auto.Sections[static_cast<int32>(sec_idx)];
+                                    Uuid7 skey = Uuid7::New();
+                                    if (device_->UploadMeshletMesh(skey, s.mesh)) {
+                                        entries.push_back(MultiMatMeshletSlotEntry{
+                                            sec_idx, sec.MaterialIndex, skey, sec.FirstIndex, sec.IndexCount});
+                                    }
+                                }
+                                if (!entries.empty()) {
+                                    cs.multi_mat_meshlet_keys[sm->ObjectId] = std::move(entries);
+                                    cs.meshlet_publish_state[sm->ObjectId] = PublishedMeshletState{sm_rev, sm->MeshletDdcKey, false};
+                                }
+                                mmit = cs.multi_mat_meshlet_keys.find(sm->ObjectId);
+                            }
+                            if (mmit != cs.multi_mat_meshlet_keys.end() && !mmit->second.empty()) {
+                                const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
+                                for (const auto& entry : mmit->second) {
+                                    RenderDrawItem item{};
+                                    item.mesh_id = sm->ObjectId;
+                                    item.meshlet_id = entry.meshlet_id;
+                                    item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
+                                    item.first_index = entry.first_index;
+                                    item.index_count = entry.index_count;
+                                    item.uniforms.model = model;
+                                    item.geometry_revision = sm_rev;
+                                    item.use_meshlet_shader = true;
+                                    bindMaterial(smc->GetMaterial(static_cast<int32>(entry.material_slot)), item);
+                                    computeDistAndShadow(pc, item);
+                                    total_tris += item.index_count / 3u;
+                                    draws.push_back(item);
+                                }
+                                break;
+                            }
+                        } else {
+                            if (!device_->HasMeshletMesh(sm->ObjectId)) {
+                                if (device_->UploadMeshletMesh(sm->ObjectId, *sm->MeshletData)) {
+                                    cs.meshlet_publish_state[sm->ObjectId] = PublishedMeshletState{sm_rev, sm->MeshletDdcKey, false};
+                                }
+                            } else {
+                                cs.meshlet_publish_state[sm->ObjectId] = PublishedMeshletState{sm_rev, sm->MeshletDdcKey, false};
+                            }
+                            RenderDrawItem item{};
+                            item.mesh_id = sm->ObjectId;
+                            item.vertex_count = static_cast<uint32_t>(sm->MeshletData->lod_positions.size());
+                            item.first_index = 0;
+                            item.index_count = static_cast<uint32_t>(lod0_auto.GetNumTriangles() * 3);
+                            item.uniforms.model = MakeModelMatrix(smc->GetComponentTransform());
+                            item.geometry_revision = sm_rev;
+                            item.use_meshlet_shader = true;
+                            bindMaterial(smc->GetMaterial(0), item);
+                            computeDistAndShadow(pc, item);
+                            total_tris += item.index_count / 3u;
+                            draws.push_back(item);
+                            break;
+                        }
+                    } else {
+                        float fplanes[6][4];
+                        for (int p = 0; p < 6; ++p) {
+                            fplanes[p][0] = frustum[p].nx;
+                            fplanes[p][1] = frustum[p].ny;
+                            fplanes[p][2] = frustum[p].nz;
+                            fplanes[p][3] = frustum[p].d;
+                        }
+                        std::vector<uint32_t> vis_meshlets;
+                        float fov_y_rad = 2.0f * std::atan(std::tan(fov * 0.5f * static_cast<float>(PI / 180.0)) / std::max(0.1f, aspect));
+                        CullMeshlets(*sm->MeshletData, smc->GetComponentTransform(), fplanes, cam_pos,
+                                     1.5f, fov_y_rad, static_cast<float>(height_), vis_meshlets, nullptr);
+                        if (vis_meshlets.empty()) {
+                            draws_culled++;
+                            break;
+                        }
+                        const auto& mm = *sm->MeshletData;
+                        cs.tmp_indices.clear();
+                        for (uint32_t mid : vis_meshlets) {
+                            const auto& m = mm.meshlets[mid];
+                            for (uint32_t t = 0; t < m.triangle_count; ++t) {
+                                uint32_t toff = m.triangle_offset + t * 3u;
+                                uint32_t i0 = mm.meshlet_vertices[m.vertex_offset + mm.meshlet_triangles[toff + 0u]];
+                                uint32_t i1 = mm.meshlet_vertices[m.vertex_offset + mm.meshlet_triangles[toff + 1u]];
+                                uint32_t i2 = mm.meshlet_vertices[m.vertex_offset + mm.meshlet_triangles[toff + 2u]];
+                                cs.tmp_indices.push_back(i0);
+                                cs.tmp_indices.push_back(i1);
+                                cs.tmp_indices.push_back(i2);
+                            }
+                        }
+                        if (cs.tmp_indices.size() >= 3u && !mm.lod_positions.empty()) {
+                            const size_t nv = mm.lod_positions.size();
+                            cs.tmp_verts.resize(nv);
+                            for (size_t vi = 0; vi < nv; ++vi) {
+                                auto& g = cs.tmp_verts[vi];
+                                g.pos[0] = mm.lod_positions[vi].X;
+                                g.pos[1] = mm.lod_positions[vi].Y;
+                                g.pos[2] = mm.lod_positions[vi].Z;
+                                g.u = (vi < mm.lod_uvs.size()) ? mm.lod_uvs[vi].X : 0.f;
+                                g.v = (vi < mm.lod_uvs.size()) ? mm.lod_uvs[vi].Y : 0.f;
+                                g.normal[0] = PackSNorm16((vi < mm.lod_normals.size()) ? mm.lod_normals[vi].X : 0.f);
+                                g.normal[1] = PackSNorm16((vi < mm.lod_normals.size()) ? mm.lod_normals[vi].Y : 0.f);
+                                g.normal[2] = PackSNorm16((vi < mm.lod_normals.size()) ? mm.lod_normals[vi].Z : 1.f);
+                                g.normal[3] = 0;
+                                FColor c = (vi < mm.lod_colors.size()) ? mm.lod_colors[vi] : FColor::White;
+                                g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
+                            }
+                            uint64_t mrev = cs.frame_counter;
+                            device_->UploadStaticMesh(smc->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv),
+                                                      cs.tmp_indices.data(), static_cast<uint32_t>(cs.tmp_indices.size()), mrev);
+                            RenderDrawItem item{};
+                            item.mesh_id = smc->ObjectId;
+                            item.vertex_count = static_cast<uint32_t>(nv);
+                            item.first_index = 0;
+                            item.index_count = static_cast<uint32_t>(cs.tmp_indices.size());
+                            item.uniforms.model = MakeModelMatrix(smc->GetComponentTransform());
+                            item.geometry_revision = mrev;
+                            bindMaterial(smc->GetMaterial(0), item);
+                            computeDistAndShadow(pc, item);
+                            total_tris += item.index_count / 3u;
+                            draws.push_back(item);
+                            break;
+                        }
+                    }
+                }
+
+                // 2. Async Auto-Meshlet Path for dense static meshes (single & multi-material):
+                //    NEVER builds or writes DDC synchronously on the render path!
+                //    First visibility shows the full indexed triangle stream; worker builds & caches in background;
+                //    GPU publication is budgeted (1/frame) with liveness & revision validation.
+                if (in_view && !has_override_col_auto && cvarEnabled(TEXT("r.VioMeshlet")) &&
+                    cvarInt(TEXT("r.VioMeshlet.AutoBuild"), 1) != 0 && device_->SupportsMeshShaders()) {
+                    const uint32_t auto_tris = static_cast<uint32_t>(lod0_auto.GetNumTriangles());
+                    const uint32_t auto_thresh = static_cast<uint32_t>(std::max(1024, cvarInt(TEXT("r.VioMeshlet.AutoThresholdTris"), 4096)));
+                    if (auto_tris >= auto_thresh) {
+                        const bool is_multi = (lod0_auto.Sections.Num() > 1);
+                        auto pub_it = cs.meshlet_publish_state.find(sm->ObjectId);
+                        bool published_and_resident = false;
+                        if (pub_it != cs.meshlet_publish_state.end() &&
+                            pub_it->second.revision == sm_rev &&
+                            !pub_it->second.failed) {
+                            if (is_multi) {
+                                auto mmit = cs.multi_mat_meshlet_keys.find(sm->ObjectId);
+                                if (mmit != cs.multi_mat_meshlet_keys.end() && !mmit->second.empty()) {
+                                    published_and_resident = true;
+                                    for (const auto& entry : mmit->second) {
+                                        if (!device_->HasMeshletMesh(entry.meshlet_id)) {
+                                            published_and_resident = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                published_and_resident = device_->HasMeshletMesh(sm->ObjectId);
+                            }
+                        }
+
+                        if (published_and_resident) {
+                            ensureParentStaticMeshUploaded();
+                            if (is_multi) {
+                                const auto& entries = cs.multi_mat_meshlet_keys[sm->ObjectId];
+                                const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
+                                for (const auto& entry : entries) {
+                                    RenderDrawItem item{};
+                                    item.mesh_id = sm->ObjectId;
+                                    item.meshlet_id = entry.meshlet_id;
+                                    item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
+                                    item.first_index = entry.first_index;
+                                    item.index_count = entry.index_count;
+                                    item.uniforms.model = model;
+                                    item.geometry_revision = sm_rev;
+                                    item.use_meshlet_shader = true;
+                                    bindMaterial(smc->GetMaterial(static_cast<int32>(entry.material_slot)), item);
+                                    computeDistAndShadow(pc, item);
+                                    total_tris += item.index_count / 3u;
+                                    draws.push_back(item);
+                                }
+                            } else {
                                 RenderDrawItem item{};
-                                item.mesh_id = skey;
+                                item.mesh_id = sm->ObjectId;
                                 item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
                                 item.first_index = 0;
-                                item.index_count = slot_idx_cnt;
-                                item.uniforms.model = model;
-                                item.geometry_revision = 1u;
+                                item.index_count = static_cast<uint32_t>(lod0_auto.GetNumTriangles() * 3);
+                                item.uniforms.model = MakeModelMatrix(smc->GetComponentTransform());
+                                item.geometry_revision = sm_rev;
                                 item.use_meshlet_shader = true;
-                                bindMaterial(smc->GetMaterial(static_cast<int32>(slot_idx)), item);
+                                bindMaterial(smc->GetMaterial(0), item);
                                 computeDistAndShadow(pc, item);
-                                total_tris += slot_idx_cnt / 3u;
+                                total_tris += item.index_count / 3u;
                                 draws.push_back(item);
                             }
                             break;
                         }
-                    }
-                    if (!has_override_col_auto && lod0_auto.Sections.Num() <= 1 && auto_tris >= auto_thresh &&
-                        !device_->HasMeshletMesh(sm->ObjectId) && !sm->MeshletData &&
-                        (has_complete_cpu_auto || can_reload_auto) &&
-                        cs.auto_meshlet_attempted.insert(sm->ObjectId).second) {
-                        const FVector3f* src_pos = nullptr;
-                        const FVector3f* src_nrm = nullptr;
-                        const FVector3f* src_tan = nullptr;
-                        const FVector2f* src_uv  = nullptr;
-                        const uint32*    src_idx = nullptr;
-                        uint32_t src_nv = 0u, src_ni = 0u;
-                        size_t src_nrm_cnt = 0u, src_tan_cnt = 0u, src_uv_cnt = 0u;
-                        std::vector<FColor> src_cols;
-                        ParsedUAsset streamed_ml;
-                        bool have_streams = false;
-                        if (has_complete_cpu_auto) {
-                            src_pos = lod0_auto.Positions.GetData();
-                            src_nv  = static_cast<uint32_t>(lod0_auto.Positions.Num());
-                            src_nrm = lod0_auto.Normals.IsEmpty() ? nullptr : lod0_auto.Normals.GetData();
-                            src_nrm_cnt = static_cast<size_t>(lod0_auto.Normals.Num());
-                            src_tan = lod0_auto.Tangents.IsEmpty() ? nullptr : lod0_auto.Tangents.GetData();
-                            src_tan_cnt = static_cast<size_t>(lod0_auto.Tangents.Num());
-                            src_uv  = lod0_auto.UVs.IsEmpty() ? nullptr : lod0_auto.UVs.GetData();
-                            src_uv_cnt  = static_cast<size_t>(lod0_auto.UVs.Num());
-                            src_idx = lod0_auto.Indices.GetData();
-                            src_ni  = static_cast<uint32_t>(lod0_auto.Indices.Num());
-                            const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
-                            if (static_cast<uint32_t>(cbuf.GetNumVertices()) >= src_nv) {
-                                src_cols.resize(src_nv);
-                                for (uint32_t ci = 0; ci < src_nv; ++ci) src_cols[ci] = cbuf.VertexColor(ci);
-                            }
-                            have_streams = (src_nv > 0u && src_ni >= 3u);
-                        } else if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed_ml) &&
-                                   !streamed_ml.mesh.positions.empty() && streamed_ml.mesh.indices.size() >= 3u) {
-                            src_pos = streamed_ml.mesh.positions.data();
-                            src_nv  = static_cast<uint32_t>(streamed_ml.mesh.positions.size());
-                            src_nrm = streamed_ml.mesh.normals.empty() ? nullptr : streamed_ml.mesh.normals.data();
-                            src_nrm_cnt = streamed_ml.mesh.normals.size();
-                            src_tan = streamed_ml.mesh.tangents.empty() ? nullptr : streamed_ml.mesh.tangents.data();
-                            src_tan_cnt = streamed_ml.mesh.tangents.size();
-                            src_uv  = streamed_ml.mesh.uvs.empty() ? nullptr : streamed_ml.mesh.uvs.data();
-                            src_uv_cnt  = streamed_ml.mesh.uvs.size();
-                            src_idx = streamed_ml.mesh.indices.data();
-                            src_ni  = static_cast<uint32_t>(streamed_ml.mesh.indices.size());
-                            src_cols = streamed_ml.mesh.colors;
-                            have_streams = true;
-                        }
-                        if (have_streams) {
-                            std::string ml_key;
-                            auto mm = std::make_shared<FVioMeshletMesh>();
-                            bool ml_ready = false;
-                            if (ddc_enabled) {
-                                const uint64_t s0 = (static_cast<uint64_t>(src_nv) << 32) | src_ni;
-                                const size_t sb = std::min<size_t>(static_cast<size_t>(src_nv) * sizeof(FVector3f), 16384u);
-                                ml_key = DerivedDataCache::ComputeKey("meshlet_dag_v2", src_pos, sb, s0,
-                                                                      static_cast<uint64_t>(src_idx[0]));
-                                std::vector<uint8_t> blob;
-                                if (DerivedDataCache::Get().Get(ml_key, blob)) {
-                                    ml_ready = DeserializeMeshletMesh(blob.data(), blob.size(), *mm);
-                                }
-                            }
-                            if (!ml_ready) {
-                                BuildMeshletLodHierarchy(
-                                    src_pos, src_nrm, src_uv, src_nv, src_idx, src_ni,
-                                    *mm, 4u, src_cols.size() >= src_nv ? src_cols.data() : nullptr);
-                                ml_ready = !mm->meshlets.empty();
-                                if (ml_ready && ddc_enabled && !ml_key.empty()) {
-                                    std::vector<uint8_t> blob;
-                                    if (SerializeMeshletMesh(*mm, blob)) {
-                                        DerivedDataCache::Get().Put(ml_key, blob.data(), blob.size());
-                                    }
-                                }
-                            }
-                            if (ml_ready) {
-                                // Upload static mesh for CSM shadows, upload meshlet DAG for Metal 3 mesh shader, and release CPU copies
-                                if (!device_->HasStaticMesh(sm->ObjectId, 1u)) {
-                                    cs.tmp_verts.resize(src_nv);
-                                    for (uint32_t i = 0; i < src_nv; ++i) {
-                                        auto& g = cs.tmp_verts[i];
-                                        g.pos[0] = src_pos[i].X; g.pos[1] = src_pos[i].Y; g.pos[2] = src_pos[i].Z;
-                                        g.u = (src_uv && i < src_uv_cnt) ? src_uv[i].X : 0.f;
-                                        g.v = (src_uv && i < src_uv_cnt) ? src_uv[i].Y : 0.f;
-                                        FVector3f n = (src_nrm && i < src_nrm_cnt) ? src_nrm[i] : FVector3f(0, 0, 1);
-                                        g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z);
-                                        g.normal[3] = (src_tan && i < src_tan_cnt)
-                                            ? PackTangentAngleSNorm16(n.X, n.Y, n.Z,
-                                                                      src_tan[i].X, src_tan[i].Y, src_tan[i].Z, 1.f)
-                                            : 0;
-                                        FColor c = (i < src_cols.size()) ? src_cols[i] : FColor::White;
-                                        g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
-                                    }
-                                    if (device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), src_nv,
-                                                                  src_idx, src_ni, 1u) &&
-                                        has_complete_cpu_auto && can_reload_auto) {
-                                        lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
-                                    }
-                                }
-                                device_->UploadMeshletMesh(sm->ObjectId, *mm);
-                            }
-                        }
-                    }
-                    if (!has_override_col_auto && device_->HasMeshletMesh(sm->ObjectId)) {
-                        RenderDrawItem item{};
-                        item.mesh_id = sm->ObjectId;
-                        item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
-                        item.first_index = 0;
-                        item.index_count = static_cast<uint32_t>(lod0_auto.GetNumTriangles() * 3);
-                        item.uniforms.model = MakeModelMatrix(smc->GetComponentTransform());
-                        item.geometry_revision = 1u;
-                        item.use_meshlet_shader = true;
-                        bindMaterial(smc->GetMaterial(0), item);
-                        computeDistAndShadow(pc, item);
-                        total_tris += item.index_count / 3;
-                        draws.push_back(item);
-                        break;
-                    }
-                }
 
-                // Live VioMeshlet Clustered LOD DAG Rendering Path (Metal 3 Hardware Mesh Shaders + CPU fallback)
-                if (in_view && sm->MeshletData && !sm->MeshletData->meshlets.empty() && cvarEnabled(TEXT("r.VioMeshlet"))) {
-                    if (device_->SupportsMeshShaders()) {
-                        // Ensure LOD0 static mesh is uploaded so ShadowCSM casts accurate shadows
-                        auto& lod0 = sm->GetRenderData()->LODResources[0];
-                        if (!device_->HasStaticMesh(sm->ObjectId, 1u) && !lod0.Positions.IsEmpty() && !lod0.Indices.IsEmpty()) {
-                            const int32 nv0 = lod0.Positions.Num();
-                            cs.tmp_verts.resize(static_cast<size_t>(nv0));
-                            for (int32 i = 0; i < nv0; ++i) {
-                                auto& g = cs.tmp_verts[static_cast<size_t>(i)];
-                                g.pos[0] = lod0.Positions[i].X; g.pos[1] = lod0.Positions[i].Y; g.pos[2] = lod0.Positions[i].Z;
-                                g.u = i < lod0.UVs.Num() ? lod0.UVs[i].X : 0.f;
-                                g.v = i < lod0.UVs.Num() ? lod0.UVs[i].Y : 0.f;
-                                FVector3f n = i < lod0.Normals.Num() ? lod0.Normals[i] : FVector3f(0, 0, 1);
-                                g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z); g.normal[3] = 0;
-                                g.color[0] = g.color[1] = g.color[2] = g.color[3] = 255u;
+                        // Not yet published (or revision changed / GPU buffer evicted): enqueue immutable snapshot!
+                        const bool already_failed_this_rev = (pub_it != cs.meshlet_publish_state.end() &&
+                                                              pub_it->second.revision == sm_rev &&
+                                                              pub_it->second.failed);
+                        if (!already_failed_this_rev) {
+                            if (pub_it != cs.meshlet_publish_state.end()) {
+                                // Stale revision or evicted from GPU cache: reset stale entries before re-enqueueing
+                                ReleaseMultiMatSlotMeshlets(cs, device_.get(), sm->ObjectId);
+                                cs.meshlet_publish_state.erase(pub_it);
                             }
-                            device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv0),
-                                                      lod0.Indices.GetData(), static_cast<uint32_t>(lod0.Indices.Num()), 1u);
+                            const bool has_complete_cpu_auto = lod0_auto.HasCompleteRenderCpuBuffers();
+                            const bool can_reload_auto = !sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty();
+                            if (has_complete_cpu_auto || can_reload_auto) {
+                                // Fast deduplication check before copying immutable vertex buffers
+                                bool should_snapshot = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(cs.async_meshlets.mu);
+                                    auto ait = cs.async_meshlets.active_jobs.find(sm->ObjectId);
+                                    should_snapshot = (ait == cs.async_meshlets.active_jobs.end() ||
+                                                       ait->second.revision != sm_rev ||
+                                                       ait->second.world_epoch != cs.async_meshlets.world_epoch);
+                                }
+                                if (should_snapshot) {
+                                    AsyncMeshletJobInput job;
+                                    job.asset_id = sm->ObjectId;
+                                    job.world_id = world->ObjectId;
+                                    job.revision = sm_rev;
+                                    job.is_procedural = false;
+                                    job.is_multi_material = is_multi;
+                                    job.ddc_enabled = ddc_enabled;
+                                    if (is_multi) {
+                                        for (int32 si = 0; si < lod0_auto.Sections.Num(); ++si) {
+                                            const auto& s = lod0_auto.Sections[si];
+                                            if (s.IndexCount >= 3u) {
+                                                job.sections.push_back({static_cast<uint32_t>(si), s.FirstIndex, s.IndexCount});
+                                                job.section_mat_slots.push_back(s.MaterialIndex);
+                                            }
+                                        }
+                                    }
+                                    if (has_complete_cpu_auto) {
+                                        const int32 nv0 = lod0_auto.Positions.Num();
+                                        job.positions.assign(lod0_auto.Positions.GetData(), lod0_auto.Positions.GetData() + nv0);
+                                        if (!lod0_auto.Normals.IsEmpty()) {
+                                            job.normals.assign(lod0_auto.Normals.GetData(), lod0_auto.Normals.GetData() + lod0_auto.Normals.Num());
+                                        }
+                                        if (!lod0_auto.UVs.IsEmpty()) {
+                                            job.uvs.assign(lod0_auto.UVs.GetData(), lod0_auto.UVs.GetData() + lod0_auto.UVs.Num());
+                                        }
+                                        const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
+                                        if (static_cast<int32>(cbuf.GetNumVertices()) >= nv0) {
+                                            job.colors.resize(static_cast<size_t>(nv0));
+                                            for (int32 ci = 0; ci < nv0; ++ci) {
+                                                job.colors[static_cast<size_t>(ci)] = cbuf.VertexColor(static_cast<uint32>(ci));
+                                            }
+                                        }
+                                        job.indices.assign(lod0_auto.Indices.GetData(), lod0_auto.Indices.GetData() + lod0_auto.Indices.Num());
+                                    } else {
+                                        job.ddc_mesh_key = sm->DdcMeshKey;
+                                        job.source_disk_path = sm->SourceDiskPath;
+                                    }
+                                    EnqueueAsyncMeshletJob(cs.async_meshlets, std::move(job));
+                                }
+                            }
                         }
-                        if (!device_->HasMeshletMesh(sm->ObjectId)) {
-                            device_->UploadMeshletMesh(sm->ObjectId, *sm->MeshletData);
-                        }
-                        RenderDrawItem item{};
-                        item.mesh_id = sm->ObjectId;
-                        item.vertex_count = static_cast<uint32_t>(sm->MeshletData->lod_positions.size());
-                        item.first_index = 0;
-                        item.index_count = static_cast<uint32_t>(lod0.CachedIndexCount ? lod0.CachedIndexCount : lod0.Indices.Num());
-                        item.uniforms.model = MakeModelMatrix(smc->GetComponentTransform());
-                        item.geometry_revision = 1u;
-                        item.use_meshlet_shader = true;
-                        bindMaterial(smc->GetMaterial(0), item);
-                        computeDistAndShadow(pc, item);
-                        total_tris += item.index_count / 3;
-                        draws.push_back(item);
-                        break;
-                    }
-                    float fplanes[6][4];
-                    for (int p = 0; p < 6; ++p) {
-                        fplanes[p][0] = frustum[p].nx;
-                        fplanes[p][1] = frustum[p].ny;
-                        fplanes[p][2] = frustum[p].nz;
-                        fplanes[p][3] = frustum[p].d;
-                    }
-                    std::vector<uint32_t> vis_meshlets;
-                    float fov_y_rad = 2.0f * std::atan(std::tan(fov * 0.5f * static_cast<float>(PI / 180.0)) / std::max(0.1f, aspect));
-                    CullMeshlets(*sm->MeshletData, smc->GetComponentTransform(), fplanes, cam_pos,
-                                 1.5f, fov_y_rad, static_cast<float>(height_), vis_meshlets, nullptr);
-                    if (vis_meshlets.empty()) {
-                        draws_culled++;
-                        break;
-                    }
-                    const auto& mm = *sm->MeshletData;
-                    cs.tmp_indices.clear();
-                    for (uint32_t mid : vis_meshlets) {
-                        const auto& m = mm.meshlets[mid];
-                        for (uint32_t t = 0; t < m.triangle_count; ++t) {
-                            uint32_t toff = m.triangle_offset + t * 3u;
-                            uint32_t i0 = mm.meshlet_vertices[m.vertex_offset + mm.meshlet_triangles[toff + 0u]];
-                            uint32_t i1 = mm.meshlet_vertices[m.vertex_offset + mm.meshlet_triangles[toff + 1u]];
-                            uint32_t i2 = mm.meshlet_vertices[m.vertex_offset + mm.meshlet_triangles[toff + 2u]];
-                            cs.tmp_indices.push_back(i0);
-                            cs.tmp_indices.push_back(i1);
-                            cs.tmp_indices.push_back(i2);
-                        }
-                    }
-                    if (cs.tmp_indices.size() >= 3u && !mm.lod_positions.empty()) {
-                        const size_t nv = mm.lod_positions.size();
-                        cs.tmp_verts.resize(nv);
-                        for (size_t vi = 0; vi < nv; ++vi) {
-                            auto& g = cs.tmp_verts[vi];
-                            g.pos[0] = mm.lod_positions[vi].X;
-                            g.pos[1] = mm.lod_positions[vi].Y;
-                            g.pos[2] = mm.lod_positions[vi].Z;
-                            g.u = (vi < mm.lod_uvs.size()) ? mm.lod_uvs[vi].X : 0.f;
-                            g.v = (vi < mm.lod_uvs.size()) ? mm.lod_uvs[vi].Y : 0.f;
-                            g.normal[0] = PackSNorm16((vi < mm.lod_normals.size()) ? mm.lod_normals[vi].X : 0.f);
-                            g.normal[1] = PackSNorm16((vi < mm.lod_normals.size()) ? mm.lod_normals[vi].Y : 0.f);
-                            g.normal[2] = PackSNorm16((vi < mm.lod_normals.size()) ? mm.lod_normals[vi].Z : 1.f);
-                            g.normal[3] = 0;
-                            g.color[0] = g.color[1] = g.color[2] = g.color[3] = 255u;
-                        }
-                        uint64_t mrev = cs.frame_counter;
-                        device_->UploadStaticMesh(smc->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv),
-                                                  cs.tmp_indices.data(), static_cast<uint32_t>(cs.tmp_indices.size()), mrev);
-                        RenderDrawItem item{};
-                        item.mesh_id = smc->ObjectId;
-                        item.vertex_count = static_cast<uint32_t>(nv);
-                        item.first_index = 0;
-                        item.index_count = static_cast<uint32_t>(cs.tmp_indices.size());
-                        item.uniforms.model = MakeModelMatrix(smc->GetComponentTransform());
-                        item.geometry_revision = mrev;
-                        bindMaterial(smc->GetMaterial(0), item);
-                        computeDistAndShadow(pc, item);
-                        total_tris += item.index_count / 3;
-                        draws.push_back(item);
-                        break;
+                        // Fall through to regular indexed path so first visibility displays the complete triangle stream immediately!
                     }
                 }
 
@@ -2666,9 +3144,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 bool has_override_col = !smc->LODData.IsEmpty() && smc->LODData[0].OverrideVertexColors != nullptr;
                 Uuid7 key = has_override_col ? smc->ObjectId : sm->ObjectId;
                 uint64_t& rev = cs.static_revisions[key];
-                if (rev == 0) rev = 1;
-                if (smc->bRenderStateDirty && has_override_col) {
-                    rev++;
+                if (!has_override_col) {
+                    rev = sm_rev;
+                } else {
+                    if (rev == 0) rev = 1;
+                    if (smc->bRenderStateDirty) rev++;
                 }
                 if (!device_->HasStaticMesh(key, rev)) {
                     const double t_sm0 = profile_frame1 ? FPlatformTime::Seconds() : 0.0;
@@ -4478,6 +4958,44 @@ void Renderer::WaitForAsyncShaders() {
     JoinAsyncShaderThreads(cs, false);
 }
 
+size_t Renderer::PendingAsyncMeshletCount() const {
+    const auto& mgr = CacheState().async_meshlets;
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    return mgr.pending_queue.size() + mgr.in_flight_workers + mgr.ready_results.size();
+}
+
+uint64_t Renderer::PublishedAsyncMeshletCount() const {
+    return CacheState().async_meshlets.published_count.load(std::memory_order_acquire);
+}
+
+uint64_t Renderer::CancelledAsyncMeshletCount() const {
+    return CacheState().async_meshlets.cancelled_count.load(std::memory_order_acquire);
+}
+
+void Renderer::WaitForAsyncMeshlets() {
+    auto& mgr = CacheState().async_meshlets;
+    std::unique_lock<std::mutex> lk(mgr.mu);
+    mgr.idle_cv.wait(lk, [&]() { return mgr.pending_queue.empty() && mgr.in_flight_workers == 0u; });
+}
+
+void Renderer::CancelPendingMeshletJobs() {
+    auto& cs = CacheState();
+    CancelAllAsyncMeshletJobs(cs.async_meshlets);
+}
+
+void Renderer::EvictMesh(const Uuid7& mesh_id) {
+    if (mesh_id.IsNil()) return;
+    auto& cs = CacheState();
+    CancelAsyncMeshletJobForAsset(cs.async_meshlets, mesh_id);
+    ReleaseMultiMatSlotMeshlets(cs, device_.get(), mesh_id);
+    if (device_) {
+        device_->ReleaseMeshBuffer(mesh_id);
+    }
+    cs.meshlet_publish_state.erase(mesh_id);
+    cs.static_revisions.erase(mesh_id);
+    cs.rt_blas_built.erase(mesh_id);
+}
+
 uint64_t Renderer::TrimCpuStagingMemory(UWorld* world) {
     uint64_t freed_bytes = 0u;
     auto& cs = CacheState();
@@ -4612,7 +5130,8 @@ uint64_t Renderer::TrimCpuStagingMemory(UWorld* world) {
                     const bool has_releasable_render = !lod.bRenderCpuBuffersReleased && lod.Positions.Num() >= 4096;
                     const bool has_releasable_collision = can_release_pos_idx &&
                         (lod.Positions.Num() >= 4096 || (!lod.Indices.IsEmpty() && lod.CachedVertexCount >= 4096u));
-                    if (can_reload_sm && (device_->HasStaticMesh(sm->ObjectId, 1u) || !sm->DdcMeshKey.empty()) &&
+                    const uint64_t sm_trim_rev = std::max<uint64_t>(1u, sm->GeometryRevision);
+                    if (can_reload_sm && (device_->HasStaticMesh(sm->ObjectId, sm_trim_rev) || !sm->DdcMeshKey.empty()) &&
                         (has_releasable_render || has_releasable_collision)) {
                         freed_bytes += lod.ReleaseRenderCpuBuffers(can_release_pos_idx);
                     }

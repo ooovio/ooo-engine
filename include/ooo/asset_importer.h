@@ -68,4 +68,22 @@ bool CookDirectoryToPak(const std::string& src_dir,
                         FCookPakStats* out_stats = nullptr,
                         std::string* out_error = nullptr);
 
+struct FCookedMeshletSidecar {
+    std::string virtual_path; // "/Game/__DerivedMeshlets__/<64-hex-key>.mlt4"
+    std::string disk_path;    // staged file in temp_stage_dir
+    std::string ddc_key;
+};
+
+// Prebuilds MLT4 meshlet LOD hierarchies during content cook for dense static meshes
+// (.uasset, .gltf, .glb, .obj) so packaged runtimes incur zero first-frame meshlet build cost.
+size_t CookDerivedMeshletsForContentFiles(
+    const std::vector<std::pair<std::string, std::string>>& content_virtual_and_disk_paths,
+    const std::string& temp_stage_dir,
+    std::vector<FCookedMeshletSidecar>& out_sidecars,
+    uint32_t min_triangles = 4096u);
+
+// Looks up a pre-cooked content-addressed MLT4 meshlet hierarchy from mounted PakVFS/IoStore
+// and attaches it directly to sm->MeshletData at asset load time.
+bool TryAttachCookedMeshletFromPakVfs(UStaticMesh* sm);
+
 } // namespace ooo

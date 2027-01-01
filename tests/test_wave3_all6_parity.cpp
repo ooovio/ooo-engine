@@ -484,13 +484,13 @@ OOO_TEST(Wave3_Track2_ClusterGroupMeshletDagAndIndirect) {
         }
     }
 
-    // Verify DDC v3 ("MLT3") serialization & exact roundtrip of groups + meshlets
+    // Verify DDC v4 ("MLT4") serialization & exact roundtrip of groups + meshlets
     std::vector<uint8_t> blob;
     CHECK(SerializeMeshletMesh(mm, blob));
-    CHECK(blob.size() >= 40u);
+    CHECK(blob.size() >= 56u);
     uint32_t magic = 0;
     std::memcpy(&magic, blob.data(), sizeof(magic));
-    CHECK_EQ(magic, 0x4D4C5433u); // "MLT3"
+    CHECK_EQ(magic, 0x4D4C5434u); // "MLT4"
 
     FVioMeshletMesh mm2{};
     CHECK(DeserializeMeshletMesh(blob.data(), blob.size(), mm2));

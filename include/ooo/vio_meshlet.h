@@ -4,12 +4,24 @@
 #include "ooo/uuid7.h"
 #include "ue/CoreMinimal.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 namespace ooo {
+
+inline constexpr uint32_t kVioMeshletFormatMagic = 0x4D4C5434u; // "MLT4"
+inline constexpr uint32_t kVioMeshletFormatVersion = 4u;
+
+struct FVioMeshletBuildSettings {
+    uint32_t format_version = kVioMeshletFormatVersion;
+    uint32_t max_lods       = 4u;
+    uint32_t max_verts      = 64u;
+    uint32_t max_tris       = 128u;
+    uint32_t group_size     = 6u;
+};
 
 // Exact 64-byte cache-line GPU POD meshlet descriptor — bit-identical between C++ host and CUDA kernels.
 struct alignas(16) FVioMeshlet {
@@ -95,9 +107,10 @@ void BuildMeshletLodHierarchy(const FVector3f* positions,
                               uint32_t index_count,
                               FVioMeshletMesh& out,
                               uint32_t max_lods = 4,
-                              const FColor* colors = nullptr);
+                              const FColor* colors = nullptr,
+                              const std::atomic<bool>* cancel_flag = nullptr);
 
-// Compact binary serialization for persistent DerivedDataCache (DDC) caching of meshlet LOD DAGs.
+// Compact binary serialization ("MLT4") for persistent DerivedDataCache (DDC) caching of meshlet LOD DAGs.
 bool SerializeMeshletMesh(const FVioMeshletMesh& in, std::vector<uint8_t>& out_blob);
 bool DeserializeMeshletMesh(const uint8_t* data, size_t size, FVioMeshletMesh& out);
 
@@ -172,6 +185,35 @@ VioMeshletHierarchy BuildMultiMaterialMeshletLodHierarchy(
     const std::vector<GpuVertex>& vertices,
     const std::vector<uint32_t>& indices,
     const std::vector<VioMeshletMaterialSection>& sections,
-    uint32_t max_lod_levels = 4);
+    uint32_t max_lod_levels = 4,
+    const std::atomic<bool>* cancel_flag = nullptr);
+
+// Computes complete cryptographic BLAKE3 DDC key over ALL geometry & build inputs:
+// domain, build settings, full positions, full index order, normals, UVs, colors, and optional material sections.
+std::string ComputeMeshletDdcKey(const char* domain,
+                                 const FVector3f* positions,
+                                 uint32_t vertex_count,
+                                 const FVector3f* normals,
+                                 uint32_t normal_count,
+                                 const FVector2f* uvs,
+                                 uint32_t uv_count,
+                                 const FColor* colors,
+                                 uint32_t color_count,
+                                 const uint32_t* indices,
+                                 uint32_t index_count,
+                                 const VioMeshletMaterialSection* sections = nullptr,
+                                 uint32_t section_count = 0u,
+                                 const FVioMeshletBuildSettings& settings = FVioMeshletBuildSettings{});
+
+struct FVioMultiMaterialSlotMesh {
+    uint32_t material_slot = 0u;
+    uint32_t index_count   = 0u;
+    FVioMeshletMesh mesh;
+};
+
+// Splits a multi-material FVioMeshletMesh by FVioMeshlet::material_index and rebuilds per-slot
+// FVioMeshletGroup descriptors so each material slot retains watertight cluster-group LOD cuts.
+void PartitionMeshletMeshByMaterial(const FVioMeshletMesh& combined,
+                                    std::vector<FVioMultiMaterialSlotMesh>& out_slots);
 
 } // namespace ooo

@@ -32,10 +32,14 @@ public:
     std::shared_ptr<ooo::FVioMeshletMesh> MeshletData;
     std::shared_ptr<ooo::FVioBodySetupData> BodySetup;
     bool bAnyCollidingInstance = false;
+    uint64_t GeometryRevision = 1;
     std::string DdcMeshKey;
+    std::string MeshletDdcKey;
     std::string SourceDiskPath;
 
     UStaticMesh() : RenderData(MakeUnique<FStaticMeshRenderData>()) {}
+
+    void MarkGeometryDirty() { ++GeometryRevision; }
 
     const FStaticMeshRenderData* GetRenderData() const { return RenderData.Get(); }
     FStaticMeshRenderData* GetRenderData() { return RenderData.Get(); }

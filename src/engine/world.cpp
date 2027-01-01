@@ -84,6 +84,63 @@ private:
 struct ConsoleManagerState {
     std::mutex Mutex;
     std::unordered_map<std::string, std::unique_ptr<ConsoleVarImpl>> Vars;
+
+    ConsoleManagerState() {
+        auto regInt = [&](const char* name, int32 val) {
+            std::string k = name ? name : "";
+            for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            Vars[std::move(k)] = std::make_unique<ConsoleVarImpl>(val);
+        };
+        auto regFloat = [&](const char* name, float val) {
+            std::string k = name ? name : "";
+            for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            Vars[std::move(k)] = std::make_unique<ConsoleVarImpl>(val);
+        };
+        // Pre-register all engine & meshlet defaults so FindConsoleVariable never auto-zeros them
+        // and Renderer::Initialize never clobbers caller overrides set prior to initialization.
+        regInt("r.GTAO", 1);
+        regInt("r.VioGI", 1);
+        regInt("r.VioGI.SurfaceCache", 1);
+        regInt("r.Bloom", 1);
+        regInt("r.VioTAA", 1);
+        regInt("r.VolumetricFog", 1);
+        regInt("r.Shadow.Enable", 1);
+        regInt("r.VioMeshlet", 1);
+        regInt("r.VioMeshlet.AutoBuild", 1);
+        regInt("r.VioMeshlet.AutoThresholdTris", 4096);
+        regFloat("r.VioMeshlet.ScreenErrorPx", 1.5f);
+        regInt("r.VioMeshlet.MaxMeshletsPerPass", 12000);
+        regInt("r.VioMeshlet.AsyncWorkers", 2);
+        regInt("r.VioMeshlet.MaxPublicationsPerFrame", 1);
+        regInt("r.VioMeshlet.MaxQueueSize", 64);
+        regFloat("r.Primitive.MinScreenRadiusPx", 6.0f);
+        regInt("r.AutoExposure", 1);
+        regInt("r.VioGI.DynamicSDF", 1);
+        regInt("r.Texture.GpuCompression", 1);
+        regInt("r.DDC.Enable", 1);
+        regInt("r.Streaming.PoolSizeMB", 1024);
+        regInt("r.ClusteredLights", 1);
+        regInt("r.RayTracing", 1);
+        regInt("r.RayTracing.MaxNewBlasPerFrame", 8);
+        regInt("r.RayTracing.MaxNewBlasTrisPerFrame", 120000);
+        regFloat("r.RayTracing.MaxBlasBuildMs", 4.0f);
+        regInt("r.RayTracing.MaxTlasInstances", 256);
+        regFloat("r.RayTracing.MaxBlasDistCm", 18000.0f);
+        regInt("r.RayTracing.Denoise", 1);
+        regInt("r.RayTracing.MultiBounce", 1);
+        regInt("r.RayTracing.ReSTIR", 1);
+        regInt("r.Shadow.Virtual", 1);
+        regInt("r.Shadow.Virtual.MaxPagesPerFrame", 12);
+        regInt("r.GpuDriven.IndirectDraw", 1);
+        regInt("r.VolumetricFog.Froxels", 0);
+        regInt("r.VolumetricClouds", 1);
+        regInt("r.ScreenPercentage", 100);
+        regInt("r.MetalFX", 1);
+        regInt("r.ShaderPrewarmAsync", 1);
+        regInt("r.VioVisBuf", 0);
+        regInt("r.VioGI.SparseBricks", 1);
+        regInt("r.Physics.GpuClothHair", 1);
+    }
 };
 
 static ConsoleManagerState& GetConsoleState() {

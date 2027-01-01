@@ -2288,6 +2288,9 @@ UObject* LoadAssetObject(UClass* ExpectedClass, UObject*, const TCHAR* Name) {
                 std::string err;
                 if (LoadUAssetFile(tmp_path, parsed, true, &err)) {
                     created = MaterializeParsedAsset(parsed, ExpectedClass);
+                    if (auto* sm = Cast<UStaticMesh>(created)) {
+                        TryAttachCookedMeshletFromPakVfs(sm);
+                    }
                 }
                 fs::remove(tmp_path, ec);
             }

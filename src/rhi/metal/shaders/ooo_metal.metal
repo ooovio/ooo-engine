@@ -2317,26 +2317,30 @@ kernel void meshlet_cull_compact_kernel(
             }
         }
 
-        // 2. Watertight Cluster-Group LOD DAG cut (uses shared parent_bound sphere of sibling group!)
+        // 2. Watertight Cluster-Group LOD DAG cut (or forced complete single LOD when cull_flags bit 2 is set)
         if (vis) {
-            float g_err = m.lod_error;
-            float p_err = m.parent_error;
-            float lod_dist = max(length(world_c - frame.camera_pos.xyz) - world_r, 1.0f);
-            if (mparams.group_count > 0u && m.group_id < mparams.group_count) {
-                GpuMeshletGroup grp = groups[m.group_id];
-                float3 gw_c = (draw.model * float4(float3(grp.parent_bound_center), 1.0f)).xyz;
-                float gw_r = grp.parent_bound_radius * max_s;
-                lod_dist = max(length(gw_c - frame.camera_pos.xyz) - gw_r, 1.0f);
-                g_err = grp.group_error;
-                p_err = grp.parent_error;
-            } else if (mparams.object_bound.w > 0.0f && mparams.object_bound.w < 2500.0f) {
-                lod_dist = max(length(mparams.object_bound.xyz - frame.camera_pos.xyz) - mparams.object_bound.w, 1.0f);
+            if ((mparams.cull_flags & 4u) != 0u) {
+                if (uint(m.lod_level) != mparams.pad1) vis = false;
+            } else {
+                float g_err = m.lod_error;
+                float p_err = m.parent_error;
+                float lod_dist = max(length(world_c - frame.camera_pos.xyz) - world_r, 1.0f);
+                if (mparams.group_count > 0u && m.group_id < mparams.group_count) {
+                    GpuMeshletGroup grp = groups[m.group_id];
+                    float3 gw_c = (draw.model * float4(float3(grp.parent_bound_center), 1.0f)).xyz;
+                    float gw_r = grp.parent_bound_radius * max_s;
+                    lod_dist = max(length(gw_c - frame.camera_pos.xyz) - gw_r, 1.0f);
+                    g_err = grp.group_error;
+                    p_err = grp.parent_error;
+                } else if (mparams.object_bound.w > 0.0f && mparams.object_bound.w < 2500.0f) {
+                    lod_dist = max(length(mparams.object_bound.xyz - frame.camera_pos.xyz) - mparams.object_bound.w, 1.0f);
+                }
+                float proj = mparams.lod_params.y;
+                float err_px = (g_err * max_s * proj) / lod_dist;
+                float parent_px = (p_err >= 1e20f) ? 1e30f : ((p_err * max_s * proj) / lod_dist);
+                float thresh = mparams.lod_params.x;
+                if (!(err_px <= thresh && parent_px > thresh)) vis = false;
             }
-            float proj = mparams.lod_params.y;
-            float err_px = (g_err * max_s * proj) / lod_dist;
-            float parent_px = (p_err >= 1e20f) ? 1e30f : ((p_err * max_s * proj) / lod_dist);
-            float thresh = mparams.lod_params.x;
-            if (!(err_px <= thresh && parent_px > thresh)) vis = false;
         }
 
         // 3. Normal-cone backface cull (Issue #71: wired when cull_flags bit 0 is set and det > 0)
@@ -2441,16 +2445,20 @@ kernel void meshlet_cull_compact_kernel(
             }
         }
 
-        // 2. Watertight Screen-space LOD DAG cut
+        // 2. Watertight Screen-space LOD DAG cut (or forced complete single LOD when cull_flags bit 2 is set)
         if (visible) {
-            float lod_dist = (mparams.object_bound.w > 0.0f && mparams.object_bound.w < 2500.0f)
-                ? max(length(mparams.object_bound.xyz - frame.camera_pos.xyz) - mparams.object_bound.w, 1.0f)
-                : max(length(world_c - frame.camera_pos.xyz) - world_r, 1.0f);
-            float proj = mparams.lod_params.y;
-            float err_px = (m.lod_error * max_s * proj) / lod_dist;
-            float parent_px = (m.parent_error >= 1e20f) ? 1e30f : ((m.parent_error * max_s * proj) / lod_dist);
-            float thresh = mparams.lod_params.x;
-            if (!(err_px <= thresh && parent_px > thresh)) visible = false;
+            if ((mparams.cull_flags & 4u) != 0u) {
+                if (uint(m.lod_level) != mparams.pad1) visible = false;
+            } else {
+                float lod_dist = (mparams.object_bound.w > 0.0f && mparams.object_bound.w < 2500.0f)
+                    ? max(length(mparams.object_bound.xyz - frame.camera_pos.xyz) - mparams.object_bound.w, 1.0f)
+                    : max(length(world_c - frame.camera_pos.xyz) - world_r, 1.0f);
+                float proj = mparams.lod_params.y;
+                float err_px = (m.lod_error * max_s * proj) / lod_dist;
+                float parent_px = (m.parent_error >= 1e20f) ? 1e30f : ((m.parent_error * max_s * proj) / lod_dist);
+                float thresh = mparams.lod_params.x;
+                if (!(err_px <= thresh && parent_px > thresh)) visible = false;
+            }
         }
 
         // 3. Normal-cone backface cull (only when single-sided and positive determinant)

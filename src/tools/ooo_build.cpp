@@ -1,5 +1,7 @@
 #include "ooo/builder.h"
+#include "ooo/asset_importer.h"
 #include "ooo/engine_paths.h"
+#include "ue/Engine/Engine.h"
 #include "ooo_engine_abi.h"
 #include "ue/Hash/Blake3.h"
 #include "ooo/pak_vfs.h"
@@ -2229,9 +2231,44 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
         if (!pending_files.empty()) {
             std::vector<IoStoreFileInput> io_inputs;
             io_inputs.reserve(pending_files.size());
+            std::vector<std::pair<std::string, std::string>> cook_inputs;
+            cook_inputs.reserve(pending_files.size());
             for (const auto& pf : pending_files) {
                 io_inputs.push_back({pf.virtual_path, pf.disk_path.string()});
+                cook_inputs.emplace_back(pf.virtual_path, pf.disk_path.string());
             }
+
+            // Issue #103: Prebuild MLT4 meshlet hierarchies during content cook for dense static meshes
+            struct ScopedStageCleanup {
+                fs::path dir;
+                ~ScopedStageCleanup() {
+                    if (!dir.empty()) {
+                        std::error_code rm_ec;
+                        fs::remove_all(dir, rm_ec);
+                    }
+                }
+            };
+            std::error_code tmp_ec;
+            ScopedStageCleanup ml_stage{fs::temp_directory_path(tmp_ec) / ("ooo_pkg_ml_" + Uuid7::New().ToString())};
+            if (!tmp_ec) {
+                uint32_t min_tris = 4096u;
+                if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.AutoThresholdTris"))) {
+                    min_tris = static_cast<uint32_t>(std::max(1024, cv->GetInt()));
+                }
+                std::vector<FCookedMeshletSidecar> sidecars;
+                CookDerivedMeshletsForContentFiles(cook_inputs, ml_stage.dir.string(), sidecars, min_tris);
+                res.cooked_meshlets = sidecars.size();
+                for (const auto& sc : sidecars) {
+                    io_inputs.push_back({sc.virtual_path, sc.disk_path});
+                }
+                if (!sidecars.empty()) {
+                    std::sort(io_inputs.begin(), io_inputs.end(),
+                              [](const IoStoreFileInput& a, const IoStoreFileInput& b) {
+                                  return a.virtual_path < b.virtual_path;
+                              });
+                }
+            }
+
             fs::path utoc_p = content_out / "Content.utoc";
             fs::path ucas_p = content_out / "Content.ucas";
             std::string io_err;

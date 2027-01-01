@@ -1,7 +1,9 @@
 #include "ooo/pak_vfs.h"
+#include "ooo/asset_importer.h"
 #include "ooo/zen_package.h"
 #include "ooo/vio_lz.h"
 #include "ooo/vio_net_replay.h"
+#include "ue/Engine/Engine.h"
 
 #include <zlib.h>
 #include <algorithm>
@@ -1223,6 +1225,40 @@ bool PakVFS::CookDirectoryToIoStore(const std::string& src_dir,
               [](const IoStoreFileInput& a, const IoStoreFileInput& b) {
                   return a.virtual_path < b.virtual_path;
               });
+
+    // Issue #103: Prebuild MLT4 meshlet hierarchies during content cook for dense static meshes
+    struct ScopedTempDirCleanup {
+        fs::path dir;
+        ~ScopedTempDirCleanup() {
+            if (!dir.empty()) {
+                std::error_code rm_ec;
+                fs::remove_all(dir, rm_ec);
+            }
+        }
+    };
+    std::error_code tmp_ec;
+    ScopedTempDirCleanup ml_stage{fs::temp_directory_path(tmp_ec) / ("ooo_cook_ml_" + Uuid7::New().ToString())};
+    if (!tmp_ec) {
+        std::vector<std::pair<std::string, std::string>> cook_inputs;
+        cook_inputs.reserve(files.size());
+        for (const auto& f : files) cook_inputs.emplace_back(f.virtual_path, f.disk_path);
+        uint32_t min_tris = 4096u;
+        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.AutoThresholdTris"))) {
+            min_tris = static_cast<uint32_t>(std::max(1024, cv->GetInt()));
+        }
+        std::vector<FCookedMeshletSidecar> sidecars;
+        CookDerivedMeshletsForContentFiles(cook_inputs, ml_stage.dir.string(), sidecars, min_tris);
+        for (const auto& sc : sidecars) {
+            files.push_back({sc.virtual_path, sc.disk_path});
+        }
+        if (!sidecars.empty()) {
+            std::sort(files.begin(), files.end(),
+                      [](const IoStoreFileInput& a, const IoStoreFileInput& b) {
+                          return a.virtual_path < b.virtual_path;
+                      });
+        }
+    }
+
     if (out_file_count) *out_file_count = files.size();
     return WriteIoStoreArchiveFromFiles(out_utoc_path, files, compression_method, 65536u, nullptr, out_err);
 }

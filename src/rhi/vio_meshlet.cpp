@@ -1,4 +1,5 @@
 #include "ooo/vio_meshlet.h"
+#include "ue/Hash/Blake3.h"
 
 #include <cstring>
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
@@ -199,8 +201,10 @@ uint32_t BuildMeshletsIntoPool(FVioMeshletMesh& out,
                                float lod_error,
                                float parent_error,
                                uint16_t material_index,
-                               uint32_t base_group_id) {
+                               uint32_t base_group_id,
+                               const std::atomic<bool>* cancel_flag = nullptr) {
     if (!indices || vertex_count == 0 || index_count < 3) return 0;
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) return 0;
 
     max_verts = std::clamp(max_verts, 3u, 256u);
     max_tris  = std::max(max_tris, 1u);
@@ -332,6 +336,9 @@ uint32_t BuildMeshletsIntoPool(FVioMeshletMesh& out,
     };
 
     while (emitted_total < tri_count) {
+        if (cancel_flag && (meshlets_created & 3u) == 0u && cancel_flag->load(std::memory_order_acquire)) {
+            return 0u;
+        }
         while (morton_cursor < tri_count && tri_emitted[morton_order[morton_cursor]]) {
             ++morton_cursor;
         }
@@ -445,7 +452,7 @@ struct Quadric {
           - q01 * (q01 * q22 - q12 * q02)
           + q02 * (q01 * q12 - q11 * q02);
         const double trace = q00 + q11 + q22;
-        if (std::fabs(det) <= 1e-6 * std::max(1.0, trace * trace * trace)) {
+        if (trace <= 1e-12 || std::fabs(det) <= 1e-6 * trace * trace * trace) {
             return false;
         }
         const double inv_det = 1.0 / det;
@@ -559,6 +566,8 @@ bool SimplifyVoxelQuadric(const SimplifiedLevel& src, float cell_size, Simplifie
         float b_sum = 0.f;
         float a_sum = 0.f;
         uint32_t count = 0;
+        Vec3f boundary_pos_sum{0.f, 0.f, 0.f};
+        uint32_t boundary_count = 0;
         Vec3f cell_min{std::numeric_limits<float>::max(),
                        std::numeric_limits<float>::max(),
                        std::numeric_limits<float>::max()};
@@ -566,6 +575,70 @@ bool SimplifyVoxelQuadric(const SimplifiedLevel& src, float cell_size, Simplifie
                        -std::numeric_limits<float>::max(),
                        -std::numeric_limits<float>::max()};
     };
+
+    // Detect open boundary edges (count == 1) in a flat open-addressed table so Garland-Heckbert
+    // boundary constraint planes preserve exact silhouette edges across all simplified LODs.
+    const size_t tri_count = src.indices.size() / 3;
+    size_t edge_cap = 16u;
+    const size_t edge_min_cap = std::max<size_t>(16u, tri_count * 4u);
+    while (edge_cap < edge_min_cap) edge_cap <<= 1u;
+    const size_t edge_mask = edge_cap - 1u;
+    constexpr uint64_t kEmptyEdge = 0xFFFFFFFFFFFFFFFFULL;
+    std::vector<uint64_t> edge_keys(edge_cap, kEmptyEdge);
+    std::vector<uint32_t> edge_counts(edge_cap, 0u);
+
+    auto packEdge = [](uint32_t a, uint32_t b) -> uint64_t {
+        const uint32_t lo = (a < b) ? a : b;
+        const uint32_t hi = (a < b) ? b : a;
+        return (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+    };
+    auto hashEdge = [edge_mask](uint64_t k) -> size_t {
+        k ^= (k >> 33);
+        k *= 0xFF51AFD7ED558CCDULL;
+        k ^= (k >> 33);
+        return static_cast<size_t>(k) & edge_mask;
+    };
+    auto insertEdge = [&](uint32_t a, uint32_t b) {
+        if (a == b) return;
+        const uint64_t k = packEdge(a, b);
+        size_t slot = hashEdge(k);
+        while (edge_keys[slot] != kEmptyEdge && edge_keys[slot] != k) {
+            slot = (slot + 1u) & edge_mask;
+        }
+        edge_keys[slot] = k;
+        edge_counts[slot]++;
+    };
+    auto isBoundaryEdge = [&](uint32_t a, uint32_t b) -> bool {
+        if (a == b) return false;
+        const uint64_t k = packEdge(a, b);
+        size_t slot = hashEdge(k);
+        while (edge_keys[slot] != kEmptyEdge) {
+            if (edge_keys[slot] == k) return edge_counts[slot] == 1u;
+            slot = (slot + 1u) & edge_mask;
+        }
+        return false;
+    };
+
+    for (size_t t = 0; t < tri_count; ++t) {
+        const uint32_t i0 = src.indices[t * 3 + 0];
+        const uint32_t i1 = src.indices[t * 3 + 1];
+        const uint32_t i2 = src.indices[t * 3 + 2];
+        if (i0 >= src.positions.size() || i1 >= src.positions.size() || i2 >= src.positions.size()) continue;
+        insertEdge(i0, i1);
+        insertEdge(i1, i2);
+        insertEdge(i2, i0);
+    }
+
+    std::vector<uint8_t> is_boundary_vert(src.positions.size(), 0u);
+    for (size_t t = 0; t < tri_count; ++t) {
+        const uint32_t i0 = src.indices[t * 3 + 0];
+        const uint32_t i1 = src.indices[t * 3 + 1];
+        const uint32_t i2 = src.indices[t * 3 + 2];
+        if (i0 >= src.positions.size() || i1 >= src.positions.size() || i2 >= src.positions.size()) continue;
+        if (isBoundaryEdge(i0, i1)) { is_boundary_vert[i0] = 1u; is_boundary_vert[i1] = 1u; }
+        if (isBoundaryEdge(i1, i2)) { is_boundary_vert[i1] = 1u; is_boundary_vert[i2] = 1u; }
+        if (isBoundaryEdge(i2, i0)) { is_boundary_vert[i2] = 1u; is_boundary_vert[i0] = 1u; }
+    }
 
     std::unordered_map<VoxelKey, uint32_t, VoxelKeyHash> cell_map;
     cell_map.reserve(src.positions.size());
@@ -608,12 +681,15 @@ bool SimplifyVoxelQuadric(const SimplifiedLevel& src, float cell_size, Simplifie
             c.r_sum += 255.f; c.g_sum += 255.f; c.b_sum += 255.f; c.a_sum += 255.f;
         }
         c.count++;
+        if (is_boundary_vert[i] != 0u) {
+            c.boundary_pos_sum += p;
+            c.boundary_count++;
+        }
         c.cell_min.x = std::min(c.cell_min.x, p.x); c.cell_min.y = std::min(c.cell_min.y, p.y); c.cell_min.z = std::min(c.cell_min.z, p.z);
         c.cell_max.x = std::max(c.cell_max.x, p.x); c.cell_max.y = std::max(c.cell_max.y, p.y); c.cell_max.z = std::max(c.cell_max.z, p.z);
     }
 
-    // Accumulate area-weighted triangle plane quadrics into each incident voxel cell
-    const size_t tri_count = src.indices.size() / 3;
+    // Accumulate area-weighted triangle plane quadrics + open boundary constraint planes
     for (size_t t = 0; t < tri_count; ++t) {
         const uint32_t i0 = src.indices[t * 3 + 0];
         const uint32_t i1 = src.indices[t * 3 + 1];
@@ -636,6 +712,27 @@ bool SimplifyVoxelQuadric(const SimplifiedLevel& src, float cell_size, Simplifie
         cells[c0].q.AddPlane(nx, ny, nz, d, area);
         if (c1 != c0) cells[c1].q.AddPlane(nx, ny, nz, d, area);
         if (c2 != c0 && c2 != c1) cells[c2].q.AddPlane(nx, ny, nz, d, area);
+
+        const uint32_t e_pairs[3][2] = {{i0, i1}, {i1, i2}, {i2, i0}};
+        const Vec3f fn(static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz));
+        for (int ei = 0; ei < 3; ++ei) {
+            const uint32_t ea = e_pairs[ei][0], eb = e_pairs[ei][1];
+            if (!isBoundaryEdge(ea, eb)) continue;
+            const Vec3f pa(src.positions[ea]);
+            const Vec3f pb(src.positions[eb]);
+            const Vec3f bcr = Cross3(pb - pa, fn);
+            const float blen = Len3(bcr);
+            if (blen <= 1e-8f) continue;
+            const double bnx = static_cast<double>(bcr.x) / static_cast<double>(blen);
+            const double bny = static_cast<double>(bcr.y) / static_cast<double>(blen);
+            const double bnz = static_cast<double>(bcr.z) / static_cast<double>(blen);
+            const double bd  = -(bnx * pa.x + bny * pa.y + bnz * pa.z);
+            const double bw  = 2.0 * area;
+            const uint32_t ca = vert_to_cell[ea];
+            const uint32_t cb = vert_to_cell[eb];
+            cells[ca].q.AddPlane(bnx, bny, bnz, bd, bw);
+            if (cb != ca) cells[cb].q.AddPlane(bnx, bny, bnz, bd, bw);
+        }
     }
 
     // Solve optimal representative vertex per voxel cell
@@ -648,18 +745,21 @@ bool SimplifyVoxelQuadric(const SimplifiedLevel& src, float cell_size, Simplifie
         const CellAccum& c = cells[ci];
         const float inv_n = 1.f / static_cast<float>(std::max(1u, c.count));
         Vec3f avg_p = c.pos_sum * inv_n;
+        Vec3f fallback_p = (c.boundary_count > 0u)
+            ? (c.boundary_pos_sum * (1.f / static_cast<float>(c.boundary_count)))
+            : avg_p;
 
-        Vec3f opt_p = avg_p;
+        Vec3f opt_p = fallback_p;
         if (c.q.SolveOptimal(opt_p)) {
             // Keep optimal QEM position bounded inside padded cell extent to prevent spikes
             const float pad = cell_size * 0.5f;
             if (opt_p.x < c.cell_min.x - pad || opt_p.x > c.cell_max.x + pad ||
                 opt_p.y < c.cell_min.y - pad || opt_p.y > c.cell_max.y + pad ||
                 opt_p.z < c.cell_min.z - pad || opt_p.z > c.cell_max.z + pad) {
-                opt_p = avg_p;
+                opt_p = fallback_p;
             }
         } else {
-            opt_p = avg_p;
+            opt_p = fallback_p;
         }
         cell_pos[ci] = FVector3f(opt_p.x, opt_p.y, opt_p.z);
 
@@ -826,7 +926,8 @@ void BuildMeshletLodHierarchy(const FVector3f* positions,
                               uint32_t index_count,
                               FVioMeshletMesh& out,
                               uint32_t max_lods,
-                              const FColor* colors) {
+                              const FColor* colors,
+                              const std::atomic<bool>* cancel_flag) {
     out.meshlets.clear();
     out.groups.clear();
     out.meshlet_vertices.clear();
@@ -841,6 +942,10 @@ void BuildMeshletLodHierarchy(const FVector3f* positions,
     }
 
     if (!positions || !indices || vertex_count == 0 || index_count < 3) {
+        out.lod_count = 1;
+        return;
+    }
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
         out.lod_count = 1;
         return;
     }
@@ -879,6 +984,10 @@ void BuildMeshletLodHierarchy(const FVector3f* positions,
 
     float cumulative_error = 0.f;
     for (uint32_t lod = 1; lod < max_lods; ++lod) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            out = FVioMeshletMesh{};
+            return;
+        }
         const SimplifiedLevel& prev = levels.back();
         const size_t prev_tris = prev.indices.size() / 3;
         if (prev_tris <= 12) break;
@@ -919,6 +1028,10 @@ void BuildMeshletLodHierarchy(const FVector3f* positions,
     out.lod_count = actual_lods;
 
     for (uint32_t lod = 0; lod < actual_lods; ++lod) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            out = FVioMeshletMesh{};
+            return;
+        }
         const SimplifiedLevel& lv = levels[lod];
         const float lod_err    = level_errors[lod];
         const float parent_err = (lod + 1u < actual_lods) ? level_errors[lod + 1u] : 1e30f;
@@ -943,7 +1056,12 @@ void BuildMeshletLodHierarchy(const FVector3f* positions,
             lod_err,
             parent_err,
             0u,
-            base_group_idx);
+            base_group_idx,
+            cancel_flag);
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            out = FVioMeshletMesh{};
+            return;
+        }
 
         // Partition this LOD's Morton-ordered meshlets into spatial cluster groups of 4-8 siblings
         // sharing a tight parent bounding sphere and strictly monotonic LOD error interval.
@@ -1090,8 +1208,13 @@ void CullMeshlets(const FVioMeshletMesh& mesh,
 bool SerializeMeshletMesh(const FVioMeshletMesh& in, std::vector<uint8_t>& out_blob) {
     out_blob.clear();
     if (in.meshlets.empty() || in.lod_positions.empty()) return false;
-    const uint32_t hdr[10] = {
-        0x4D4C5433u, // "MLT3" (includes FVioMeshletGroup hierarchy)
+    const FVioMeshletBuildSettings def_settings{};
+    const uint32_t hdr[14] = {
+        kVioMeshletFormatMagic,   // "MLT4" (invalidates legacy "MLT3" prefix-keyed entries)
+        kVioMeshletFormatVersion, // 4
+        def_settings.max_verts,
+        def_settings.max_tris,
+        def_settings.group_size,
         in.lod_count,
         static_cast<uint32_t>(in.meshlets.size()),
         static_cast<uint32_t>(in.meshlet_vertices.size()),
@@ -1102,15 +1225,17 @@ bool SerializeMeshletMesh(const FVioMeshletMesh& in, std::vector<uint8_t>& out_b
         static_cast<uint32_t>(in.lod_colors.size()),
         static_cast<uint32_t>(in.groups.size()),
     };
-    const size_t total = sizeof(hdr)
-        + in.meshlets.size() * sizeof(FVioMeshlet)
-        + in.meshlet_vertices.size() * sizeof(uint32_t)
-        + in.meshlet_triangles.size() * sizeof(uint8_t)
-        + in.lod_positions.size() * sizeof(FVector3f)
-        + in.lod_normals.size() * sizeof(FVector3f)
-        + in.lod_uvs.size() * sizeof(FVector2f)
-        + in.lod_colors.size() * sizeof(FColor)
-        + in.groups.size() * sizeof(FVioMeshletGroup);
+    const uint64_t total64 = static_cast<uint64_t>(sizeof(hdr))
+        + static_cast<uint64_t>(in.meshlets.size()) * sizeof(FVioMeshlet)
+        + static_cast<uint64_t>(in.meshlet_vertices.size()) * sizeof(uint32_t)
+        + static_cast<uint64_t>(in.meshlet_triangles.size()) * sizeof(uint8_t)
+        + static_cast<uint64_t>(in.lod_positions.size()) * sizeof(FVector3f)
+        + static_cast<uint64_t>(in.lod_normals.size()) * sizeof(FVector3f)
+        + static_cast<uint64_t>(in.lod_uvs.size()) * sizeof(FVector2f)
+        + static_cast<uint64_t>(in.lod_colors.size()) * sizeof(FColor)
+        + static_cast<uint64_t>(in.groups.size()) * sizeof(FVioMeshletGroup);
+    if (total64 > (512ULL * 1024ULL * 1024ULL)) return false;
+    const size_t total = static_cast<size_t>(total64);
     out_blob.resize(total);
     size_t off = 0;
     auto push = [&](const void* ptr, size_t bytes) {
@@ -1132,31 +1257,34 @@ bool SerializeMeshletMesh(const FVioMeshletMesh& in, std::vector<uint8_t>& out_b
 }
 
 bool DeserializeMeshletMesh(const uint8_t* data, size_t size, FVioMeshletMesh& out) {
-    if (!data || size < 10u * sizeof(uint32_t)) return false;
-    uint32_t hdr[10]{};
+    if (!data || size < 14u * sizeof(uint32_t)) return false;
+    uint32_t hdr[14]{};
     std::memcpy(hdr, data, sizeof(hdr));
-    if (hdr[0] != 0x4D4C5433u || hdr[2] == 0u || hdr[5] == 0u) return false;
-    const size_t expected = sizeof(hdr)
-        + static_cast<size_t>(hdr[2]) * sizeof(FVioMeshlet)
-        + static_cast<size_t>(hdr[3]) * sizeof(uint32_t)
-        + static_cast<size_t>(hdr[4]) * sizeof(uint8_t)
-        + static_cast<size_t>(hdr[5]) * sizeof(FVector3f)
-        + static_cast<size_t>(hdr[6]) * sizeof(FVector3f)
-        + static_cast<size_t>(hdr[7]) * sizeof(FVector2f)
-        + static_cast<size_t>(hdr[8]) * sizeof(FColor)
-        + static_cast<size_t>(hdr[9]) * sizeof(FVioMeshletGroup);
-    if (expected != size) return false;
+    if (hdr[0] != kVioMeshletFormatMagic || hdr[1] != kVioMeshletFormatVersion ||
+        hdr[6] == 0u || hdr[9] == 0u) {
+        return false;
+    }
+    const uint64_t expected64 = static_cast<uint64_t>(sizeof(hdr))
+        + static_cast<uint64_t>(hdr[6]) * sizeof(FVioMeshlet)
+        + static_cast<uint64_t>(hdr[7]) * sizeof(uint32_t)
+        + static_cast<uint64_t>(hdr[8]) * sizeof(uint8_t)
+        + static_cast<uint64_t>(hdr[9]) * sizeof(FVector3f)
+        + static_cast<uint64_t>(hdr[10]) * sizeof(FVector3f)
+        + static_cast<uint64_t>(hdr[11]) * sizeof(FVector2f)
+        + static_cast<uint64_t>(hdr[12]) * sizeof(FColor)
+        + static_cast<uint64_t>(hdr[13]) * sizeof(FVioMeshletGroup);
+    if (expected64 != static_cast<uint64_t>(size)) return false;
 
-    out = FVioMeshletMesh{};
-    out.lod_count = std::max(1u, hdr[1]);
-    out.meshlets.resize(hdr[2]);
-    out.meshlet_vertices.resize(hdr[3]);
-    out.meshlet_triangles.resize(hdr[4]);
-    out.lod_positions.resize(hdr[5]);
-    out.lod_normals.resize(hdr[6]);
-    out.lod_uvs.resize(hdr[7]);
-    out.lod_colors.resize(hdr[8]);
-    out.groups.resize(hdr[9]);
+    FVioMeshletMesh tmp{};
+    tmp.lod_count = std::max(1u, hdr[5]);
+    tmp.meshlets.resize(hdr[6]);
+    tmp.meshlet_vertices.resize(hdr[7]);
+    tmp.meshlet_triangles.resize(hdr[8]);
+    tmp.lod_positions.resize(hdr[9]);
+    tmp.lod_normals.resize(hdr[10]);
+    tmp.lod_uvs.resize(hdr[11]);
+    tmp.lod_colors.resize(hdr[12]);
+    tmp.groups.resize(hdr[13]);
     size_t off = sizeof(hdr);
     auto pull = [&](void* ptr, size_t bytes) {
         if (bytes > 0) {
@@ -1164,15 +1292,29 @@ bool DeserializeMeshletMesh(const uint8_t* data, size_t size, FVioMeshletMesh& o
             off += bytes;
         }
     };
-    pull(out.meshlets.data(), out.meshlets.size() * sizeof(FVioMeshlet));
-    pull(out.meshlet_vertices.data(), out.meshlet_vertices.size() * sizeof(uint32_t));
-    pull(out.meshlet_triangles.data(), out.meshlet_triangles.size() * sizeof(uint8_t));
-    pull(out.lod_positions.data(), out.lod_positions.size() * sizeof(FVector3f));
-    pull(out.lod_normals.data(), out.lod_normals.size() * sizeof(FVector3f));
-    pull(out.lod_uvs.data(), out.lod_uvs.size() * sizeof(FVector2f));
-    pull(out.lod_colors.data(), out.lod_colors.size() * sizeof(FColor));
-    pull(out.groups.data(), out.groups.size() * sizeof(FVioMeshletGroup));
-    return off == size;
+    pull(tmp.meshlets.data(), tmp.meshlets.size() * sizeof(FVioMeshlet));
+    pull(tmp.meshlet_vertices.data(), tmp.meshlet_vertices.size() * sizeof(uint32_t));
+    pull(tmp.meshlet_triangles.data(), tmp.meshlet_triangles.size() * sizeof(uint8_t));
+    pull(tmp.lod_positions.data(), tmp.lod_positions.size() * sizeof(FVector3f));
+    pull(tmp.lod_normals.data(), tmp.lod_normals.size() * sizeof(FVector3f));
+    pull(tmp.lod_uvs.data(), tmp.lod_uvs.size() * sizeof(FVector2f));
+    pull(tmp.lod_colors.data(), tmp.lod_colors.size() * sizeof(FColor));
+    pull(tmp.groups.data(), tmp.groups.size() * sizeof(FVioMeshletGroup));
+    if (off != size) return false;
+
+    // Validate index ranges so a malformed/corrupt entry cannot cause out-of-bounds GPU reads
+    const size_t mv_sz = tmp.meshlet_vertices.size();
+    const size_t mt_sz = tmp.meshlet_triangles.size();
+    const size_t ml_sz = tmp.meshlets.size();
+    for (const FVioMeshlet& m : tmp.meshlets) {
+        if (static_cast<uint64_t>(m.vertex_offset) + static_cast<uint64_t>(m.vertex_count) > mv_sz) return false;
+        if (static_cast<uint64_t>(m.triangle_offset) + static_cast<uint64_t>(m.triangle_count) * 3ULL > mt_sz) return false;
+    }
+    for (const FVioMeshletGroup& g : tmp.groups) {
+        if (static_cast<uint64_t>(g.first_meshlet) + static_cast<uint64_t>(g.meshlet_count) > ml_sz) return false;
+    }
+    out = std::move(tmp);
+    return true;
 }
 
 namespace {
@@ -1494,13 +1636,17 @@ VioMeshletHierarchy BuildMultiMaterialMeshletLodHierarchy(
     const std::vector<GpuVertex>& vertices,
     const std::vector<uint32_t>& indices,
     const std::vector<VioMeshletMaterialSection>& sections,
-    uint32_t max_lod_levels) {
+    uint32_t max_lod_levels,
+    const std::atomic<bool>* cancel_flag) {
     VioMeshletHierarchy out;
     out.lod_count = 1u;
 
     if (vertices.empty() || indices.size() < 3u) {
         out.sections = sections;
         out.material_section_count = static_cast<uint32_t>(sections.size());
+        return out;
+    }
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
         return out;
     }
 
@@ -1699,6 +1845,9 @@ VioMeshletHierarchy BuildMultiMaterialMeshletLodHierarchy(
 
     float cumulative_error = 0.f;
     for (uint32_t lod = 1; lod < max_lod_levels; ++lod) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            return VioMeshletHierarchy{};
+        }
         const MultiMatLevel& prev = levels.back();
         const size_t prev_tris = prev.tri_materials.size();
         if (prev_tris <= 4u) break;
@@ -1739,6 +1888,9 @@ VioMeshletHierarchy BuildMultiMaterialMeshletLodHierarchy(
 
     // Build per-LOD, per-material-slot meshlets and populate both CPU VioMeshlet and GPU FVioMeshletMesh
     for (uint32_t lod = 0; lod < actual_lods; ++lod) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            return VioMeshletHierarchy{};
+        }
         const MultiMatLevel& lv = levels[lod];
         const float lod_err     = level_errors[lod];
         const float parent_err  = (lod + 1u < actual_lods) ? level_errors[lod + 1u] : 1e30f;
@@ -1778,7 +1930,11 @@ VioMeshletHierarchy BuildMultiMaterialMeshletLodHierarchy(
                 lod_err,
                 parent_err,
                 static_cast<uint16_t>(mat_slot & 0xFFFFu),
-                base_group_idx);
+                base_group_idx,
+                cancel_flag);
+            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+                return VioMeshletHierarchy{};
+            }
 
             constexpr uint32_t kGroupSize = 6u;
             for (uint32_t off = 0u; off < created; off += kGroupSize) {
@@ -1857,6 +2013,178 @@ VioMeshletHierarchy BuildMultiMaterialMeshletLodHierarchy(
     out.lod_uvs           = out.gpu_mesh.lod_uvs;
     out.lod_colors        = out.gpu_mesh.lod_colors;
     return out;
+}
+
+std::string ComputeMeshletDdcKey(const char* domain,
+                                 const FVector3f* positions,
+                                 uint32_t vertex_count,
+                                 const FVector3f* normals,
+                                 uint32_t normal_count,
+                                 const FVector2f* uvs,
+                                 uint32_t uv_count,
+                                 const FColor* colors,
+                                 uint32_t color_count,
+                                 const uint32_t* indices,
+                                 uint32_t index_count,
+                                 const VioMeshletMaterialSection* sections,
+                                 uint32_t section_count,
+                                 const FVioMeshletBuildSettings& settings) {
+    OooBlake3Hasher h;
+    ooo_blake3_init(&h);
+
+    auto feedU32 = [&](uint32_t v) {
+        ooo_blake3_update(&h, &v, sizeof(v));
+    };
+
+    if (domain && *domain) {
+        ooo_blake3_update(&h, domain, std::strlen(domain));
+    }
+    const uint8_t sep = 0x1Fu;
+    ooo_blake3_update(&h, &sep, 1u);
+
+    // Build settings & format version
+    feedU32(settings.format_version);
+    feedU32(settings.max_lods);
+    feedU32(settings.max_verts);
+    feedU32(settings.max_tris);
+    feedU32(settings.group_size);
+
+    const uint32_t eff_nrm_cnt = (normals && normal_count > 0u) ? normal_count : 0u;
+    const uint32_t eff_uv_cnt  = (uvs && uv_count > 0u) ? uv_count : 0u;
+    const uint32_t eff_col_cnt = (colors && color_count > 0u) ? color_count : 0u;
+    const uint32_t eff_sec_cnt = (sections && section_count > 0u) ? section_count : 0u;
+    const uint32_t stream_flags =
+        (eff_nrm_cnt > 0u ? 1u : 0u) |
+        (eff_uv_cnt  > 0u ? 2u : 0u) |
+        (eff_col_cnt > 0u ? 4u : 0u) |
+        (eff_sec_cnt > 0u ? 8u : 0u);
+
+    feedU32(vertex_count);
+    feedU32(index_count);
+    feedU32(stream_flags);
+
+    // Complete position stream (never prefix-truncated!)
+    if (positions && vertex_count > 0u) {
+        ooo_blake3_update(&h, positions, static_cast<size_t>(vertex_count) * sizeof(FVector3f));
+    }
+    // Complete index stream in exact order
+    if (indices && index_count > 0u) {
+        ooo_blake3_update(&h, indices, static_cast<size_t>(index_count) * sizeof(uint32_t));
+    }
+    // Complete normal stream
+    feedU32(eff_nrm_cnt);
+    if (eff_nrm_cnt > 0u) {
+        ooo_blake3_update(&h, normals, static_cast<size_t>(eff_nrm_cnt) * sizeof(FVector3f));
+    }
+    // Complete UV stream
+    feedU32(eff_uv_cnt);
+    if (eff_uv_cnt > 0u) {
+        ooo_blake3_update(&h, uvs, static_cast<size_t>(eff_uv_cnt) * sizeof(FVector2f));
+    }
+    // Complete vertex color stream
+    feedU32(eff_col_cnt);
+    if (eff_col_cnt > 0u) {
+        ooo_blake3_update(&h, colors, static_cast<size_t>(eff_col_cnt) * sizeof(FColor));
+    }
+    // Complete material section layout
+    feedU32(eff_sec_cnt);
+    for (uint32_t si = 0u; si < eff_sec_cnt; ++si) {
+        feedU32(sections[si].material_slot);
+        feedU32(sections[si].first_index);
+        feedU32(sections[si].index_count);
+    }
+
+    uint8_t digest[32];
+    ooo_blake3_finalize(&h, digest, 32);
+    return FBlake3Hash(digest).ToHexStd();
+}
+
+void PartitionMeshletMeshByMaterial(const FVioMeshletMesh& combined,
+                                    std::vector<FVioMultiMaterialSlotMesh>& out_slots) {
+    out_slots.clear();
+    if (combined.meshlets.empty()) return;
+
+    std::map<uint32_t, std::vector<uint32_t>> by_slot;
+    for (uint32_t mi = 0u; mi < static_cast<uint32_t>(combined.meshlets.size()); ++mi) {
+        by_slot[static_cast<uint32_t>(combined.meshlets[mi].material_index)].push_back(mi);
+    }
+
+    out_slots.reserve(by_slot.size());
+    for (auto& [slot_idx, slot_indices] : by_slot) {
+        std::stable_sort(slot_indices.begin(), slot_indices.end(),
+                         [&](uint32_t a, uint32_t b) {
+                             return combined.meshlets[a].lod_level < combined.meshlets[b].lod_level;
+                         });
+
+        std::vector<FVioMeshlet> slot_mls;
+        slot_mls.reserve(slot_indices.size());
+        uint32_t slot_lod0_tris = 0u;
+        uint32_t slot_all_tris  = 0u;
+        for (uint32_t mi : slot_indices) {
+            const FVioMeshlet& ml = combined.meshlets[mi];
+            slot_all_tris += ml.triangle_count;
+            if (ml.lod_level == 0u) slot_lod0_tris += ml.triangle_count;
+            slot_mls.push_back(ml);
+        }
+
+        FVioMultiMaterialSlotMesh entry;
+        entry.material_slot = slot_idx;
+        entry.index_count   = (slot_lod0_tris > 0u ? slot_lod0_tris : slot_all_tris) * 3u;
+        entry.mesh.lod_positions     = combined.lod_positions;
+        entry.mesh.lod_normals       = combined.lod_normals;
+        entry.mesh.lod_uvs           = combined.lod_uvs;
+        entry.mesh.lod_colors        = combined.lod_colors;
+        entry.mesh.meshlet_vertices  = combined.meshlet_vertices;
+        entry.mesh.meshlet_triangles = combined.meshlet_triangles;
+        entry.mesh.meshlets          = std::move(slot_mls);
+        entry.mesh.lod_count         = std::max(1u, combined.lod_count);
+
+        // Rebuild per-slot watertight cluster groups (6 siblings per group within each LOD)
+        constexpr uint32_t kGroupSize = 6u;
+        const uint32_t total_m = static_cast<uint32_t>(entry.mesh.meshlets.size());
+        uint32_t i = 0u;
+        while (i < total_m) {
+            const uint16_t lod = entry.mesh.meshlets[i].lod_level;
+            uint32_t lod_end = i;
+            while (lod_end < total_m && entry.mesh.meshlets[lod_end].lod_level == lod) {
+                ++lod_end;
+            }
+            const float lod_err    = entry.mesh.meshlets[i].lod_error;
+            const float parent_err = entry.mesh.meshlets[i].parent_error;
+            for (uint32_t off = i; off < lod_end; off += kGroupSize) {
+                const uint32_t gcnt = std::min(kGroupSize, lod_end - off);
+                const uint32_t gidx = static_cast<uint32_t>(entry.mesh.groups.size());
+                Vec3f gcenter(0.f, 0.f, 0.f);
+                for (uint32_t k = 0u; k < gcnt; ++k) {
+                    const FVioMeshlet& cm = entry.mesh.meshlets[off + k];
+                    gcenter.x += cm.bound_center[0];
+                    gcenter.y += cm.bound_center[1];
+                    gcenter.z += cm.bound_center[2];
+                }
+                gcenter = gcenter * (1.f / static_cast<float>(std::max(1u, gcnt)));
+                float grad = 0.f;
+                for (uint32_t k = 0u; k < gcnt; ++k) {
+                    FVioMeshlet& cm = entry.mesh.meshlets[off + k];
+                    cm.group_id = gidx;
+                    Vec3f c(cm.bound_center[0], cm.bound_center[1], cm.bound_center[2]);
+                    grad = std::max(grad, Len3(c - gcenter) + cm.bound_radius);
+                }
+                FVioMeshletGroup grp{};
+                grp.parent_bound_center[0] = gcenter.x;
+                grp.parent_bound_center[1] = gcenter.y;
+                grp.parent_bound_center[2] = gcenter.z;
+                grp.parent_bound_radius    = grad;
+                grp.group_error            = lod_err;
+                grp.parent_error           = parent_err;
+                grp.first_meshlet          = off;
+                grp.meshlet_count          = gcnt;
+                entry.mesh.groups.push_back(grp);
+            }
+            i = lod_end;
+        }
+
+        out_slots.push_back(std::move(entry));
+    }
 }
 
 } // namespace ooo

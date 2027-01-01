@@ -619,6 +619,7 @@ bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
         return false;
     }
 
+    if (renderer_) renderer_->CancelPendingMeshletJobs();
     snapshots_.clear();
     cloth_sims_.clear();
     actor_custom_shaders_.clear();
@@ -1321,6 +1322,7 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
 
     // 4. world_reset
     if (tool_name == "world_reset") {
+        if (renderer_) renderer_->CancelPendingMeshletJobs();
         snapshots_.clear();
         cloth_sims_.clear();
         vehicle_sims_.clear();
@@ -3830,6 +3832,7 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         std::vector<double> gpu_ms_list;
         cpu_ms_list.reserve(static_cast<size_t>(frames));
         gpu_ms_list.reserve(static_cast<size_t>(frames));
+        const uint64_t seq_start = (renderer_->Device() ? renderer_->Device()->SubmittedFrameSequence() : 0u) + 1u;
         FrameMetrics last{};
         for (int i = 0; i < frames; ++i) {
             FrameMetrics fm{};
@@ -3840,22 +3843,35 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
             gpu_ms_list.push_back(fm.gpu_ms);
             last = fm;
         }
+        const uint64_t seq_end = renderer_->Device() ? renderer_->Device()->SubmittedFrameSequence() : 0u;
+        if (renderer_->Device() && seq_end >= seq_start) {
+            std::vector<double> hw_gpu_ms;
+            if (renderer_->Device()->CollectCompletedGpuFrameTimes(seq_start, seq_end, hw_gpu_ms) &&
+                !hw_gpu_ms.empty()) {
+                gpu_ms_list = std::move(hw_gpu_ms);
+            }
+        }
         last_metrics_ = last;
 
-        auto statsOf = [](std::vector<double>& v, double& out_avg, double& out_min, double& out_p95) {
-            if (v.empty()) { out_avg = out_min = out_p95 = 0.0; return; }
+        auto statsOf = [](std::vector<double>& v, double& out_avg, double& out_min,
+                          double& out_p95, double& out_p99, double& out_max) {
+            if (v.empty()) { out_avg = out_min = out_p95 = out_p99 = out_max = 0.0; return; }
             std::sort(v.begin(), v.end());
             double sum = 0.0;
             for (double x : v) sum += x;
             out_avg = sum / static_cast<double>(v.size());
             out_min = v.front();
-            size_t p95_i = std::min(v.size() - 1, static_cast<size_t>(v.size() * 95 / 100));
+            out_max = v.back();
+            const size_t n = v.size();
+            const size_t p95_i = std::min(n - 1u, static_cast<size_t>(std::max<double>(1.0, std::ceil(0.95 * static_cast<double>(n))) - 1.0));
+            const size_t p99_i = std::min(n - 1u, static_cast<size_t>(std::max<double>(1.0, std::ceil(0.99 * static_cast<double>(n))) - 1.0));
             out_p95 = v[p95_i];
+            out_p99 = v[p99_i];
         };
-        double avg_cpu = 0, min_cpu = 0, p95_cpu = 0;
-        double avg_gpu = 0, min_gpu = 0, p95_gpu = 0;
-        statsOf(cpu_ms_list, avg_cpu, min_cpu, p95_cpu);
-        statsOf(gpu_ms_list, avg_gpu, min_gpu, p95_gpu);
+        double avg_cpu = 0, min_cpu = 0, p95_cpu = 0, p99_cpu = 0, max_cpu = 0;
+        double avg_gpu = 0, min_gpu = 0, p95_gpu = 0, p99_gpu = 0, max_gpu = 0;
+        statsOf(cpu_ms_list, avg_cpu, min_cpu, p95_cpu, p99_cpu, max_cpu);
+        statsOf(gpu_ms_list, avg_gpu, min_gpu, p95_gpu, p99_gpu, max_gpu);
         double fps = (avg_cpu > 1e-4) ? (1000.0 / avg_cpu) : 0.0;
 
         std::ostringstream ss;
@@ -3863,9 +3879,27 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"avg_cpu_ms\":" << avg_cpu
            << ",\"min_cpu_ms\":" << min_cpu
            << ",\"p95_cpu_ms\":" << p95_cpu
+           << ",\"p99_cpu_ms\":" << p99_cpu
+           << ",\"max_cpu_ms\":" << max_cpu
+           << ",\"worst_cpu_ms\":" << max_cpu
            << ",\"avg_gpu_ms\":" << avg_gpu
            << ",\"min_gpu_ms\":" << min_gpu
            << ",\"p95_gpu_ms\":" << p95_gpu
+           << ",\"p99_gpu_ms\":" << p99_gpu
+           << ",\"max_gpu_ms\":" << max_gpu
+           << ",\"worst_gpu_ms\":" << max_gpu
+           << ",\"cpu_submission_ms\":{\"avg\":" << avg_cpu
+           << ",\"min\":" << min_cpu
+           << ",\"p95\":" << p95_cpu
+           << ",\"p99\":" << p99_cpu
+           << ",\"max\":" << max_cpu << "}"
+           << ",\"gpu_completion_ms\":{\"avg\":" << avg_gpu
+           << ",\"min\":" << min_gpu
+           << ",\"p95\":" << p95_gpu
+           << ",\"p99\":" << p99_gpu
+           << ",\"max\":" << max_gpu << "}"
+           << ",\"async_meshlet_pending\":" << renderer_->PendingAsyncMeshletCount()
+           << ",\"async_meshlet_published\":" << renderer_->PublishedAsyncMeshletCount()
            << ",\"fps\":" << fps
            << ",\"draw_calls\":" << last.draw_calls
            << ",\"draws_culled\":" << last.draws_culled

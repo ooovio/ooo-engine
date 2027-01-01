@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -291,6 +292,7 @@ struct alignas(16) GpuMeshletDrawParamsGpu {
 };
 
 struct CachedMeshletMesh {
+    static constexpr uint32_t kMaxMeshletLods = 8u;
     id<MTLBuffer> vbuf = nil;
     id<MTLBuffer> meshlet_buf = nil;
     id<MTLBuffer> group_buf = nil;
@@ -304,6 +306,12 @@ struct CachedMeshletMesh {
     uint64_t gpu_bytes = 0;
     float local_bound_center[3] = {0.f, 0.f, 0.f};
     float local_bound_radius = 0.f;
+    float lod_bound_radius = 0.f;
+    uint32_t lod_count = 1u;
+    uint32_t lod_meshlet_counts[kMaxMeshletLods] = {};
+    float lod_min_err[kMaxMeshletLods] = {};
+    float lod_max_parent_err[kMaxMeshletLods] = {};
+    bool has_untracked_lod = false;
 };
 
 struct alignas(16) GpuVisBufDrawDescCpu {
@@ -1282,6 +1290,11 @@ public:
             has_global_sdf_ = false;
             hiz_valid_ = false;
             hiz_mip_count_ = 1;
+            {
+                std::lock_guard<std::mutex> lk(stats_mutex_);
+                completed_gpu_frames_.clear();
+                last_frame_gpu_ms_ = 0.0;
+            }
             sky_pso_ = nil;
             shadow_pso_ = nil;
             shadow_instanced_pso_ = nil;
@@ -1531,6 +1544,25 @@ public:
         EnsureFrame0Synced();
         std::lock_guard<std::mutex> lk(stats_mutex_);
         return last_frame_gpu_ms_;
+    }
+
+    uint64_t SubmittedFrameSequence() const override {
+        return submitted_frame_seq_;
+    }
+
+    bool CollectCompletedGpuFrameTimes(uint64_t first_seq_inclusive,
+                                       uint64_t last_seq_inclusive,
+                                       std::vector<double>& out_gpu_ms) override {
+        out_gpu_ms.clear();
+        if (!initialized_ || last_seq_inclusive < first_seq_inclusive) return false;
+        DrainInFlightFrames();
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        for (const auto& [seq, ms] : completed_gpu_frames_) {
+            if (seq >= first_seq_inclusive && seq <= last_seq_inclusive) {
+                out_gpu_ms.push_back(ms);
+            }
+        }
+        return !out_gpu_ms.empty();
     }
 
     std::vector<GpuMemoryEntry> GetGpuMemoryBreakdown() const override {
@@ -2348,6 +2380,43 @@ public:
             entry.local_bound_center[1] = cy;
             entry.local_bound_center[2] = cz;
             entry.local_bound_radius = std::sqrt(max_r2);
+            // Compute conservative LOD sphere enclosing all meshlet & group bounds + per-LOD cut bounds
+            float lod_r = entry.local_bound_radius;
+            entry.lod_count = std::max(1u, std::min(mm.lod_count, CachedMeshletMesh::kMaxMeshletLods));
+            entry.has_untracked_lod = false;
+            for (uint32_t li = 0u; li < CachedMeshletMesh::kMaxMeshletLods; ++li) {
+                entry.lod_meshlet_counts[li] = 0u;
+                entry.lod_min_err[li] = 1e30f;
+                entry.lod_max_parent_err[li] = 0.f;
+            }
+            for (const FVioMeshletGroup& g : mm.groups) {
+                const float dx = g.parent_bound_center[0] - cx;
+                const float dy = g.parent_bound_center[1] - cy;
+                const float dz = g.parent_bound_center[2] - cz;
+                lod_r = std::max(lod_r, std::sqrt(dx * dx + dy * dy + dz * dz) + g.parent_bound_radius);
+            }
+            for (const FVioMeshlet& m : mm.meshlets) {
+                const float dx = m.bound_center[0] - cx;
+                const float dy = m.bound_center[1] - cy;
+                const float dz = m.bound_center[2] - cz;
+                lod_r = std::max(lod_r, std::sqrt(dx * dx + dy * dy + dz * dz) + m.bound_radius);
+                if (m.lod_level >= CachedMeshletMesh::kMaxMeshletLods) {
+                    entry.has_untracked_lod = true;
+                } else {
+                    const uint32_t li = static_cast<uint32_t>(m.lod_level);
+                    entry.lod_meshlet_counts[li]++;
+                    entry.lod_count = std::max(entry.lod_count, li + 1u);
+                    float g_err = m.lod_error;
+                    float p_err = m.parent_error;
+                    if (!mm.groups.empty() && m.group_id < mm.groups.size()) {
+                        g_err = mm.groups[m.group_id].group_error;
+                        p_err = mm.groups[m.group_id].parent_error;
+                    }
+                    entry.lod_min_err[li] = std::min(entry.lod_min_err[li], g_err);
+                    entry.lod_max_parent_err[li] = std::max(entry.lod_max_parent_err[li], p_err);
+                }
+            }
+            entry.lod_bound_radius = lod_r;
             allocated_gpu_bytes_ += entry.gpu_bytes;
             return entry.vbuf != nil && entry.meshlet_buf != nil;
         }
@@ -3864,14 +3933,15 @@ public:
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
                         if (item.shadow_only || item.translucent || (item.instance_models != nullptr && item.instance_count > 1)) continue;
-                        auto mit = meshlet_cache_.find(item.mesh_id);
+                        const Uuid7& ml_id = item.meshlet_id.IsValid() ? item.meshlet_id : item.mesh_id;
+                        auto mit = meshlet_cache_.find(ml_id);
                         if (mit == meshlet_cache_.end() || mit->second.meshlet_count == 0u ||
                             !mit->second.vbuf || !mit->second.meshlet_buf ||
                             !mit->second.meshlet_vert_buf || !mit->second.meshlet_tri_buf) continue;
                         const CachedMeshletMesh& cm = mit->second;
 
                         VisBufPoolAlloc pa{};
-                        auto pit = visbuf_pool_map_.find(item.mesh_id);
+                        auto pit = visbuf_pool_map_.find(ml_id);
                         if (pit == visbuf_pool_map_.end()) {
                             pa.vert_off = visbuf_pool_verts_count_;
                             pa.meshlet_off = visbuf_pool_meshlets_count_;
@@ -3881,7 +3951,7 @@ public:
                             visbuf_pool_meshlets_count_ += cm.meshlet_count;
                             visbuf_pool_mverts_count_ += cm.meshlet_vert_count;
                             visbuf_pool_mtris_count_ += cm.meshlet_tri_count;
-                            visbuf_pool_map_[item.mesh_id] = pa;
+                            visbuf_pool_map_[ml_id] = pa;
                             pending_vb_appends.push_back({&cm, pa});
                         } else {
                             pa = pit->second;
@@ -3991,7 +4061,8 @@ public:
                             if (item.shadow_only || item.translucent) continue;
                             if (handled_by_visbuf[di]) continue;
                             if (item.instance_models != nullptr && item.instance_count > 1) continue;
-                            if (item.use_meshlet_shader && meshlet_pbr_pso_ && meshlet_cache_.find(item.mesh_id) != meshlet_cache_.end()) continue;
+                            const Uuid7& ml_id_ind = item.meshlet_id.IsValid() ? item.meshlet_id : item.mesh_id;
+                            if (item.use_meshlet_shader && meshlet_pbr_pso_ && meshlet_cache_.find(ml_id_ind) != meshlet_cache_.end()) continue;
                             id<MTLRenderPipelineState> target_pso = pbr_indirect_opaque_pso_;
                             bool is_custom = false;
                             if (item.custom_shader_id.IsValid()) {
@@ -4258,7 +4329,7 @@ public:
                                 }
                                 [iblit endEncoding];
 
-                                // Issue #61: Phase-1 Hi-Z tests previous-frame Hi-Z using frame.prev_view_proj!
+                                // Issue #61: Phase-1 Hi-Z tests previous-frame Hi-Z using frame.prev_view_proj (Phase-2 rescues disocclusions & cuts)
                                 IndirectCullUniformsExGpu cu{};
                                 std::memcpy(cu.frustum_planes, frame_frustum, sizeof(frame_frustum));
                                 const bool use_prev_hiz = (taa_initialized_ && hiz_valid_ && hiz_tex_);
@@ -4308,73 +4379,147 @@ public:
                 }
 
                 // Pre-Pass2a GPU Compute Cluster-Group Meshlet Compaction -> drawMeshThreadgroupsWithIndirectBuffer
-                // Issues #64/#66/#69/#71: Uncapped meshlet draws, render_h_ LOD, normal-cone cull (cull_flags & 1u)
+                // Issue #102: Complete draws / complete valid LOD cuts, unified compacted+direct budget, regular indexed fallback!
                 struct CompactedMeshletDraw {
                     GpuMeshletDrawParamsGpu mp{};
                     id<MTLBuffer> vis_ids_buf = nil;
                     id<MTLBuffer> vis_args_buf = nil;
                     uint32_t group_count = 0u;
                 };
+                constexpr uint32_t kMaxVisIdsPerDraw = 16384u;
+                const bool hiz_temporal_valid = (taa_initialized_ && hiz_valid_ && hiz_tex_ && frame.jitter_params[2] > 0.01f);
+                uint32_t max_meshlets_per_pass = 12000u;
+                if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.MaxMeshletsPerPass"))) {
+                    max_meshlets_per_pass = static_cast<uint32_t>(std::clamp(cv->GetInt(), 0, 65536));
+                }
+                uint32_t pass_meshlet_budget_used = 0u;
+                float err_px_global = 1.5f;
+                if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.ScreenErrorPx"))) {
+                    err_px_global = std::clamp(cv->GetFloat(), 0.25f, 16.0f);
+                }
+
+                auto computeWorstCaseCutMeshlets = [&](const CachedMeshletMesh& mc, const RenderDrawItem& item,
+                                                       float& out_max_s, float out_world_c[3]) -> uint32_t {
+                    const GpuDrawUniforms& u = item.uniforms;
+                    auto colLen = [&](int c) {
+                        float x = u.model.m[c * 4 + 0], y = u.model.m[c * 4 + 1], z = u.model.m[c * 4 + 2];
+                        return std::sqrt(x * x + y * y + z * z);
+                    };
+                    out_max_s = std::max({colLen(0), colLen(1), colLen(2), 1e-4f});
+                    const float lcx = mc.local_bound_center[0], lcy = mc.local_bound_center[1], lcz = mc.local_bound_center[2];
+                    out_world_c[0] = u.model.m[0] * lcx + u.model.m[4] * lcy + u.model.m[8] * lcz + u.model.m[12];
+                    out_world_c[1] = u.model.m[1] * lcx + u.model.m[5] * lcy + u.model.m[9] * lcz + u.model.m[13];
+                    out_world_c[2] = u.model.m[2] * lcx + u.model.m[6] * lcy + u.model.m[10] * lcz + u.model.m[14];
+
+                    if (mc.has_untracked_lod || mc.meshlet_count == 0u) return mc.meshlet_count;
+                    const float dx = out_world_c[0] - frame.camera_pos[0];
+                    const float dy = out_world_c[1] - frame.camera_pos[1];
+                    const float dz = out_world_c[2] - frame.camera_pos[2];
+                    const float center_dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const float world_r = mc.lod_bound_radius * out_max_s;
+                    const float dist_min_safe = std::max(1.0f, (center_dist - world_r) * 0.99f);
+                    const float dist_max_safe = std::max(1.0f, (center_dist + world_r) * 1.01f + 1.0f);
+
+                    uint32_t needed = 0u;
+                    for (uint32_t li = 0u; li < mc.lod_count && li < CachedMeshletMesh::kMaxMeshletLods; ++li) {
+                        const uint32_t lcnt = mc.lod_meshlet_counts[li];
+                        if (lcnt == 0u) continue;
+                        const float min_err_px = (mc.lod_min_err[li] * out_max_s * proj_y_scale) / dist_max_safe;
+                        const float max_parent_px = (mc.lod_max_parent_err[li] >= 1e20f)
+                            ? 1e30f : ((mc.lod_max_parent_err[li] * out_max_s * proj_y_scale) / dist_min_safe);
+                        if (min_err_px <= err_px_global && max_parent_px > err_px_global) {
+                            needed += lcnt;
+                        }
+                    }
+                    return (needed > 0u) ? needed : mc.meshlet_count;
+                };
+
                 std::vector<int32_t> meshlet_compact_slot(draws.size(), -1);
+                std::vector<uint8_t> meshlet_fallback_to_indexed(draws.size(), 0u);
                 std::vector<CompactedMeshletDraw> compacted_meshlet_draws;
                 if (meshlet_cull_compact_pso_ && meshlet_pbr_pso_) {
-                    uint32_t max_meshlets_per_pass = 12000u;
-                    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.MaxMeshletsPerPass"))) {
-                        max_meshlets_per_pass = static_cast<uint32_t>(std::clamp(cv->GetInt(), 1024, 65536));
-                    }
-                    uint32_t budget_used = 0u;
-                    float err_px_global = 1.0f;
-                    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.ScreenErrorPx"))) {
-                        err_px_global = std::clamp(cv->GetFloat(), 0.25f, 16.0f);
-                    }
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
                         if (item.shadow_only || item.translucent || handled_by_indirect[di] || handled_by_visbuf[di] || !item.use_meshlet_shader) continue;
-                        auto mit = meshlet_cache_.find(item.mesh_id);
+                        const Uuid7& ml_id = item.meshlet_id.IsValid() ? item.meshlet_id : item.mesh_id;
+                        auto mit = meshlet_cache_.find(ml_id);
                         if (mit == meshlet_cache_.end() || mit->second.meshlet_count == 0u || !mit->second.vbuf || !mit->second.group_buf) continue;
                         const auto& mc = mit->second;
-                        if (budget_used >= max_meshlets_per_pass) break;
-                        const uint32_t draw_cap = std::min(mc.meshlet_count, max_meshlets_per_pass - budget_used);
-                        if (draw_cap == 0u) break;
-                        budget_used += draw_cap;
+
+                        float max_s = 1.0f;
+                        float world_c[3] = {0.f, 0.f, 0.f};
+                        const uint32_t needed = computeWorstCaseCutMeshlets(mc, item, max_s, world_c);
+                        const uint32_t remaining = (max_meshlets_per_pass > pass_meshlet_budget_used)
+                            ? (max_meshlets_per_pass - pass_meshlet_budget_used) : 0u;
+
+                        uint32_t alloc_meshlets = 0u;
+                        bool force_single_lod = false;
+                        uint32_t forced_lod_level = 0u;
+
+                        if (needed > 0u && needed <= remaining && needed <= kMaxVisIdsPerDraw) {
+                            alloc_meshlets = needed;
+                        } else {
+                            // Cannot fit full valid cut in remaining budget or per-draw ID storage:
+                            // keep a 100% complete surface via the regular indexed path whenever available!
+                            CachedMeshBuffers* indexed_fb = ResolveMesh(item);
+                            if (indexed_fb && indexed_fb->vbuf && indexed_fb->ibuf) {
+                                meshlet_fallback_to_indexed[di] = 1u;
+                                frame_gpu_driven_stats.meshlet_budget_fallback_draws++;
+                                continue;
+                            }
+                            // Meshlet-only draw (no regular indexed VB/IB): select finest complete single LOD that fits
+                            for (uint32_t li = 0u; li < mc.lod_count && li < CachedMeshletMesh::kMaxMeshletLods; ++li) {
+                                const uint32_t lcnt = mc.lod_meshlet_counts[li];
+                                if (lcnt > 0u && lcnt <= remaining && lcnt <= kMaxVisIdsPerDraw) {
+                                    alloc_meshlets = lcnt;
+                                    force_single_lod = true;
+                                    forced_lod_level = li;
+                                    break;
+                                }
+                            }
+                            if (alloc_meshlets == 0u) {
+                                meshlet_fallback_to_indexed[di] = 1u;
+                                frame_gpu_driven_stats.meshlet_budget_fallback_draws++;
+                                continue;
+                            }
+                        }
 
                         const size_t cslot_idx = compacted_meshlet_draws.size();
                         if (cslot_idx >= slot.meshlet_vis_ids_pool.size()) {
-                            slot.meshlet_vis_ids_pool.push_back([device_ newBufferWithLength:16384u * sizeof(uint32_t) options:MTLResourceStorageModePrivate]);
+                            slot.meshlet_vis_ids_pool.push_back([device_ newBufferWithLength:kMaxVisIdsPerDraw * sizeof(uint32_t) options:MTLResourceStorageModePrivate]);
                             slot.meshlet_vis_args_pool.push_back([device_ newBufferWithLength:4u * sizeof(uint32_t) options:MTLResourceStorageModeShared]);
                         }
                         id<MTLBuffer> vids = slot.meshlet_vis_ids_pool[cslot_idx];
                         id<MTLBuffer> vargs = slot.meshlet_vis_args_pool[cslot_idx];
-                        if (!vids || !vargs) continue;
+                        if (!vids || !vargs || (vids.length / sizeof(uint32_t)) < alloc_meshlets) {
+                            meshlet_fallback_to_indexed[di] = 1u;
+                            frame_gpu_driven_stats.meshlet_budget_fallback_draws++;
+                            continue;
+                        }
 
+                        pass_meshlet_budget_used += alloc_meshlets;
                         uint32_t init_args[4] = {0u, 0u, 1u, 1u};
                         std::memcpy([vargs contents], init_args, sizeof(init_args));
 
-                        const GpuDrawUniforms& u = item.uniforms;
-                        auto colLen = [&](int c) {
-                            float x = u.model.m[c * 4 + 0], y = u.model.m[c * 4 + 1], z = u.model.m[c * 4 + 2];
-                            return std::sqrt(x * x + y * y + z * z);
-                        };
-                        const float max_s = std::max({colLen(0), colLen(1), colLen(2), 1e-4f});
                         CompactedMeshletDraw cmd{};
                         std::memcpy(cmd.mp.frustum_planes, frame_frustum, sizeof(frame_frustum));
                         cmd.mp.lod_params[0] = err_px_global;
                         cmd.mp.lod_params[1] = proj_y_scale;
                         cmd.mp.lod_params[2] = static_cast<float>(render_h_);
                         cmd.mp.lod_params[3] = max_s;
-                        const float lcx = mc.local_bound_center[0], lcy = mc.local_bound_center[1], lcz = mc.local_bound_center[2];
-                        cmd.mp.object_bound[0] = u.model.m[0] * lcx + u.model.m[4] * lcy + u.model.m[8] * lcz + u.model.m[12];
-                        cmd.mp.object_bound[1] = u.model.m[1] * lcx + u.model.m[5] * lcy + u.model.m[9] * lcz + u.model.m[13];
-                        cmd.mp.object_bound[2] = u.model.m[2] * lcx + u.model.m[6] * lcy + u.model.m[10] * lcz + u.model.m[14];
+                        cmd.mp.object_bound[0] = world_c[0];
+                        cmd.mp.object_bound[1] = world_c[1];
+                        cmd.mp.object_bound[2] = world_c[2];
                         cmd.mp.object_bound[3] = mc.local_bound_radius * max_s;
                         cmd.mp.meshlet_count = mc.meshlet_count;
-                        cmd.mp.hiz_enabled = (taa_initialized_ && hiz_valid_ && hiz_tex_) ? 1u : 0u;
+                        cmd.mp.hiz_enabled = hiz_temporal_valid ? 1u : 0u;
                         cmd.mp.hiz_mip_count = hiz_mip_count_;
-                        // bit0 = normal-cone backface culling (disabled for masked/double-sided), bit1 = compacted indirect
+                        // bit0 = normal-cone backface cull, bit1 = compacted indirect, bit2 = forced single complete LOD
                         const bool single_sided = (!item.masked && item.uniforms.material_flags[2] < 2.5f);
-                        cmd.mp.cull_flags = 2u | (single_sided ? 1u : 0u);
+                        cmd.mp.cull_flags = 2u | (single_sided ? 1u : 0u) | (force_single_lod ? 4u : 0u);
                         cmd.mp.group_count = mc.group_count;
-                        cmd.mp.max_visible_meshlets = std::min(draw_cap, 16384u);
+                        cmd.mp.max_visible_meshlets = alloc_meshlets;
+                        cmd.mp.pad1 = forced_lod_level;
                         cmd.vis_ids_buf = vids;
                         cmd.vis_args_buf = vargs;
                         cmd.group_count = mc.group_count;
@@ -4391,7 +4536,8 @@ public:
                             int32_t sidx = meshlet_compact_slot[di];
                             if (sidx < 0) continue;
                             const auto& cmd = compacted_meshlet_draws[static_cast<size_t>(sidx)];
-                            const auto& mc = meshlet_cache_[draws[di].mesh_id];
+                            const Uuid7& ml_id = draws[di].meshlet_id.IsValid() ? draws[di].meshlet_id : draws[di].mesh_id;
+                            const auto& mc = meshlet_cache_[ml_id];
                             [mcenc setBuffer:mc.meshlet_buf offset:0 atIndex:0];
                             [mcenc setBuffer:mc.group_buf offset:0 atIndex:1];
                             [mcenc setBytes:&draws[di].uniforms length:sizeof(GpuDrawUniforms) atIndex:3];
@@ -4493,12 +4639,6 @@ public:
                         [enc setFragmentBytes:&mpc_uniforms_ length:sizeof(mpc_uniforms_) atIndex:10];
                     }
 
-                    uint32_t pass_meshlet_budget_used = 0u;
-                    uint32_t max_meshlets_per_pass = 12000u;
-                    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.MaxMeshletsPerPass"))) {
-                        max_meshlets_per_pass = static_cast<uint32_t>(std::clamp(cv->GetInt(), 1024, 65536));
-                    }
-
                     for (size_t di = 0; di < draws.size(); ++di) {
                         const auto& item = draws[di];
                         if (item.shadow_only || item.translucent != wantTrans) continue;
@@ -4533,15 +4673,23 @@ public:
                             u.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
                         }
 
-                        if (!wantTrans && item.use_meshlet_shader && meshlet_pbr_pso_) {
-                            auto mit = meshlet_cache_.find(item.mesh_id);
+                        if (!wantTrans && item.use_meshlet_shader && meshlet_pbr_pso_ && !meshlet_fallback_to_indexed[di]) {
+                            const Uuid7& ml_id = item.meshlet_id.IsValid() ? item.meshlet_id : item.mesh_id;
+                            auto mit = meshlet_cache_.find(ml_id);
                             const int32_t cslot = meshlet_compact_slot[di];
                             const bool use_compact_indirect = (cslot >= 0 && static_cast<size_t>(cslot) < compacted_meshlet_draws.size());
+                            const bool can_direct = (!use_compact_indirect && mit != meshlet_cache_.end() &&
+                                                     mit->second.meshlet_count > 0u && mit->second.vbuf &&
+                                                     mit->second.meshlet_count <= kMaxVisIdsPerDraw &&
+                                                     pass_meshlet_budget_used + mit->second.meshlet_count <= max_meshlets_per_pass);
                             if (mit != meshlet_cache_.end() && mit->second.meshlet_count > 0 && mit->second.vbuf &&
-                                (use_compact_indirect || pass_meshlet_budget_used + mit->second.meshlet_count <= max_meshlets_per_pass)) {
+                                (use_compact_indirect || can_direct)) {
                                 if (@available(macOS 13.0, *)) {
                                     const auto& mc = mit->second;
-                                    if (!use_compact_indirect) pass_meshlet_budget_used += mc.meshlet_count;
+                                    if (!use_compact_indirect) {
+                                        pass_meshlet_budget_used += mc.meshlet_count;
+                                        frame_gpu_driven_stats.meshlet_direct_draws++;
+                                    }
                                     id<MTLRenderPipelineState> wantMeshPSO = meshlet_pbr_pso_;
                                     bool meshCustom = false;
                                     if (item.custom_shader_id.IsValid()) {
@@ -4607,7 +4755,7 @@ public:
                                         mp.object_bound[2] = u.model.m[2] * lcx + u.model.m[6] * lcy + u.model.m[10] * lcz + u.model.m[14];
                                         mp.object_bound[3] = mc.local_bound_radius * max_s;
                                         mp.meshlet_count = mc.meshlet_count;
-                                        mp.hiz_enabled = (taa_initialized_ && hiz_valid_ && hiz_tex_) ? 1u : 0u;
+                                        mp.hiz_enabled = hiz_temporal_valid ? 1u : 0u;
                                         mp.hiz_mip_count = hiz_mip_count_;
                                         mp.cull_flags = (!item.masked && item.uniforms.material_flags[2] < 2.5f) ? 1u : 0u;
                                         mp.group_count = mc.group_count;
@@ -4660,6 +4808,8 @@ public:
                                     }
                                     continue;
                                 }
+                            } else if (mit != meshlet_cache_.end() && mit->second.meshlet_count > 0 && mit->second.vbuf) {
+                                frame_gpu_driven_stats.meshlet_budget_fallback_draws++;
                             }
                         }
 
@@ -6013,6 +6163,10 @@ public:
                 {
                     std::lock_guard<std::mutex> lk(self_ptr->stats_mutex_);
                     if (total_gpu_ms > 0.0) self_ptr->last_frame_gpu_ms_ = total_gpu_ms;
+                    self_ptr->completed_gpu_frames_.emplace_back(this_frame_seq, total_gpu_ms);
+                    while (self_ptr->completed_gpu_frames_.size() > 512u) {
+                        self_ptr->completed_gpu_frames_.pop_front();
+                    }
                     self_ptr->last_pass_timings_ = std::move(resolved_timings);
                     self_ptr->last_gpu_driven_stats_ = done_ind;
                     self_ptr->last_visbuf_stats_ = done_vb;
@@ -7686,6 +7840,7 @@ private:
     bool binary_archive_dirty_ = false;
     bool last_shader_cache_hit_ = false;
     double last_frame_gpu_ms_ = 0.0;
+    std::deque<std::pair<uint64_t, double>> completed_gpu_frames_;
     id<MTLRenderPipelineState> sky_pso_ = nil;
     id<MTLRenderPipelineState> shadow_pso_ = nil;
     id<MTLRenderPipelineState> shadow_instanced_pso_ = nil;

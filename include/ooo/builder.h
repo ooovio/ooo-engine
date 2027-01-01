@@ -73,6 +73,7 @@ struct FPackageResult {
     std::string app_bundle_path;
     size_t packaged_files = 0;
     size_t iostore_entries = 0;
+    size_t cooked_meshlets = 0;
     uint64_t total_output_bytes = 0;
     double elapsed_seconds = 0.0;
     std::string error;

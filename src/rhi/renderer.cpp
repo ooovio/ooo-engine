@@ -96,7 +96,8 @@ GpuMat4 MakeViewMatrixZUp(const FVector& eye, const FRotator& rot) {
 
 GpuMat4 MakePerspectiveMatrixZUp(float fov_deg, float aspect, float near_z, float far_z) {
     // Horizontal FOV -> NDC x[-1,1], y[-1,1], z[0,1] (forward = +z in view space)
-    float half_hfov = fov_deg * 0.5f * static_cast<float>(PI / 180.0);
+    const float safe_fov_deg = ClampSafeHorizontalFovDeg(fov_deg);
+    float half_hfov = safe_fov_deg * 0.5f * static_cast<float>(PI / 180.0);
     float sx = 1.f / std::max(1e-4f, std::tan(half_hfov));
     float sy = sx * std::max(0.1f, aspect);
     float sz = far_z / (far_z - near_z);
@@ -2492,6 +2493,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     }
 
     // Apply active camera shakes & fade from UWorld::CameraModifiers
+    const float requested_fov = fov;
+    float fov_offset = 0.0f;
     float cam_fade_alpha = 0.0f;
     FLinearColor cam_fade_color = FLinearColor::Black;
     if (world->CameraModifiers) {
@@ -2500,10 +2503,15 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         cam_rot.Pitch += cm.RotationOffset.Pitch;
         cam_rot.Yaw += cm.RotationOffset.Yaw;
         cam_rot.Roll += cm.RotationOffset.Roll;
-        fov = FMath::Clamp(fov + cm.FovOffset, 20.0f, 140.0f);
+        fov_offset = cm.FovOffset;
         cam_fade_alpha = cm.FadeAlpha;
         cam_fade_color = cm.FadeColor;
     }
+    // Issue #130: Apply ONE consistent safe horizontal FOV policy unconditionally regardless
+    // of whether world->CameraModifiers has been instantiated.
+    fov = ClampSafeHorizontalFovDeg(requested_fov + fov_offset);
+    last_requested_fov_deg_ = requested_fov;
+    last_effective_fov_deg_ = fov;
 
     const FQuat cam_q = cam_rot.Quaternion();
     const FVector cam_fwd = cam_q.RotateVector(FVector::ForwardVector).GetSafeNormal();

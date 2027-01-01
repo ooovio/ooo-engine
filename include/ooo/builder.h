@@ -58,7 +58,8 @@ struct FPackageOptions {
     bool build_iostore = true;
     bool compress_iostore = true;
     bool create_app_bundle = false;
-    size_t max_content_files = 4096;
+    size_t max_content_files = 0;        // 0 = unlimited; non-zero enforces a hard packaging error above limit
+    uint64_t max_content_file_bytes = 0; // 0 = unlimited; non-zero enforces a hard packaging error above limit
 };
 
 struct FPackageResult {

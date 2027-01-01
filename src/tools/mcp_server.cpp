@@ -3737,6 +3737,14 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         popts.build_iostore = GetBool(args, "build_iostore", true);
         popts.compress_iostore = GetBool(args, "compress_iostore", true);
         popts.create_app_bundle = GetBool(args, "create_app_bundle", false);
+        if (args->HasField(TEXT("max_content_files"))) {
+            const double v = GetNum(args, "max_content_files", 0.0);
+            popts.max_content_files = (v > 0.0) ? static_cast<size_t>(v) : 0u;
+        }
+        if (args->HasField(TEXT("max_content_file_bytes"))) {
+            const double v = GetNum(args, "max_content_file_bytes", 0.0);
+            popts.max_content_file_bytes = (v > 0.0) ? static_cast<uint64_t>(v) : 0u;
+        }
         FPackageResult pres = PackageProject(popts);
         if (!pres.ok) return fail(pres.error);
         std::ostringstream ss;
@@ -7560,7 +7568,7 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"profiler_memory_breakdown","description":"Return per-UUIDv7 GPU VRAM breakdown by category, FVioTextureStreamingPool stats, and process RSS MB.","inputSchema":{"type":"object","properties":{}}},
     {"name":"render_visual_diff","description":"Compare two PNG captures and return SSIM, PSNR (dB), MAE, and max channel delta.","inputSchema":{"type":"object","required":["image_a","image_b"],"properties":{"image_a":{"type":"string"},"image_b":{"type":"string"}}}},
     {"name":"hot_reload_poll","description":"Poll watched files/directories via mtime + BLAKE3 content hash and hot-reload changed GPU shaders live.","inputSchema":{"type":"object","properties":{"watch_path":{"type":"string"},"force_reload_shaders":{"type":"boolean"}}}},
-    {"name":"project_package","description":"Resolve fresh runtime modules and bundle a project into a standalone package directory with launcher, runtime binaries, full shader dependencies, IoStore (.utoc/.ucas) archive, and verified BLAKE3 manifest.","inputSchema":{"type":"object","required":["uproject_path","output_dir"],"properties":{"uproject_path":{"type":"string"},"output_dir":{"type":"string"},"module_dir":{"type":"string"},"build_iostore":{"type":"boolean"},"compress_iostore":{"type":"boolean"},"create_app_bundle":{"type":"boolean"}}}},
+    {"name":"project_package","description":"Resolve fresh runtime modules and bundle a project into a standalone package directory with launcher, runtime binaries, full shader dependencies, IoStore (.utoc/.ucas) archive, and verified BLAKE3 manifest.","inputSchema":{"type":"object","required":["uproject_path","output_dir"],"properties":{"uproject_path":{"type":"string"},"output_dir":{"type":"string"},"module_dir":{"type":"string"},"build_iostore":{"type":"boolean"},"compress_iostore":{"type":"boolean"},"create_app_bundle":{"type":"boolean"},"max_content_files":{"type":"integer"},"max_content_file_bytes":{"type":"integer"}}}},
     {"name":"introspect_runtime","description":"Inspect live world actors/components/lights, Blueprint runtimes, VioScript natives, and RHI hardware capabilities (MetalFX, Hardware RT, Indirect Draw, Mesh Shaders, PSO cache).","inputSchema":{"type":"object","properties":{}}},
     {"name":"render_hardware_benchmark","description":"Render N frames and report avg/min/p95 CPU ms, hardware GPU ms, FPS, draw/triangle counts, VRAM/RSS, and per-pass timings.","inputSchema":{"type":"object","properties":{"frames":{"type":"integer"},"warmup_frames":{"type":"integer"}}}},
     {"name":"hot_reload_module","description":"Live C++ game-module hot-reload: stage UUIDv7 copy, refresh UClass factories, and migrate live actors preserving UUIDv7 ObjectIds.","inputSchema":{"type":"object","required":["module_lib_path"],"properties":{"module_lib_path":{"type":"string"},"migrate_actors":{"type":"boolean"}}}},

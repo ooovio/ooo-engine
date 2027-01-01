@@ -765,11 +765,12 @@ vertex PbrVSOut pbr_vs(device const GpuVertex* verts [[buffer(0)]],
                        constant GpuDrawUniforms& draw [[buffer(2)]],
                        uint vid [[vertex_id]]) {
     GpuVertex v = verts[vid];
-    float4 wp = draw.model * float4(float3(v.pos), 1.0f);
+    float3 local_pos = float3(v.pos);
+    float4 wp = draw.model * float4(local_pos, 1.0f);
     float3x3 nmat = ComputeNormalMatrix(draw.model);
     float3 ln = normalize(UnpackNormal(v.normal));
     float4 lt = UnpackTangentFromNormal(ln, v.normal.w);
-    float4 clip = frame.view_proj * wp;
+    float4 clip = ProjectModelVertexCurrCameraRelative(draw.model, local_pos, frame);
     PbrVSOut o;
     o.position = clip;
     o.position.xy += frame.jitter_params.xy * clip.w;
@@ -789,12 +790,13 @@ vertex PbrVSOut pbr_instanced_vs(device const GpuVertex* verts [[buffer(0)]],
                                  uint iid [[instance_id]]) {
     (void)draw;
     GpuVertex v = verts[vid];
+    float3 local_pos = float3(v.pos);
     float4x4 m = instance_models[iid];
-    float4 wp = m * float4(float3(v.pos), 1.0f);
+    float4 wp = m * float4(local_pos, 1.0f);
     float3x3 nmat = ComputeNormalMatrix(m);
     float3 ln = normalize(UnpackNormal(v.normal));
     float4 lt = UnpackTangentFromNormal(ln, v.normal.w);
-    float4 clip = frame.view_proj * wp;
+    float4 clip = ProjectModelVertexCurrCameraRelative(m, local_pos, frame);
     PbrVSOut o;
     o.position = clip;
     o.position.xy += frame.jitter_params.xy * clip.w;
@@ -1487,11 +1489,12 @@ vertex PbrIndirectVSOut pbr_indirect_vs(device const GpuVertex* verts [[buffer(0
                                         uint vid [[vertex_id]],
                                         uint base_inst [[base_instance]]) {
     GpuVertex v = verts[vid];
-    float4 wp = draw.model * float4(float3(v.pos), 1.0f);
+    float3 local_pos = float3(v.pos);
+    float4 wp = draw.model * float4(local_pos, 1.0f);
     float3x3 nmat = ComputeNormalMatrix(draw.model);
     float3 ln = normalize(UnpackNormal(v.normal));
     float4 lt = UnpackTangentFromNormal(ln, v.normal.w);
-    float4 clip = frame.view_proj * wp;
+    float4 clip = ProjectModelVertexCurrCameraRelative(draw.model, local_pos, frame);
     PbrIndirectVSOut o;
     o.position = clip;
     o.position.xy += frame.jitter_params.xy * clip.w;
@@ -1539,9 +1542,8 @@ vertex DecalVSOut decal_vs(device const packed_float3* cube_verts [[buffer(0)]],
                            constant GpuFrameConstants& frame [[buffer(1)]],
                            constant float4x4& decal_model [[buffer(2)]],
                            uint vid [[vertex_id]]) {
-    float4 wp = decal_model * float4(float3(cube_verts[vid]), 1.0f);
     DecalVSOut o;
-    o.position = frame.view_proj * wp;
+    o.position = ProjectModelVertexCurrCameraRelative(decal_model, float3(cube_verts[vid]), frame);
     return o;
 }
 
@@ -2140,7 +2142,7 @@ fragment TaaTonemapOut taa_tonemap_fs(FullscreenVSOut in [[stage_in]],
     float reproj_d = d;
     if (d < 0.9998f) {
         float3 wp = ReconstructWorldPos(in.uv, d, frame);
-        float4 prev_clip = frame.prev_view_proj * float4(wp, 1.0f);
+        float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp, frame);
         float inv_w = 1.0f / max(abs(prev_clip.w), 1e-4f);
         prev_uv = prev_clip.xy * inv_w * float2(0.5f, -0.5f) + 0.5f;
         reproj_d = prev_clip.z * inv_w;
@@ -2199,7 +2201,7 @@ fragment float4 tonemap_only_fs(FullscreenVSOut in [[stage_in]],
     float2 mv = float2(0.0f);
     if (d < 0.9998f && frame.pp_dof_mb.w > 0.001f) {
         float3 wp = ReconstructWorldPos(in.uv, d, frame);
-        float4 prev_clip = frame.prev_view_proj * float4(wp, 1.0f);
+        float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp, frame);
         float inv_w = 1.0f / max(abs(prev_clip.w), 1e-4f);
         float2 prev_uv = prev_clip.xy * inv_w * float2(0.5f, -0.5f) + 0.5f;
         mv = in.uv - prev_uv;
@@ -2781,8 +2783,9 @@ using VioMeshOutputType = metal::mesh<PbrVSOut, void, 64, 128, metal::topology::
     if (tid < vcnt) {
         uint global_vi = meshlet_vertices[m.vertex_offset + tid];
         GpuVertex v = vertices[global_vi];
-        float4 wp = draw.model * float4(float3(v.pos), 1.0f);
-        float4 clip = frame.view_proj * wp;
+        float3 local_pos = float3(v.pos);
+        float4 wp = draw.model * float4(local_pos, 1.0f);
+        float4 clip = ProjectModelVertexCurrCameraRelative(draw.model, local_pos, frame);
         float3 ln = normalize(UnpackNormal(v.normal));
         float4 lt = UnpackTangentFromNormal(ln, v.normal.w);
         PbrVSOut vo;
@@ -3163,7 +3166,7 @@ kernel void compute_motion_vectors_kernel(
     }
     float2 uv = (float2(gid) + 0.5f) / dims;
     float3 wp = ReconstructWorldPos(uv, d, frame);
-    float4 prev_clip = frame.prev_view_proj * float4(wp, 1.0f);
+    float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp, frame);
     float2 prev_uv = prev_clip.xy / max(abs(prev_clip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
     float2 mv_px = (prev_uv - uv) * dims;
     motion_tex.write(float4(mv_px, 0.0f, 0.0f), gid);
@@ -3877,7 +3880,7 @@ kernel void rt_restir_temporal_kernel(
 
     float3 N = normalize(nr.xyz * 2.0f - 1.0f);
     float3 wp = ReconstructWorldPos(uv, d, frame);
-    float4 prev_clip = frame.prev_view_proj * float4(wp, 1.0f);
+    float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp, frame);
     float inv_pw = 1.0f / max(abs(prev_clip.w), 1e-4f);
     float2 prev_uv = prev_clip.xy * inv_pw * float2(0.5f, -0.5f) + 0.5f;
     float reproj_d = prev_clip.z * inv_pw;
@@ -4055,7 +4058,7 @@ kernel void rt_svgf_temporal_kernel(
 
     float3 N = normalize(nr.xyz * 2.0f - 1.0f);
     float3 wp = ReconstructWorldPos(uv, d, frame);
-    float4 prev_clip = frame.prev_view_proj * float4(wp, 1.0f);
+    float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp, frame);
     float inv_pw = 1.0f / max(abs(prev_clip.w), 1e-4f);
     float2 prev_uv = prev_clip.xy * inv_pw * float2(0.5f, -0.5f) + 0.5f;
     float reproj_d = prev_clip.z * inv_pw;
@@ -4349,13 +4352,11 @@ vertex ObjectVelPickVSOut object_vel_pick_vs(
     uint vid [[vertex_id]])
 {
     GpuVertex v = verts[vid];
-    float4 curr_local = float4(float3(v.pos), 1.0f);
-    float4 prev_local = (obj.id_flags.y != 0u) ? float4(prev_skinned_pos[vid].xyz, 1.0f) : curr_local;
-    float4 curr_w = obj.model * curr_local;
-    float4 prev_w = obj.prev_model * prev_local;
+    float3 curr_local = float3(v.pos);
+    float3 prev_local = (obj.id_flags.y != 0u) ? prev_skinned_pos[vid].xyz : curr_local;
     ObjectVelPickVSOut o;
-    o.curr_clip = frame.view_proj * curr_w;
-    o.prev_clip = frame.prev_view_proj * prev_w;
+    o.curr_clip = ProjectModelVertexCurrCameraRelative(obj.model, curr_local, frame);
+    o.prev_clip = ProjectModelVertexPrevCameraRelative(obj.prev_model, prev_local, frame);
     o.position = o.curr_clip;
     o.position.xy += frame.jitter_params.xy * o.curr_clip.w;
     o.actor_pick_id = obj.id_flags.x;
@@ -4373,12 +4374,11 @@ vertex ObjectVelPickVSOut object_vel_pick_instanced_vs(
 {
     (void)prev_skinned_pos;
     GpuVertex v = verts[vid];
-    float4 local_p = float4(float3(v.pos), 1.0f);
+    float3 local_p = float3(v.pos);
     float4x4 m = instance_models[iid];
-    float4 curr_w = m * local_p;
     ObjectVelPickVSOut o;
-    o.curr_clip = frame.view_proj * curr_w;
-    o.prev_clip = frame.prev_view_proj * curr_w;
+    o.curr_clip = ProjectModelVertexCurrCameraRelative(m, local_p, frame);
+    o.prev_clip = ProjectModelVertexPrevCameraRelative(m, local_p, frame);
     o.position = o.curr_clip;
     o.position.xy += frame.jitter_params.xy * o.curr_clip.w;
     o.actor_pick_id = obj.id_flags.x;
@@ -5568,8 +5568,7 @@ vertex VisBufHwOut visbuf_hw_vs(
     uint local_vi = uint(all_meshlet_tris[d.mesh_offsets.w + m.triangle_offset + vid]);
     uint global_vi = d.mesh_offsets.x + all_meshlet_verts[d.mesh_offsets.z + m.vertex_offset + local_vi];
     GpuVertex v = all_verts[global_vi];
-    float4 wp = d.model * float4(float3(v.pos), 1.0f);
-    float4 clip = frame.view_proj * wp;
+    float4 clip = ProjectModelVertexCurrCameraRelative(d.model, float3(v.pos), frame);
     VisBufHwOut o;
     o.pos = clip;
     o.pos.xy += frame.jitter_params.xy * clip.w;
@@ -5632,13 +5631,9 @@ kernel void visbuf_sw_raster_kernel(
         uint v1_idx = d.mesh_offsets.x + all_meshlet_verts[d.mesh_offsets.z + m.vertex_offset + i1];
         uint v2_idx = d.mesh_offsets.x + all_meshlet_verts[d.mesh_offsets.z + m.vertex_offset + i2];
 
-        float3 wp0 = (d.model * float4(float3(all_verts[v0_idx].pos), 1.0f)).xyz;
-        float3 wp1 = (d.model * float4(float3(all_verts[v1_idx].pos), 1.0f)).xyz;
-        float3 wp2 = (d.model * float4(float3(all_verts[v2_idx].pos), 1.0f)).xyz;
-
-        float4 c0 = frame.view_proj * float4(wp0, 1.0f);
-        float4 c1 = frame.view_proj * float4(wp1, 1.0f);
-        float4 c2 = frame.view_proj * float4(wp2, 1.0f);
+        float4 c0 = ProjectModelVertexCurrCameraRelative(d.model, float3(all_verts[v0_idx].pos), frame);
+        float4 c1 = ProjectModelVertexCurrCameraRelative(d.model, float3(all_verts[v1_idx].pos), frame);
+        float4 c2 = ProjectModelVertexCurrCameraRelative(d.model, float3(all_verts[v2_idx].pos), frame);
         if (c0.w <= 1e-4f || c1.w <= 1e-4f || c2.w <= 1e-4f) continue;
 
         // Match hardware rasterizer TAA jitter
@@ -5868,13 +5863,16 @@ kernel void visbuf_shade_kernel(
                         GpuVertex gv1 = all_verts[d.mesh_offsets.x + all_meshlet_verts[d.mesh_offsets.z + m.vertex_offset + i1]];
                         GpuVertex gv2 = all_verts[d.mesh_offsets.x + all_meshlet_verts[d.mesh_offsets.z + m.vertex_offset + i2]];
 
-                        float3 wp0 = (d.model * float4(float3(gv0.pos), 1.0f)).xyz;
-                        float3 wp1 = (d.model * float4(float3(gv1.pos), 1.0f)).xyz;
-                        float3 wp2 = (d.model * float4(float3(gv2.pos), 1.0f)).xyz;
+                        float3 rel0 = ComputeModelVertexCameraRelative(d.model, float3(gv0.pos), frame.camera_pos.xyz);
+                        float3 rel1 = ComputeModelVertexCameraRelative(d.model, float3(gv1.pos), frame.camera_pos.xyz);
+                        float3 rel2 = ComputeModelVertexCameraRelative(d.model, float3(gv2.pos), frame.camera_pos.xyz);
 
-                        float4 c0 = frame.view_proj * float4(wp0, 1.0f);
-                        float4 c1 = frame.view_proj * float4(wp1, 1.0f);
-                        float4 c2 = frame.view_proj * float4(wp2, 1.0f);
+                        float4 c0 = ProjectCameraRelativeOffset(rel0, frame.view_proj,
+                                                                frame.proj_depth_params.x, frame.proj_depth_params.y, frame.curr_eye_clip);
+                        float4 c1 = ProjectCameraRelativeOffset(rel1, frame.view_proj,
+                                                                frame.proj_depth_params.x, frame.proj_depth_params.y, frame.curr_eye_clip);
+                        float4 c2 = ProjectCameraRelativeOffset(rel2, frame.view_proj,
+                                                                frame.proj_depth_params.x, frame.proj_depth_params.y, frame.curr_eye_clip);
                         // Apply identical Halton TAA jitter so barycentrics align with rasterized pixels
                         c0.xy += frame.jitter_params.xy * c0.w;
                         c1.xy += frame.jitter_params.xy * c1.w;
@@ -5918,15 +5916,16 @@ kernel void visbuf_shade_kernel(
                                 dbary_dy = (diw_dy - bary * dsum_dy) * inv_ws;
                             }
                         } else {
-                            // Near-plane clipped triangle: exact world-space ray-triangle barycentrics
+                            // Near-plane clipped triangle: camera-relative ray-triangle barycentrics
                             float2 puv = p / dim;
                             float4 pclip = float4(puv.x * 2.0f - 1.0f, 1.0f - puv.y * 2.0f, final_d, 1.0f);
                             pclip.xy -= frame.jitter_params.xy;
                             float4 pwh = frame.inv_view_proj * pclip;
                             float3 pw = pwh.xyz / max(abs(pwh.w), 1e-6f);
-                            float3 e0 = wp1 - wp0;
-                            float3 e1 = wp2 - wp0;
-                            float3 e2 = pw - wp0;
+                            float3 p_rel = pw - frame.camera_pos.xyz;
+                            float3 e0 = rel1 - rel0;
+                            float3 e1 = rel2 - rel0;
+                            float3 e2 = p_rel - rel0;
                             float d00 = dot(e0, e0), d01 = dot(e0, e1), d11 = dot(e1, e1);
                             float d20 = dot(e2, e0), d21 = dot(e2, e1);
                             float denom_b = d00 * d11 - d01 * d01;
@@ -5941,9 +5940,10 @@ kernel void visbuf_shade_kernel(
                         float2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
                         float2 duv_dx = uv0 * dbary_dx.x + uv1 * dbary_dx.y + uv2 * dbary_dx.z;
                         float2 duv_dy = uv0 * dbary_dy.x + uv1 * dbary_dy.y + uv2 * dbary_dy.z;
-                        float3 wp = wp0 * bary.x + wp1 * bary.y + wp2 * bary.z;
-                        float3 dwp_dx = wp0 * dbary_dx.x + wp1 * dbary_dx.y + wp2 * dbary_dx.z;
-                        float3 dwp_dy = wp0 * dbary_dy.x + wp1 * dbary_dy.y + wp2 * dbary_dy.z;
+                        float3 rel_p = rel0 * bary.x + rel1 * bary.y + rel2 * bary.z;
+                        float3 wp = frame.camera_pos.xyz + rel_p;
+                        float3 dwp_dx = rel0 * dbary_dx.x + rel1 * dbary_dx.y + rel2 * dbary_dx.z;
+                        float3 dwp_dy = rel0 * dbary_dy.x + rel1 * dbary_dy.y + rel2 * dbary_dy.z;
 
                         float3 n0 = float3(gv0.normal.xyz) / 32767.0f;
                         float3 n1 = float3(gv1.normal.xyz) / 32767.0f;
@@ -5952,7 +5952,7 @@ kernel void visbuf_shade_kernel(
                         float3x3 nmat = ComputeNormalMatrix(d.model);
                         float3 wn = normalize(nmat * ln + float3(0.0f, 0.0f, 1e-5f));
 
-                        float3 to_cam = frame.camera_pos.xyz - wp;
+                        float3 to_cam = -rel_p;
                         float dist_cm = length(to_cam);
                         float3 V = to_cam / max(dist_cm, 1e-4f);
                         if (dot(wn, V) < -0.05f) wn = -wn;

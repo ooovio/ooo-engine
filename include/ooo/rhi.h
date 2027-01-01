@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -190,8 +191,136 @@ struct alignas(16) GpuFrameConstants {
     float         pp_fade_color[4];     // rgb = camera fade color, w = reflection_brightness
     float         reflection_probe[4];  // rgb = local reflection capture tint, w = reflection_weight
     float         gi_sh[4][4];          // L1 world-space SH irradiance bounce (DC, X, Y, Z)
+    // Issue #106: Camera-relative translated world projection + prior-eye history (exact 256B D3D12 CB multiple)
+    float         prev_camera_pos[4];   // xyz = prior camera eye (cm), w = mode (0=unset, 1=prev_eye_set, 2=authoritative)
+    float         proj_depth_params[4]; // x = curr_sz, y = curr_near_eq, z = prev_sz, w = prev_near_eq (0 = use eye_clip)
+    float         curr_eye_clip[4];     // exact view_proj * float4(camera_pos.xyz, 1.0)
+    float         prev_eye_clip[4];     // exact prev_view_proj * float4(prev_camera_pos.xyz, 1.0)
 };
-static_assert(sizeof(GpuFrameConstants) == 2240, "GpuFrameConstants layout must match Metal and HLSL shaders");
+static_assert(sizeof(GpuFrameConstants) == 2304, "GpuFrameConstants layout must match Metal and HLSL shaders");
+
+// Issue #106: Double-precision camera-relative projection parameter derivation.
+// Keeps small rotated local offsets separate from large absolute coordinates and derives either
+// exact perspective eye-depth clip Z = (clip.w - near_eq) * sz (covering standard forward-Z,
+// custom near/far, asymmetric/off-center frustums, and finite reverse-Z) or exact eye_clip
+// offset (covering orthographic, oblique near-plane, infinite reverse-Z, and arbitrary matrices).
+inline void DeriveCameraRelativeProjParams(const GpuMat4& vp,
+                                           const double eye[3],
+                                           const GpuMat4* exact_proj,
+                                           float& out_sz,
+                                           float& out_near_eq,
+                                           float out_eye_clip[4]) {
+    auto M = [&](int r, int c) -> double { return static_cast<double>(vp.m[c * 4 + r]); };
+    const double r0[3] = {M(0, 0), M(0, 1), M(0, 2)};
+    const double r1[3] = {M(1, 0), M(1, 1), M(1, 2)};
+    const double r2[3] = {M(2, 0), M(2, 1), M(2, 2)};
+    const double r3[3] = {M(3, 0), M(3, 1), M(3, 2)};
+
+    double ec[4];
+    if (exact_proj != nullptr) {
+        // V * (eye, 1)^T = (0, 0, 0, 1)^T identically, so VP * (eye, 1)^T = Column 3 of P.
+        ec[0] = static_cast<double>(exact_proj->m[12]);
+        ec[1] = static_cast<double>(exact_proj->m[13]);
+        ec[2] = static_cast<double>(exact_proj->m[14]);
+        ec[3] = static_cast<double>(exact_proj->m[15]);
+    } else {
+        ec[0] = r0[0] * eye[0] + r0[1] * eye[1] + r0[2] * eye[2] + M(0, 3);
+        ec[1] = r1[0] * eye[0] + r1[1] * eye[1] + r1[2] * eye[2] + M(1, 3);
+        ec[2] = r2[0] * eye[0] + r2[1] * eye[1] + r2[2] * eye[2] + M(2, 3);
+        ec[3] = r3[0] * eye[0] + r3[1] * eye[1] + r3[2] * eye[2] + M(3, 3);
+    }
+
+    const double r3_len2 = r3[0] * r3[0] + r3[1] * r3[1] + r3[2] * r3[2];
+    const double r2_len2 = r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2];
+    bool use_eye_depth_z = false;
+    double sz = 0.0;
+    double near_eq = 0.0;
+
+    if (r3_len2 > 0.25 && r2_len2 > 1e-12) {
+        const double cx = r2[1] * r3[2] - r2[2] * r3[1];
+        const double cy = r2[2] * r3[0] - r2[0] * r3[2];
+        const double cz = r2[0] * r3[1] - r2[1] * r3[0];
+        const double cross_len2 = cx * cx + cy * cy + cz * cz;
+        if (cross_len2 <= 1e-8 * r2_len2 * r3_len2) {
+            const double eye_norm = std::sqrt(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]);
+            const double r0_len = std::sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+            const double r1_len = std::sqrt(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]);
+            const double r3_len = std::sqrt(r3_len2);
+            const double tol_x = exact_proj ? 1e-6 : std::max(1e-3, 1e-4 * r0_len * eye_norm);
+            const double tol_y = exact_proj ? 1e-6 : std::max(1e-3, 1e-4 * r1_len * eye_norm);
+            const double tol_w = exact_proj ? 1e-6 : std::max(1e-3, 1e-4 * r3_len * eye_norm);
+            if (std::fabs(ec[0]) <= tol_x && std::fabs(ec[1]) <= tol_y && std::fabs(ec[3]) <= tol_w) {
+                sz = (r2[0] * r3[0] + r2[1] * r3[1] + r2[2] * r3[2]) / r3_len2;
+                const double tz = exact_proj ? static_cast<double>(exact_proj->m[14]) : (M(2, 3) - sz * M(3, 3));
+                if (std::fabs(sz) > 1e-6) {
+                    near_eq = -tz / sz;
+                    use_eye_depth_z = true;
+                    ec[0] = 0.0;
+                    ec[1] = 0.0;
+                    ec[2] = tz;
+                    ec[3] = 0.0;
+                }
+            }
+        }
+    }
+
+    out_sz = use_eye_depth_z ? static_cast<float>(sz) : 0.0f;
+    out_near_eq = use_eye_depth_z ? static_cast<float>(near_eq) : 0.0f;
+    out_eye_clip[0] = static_cast<float>(ec[0]);
+    out_eye_clip[1] = static_cast<float>(ec[1]);
+    out_eye_clip[2] = static_cast<float>(ec[2]);
+    out_eye_clip[3] = static_cast<float>(ec[3]);
+}
+
+inline void SetFrameCameraRelativeProjection(GpuFrameConstants& frame,
+                                             const GpuMat4& curr_proj,
+                                             const double curr_eye[3],
+                                             const GpuMat4& prev_proj,
+                                             const double prev_eye[3]) {
+    frame.prev_camera_pos[0] = static_cast<float>(prev_eye[0]);
+    frame.prev_camera_pos[1] = static_cast<float>(prev_eye[1]);
+    frame.prev_camera_pos[2] = static_cast<float>(prev_eye[2]);
+    frame.prev_camera_pos[3] = 2.0f;
+    DeriveCameraRelativeProjParams(frame.view_proj, curr_eye, &curr_proj,
+                                   frame.proj_depth_params[0], frame.proj_depth_params[1], frame.curr_eye_clip);
+    DeriveCameraRelativeProjParams(frame.prev_view_proj, prev_eye, &prev_proj,
+                                   frame.proj_depth_params[2], frame.proj_depth_params[3], frame.prev_eye_clip);
+}
+
+inline void FinalizeFrameCameraRelativeProjection(GpuFrameConstants& frame) {
+    if (frame.prev_camera_pos[3] >= 1.5f) return;
+    const double curr_eye[3] = {
+        static_cast<double>(frame.camera_pos[0]),
+        static_cast<double>(frame.camera_pos[1]),
+        static_cast<double>(frame.camera_pos[2])
+    };
+    DeriveCameraRelativeProjParams(frame.view_proj, curr_eye, nullptr,
+                                   frame.proj_depth_params[0], frame.proj_depth_params[1], frame.curr_eye_clip);
+    if (frame.prev_camera_pos[3] >= 0.5f) {
+        const double prev_eye[3] = {
+            static_cast<double>(frame.prev_camera_pos[0]),
+            static_cast<double>(frame.prev_camera_pos[1]),
+            static_cast<double>(frame.prev_camera_pos[2])
+        };
+        DeriveCameraRelativeProjParams(frame.prev_view_proj, prev_eye, nullptr,
+                                       frame.proj_depth_params[2], frame.proj_depth_params[3], frame.prev_eye_clip);
+    } else if (std::memcmp(&frame.prev_view_proj, &frame.view_proj, sizeof(GpuMat4)) == 0) {
+        frame.prev_camera_pos[0] = frame.camera_pos[0];
+        frame.prev_camera_pos[1] = frame.camera_pos[1];
+        frame.prev_camera_pos[2] = frame.camera_pos[2];
+        frame.proj_depth_params[2] = frame.proj_depth_params[0];
+        frame.proj_depth_params[3] = frame.proj_depth_params[1];
+        for (int i = 0; i < 4; ++i) frame.prev_eye_clip[i] = frame.curr_eye_clip[i];
+    } else {
+        frame.prev_camera_pos[0] = 0.0f;
+        frame.prev_camera_pos[1] = 0.0f;
+        frame.prev_camera_pos[2] = 0.0f;
+        frame.proj_depth_params[2] = 0.0f;
+        frame.proj_depth_params[3] = 0.0f;
+        for (int i = 0; i < 4; ++i) frame.prev_eye_clip[i] = frame.prev_view_proj.m[12 + i];
+    }
+    frame.prev_camera_pos[3] = 2.0f;
+}
 
 // Diagnostic AAA flag bit (stored in GpuFrameConstants::jitter_params[3]):
 // When set, PBR graphics (direct/indirect) and VisBuf resolve output pre-lighting decoded material

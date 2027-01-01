@@ -110,8 +110,10 @@ struct alignas(16) VisBufCBData {
     float frustum_planes[6][4];
     uint32_t bindless_indices[4];
     uint32_t bindless_indices2[4];
+    float proj_depth_params[4]; // x=curr_sz, y=curr_near_eq, z=jitter_x, w=jitter_y
+    float eye_clip[4];          // curr_eye_clip for arbitrary projections
 };
-static_assert(sizeof(VisBufCBData) == 288, "VisBufCBData must match HLSL VisBufCB");
+static_assert(sizeof(VisBufCBData) == 320, "VisBufCBData must match HLSL VisBufCB");
 
 struct alignas(16) SparseSdfCBData {
     float grid_min_voxel[4];
@@ -1659,7 +1661,7 @@ public:
         return RenderFrameExImpl(frame, skin_dispatches, draws, kEmptyDecals, hud_quads, layer);
     }
 
-    bool RenderFrameExImpl(const GpuFrameConstants& frame,
+    bool RenderFrameExImpl(const GpuFrameConstants& frame_in,
                            const std::vector<GpuSkinDispatchItem>& skin_dispatches,
                            const std::vector<RenderDrawItem>& draws,
                            const std::vector<GpuDecalItem>& decals,
@@ -1668,6 +1670,9 @@ public:
         if (!initialized_) return false;
         last_frame_gpu_ms_ = 0.0;
         const uint64_t cur_frame = frame_count_++;
+
+        GpuFrameConstants frame = frame_in;
+        FinalizeFrameCameraRelativeProjection(frame);
 
         void* cb_ptr = nullptr;
         if (SUCCEEDED(frame_cb_->Map(0, nullptr, &cb_ptr))) {
@@ -1975,6 +1980,11 @@ public:
                     vcb.bindless_indices2[1] = vb_srv_verts_;
                     vcb.bindless_indices2[2] = vb_tasks_cap_;
                     vcb.bindless_indices2[3] = vb_cand_meshlets;
+                    vcb.proj_depth_params[0] = frame.proj_depth_params[0];
+                    vcb.proj_depth_params[1] = frame.proj_depth_params[1];
+                    vcb.proj_depth_params[2] = frame.jitter_params[0];
+                    vcb.proj_depth_params[3] = frame.jitter_params[1];
+                    std::memcpy(vcb.eye_clip, frame.curr_eye_clip, 16);
                     std::memcpy(vb_cb_mapped_, &vcb, sizeof(vcb));
                 }
             }
@@ -6505,18 +6515,42 @@ private:
         // Auxiliary 4-MRT PSO (uses pick_vel_mrt_ps writing HDR, normal/rough, velocity RG32F, pick R32U — we bind 3 RTVs via separate mini PS compiled inline!)
         {
             static const char* kAuxMrtHlsl = R"(
-cbuffer FrameCB : register(b0) { float4x4 view_proj; float4x4 inv_vp; float4x4 prev_vp; };
+cbuffer FrameCB : register(b0) {
+    float4x4 view_proj;
+    float4x4 inv_vp;
+    float4x4 prev_vp;
+    float4x4 cascade_vp[3];
+    float4   cascade_splits;
+    float4   camera_pos;
+    float4   sun_dir;
+    float4   sun_color;
+    float4   sky_color;
+    float4   post_params;
+    float4   scene_tint;
+    float4   shadow_params;
+    float4   jitter_params;
+    float4   pad_lights_post[107];
+    float4   prev_camera_pos;
+    float4   proj_depth_params;
+    float4   curr_eye_clip;
+    float4   prev_eye_clip;
+};
 cbuffer DrawCB  : register(b1) { float4x4 model; };
 cbuffer PickCB  : register(b16) { float4x4 prev_model; uint4 pick_info; };
+static float4 ProjectAuxCamRel(float4x4 m, float3 lp, float3 eye, float4x4 vp, float sz, float near_eq, float4 eye_clip) {
+    float3 rel_pos = (float3(m[0][3], m[1][3], m[2][3]) - eye) + mul((float3x3)m, lp);
+    float4 rel_clip = mul(vp, float4(rel_pos, 0.0));
+    if (abs(sz) > 1e-6) return float4(rel_clip.x, rel_clip.y, (rel_clip.w - near_eq) * sz, rel_clip.w);
+    return rel_clip + eye_clip;
+}
 struct VSIn { float3 pos : POSITION; float u : TEXCOORD0; uint2 nrm : NORMAL; float v : TEXCOORD1; uint col : COLOR0; };
 struct VSOut { float4 pos : SV_Position; float3 wn : NORMAL; float4 cur_c : TEXCOORD0; float4 prev_c : TEXCOORD1; };
 VSOut aux_vs(VSIn i) {
     VSOut o;
-    float4 wp = mul(model, float4(i.pos, 1.0));
-    float4 pwp = mul(prev_model, float4(i.pos, 1.0));
-    o.cur_c = mul(view_proj, wp);
-    o.prev_c = mul(prev_vp, pwp);
+    o.cur_c = ProjectAuxCamRel(model, i.pos, camera_pos.xyz, view_proj, proj_depth_params.x, proj_depth_params.y, curr_eye_clip);
+    o.prev_c = ProjectAuxCamRel(prev_model, i.pos, prev_camera_pos.xyz, prev_vp, proj_depth_params.z, proj_depth_params.w, prev_eye_clip);
     o.pos = o.cur_c;
+    o.pos.xy += jitter_params.xy * o.cur_c.w;
     int nx = (int)(i.nrm.x << 16) >> 16; int ny = (int)i.nrm.x >> 16; int nz = (int)(i.nrm.y << 16) >> 16;
     o.wn = normalize(mul((float3x3)model, float3(nx, ny, nz) * (1.0 / 32767.0)) + float3(0,0,1e-5));
     return o;
@@ -6550,18 +6584,42 @@ PSOut aux_ps(VSOut i) {
                 device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&aux_mrt_pso_));
             }
             static const char* kAuxSkinHlsl = R"(
-cbuffer FrameCB : register(b0) { float4x4 view_proj; float4x4 inv_vp; float4x4 prev_vp; };
+cbuffer FrameCB : register(b0) {
+    float4x4 view_proj;
+    float4x4 inv_vp;
+    float4x4 prev_vp;
+    float4x4 cascade_vp[3];
+    float4   cascade_splits;
+    float4   camera_pos;
+    float4   sun_dir;
+    float4   sun_color;
+    float4   sky_color;
+    float4   post_params;
+    float4   scene_tint;
+    float4   shadow_params;
+    float4   jitter_params;
+    float4   pad_lights_post[107];
+    float4   prev_camera_pos;
+    float4   proj_depth_params;
+    float4   curr_eye_clip;
+    float4   prev_eye_clip;
+};
 cbuffer DrawCB  : register(b1) { float4x4 model; };
 cbuffer PickCB  : register(b16) { float4x4 prev_model; uint4 pick_info; };
+static float4 ProjectAuxCamRel(float4x4 m, float3 lp, float3 eye, float4x4 vp, float sz, float near_eq, float4 eye_clip) {
+    float3 rel_pos = (float3(m[0][3], m[1][3], m[2][3]) - eye) + mul((float3x3)m, lp);
+    float4 rel_clip = mul(vp, float4(rel_pos, 0.0));
+    if (abs(sz) > 1e-6) return float4(rel_clip.x, rel_clip.y, (rel_clip.w - near_eq) * sz, rel_clip.w);
+    return rel_clip + eye_clip;
+}
 struct VSIn { float3 pos : POSITION; float u : TEXCOORD0; uint2 nrm : NORMAL; float v : TEXCOORD1; uint col : COLOR0; float3 prev_pos : POSITION1; };
 struct VSOut { float4 pos : SV_Position; float3 wn : NORMAL; float4 cur_c : TEXCOORD0; float4 prev_c : TEXCOORD1; };
 VSOut aux_skin_vs(VSIn i) {
     VSOut o;
-    float4 wp = mul(model, float4(i.pos, 1.0));
-    float4 pwp = mul(prev_model, float4(i.prev_pos, 1.0));
-    o.cur_c = mul(view_proj, wp);
-    o.prev_c = mul(prev_vp, pwp);
+    o.cur_c = ProjectAuxCamRel(model, i.pos, camera_pos.xyz, view_proj, proj_depth_params.x, proj_depth_params.y, curr_eye_clip);
+    o.prev_c = ProjectAuxCamRel(prev_model, i.prev_pos, prev_camera_pos.xyz, prev_vp, proj_depth_params.z, proj_depth_params.w, prev_eye_clip);
     o.pos = o.cur_c;
+    o.pos.xy += jitter_params.xy * o.cur_c.w;
     int nx = (int)(i.nrm.x << 16) >> 16; int ny = (int)i.nrm.x >> 16; int nz = (int)(i.nrm.y << 16) >> 16;
     o.wn = normalize(mul((float3x3)model, float3(nx, ny, nz) * (1.0 / 32767.0)) + float3(0,0,1e-5));
     return o;

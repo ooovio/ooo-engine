@@ -56,7 +56,7 @@ static void MakeUnitCubeMesh(std::vector<GpuVertex>& verts, std::vector<uint32_t
 
 OOO_TEST(Track4_MultiScatterGGXClearCoatContactShadowsEmissiveHWRTAndBlasRefit) {
     static_assert(sizeof(GpuRtInstanceMeta) == 32, "GpuRtInstanceMeta size");
-    static_assert(sizeof(GpuFrameConstants) == 2240, "GpuFrameConstants size");
+    static_assert(sizeof(GpuFrameConstants) == 2304, "GpuFrameConstants size");
     static_assert(sizeof(GpuDrawUniforms) == 128, "GpuDrawUniforms size");
     static_assert(sizeof(BVHNode) == 32, "BVHNode size");
 

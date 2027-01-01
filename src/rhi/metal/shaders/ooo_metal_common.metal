@@ -72,9 +72,52 @@ struct GpuFrameConstants {
     float4        pp_grade;         // x=chrom_aberration, y=saturation, z=contrast, w=film_grain
     float4        pp_fade_sss;      // x=fade_alpha, y=sss_strength, z=gi_probe_intensity, w=spot_shadow_count
     float4        pp_fade_color;    // rgb=fade color, w=reflection_brightness
-    float4        reflection_probe; // rgb=local reflection tint, w=reflection_weight
-    float4        gi_sh[4];         // L1 world-space SH irradiance bounce
+    float4        reflection_probe;  // rgb=local reflection tint, w=reflection_weight
+    float4        gi_sh[4];          // L1 world-space SH irradiance bounce
+    float4        prev_camera_pos;   // xyz=prior camera eye (cm), w=mode
+    float4        proj_depth_params; // x=curr_sz, y=curr_near_eq, z=prev_sz, w=prev_near_eq
+    float4        curr_eye_clip;     // exact view_proj * float4(camera_pos.xyz, 1.0)
+    float4        prev_eye_clip;     // exact prev_view_proj * float4(prev_camera_pos.xyz, 1.0)
 };
+
+// Issue #106: Camera-relative translated world projection + exact eye-depth clip Z.
+// Keeps object translation minus camera eye separate from small rotated local offsets
+// and projects via view_proj direction columns (w=0) so large world offsets never
+// introduce catastrophic float32 cancellation.
+static inline float4 ProjectCameraRelativeOffset(float3 rel_pos, float4x4 vp,
+                                                 float sz, float near_eq, float4 eye_clip) {
+    float4 rel_clip = vp[0] * rel_pos.x + vp[1] * rel_pos.y + vp[2] * rel_pos.z;
+    if (abs(sz) > 1e-6f) {
+        return float4(rel_clip.x, rel_clip.y, (rel_clip.w - near_eq) * sz, rel_clip.w);
+    }
+    return rel_clip + eye_clip;
+}
+
+static inline float3 ComputeModelVertexCameraRelative(float4x4 model, float3 local_pos, float3 eye) {
+    float3 origin_rel = model[3].xyz - eye;
+    float3 local_off  = model[0].xyz * local_pos.x + model[1].xyz * local_pos.y + model[2].xyz * local_pos.z;
+    return origin_rel + local_off;
+}
+
+static inline float4 ProjectModelVertexCurrCameraRelative(float4x4 model, float3 local_pos,
+                                                          constant GpuFrameConstants& frame) {
+    float3 rel_pos = ComputeModelVertexCameraRelative(model, local_pos, frame.camera_pos.xyz);
+    return ProjectCameraRelativeOffset(rel_pos, frame.view_proj,
+                                       frame.proj_depth_params.x, frame.proj_depth_params.y, frame.curr_eye_clip);
+}
+
+static inline float4 ProjectModelVertexPrevCameraRelative(float4x4 model, float3 local_pos,
+                                                          constant GpuFrameConstants& frame) {
+    float3 rel_pos = ComputeModelVertexCameraRelative(model, local_pos, frame.prev_camera_pos.xyz);
+    return ProjectCameraRelativeOffset(rel_pos, frame.prev_view_proj,
+                                       frame.proj_depth_params.z, frame.proj_depth_params.w, frame.prev_eye_clip);
+}
+
+static inline float4 ProjectWorldPosPrevCameraRelative(float3 wp, constant GpuFrameConstants& frame) {
+    float3 rel_pos = wp - frame.prev_camera_pos.xyz;
+    return ProjectCameraRelativeOffset(rel_pos, frame.prev_view_proj,
+                                       frame.proj_depth_params.z, frame.proj_depth_params.w, frame.prev_eye_clip);
+}
 
 struct GpuDrawUniforms {
     float4x4 model;

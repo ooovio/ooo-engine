@@ -254,7 +254,9 @@ bool ValidateDX12ShaderParity(std::string* out_report) {
         "prev_view_proj",
         "cascade_view_proj",
         "jitter_params",
-        "gi_sh"
+        "gi_sh",
+        "prev_camera_pos",
+        "proj_depth_params"
     };
     std::vector<std::string> missing_frame_fields;
     bool frame_b0_bound = false;
@@ -365,7 +367,7 @@ bool ValidateDX12ShaderParity(std::string* out_report) {
         (stripped.find("cbuffer MpcConstants") != std::string::npos) &&
         (stripped.find("g_mpc_slots[64]") != std::string::npos);
 
-    static_assert(sizeof(GpuFrameConstants) == 2240, "DX12 GpuFrameConstants layout parity");
+    static_assert(sizeof(GpuFrameConstants) == 2304, "DX12 GpuFrameConstants layout parity");
     static_assert(sizeof(GpuDrawUniforms) == 128, "DX12 GpuDrawUniforms layout parity");
     static_assert(sizeof(GpuVertex) == 32, "DX12 GpuVertex layout parity");
     static_assert(sizeof(GpuSkinVertex) == 64, "DX12 GpuSkinVertex layout parity");

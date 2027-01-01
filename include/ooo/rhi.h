@@ -605,6 +605,7 @@ public:
     }
 
     virtual bool Initialize(int width, int height, bool headless, void* native_layer_or_window) = 0;
+    virtual std::string LastInitError() const { return {}; }
     virtual void Resize(int width, int height) = 0;
     virtual void Shutdown() = 0;
 

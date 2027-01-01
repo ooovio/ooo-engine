@@ -1658,7 +1658,12 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
 
     // 11. render_frame_and_capture
     if (tool_name == "render_frame_and_capture") {
-        if (!renderer_ || !renderer_ready_) return fail("GPU renderer not available on this host");
+        if (!renderer_ || !renderer_ready_) {
+            if (renderer_ && !renderer_->LastInitError().empty()) {
+                return fail("GPU renderer initialization failed: " + renderer_->LastInitError());
+            }
+            return fail("GPU renderer not available on this host");
+        }
         int w = static_cast<int>(GetNum(args, "width", config_.width));
         int h = static_cast<int>(GetNum(args, "height", config_.height));
         if (w > 0 && h > 0 && (w != renderer_->Width() || h != renderer_->Height())) {
@@ -3728,14 +3733,17 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         FPackageOptions popts;
         popts.uproject_path = uproj;
         popts.output_dir = out_dir;
+        popts.module_dir_override = GetStr(args, "module_dir");
         popts.build_iostore = GetBool(args, "build_iostore", true);
         popts.compress_iostore = GetBool(args, "compress_iostore", true);
+        popts.create_app_bundle = GetBool(args, "create_app_bundle", false);
         FPackageResult pres = PackageProject(popts);
         if (!pres.ok) return fail(pres.error);
         std::ostringstream ss;
         ss << "{\"ok\":true,\"package_id\":\"" << pres.package_id.ToString()
            << "\",\"output_dir\":\"" << EscapeJsonStr(pres.output_dir)
            << "\",\"manifest_path\":\"" << EscapeJsonStr(pres.manifest_path)
+           << "\",\"launcher_path\":\"" << EscapeJsonStr(pres.launcher_path)
            << "\",\"packaged_files\":" << pres.packaged_files
            << ",\"iostore_entries\":" << pres.iostore_entries
            << ",\"total_output_bytes\":" << pres.total_output_bytes
@@ -3785,6 +3793,9 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"gpu_mb\":" << (static_cast<double>(dev->AllocatedGpuBytes()) / (1024.0 * 1024.0));
         } else {
             ss << "\"device_name\":\"None\"";
+            if (renderer_ && !renderer_->LastInitError().empty()) {
+                ss << ",\"init_error\":\"" << EscapeJsonStr(renderer_->LastInitError()) << "\"";
+            }
         }
         ss << "}}";
         return ss.str();
@@ -3792,7 +3803,12 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
 
     // 59. render_hardware_benchmark
     if (tool_name == "render_hardware_benchmark") {
-        if (!renderer_ready_ || !renderer_ || !world_) return fail("Renderer not initialized");
+        if (!renderer_ready_ || !renderer_ || !world_) {
+            if (renderer_ && !renderer_->LastInitError().empty()) {
+                return fail("GPU renderer initialization failed: " + renderer_->LastInitError());
+            }
+            return fail("Renderer not initialized");
+        }
         int frames = std::clamp(static_cast<int>(GetNum(args, "frames", 30)), 1, 300);
         int warmup = std::clamp(static_cast<int>(GetNum(args, "warmup_frames", 2)), 0, 20);
         void* layer = window_ ? window_->GetNativeHandle() : nullptr;
@@ -7544,7 +7560,7 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"profiler_memory_breakdown","description":"Return per-UUIDv7 GPU VRAM breakdown by category, FVioTextureStreamingPool stats, and process RSS MB.","inputSchema":{"type":"object","properties":{}}},
     {"name":"render_visual_diff","description":"Compare two PNG captures and return SSIM, PSNR (dB), MAE, and max channel delta.","inputSchema":{"type":"object","required":["image_a","image_b"],"properties":{"image_a":{"type":"string"},"image_b":{"type":"string"}}}},
     {"name":"hot_reload_poll","description":"Poll watched files/directories via mtime + BLAKE3 content hash and hot-reload changed GPU shaders live.","inputSchema":{"type":"object","properties":{"watch_path":{"type":"string"},"force_reload_shaders":{"type":"boolean"}}}},
-    {"name":"project_package","description":"Bundle a project into a standalone package directory with runtime binaries, shaders, IoStore (.utoc/.ucas) archive, and BLAKE3 manifest.","inputSchema":{"type":"object","required":["uproject_path","output_dir"],"properties":{"uproject_path":{"type":"string"},"output_dir":{"type":"string"},"build_iostore":{"type":"boolean"},"compress_iostore":{"type":"boolean"}}}},
+    {"name":"project_package","description":"Resolve fresh runtime modules and bundle a project into a standalone package directory with launcher, runtime binaries, full shader dependencies, IoStore (.utoc/.ucas) archive, and verified BLAKE3 manifest.","inputSchema":{"type":"object","required":["uproject_path","output_dir"],"properties":{"uproject_path":{"type":"string"},"output_dir":{"type":"string"},"module_dir":{"type":"string"},"build_iostore":{"type":"boolean"},"compress_iostore":{"type":"boolean"},"create_app_bundle":{"type":"boolean"}}}},
     {"name":"introspect_runtime","description":"Inspect live world actors/components/lights, Blueprint runtimes, VioScript natives, and RHI hardware capabilities (MetalFX, Hardware RT, Indirect Draw, Mesh Shaders, PSO cache).","inputSchema":{"type":"object","properties":{}}},
     {"name":"render_hardware_benchmark","description":"Render N frames and report avg/min/p95 CPU ms, hardware GPU ms, FPS, draw/triangle counts, VRAM/RSS, and per-pass timings.","inputSchema":{"type":"object","properties":{"frames":{"type":"integer"},"warmup_frames":{"type":"integer"}}}},
     {"name":"hot_reload_module","description":"Live C++ game-module hot-reload: stage UUIDv7 copy, refresh UClass factories, and migrate live actors preserving UUIDv7 ObjectIds.","inputSchema":{"type":"object","required":["module_lib_path"],"properties":{"module_lib_path":{"type":"string"},"migrate_actors":{"type":"boolean"}}}},

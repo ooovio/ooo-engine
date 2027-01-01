@@ -76,16 +76,54 @@ else()
     )
 endif()
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+file(GLOB_RECURSE OOO_ABI_UE_HDRS CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/include/ue/*.h"
+    "${CMAKE_SOURCE_DIR}/include/ue/*.hpp"
+)
+set(OOO_ABI_INPUTS
+    ${OOO_ABI_UE_HDRS}
+    "${CMAKE_SOURCE_DIR}/include/ooo/rhi.h"
+    "${CMAKE_SOURCE_DIR}/include/ooo/uuid7.h"
+    "${CMAKE_SOURCE_DIR}/include/ooo/material_compiler.h"
+    "${CMAKE_SOURCE_DIR}/src/tools/ooo_uht.cpp"
+    "${CMAKE_SOURCE_DIR}/scripts/gen_engine_abi.py"
+)
+set(OOO_ABI_HEADER "${CMAKE_BINARY_DIR}/generated/ooo_engine_abi.h")
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_engine_abi.py"
+            --root "${CMAKE_SOURCE_DIR}"
+            --out "${OOO_ABI_HEADER}"
+    RESULT_VARIABLE OOO_ABI_GEN_RC
+)
+if(NOT OOO_ABI_GEN_RC EQUAL 0)
+    message(FATAL_ERROR "scripts/gen_engine_abi.py failed with exit code ${OOO_ABI_GEN_RC}")
+endif()
+add_custom_command(
+    OUTPUT "${OOO_ABI_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_engine_abi.py"
+            --root "${CMAKE_SOURCE_DIR}"
+            --out "${OOO_ABI_HEADER}"
+    DEPENDS ${OOO_ABI_INPUTS}
+    COMMENT "Generate build-time engine ABI signature (ooo_engine_abi.h)"
+)
+add_custom_target(ooo_gen_engine_abi DEPENDS "${OOO_ABI_HEADER}")
+
 add_library(ooo SHARED
     ${OOO_C_SRCS}
     ${OOO_CPP_SRCS}
     ${OOO_OBJCXX_SRCS}
     ${OOO_PLATFORM_SRCS}
 )
+add_dependencies(ooo ooo_gen_engine_abi)
 
 target_include_directories(ooo PUBLIC
     "${CMAKE_SOURCE_DIR}/include"
     "${CMAKE_SOURCE_DIR}/include/ue"
+)
+target_include_directories(ooo PRIVATE
+    "${CMAKE_BINARY_DIR}/generated"
 )
 
 if(MSVC)

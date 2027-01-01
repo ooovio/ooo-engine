@@ -1,5 +1,6 @@
 #include "ooo/builder.h"
 #include "ooo/engine_paths.h"
+#include "ooo_engine_abi.h"
 #include "ue/Hash/Blake3.h"
 #include "ooo/pak_vfs.h"
 #include "ooo/uht.h"
@@ -699,6 +700,10 @@ static std::string WrapWithVsEnv(const std::string& inner_cmd, const std::string
 #endif
 
 std::string ComputeEngineAbiSignature(const std::string& engine_root) {
+    if (engine_root.empty()) {
+        return std::string(OOO_COMPILED_ENGINE_ABI_SIGNATURE);
+    }
+
     fs::path eng = ResolveEngineRootDir(engine_root);
     static std::mutex s_mu;
     static std::unordered_map<std::string, std::string> s_cache;
@@ -708,29 +713,43 @@ std::string ComputeEngineAbiSignature(const std::string& engine_root) {
         if (it != s_cache.end()) return it->second;
     }
 
-    std::vector<fs::path> hdrs;
     std::error_code ec;
     fs::path ue_inc = eng / "include" / "ue";
-    if (fs::is_directory(ue_inc, ec)) {
-        for (const auto& ent : fs::recursive_directory_iterator(ue_inc, ec)) {
-            if (!ent.is_regular_file(ec)) continue;
-            std::string ext = ent.path().extension().string();
-            if (ext == ".h" || ext == ".hpp") hdrs.push_back(ent.path());
+    const bool has_core_abi_files =
+        fs::is_directory(ue_inc, ec) &&
+        fs::is_regular_file(eng / "include" / "ooo" / "rhi.h", ec) &&
+        fs::is_regular_file(eng / "src" / "tools" / "ooo_uht.cpp", ec);
+    if (!has_core_abi_files) {
+        return std::string(OOO_COMPILED_ENGINE_ABI_SIGNATURE);
+    }
+
+    std::vector<std::pair<std::string, fs::path>> hdrs;
+    for (const auto& ent : fs::recursive_directory_iterator(ue_inc, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        std::string ext = ent.path().extension().string();
+        if (ext == ".h" || ext == ".hpp") {
+            std::string rel = fs::relative(ent.path(), eng, ec).generic_string();
+            if (!rel.empty()) hdrs.emplace_back(std::move(rel), ent.path());
         }
+    }
+    if (hdrs.empty()) {
+        return std::string(OOO_COMPILED_ENGINE_ABI_SIGNATURE);
     }
     for (const char* rel : {"include/ooo/rhi.h", "include/ooo/uuid7.h", "include/ooo/material_compiler.h", "src/tools/ooo_uht.cpp"}) {
         fs::path p = eng / rel;
-        if (fs::is_regular_file(p, ec)) hdrs.push_back(p);
+        if (fs::is_regular_file(p, ec)) hdrs.emplace_back(std::string(rel), p);
     }
-    std::sort(hdrs.begin(), hdrs.end());
+    std::sort(hdrs.begin(), hdrs.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
 
     OooBlake3Hasher h;
     ooo_blake3_init(&h);
     const char kBanner[] = "ooo-abi-v1\n";
     ooo_blake3_update(&h, kBanner, sizeof(kBanner) - 1);
     char buf[16384];
-    for (const auto& p : hdrs) {
-        std::string rel = fs::relative(p, eng, ec).generic_string();
+    for (const auto& item : hdrs) {
+        const std::string& rel = item.first;
+        const fs::path& p = item.second;
         ooo_blake3_update(&h, rel.data(), rel.size());
         ooo_blake3_update(&h, "\0", 1);
         std::ifstream f(p, std::ios::binary);
@@ -1173,12 +1192,16 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
     }
 
     bool has_sources = true;
+    std::vector<std::string> missing_source_mods;
     for (const auto& m : runtime_mods) {
-        if (!fs::is_directory(proj_dir / "Source" / m, ec)) { has_sources = false; break; }
+        if (!fs::is_directory(proj_dir / "Source" / m, ec)) {
+            has_sources = false;
+            missing_source_mods.push_back(m);
+        }
     }
 
     const fs::path engine_dir = ResolveEngineRootPath();
-    const std::string expected_sig = ComputeEngineAbiSignature(engine_dir.string());
+    const std::string expected_sig = ComputeEngineAbiSignature();
     const FResolvedBuildToolchain tc = has_sources ? ResolveBuildToolchain() : FResolvedBuildToolchain{};
 #if defined(__APPLE__)
     const std::string shlib_prefix = "lib";
@@ -1199,24 +1222,43 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
         }
     }
 
-    auto dirMatchesBuildFreshness = [&](const fs::path& bin_dir) -> bool {
-        if (!fs::is_directory(bin_dir, ec)) return false;
+    auto diagnoseModuleDir = [&](const fs::path& bin_dir, bool require_manifest, std::string& out_reason) -> bool {
+        std::error_code dec;
+        if (!fs::is_directory(bin_dir, dec)) {
+            out_reason = "Module directory is not a valid directory: " + bin_dir.string();
+            return false;
+        }
         for (const auto& m : runtime_mods) {
             fs::path lp = bin_dir / (shlib_prefix + m + shlib_ext);
-            if (!fs::is_regular_file(lp, ec)) return false;
+            if (!fs::is_regular_file(lp, dec)) {
+                out_reason = "Missing compiled module '" + m + "' at " + lp.string();
+                return false;
+            }
             fs::path abi_p = lp;
             abi_p += ".abi";
+            if (!fs::is_regular_file(abi_p, dec)) {
+                out_reason = "Missing ABI sidecar for module '" + m + "' at " + abi_p.string();
+                return false;
+            }
             std::ifstream af(abi_p);
-            if (!af) return false;
+            if (!af) {
+                out_reason = "Unable to read ABI sidecar for module '" + m + "' at " + abi_p.string();
+                return false;
+            }
             std::string got;
             std::getline(af, got);
             while (!got.empty() && (got.back() == '\r' || got.back() == '\n' || got.back() == ' ')) got.pop_back();
-            if (got != expected_sig) return false;
-            if (has_sources) {
+            if (got != expected_sig) {
+                out_reason = "ABI sidecar mismatch for module '" + m + "' at " + abi_p.string() +
+                             " (expected " + expected_sig + ", found " + got + ")";
+                return false;
+            }
+            if (require_manifest) {
                 fs::path manifest_p = lp;
                 manifest_p += ".manifest.json";
                 if (!VerifyModuleBuildManifest(manifest_p, lp, m, expected_sig, current_uproj_blake3,
                                                runtime_mods, tc, mod_flags_hashes[m], current_src_tree_blake3)) {
+                    out_reason = "Build manifest stale or missing for module '" + m + "' at " + manifest_p.string();
                     return false;
                 }
             }
@@ -1224,32 +1266,22 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
         return true;
     };
 
+    auto dirMatchesBuildFreshness = [&](const fs::path& bin_dir) -> bool {
+        std::string ignored;
+        return diagnoseModuleDir(bin_dir, has_sources, ignored);
+    };
+
     if (!explicit_module_dir.empty()) {
         fs::path exp_dir = fs::absolute(explicit_module_dir).lexically_normal();
-        if (dirMatchesBuildFreshness(exp_dir)) return exp_dir.string();
+        std::string exp_diag;
+        if (diagnoseModuleDir(exp_dir, has_sources, exp_diag)) {
+            return exp_dir.string();
+        }
         if (!has_sources) {
-            bool all_present = true;
-            bool sidecar_mismatch = false;
-            for (const auto& m : runtime_mods) {
-                fs::path lp = exp_dir / (shlib_prefix + m + shlib_ext);
-                if (!fs::is_regular_file(lp, ec)) { all_present = false; break; }
-                fs::path abi_p = lp;
-                abi_p += ".abi";
-                if (fs::is_regular_file(abi_p, ec)) {
-                    std::ifstream af(abi_p);
-                    std::string got;
-                    std::getline(af, got);
-                    while (!got.empty() && (got.back() == '\r' || got.back() == '\n' || got.back() == ' ')) got.pop_back();
-                    if (got != expected_sig) sidecar_mismatch = true;
-                }
-            }
-            if (all_present && !sidecar_mismatch) return exp_dir.string();
+            if (out_error) *out_error = exp_diag;
+            return {};
         }
     }
-
-    // Check in-tree project binaries first (read-only)
-    fs::path proj_bins = proj_dir / "Binaries" / "Ooo";
-    if (dirMatchesBuildFreshness(proj_bins)) return proj_bins.string();
 
     // Check deterministic out-of-tree cache dir keyed by BLAKE3(uproject_path)
     uint8_t phash[32];
@@ -1260,6 +1292,47 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
     ooo_blake3_finalize(&ph, phash, 32);
     fs::path cache_root = fs::temp_directory_path() / "ooo_mod_cache" / BytesToHex(phash, 8);
     fs::path cache_bins = cache_root / "Binaries" / "Ooo";
+
+    if (!has_sources) {
+        std::vector<fs::path> candidates;
+        std::error_code cec;
+        const fs::path proj_bins_ooo = proj_dir / "Binaries" / "Ooo";
+        const fs::path proj_bins_flat = proj_dir / "Binaries";
+        if (fs::is_directory(proj_bins_ooo, cec)) candidates.push_back(proj_bins_ooo);
+        if (fs::is_directory(proj_bins_flat, cec)) candidates.push_back(proj_bins_flat);
+        if (fs::is_directory(cache_bins, cec)) candidates.push_back(cache_bins);
+
+        std::string best_diag;
+        for (const auto& cand : candidates) {
+            std::string diag;
+            if (diagnoseModuleDir(cand, false, diag)) {
+                return cand.string();
+            }
+            if (best_diag.empty() ||
+                (diag.find("ABI sidecar") != std::string::npos && best_diag.find("ABI sidecar") == std::string::npos)) {
+                best_diag = diag;
+            }
+        }
+        if (out_error) {
+            if (!best_diag.empty()) {
+                *out_error = best_diag;
+            } else {
+                std::ostringstream ms;
+                ms << "Missing compiled runtime module(s) and source directory absent for ";
+                for (size_t i = 0; i < missing_source_mods.size(); ++i) {
+                    if (i > 0) ms << ", ";
+                    ms << "'" << missing_source_mods[i] << "'";
+                }
+                ms << " (no valid prebuilt modules found under " << proj_bins_flat.string() << ")";
+                *out_error = ms.str();
+            }
+        }
+        return {};
+    }
+
+    // Check in-tree project binaries first (read-only)
+    fs::path proj_bins = proj_dir / "Binaries" / "Ooo";
+    if (dirMatchesBuildFreshness(proj_bins)) return proj_bins.string();
 
     // Serialize concurrent multi-process module builds targeting the same project cache directory
     fs::create_directories(cache_root, ec);
@@ -1771,14 +1844,64 @@ BuildResult BuildProject(const BuildOptions& opts) {
     return res;
 }
 
+static bool CollectMetalShaderDependencies(const fs::path& entry_metal,
+                                           std::vector<fs::path>& out_files,
+                                           std::string& out_error) {
+    out_files.clear();
+    std::error_code ec;
+    if (!fs::is_regular_file(entry_metal, ec)) {
+        out_error = "Missing Metal shader entry '" + entry_metal.filename().string() + "' at " + entry_metal.string();
+        return false;
+    }
+    std::unordered_set<std::string> visited;
+    std::vector<fs::path> stack;
+    stack.push_back(entry_metal);
+    while (!stack.empty()) {
+        fs::path cur = stack.back();
+        stack.pop_back();
+        std::string canon = fs::weakly_canonical(cur, ec).string();
+        std::string key = canon.empty() ? cur.lexically_normal().string() : canon;
+        if (!visited.insert(key).second) continue;
+        out_files.push_back(cur);
+
+        std::ifstream f(cur);
+        if (!f) {
+            out_error = "Unable to read Metal shader file '" + cur.filename().string() + "' at " + cur.string();
+            return false;
+        }
+        std::string line;
+        while (std::getline(f, line)) {
+            size_t first = line.find_first_not_of(" \t");
+            if (first == std::string::npos) continue;
+            std::string trimmed = line.substr(first);
+            if (trimmed.rfind("#include", 0) != 0) continue;
+            size_t q1 = trimmed.find('"');
+            size_t q2 = (q1 != std::string::npos) ? trimmed.find('"', q1 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+                const std::string inc_name = trimmed.substr(q1 + 1, q2 - q1 - 1);
+                fs::path inc_path = cur.parent_path() / inc_name;
+                if (!fs::is_regular_file(inc_path, ec)) {
+                    out_error = "Missing Metal shader include dependency '" + inc_name +
+                                "' required by " + cur.string() + " (expected at " + inc_path.string() + ")";
+                    return false;
+                }
+                stack.push_back(inc_path);
+            }
+        }
+    }
+    std::sort(out_files.begin(), out_files.end(),
+              [](const fs::path& a, const fs::path& b) { return a.filename().string() < b.filename().string(); });
+    return true;
+}
+
 FPackageResult PackageProject(const FPackageOptions& opts) {
     FPackageResult res;
     res.package_id = Uuid7::New();
     const double t0 = FPlatformTime::Seconds();
 
     std::error_code ec;
-    fs::path uproj(opts.uproject_path);
-    if (opts.uproject_path.empty() || !fs::exists(uproj, ec)) {
+    fs::path uproj = opts.uproject_path.empty() ? fs::path() : fs::absolute(opts.uproject_path, ec).lexically_normal();
+    if (opts.uproject_path.empty() || !fs::is_regular_file(uproj, ec)) {
         res.error = "Project descriptor not found: " + opts.uproject_path;
         return res;
     }
@@ -1787,12 +1910,113 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
         return res;
     }
 
+    // 0. Parse .uproject and resolve fresh runtime modules BEFORE writing package output
+    FString uproj_text;
+    if (!FFileHelper::LoadFileToString(uproj_text, uproj.string().c_str())) {
+        res.error = "Could not read project descriptor: " + uproj.string();
+        return res;
+    }
+    TSharedPtr<FJsonObject> uproj_root;
+    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(uproj_text), uproj_root) || !uproj_root) {
+        res.error = "Invalid JSON in project descriptor: " + uproj.string();
+        return res;
+    }
+
+    std::vector<std::string> runtime_mods;
+    const auto& declared_mods = uproj_root->GetArrayField(TEXT("Modules"));
+    for (int32 i = 0; i < declared_mods.Num(); ++i) {
+        if (!declared_mods[i] || declared_mods[i]->Type != EJson::Object) continue;
+        auto mo = declared_mods[i]->AsObject();
+        std::string mname = mo->GetStringField(TEXT("Name")).Std();
+        std::string mtype = mo->GetStringField(TEXT("Type")).Std();
+        if (!mname.empty() && IsRuntimeModuleType(mtype)) {
+            runtime_mods.push_back(std::move(mname));
+        }
+    }
+
+#if defined(__APPLE__)
+    const std::string host_cli_name = "ooo";
+    const std::string host_lib_name = "libooo.dylib";
+    const std::string mod_prefix = "lib";
+    const std::string mod_ext = ".dylib";
+#elif defined(_WIN32)
+    const std::string host_cli_name = "ooo.exe";
+    const std::string host_lib_name = "ooo.dll";
+    const std::string mod_prefix = "";
+    const std::string mod_ext = ".dll";
+#else
+    const std::string host_cli_name = "ooo";
+    const std::string host_lib_name = "libooo.so";
+    const std::string mod_prefix = "lib";
+    const std::string mod_ext = ".so";
+#endif
+
     fs::path proj_dir = uproj.parent_path();
     fs::path engine_dir = opts.engine_root.empty()
         ? ResolveEngineRootPath()
-        : fs::path(opts.engine_root);
+        : fs::absolute(fs::path(opts.engine_root), ec).lexically_normal();
 
-    fs::path out_root(opts.output_dir);
+    fs::path resolved_mod_dir;
+    if (!runtime_mods.empty()) {
+        std::string mod_err;
+        bool rebuilt = false;
+        std::vector<FBuildUnitFailure> build_failures;
+        std::string resolved_str = ResolveOrBuildProjectModules(
+            uproj.string(), opts.module_dir_override, &mod_err, &rebuilt, &build_failures);
+        if (resolved_str.empty() || !mod_err.empty()) {
+            res.error = "Failed to resolve/build runtime module(s) for packaging: " +
+                        (mod_err.empty() ? std::string("unknown module resolution error") : mod_err);
+            return res;
+        }
+        resolved_mod_dir = fs::path(resolved_str);
+        const std::string expected_abi = ComputeEngineAbiSignature();
+        for (const auto& m : runtime_mods) {
+            const fs::path lp = resolved_mod_dir / (mod_prefix + m + mod_ext);
+            const fs::path abi_p = fs::path(lp.string() + ".abi");
+            if (!fs::is_regular_file(lp, ec)) {
+                res.error = "Missing compiled runtime module '" + m + "' at " + lp.string();
+                return res;
+            }
+            if (!fs::is_regular_file(abi_p, ec)) {
+                res.error = "Missing ABI sidecar for runtime module '" + m + "' at " + abi_p.string();
+                return res;
+            }
+            std::ifstream af(abi_p);
+            std::string got_abi;
+            std::getline(af, got_abi);
+            while (!got_abi.empty() && (got_abi.back() == '\r' || got_abi.back() == '\n' || got_abi.back() == ' ')) {
+                got_abi.pop_back();
+            }
+            if (got_abi != expected_abi) {
+                res.error = "Stale ABI sidecar for runtime module '" + m + "' at " + abi_p.string() +
+                            " (expected " + expected_abi + ", found " + got_abi + ")";
+                return res;
+            }
+        }
+    }
+
+    // Pre-validate Metal shader dependency set before writing output
+    fs::path metal_entry = engine_dir / "src/rhi/metal/shaders/ooo_metal.metal";
+    if (!fs::is_regular_file(metal_entry, ec)) {
+        fs::path dist_metal = engine_dir / "Shaders/ooo_metal.metal";
+        if (fs::is_regular_file(dist_metal, ec)) metal_entry = dist_metal;
+    }
+    std::vector<fs::path> metal_shader_files;
+    if (fs::is_regular_file(metal_entry, ec)) {
+        std::string shader_dep_err;
+        if (!CollectMetalShaderDependencies(metal_entry, metal_shader_files, shader_dep_err)) {
+            res.error = "Failed to collect Metal shader dependencies for packaging: " + shader_dep_err;
+            return res;
+        }
+    }
+#if defined(__APPLE__)
+    else {
+        res.error = "Missing required Metal shader entry 'ooo_metal.metal' under " + engine_dir.string();
+        return res;
+    }
+#endif
+
+    fs::path out_root = fs::absolute(fs::path(opts.output_dir), ec).lexically_normal();
     fs::path bin_out = out_root / "Binaries";
     fs::path shader_out = out_root / "Shaders";
     fs::path content_out = out_root / "Content";
@@ -1810,64 +2034,125 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
         std::string blake3;
     };
     std::vector<ManifestEntry> manifest_entries;
+    std::unordered_set<std::string> recorded_paths;
+    std::vector<std::string> required_manifest_paths;
 
-    auto copyAndRecord = [&](const fs::path& src, const fs::path& dst) {
+    auto recordFile = [&](const fs::path& dst) -> bool {
+        std::error_code e2;
+        if (!fs::is_regular_file(dst, e2)) return false;
+        const std::string rel = fs::relative(dst, out_root, e2).generic_string();
+        if (e2 || rel.empty()) return false;
+        if (!recorded_paths.insert(rel).second) return true;
+        const uint64_t sz = fs::file_size(dst, e2);
+        const std::string hash = FileBlake3Hex(dst);
+        if (hash.empty()) return false;
+        manifest_entries.push_back({rel, sz, hash});
+        res.total_output_bytes += sz;
+        res.packaged_files++;
+        return true;
+    };
+
+    auto copyOptional = [&](const fs::path& src, const fs::path& dst) {
         std::error_code e2;
         if (!fs::is_regular_file(src, e2)) return;
         fs::create_directories(dst.parent_path(), e2);
         fs::copy_file(src, dst, fs::copy_options::overwrite_existing, e2);
         if (e2) return;
-        uint64_t sz = fs::file_size(dst, e2);
-        std::string rel = fs::relative(dst, out_root, e2).generic_string();
-        manifest_entries.push_back({rel, sz, FileBlake3Hex(dst)});
-        res.total_output_bytes += sz;
-        res.packaged_files++;
+        recordFile(dst);
     };
 
-    // 1. Bundle project descriptor, Config/*.ini & runtime binaries
-    copyAndRecord(uproj, out_root / uproj.filename());
+    auto copyRequired = [&](const fs::path& src, const fs::path& dst, const std::string& label) -> bool {
+        std::error_code e2;
+        if (!fs::is_regular_file(src, e2)) {
+            res.error = "Failed to copy required " + label + ": source file missing at " + src.string();
+            return false;
+        }
+        fs::create_directories(dst.parent_path(), e2);
+        if (e2) {
+            res.error = "Failed to create directory for required " + label + " (" + dst.string() + "): " + e2.message();
+            return false;
+        }
+        fs::copy_file(src, dst, fs::copy_options::overwrite_existing, e2);
+        if (e2) {
+            res.error = "Failed to copy required " + label + " (" + src.string() + " -> " + dst.string() + "): " + e2.message();
+            return false;
+        }
+        if (!recordFile(dst)) {
+            res.error = "Failed to hash/record required " + label + " at " + dst.string();
+            return false;
+        }
+        required_manifest_paths.push_back(fs::relative(dst, out_root, e2).generic_string());
+        return true;
+    };
+
+    // 1. Bundle project descriptor, Config/*.ini & host engine runtime binaries
+    if (!copyRequired(uproj, out_root / uproj.filename(), "project descriptor")) return res;
     fs::path cfg_src = proj_dir / "Config";
     if (fs::is_directory(cfg_src, ec)) {
         for (const auto& ent : fs::recursive_directory_iterator(cfg_src, fs::directory_options::skip_permission_denied, ec)) {
             if (ent.is_regular_file(ec)) {
                 fs::path rel_cfg = fs::relative(ent.path(), cfg_src, ec);
-                copyAndRecord(ent.path(), out_root / "Config" / rel_cfg);
+                copyOptional(ent.path(), out_root / "Config" / rel_cfg);
             }
         }
     }
     const fs::path eng_lib_dir = ResolveEngineLibDir(engine_dir);
-    copyAndRecord(eng_lib_dir / "ooo", bin_out / "ooo");
-    copyAndRecord(eng_lib_dir / "libooo.dylib", bin_out / "libooo.dylib");
-    copyAndRecord(eng_lib_dir / "libooo.so", bin_out / "libooo.so");
-    copyAndRecord(eng_lib_dir / "ooo.exe", bin_out / "ooo.exe");
-    copyAndRecord(eng_lib_dir / "ooo.dll", bin_out / "ooo.dll");
-    copyAndRecord(eng_lib_dir / "ooo.lib", bin_out / "ooo.lib");
+    fs::path host_cli_src = eng_lib_dir / host_cli_name;
+    if (!fs::is_regular_file(host_cli_src, ec)) {
+        fs::path resolved_cli = fs::path(ResolveEngineCliBinaryPath());
+        if (fs::is_regular_file(resolved_cli, ec)) host_cli_src = resolved_cli;
+    }
+    if (!copyRequired(host_cli_src, bin_out / host_cli_name, "engine executable (" + host_cli_name + ")")) return res;
+    if (!copyRequired(eng_lib_dir / host_lib_name, bin_out / host_lib_name, "engine runtime library (" + host_lib_name + ")")) return res;
+
 #ifdef _WIN32
+    copyOptional(eng_lib_dir / "ooo.lib", bin_out / "ooo.lib");
     if (fs::is_directory(eng_lib_dir, ec)) {
         for (const auto& ent : fs::directory_iterator(eng_lib_dir, ec)) {
             if (ent.is_regular_file(ec) && ent.path().extension() == ".dll") {
-                copyAndRecord(ent.path(), bin_out / ent.path().filename());
+                copyOptional(ent.path(), bin_out / ent.path().filename());
             }
         }
     }
 #endif
 
-    // 2. Bundle Metal / DX12 / Vulkan / CUDA shaders
-    copyAndRecord(engine_dir / "src/rhi/metal/shaders/ooo_metal.metal", shader_out / "ooo_metal.metal");
-    copyAndRecord(engine_dir / "src/rhi/dx12/shaders/ooo_dx12.hlsl", shader_out / "ooo_dx12.hlsl");
-    copyAndRecord(engine_dir / "src/rhi/vulkan/shaders/ooo_vulkan.glsl", shader_out / "ooo_vulkan.glsl");
-    copyAndRecord(engine_dir / "src/rhi/cuda/kernels/meshlet_cull.cu", shader_out / "meshlet_cull.cu");
-
-    // 3. Bundle project compiled module binaries (from explicit override, ABI cache, or project Binaries/Ooo)
-    fs::path proj_bins = !opts.module_dir_override.empty()
-        ? fs::path(opts.module_dir_override)
-        : (proj_dir / "Binaries" / "Ooo");
-    if (fs::is_directory(proj_bins, ec)) {
-        for (const auto& ent : fs::directory_iterator(proj_bins, ec)) {
-            if (ent.is_regular_file(ec)) {
-                copyAndRecord(ent.path(), bin_out / ent.path().filename());
-            }
+    // 2. Bundle complete Metal shader dependency set + DX12 / Vulkan / CUDA shaders
+    for (const auto& msf : metal_shader_files) {
+        if (!copyRequired(msf, shader_out / msf.filename(), "Metal shader '" + msf.filename().string() + "'")) {
+            return res;
         }
+    }
+    fs::path dx12_src = engine_dir / "src/rhi/dx12/shaders/ooo_dx12.hlsl";
+    if (!fs::is_regular_file(dx12_src, ec)) dx12_src = engine_dir / "Shaders/ooo_dx12.hlsl";
+    fs::path vk_src = engine_dir / "src/rhi/vulkan/shaders/ooo_vulkan.glsl";
+    if (!fs::is_regular_file(vk_src, ec)) vk_src = engine_dir / "Shaders/ooo_vulkan.glsl";
+    fs::path cu_src = engine_dir / "src/rhi/cuda/kernels/meshlet_cull.cu";
+    if (!fs::is_regular_file(cu_src, ec)) cu_src = engine_dir / "Shaders/meshlet_cull.cu";
+#if defined(_WIN32)
+    if (!copyRequired(dx12_src, shader_out / "ooo_dx12.hlsl", "DX12 shader 'ooo_dx12.hlsl'")) return res;
+    copyOptional(vk_src, shader_out / "ooo_vulkan.glsl");
+#elif !defined(__APPLE__)
+    copyOptional(dx12_src, shader_out / "ooo_dx12.hlsl");
+    if (!copyRequired(vk_src, shader_out / "ooo_vulkan.glsl", "Vulkan shader 'ooo_vulkan.glsl'")) return res;
+#else
+    copyOptional(dx12_src, shader_out / "ooo_dx12.hlsl");
+    copyOptional(vk_src, shader_out / "ooo_vulkan.glsl");
+#endif
+    copyOptional(cu_src, shader_out / "meshlet_cull.cu");
+
+    // 3. Bundle all declared runtime module binaries + .abi sidecars (never copying host-path .manifest.json)
+    for (const auto& m : runtime_mods) {
+        const std::string lib_fname = mod_prefix + m + mod_ext;
+        const std::string abi_fname = lib_fname + ".abi";
+        if (!copyRequired(resolved_mod_dir / lib_fname, bin_out / lib_fname, "runtime module '" + m + "' library")) {
+            return res;
+        }
+        if (!copyRequired(resolved_mod_dir / abi_fname, bin_out / abi_fname, "runtime module '" + m + "' ABI sidecar")) {
+            return res;
+        }
+#ifdef _WIN32
+        copyOptional(resolved_mod_dir / (m + ".pdb"), bin_out / (m + ".pdb"));
+#endif
     }
 
     // 4. Pack project Content/ into a standalone IoStore (.utoc + .ucas) archive
@@ -1896,10 +2181,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
                 res.iostore_ucas_path = ucas_p.string();
                 res.iostore_entries = entries.size();
                 for (const auto& ip : {utoc_p, ucas_p}) {
-                    uint64_t sz = fs::file_size(ip, ec);
-                    manifest_entries.push_back({fs::relative(ip, out_root, ec).generic_string(), sz, FileBlake3Hex(ip)});
-                    res.total_output_bytes += sz;
-                    res.packaged_files++;
+                    recordFile(ip);
                 }
             }
         }
@@ -1915,19 +2197,21 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
                << "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
                << "export DYLD_LIBRARY_PATH=\"$DIR/Binaries:${DYLD_LIBRARY_PATH:-}\"\n"
                << "export LD_LIBRARY_PATH=\"$DIR/Binaries:${LD_LIBRARY_PATH:-}\"\n"
+               << "export OOO_ENGINE_ROOT=\"$DIR\"\n"
                << "export OOO_SHADER_DIR=\"$DIR/Shaders\"\n"
                << "exec \"$DIR/Binaries/ooo\" run \"$DIR/" << uproj.filename().string()
                << "\" --module-dir \"$DIR/Binaries\" \"$@\"\n";
         }
         fs::permissions(run_sh, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
                                 fs::perms::others_read | fs::perms::others_exec, ec);
-        if (fs::is_regular_file(run_sh, ec)) {
-            uint64_t sz = fs::file_size(run_sh, ec);
-            manifest_entries.push_back({"run.sh", sz, FileBlake3Hex(run_sh)});
-            res.total_output_bytes += sz;
-            res.packaged_files++;
-            res.launcher_path = run_sh.string();
+        if (!recordFile(run_sh)) {
+            res.error = "Failed to write standalone launcher script: " + run_sh.string();
+            return res;
         }
+#ifndef _WIN32
+        required_manifest_paths.push_back("run.sh");
+#endif
+        res.launcher_path = run_sh.string();
 #ifdef _WIN32
         fs::path run_bat = out_root / "run.bat";
         {
@@ -1936,17 +2220,17 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
                << "setlocal\r\n"
                << "set \"DIR=%~dp0\"\r\n"
                << "set \"PATH=%DIR%Binaries;%PATH%\"\r\n"
+               << "set \"OOO_ENGINE_ROOT=%DIR%\"\r\n"
                << "set \"OOO_SHADER_DIR=%DIR%Shaders\"\r\n"
                << "\"%DIR%Binaries\\ooo.exe\" run \"%DIR%" << uproj.filename().string()
                << "\" --module-dir \"%DIR%Binaries\" %*\r\n";
         }
-        if (fs::is_regular_file(run_bat, ec)) {
-            uint64_t sz = fs::file_size(run_bat, ec);
-            manifest_entries.push_back({"run.bat", sz, FileBlake3Hex(run_bat)});
-            res.total_output_bytes += sz;
-            res.packaged_files++;
-            res.launcher_path = run_bat.string();
+        if (!recordFile(run_bat)) {
+            res.error = "Failed to write standalone Windows launcher script: " + run_bat.string();
+            return res;
         }
+        required_manifest_paths.push_back("run.bat");
+        res.launcher_path = run_bat.string();
 #endif
     }
 
@@ -1979,17 +2263,26 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
         fs::permissions(exec_p, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
                                 fs::perms::others_read | fs::perms::others_exec, ec);
         for (const auto& ap : {plist_p, exec_p}) {
-            if (fs::is_regular_file(ap, ec)) {
-                uint64_t sz = fs::file_size(ap, ec);
-                manifest_entries.push_back({fs::relative(ap, out_root, ec).generic_string(), sz, FileBlake3Hex(ap)});
-                res.total_output_bytes += sz;
-                res.packaged_files++;
-            }
+            recordFile(ap);
         }
         res.app_bundle_path = app_dir.string();
     }
 
-    // 5. Write deterministic JSON package manifest with BLAKE3 checksums
+    // 5. Final manifest completeness verification against all required artifacts
+    std::unordered_map<std::string, std::string> manifest_hash_by_path;
+    for (const auto& e : manifest_entries) {
+        manifest_hash_by_path.emplace(e.rel_path, e.blake3);
+    }
+    for (const auto& req_rel : required_manifest_paths) {
+        auto it = manifest_hash_by_path.find(req_rel);
+        if (it == manifest_hash_by_path.end() || it->second.size() != 64u ||
+            !fs::is_regular_file(out_root / req_rel, ec)) {
+            res.error = "Package manifest verification failed: missing or invalid required entry '" + req_rel + "'";
+            return res;
+        }
+    }
+
+    // 6. Write deterministic JSON package manifest with BLAKE3 checksums
     fs::path manifest_p = out_root / "package_manifest.json";
     {
         std::ofstream mf(manifest_p);

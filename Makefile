@@ -33,10 +33,12 @@ USE_CUDA   ?= 0
 USE_VULKAN ?= 0
 NVCC       ?= nvcc
 
-BUILD_DIR := build
-OBJ_DIR   := $(BUILD_DIR)/obj
+BUILD_DIR  := build
+OBJ_DIR    := $(BUILD_DIR)/obj
+ABI_HEADER := $(BUILD_DIR)/generated/ooo_engine_abi.h
+ABI_INPUTS := $(shell find include/ue -type f \( -name '*.h' -o -name '*.hpp' \)) include/ooo/rhi.h include/ooo/uuid7.h include/ooo/material_compiler.h src/tools/ooo_uht.cpp scripts/gen_engine_abi.py
 
-INCLUDES         := -Iinclude -Iinclude/ue
+INCLUDES         := -Iinclude -Iinclude/ue -I$(BUILD_DIR)/generated
 PREFIX_MAP_FLAGS := -ffile-prefix-map=$(CURDIR)=.
 CFLAGS           := -O2 -std=c11 -MMD -MP -Wall -Wextra -Wno-unused-parameter -fPIC $(SYSROOT_FLAGS) $(PREFIX_MAP_FLAGS) $(INCLUDES)
 CXXFLAGS         := -O2 -std=c++20 -MMD -MP -Wall -Wextra -Wno-unused-parameter -fPIC $(SYSROOT_FLAGS) $(PREFIX_MAP_FLAGS) $(INCLUDES)
@@ -145,6 +147,12 @@ check-hygiene:
 	python3 scripts/check_public_hygiene.py --run-self-test
 	python3 scripts/check_public_hygiene.py --scan-repo
 	@echo "Hygiene check passed: 0 trademark matches, 0 hardcoded user paths."
+
+$(ABI_HEADER): $(ABI_INPUTS)
+	@mkdir -p $(dir $@)
+	python3 scripts/gen_engine_abi.py --root . --out $@
+
+$(OBJ_DIR)/tools/ooo_build.o: $(ABI_HEADER)
 
 $(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)

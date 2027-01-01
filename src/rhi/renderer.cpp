@@ -665,6 +665,7 @@ Renderer::~Renderer() { Shutdown(); }
 
 bool Renderer::Initialize(int width, int height, bool headless, void* native_handle,
                           RHIBackendPreference backend_pref) {
+    last_init_error_.clear();
     auto& cs = CacheState();
     JoinAsyncShaderThreads(cs, true);
     cs.shutting_down.store(false, std::memory_order_release);
@@ -698,7 +699,10 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
 #endif
             break;
     }
-    if (!device_) return false;
+    if (!device_) {
+        last_init_error_ = "Requested RHI backend is unavailable on this host";
+        return false;
+    }
     cs.skinned_refs.clear();
     cs.skinned_inst_ready.clear();
     cs.skinned_last_used_frame.clear();
@@ -766,6 +770,10 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
         IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.Physics.GpuClothHair"), 1);
     }
     if (!device_->Initialize(width, height, headless, native_handle)) {
+        last_init_error_ = device_->LastInitError();
+        if (last_init_error_.empty()) {
+            last_init_error_ = "GPU renderer backend failed to initialize";
+        }
         device_.reset();
         return false;
     }

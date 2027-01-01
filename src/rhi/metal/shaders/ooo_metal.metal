@@ -756,6 +756,7 @@ fragment PbrMRTOut sky_atmosphere_fs(FullscreenVSOut in [[stage_in]],
     PbrMRTOut o;
     o.hdr_color = float4(max(sky * sky_exp_adj, float3(0.0f)), 1.0f);
     o.normal_rough = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    o.rt_recv = float2(0.0f, 0.0f);
     return o;
 }
 
@@ -810,6 +811,7 @@ struct OpaquePbrLitOut {
     float  amb_ratio;
     float3 sky_irrad;
     float  sky_diff_scale;
+    float3 rt_recv;
 };
 
 // Shared direct + Kulla-Conty GGX multi-scattering + Split-Sum IBL + Surface-Cache GI + aerial perspective
@@ -1163,6 +1165,7 @@ static inline OpaquePbrLitOut EvaluateOpaquePbrLighting(
     out_lit.amb_ratio = clamp(amb_luma / max(tot_luma, 1e-4f), 0.0f, 1.0f);
     out_lit.sky_irrad = sky_irrad;
     out_lit.sky_diff_scale = sky_diff_scale;
+    out_lit.rt_recv = ComputeIntrinsicRtReceiverResponse(albedo, metallic, rough, mat_ao, ndv, brdf, F_ibl);
     return out_lit;
 }
 
@@ -1299,6 +1302,7 @@ static inline PbrMRTOut EvaluatePbrShading(
         PbrMRTOut po;
         po.hdr_color = float4(albedo * (1.8f + 1.4f * soft), out_alpha);
         po.normal_rough = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        po.rt_recv = float2(0.0f, 0.0f);
         return po;
     }
 
@@ -1348,6 +1352,7 @@ static inline PbrMRTOut EvaluatePbrShading(
         PbrMRTOut go;
         go.hdr_color = float4(glass_out, eff_alpha);
         go.normal_rough = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        go.rt_recv = float2(0.0f, 0.0f);
         return go;
     }
 
@@ -1366,6 +1371,7 @@ static inline PbrMRTOut EvaluatePbrShading(
         PbrMRTOut dbg;
         dbg.hdr_color = float4(rough, metallic, mat_ao, 1.0f);
         dbg.normal_rough = float4(N * 0.5f + 0.5f, rough);
+        dbg.rt_recv = float2(0.0f, 0.0f);
         return dbg;
     }
     albedo *= mix(1.0f, mat_ao, 0.55f);
@@ -1425,6 +1431,7 @@ static inline PbrMRTOut EvaluatePbrShading(
     PbrMRTOut o;
     o.hdr_color = float4(color, (alpha > 0.99f) ? lit_out.amb_ratio : alpha);
     o.normal_rough = float4(N * 0.5f + 0.5f, rough);
+    o.rt_recv = PackRecvRgb565ToRG8(lit_out.rt_recv);
     return o;
 }
 
@@ -1662,6 +1669,7 @@ fragment float4 viogi_composite_fs(FullscreenVSOut in [[stage_in]],
                                    texture3d<float> sdf_tex [[texture(4)]],
                                    texture2d<float> rt_tex [[texture(5)]],
                                    texture3d<float> froxel_accum_tex [[texture(6)]],
+                                   texture2d<float> rt_recv_tex [[texture(7)]],
                                    sampler linear_samp [[sampler(0)]]) {
     float4 hdr = hdr_tex.sample(linear_samp, in.uv);
     float4 nr = normal_rough_tex.sample(linear_samp, in.uv);
@@ -1714,9 +1722,8 @@ fragment float4 viogi_composite_fs(FullscreenVSOut in [[stage_in]],
     }
 
     float3 col = direct_part * mix(0.90f, 1.0f, direct_cav) * contact_mul + amb_part * sky_occ_rt * mix(1.0f, ao, 0.72f);
-    float amb_luma = dot(amb_part, float3(0.2126f, 0.7152f, 0.0722f));
-    float3 surf_tint = clamp(amb_part / max(amb_luma, 1e-4f), float3(0.25f), float3(1.65f));
-    float surf_proxy = clamp(sqrt(amb_luma * 2.0f), 0.03f, 0.38f);
+    // Issue #93: Point-sample packed RG8Unorm RGB565 intrinsic receiver response (never bilinearly filter packed bytes!)
+    float3 rt_recv = UnpackRecvRgb565FromRG8(rt_recv_tex.sample(kDepthNearestSamp, in.uv).rg);
 
     // World-space GPU 3D Global SDF cone-marched DFAO when a scene SDF volume is uploaded
     if ((flags & 2u) != 0u && sdf_u.bounds_min.w > 0.5f) {
@@ -1755,7 +1762,7 @@ fragment float4 viogi_composite_fs(FullscreenVSOut in [[stage_in]],
                 bw += w;
             }
             if (bw > 0.01f) {
-                col += (bounce / bw) * (0.025f * surf_proxy);
+                col += (bounce / bw) * rt_recv * 0.06f;
             }
         } else {
             const float ring_radii[3] = {0.012f, 0.032f, 0.070f};
@@ -1779,7 +1786,7 @@ fragment float4 viogi_composite_fs(FullscreenVSOut in [[stage_in]],
                 }
             }
             if (bw > 0.01f) {
-                col += (bounce / bw) * (0.08f * surf_proxy);
+                col += (bounce / bw) * rt_recv * 0.16f;
             }
         }
 
@@ -1812,12 +1819,12 @@ fragment float4 viogi_composite_fs(FullscreenVSOut in [[stage_in]],
         }
     }
 
-    // Hardware Ray Tracing (Metal 3 TLAS inline RayQuery) multi-bounce GI, modulated by surface albedo proxy
+    // Hardware Ray Tracing (Metal 3 TLAS inline RayQuery) multi-bounce GI, modulated by intrinsic receiver response (#93)
     if (rt_on) {
-        float rt_w = ((flags & 512u) != 0u)
-            ? (0.42f * surf_proxy * mix(0.55f, 1.0f, ao) * mix(0.55f, 1.0f, sky_occ_rt))
-            : clamp((1.0f - rough) * 0.30f * surf_proxy, 0.02f, 0.24f);
-        col += max(rt.rgb, float3(0.0f)) * surf_tint * rt_w;
+        float rt_scale = ((flags & 512u) != 0u)
+            ? (0.46f * mix(0.55f, 1.0f, ao) * mix(0.55f, 1.0f, sky_occ_rt))
+            : clamp((1.0f - rough) * 0.42f, 0.04f, 0.36f);
+        col += max(rt.rgb, float3(0.0f)) * rt_recv * rt_scale;
     }
 
     // 3D Froxel Volumetric Fog (Light Shafts / God Rays, r.VolumetricFog.Froxels=1)
@@ -5813,6 +5820,7 @@ kernel void visbuf_shade_kernel(
     texture3d<float> probe_sh1_tex                    [[texture(12)]],
     texture3d<float> probe_sh2_tex                    [[texture(13)]],
     texture3d<float> probe_sh3_tex                    [[texture(14)]],
+    texture2d<float, access::write> rt_recv_out       [[texture(15)]],
     uint2 gid [[thread_position_in_grid]])
 {
     bool shaded = false;
@@ -5992,6 +6000,7 @@ kernel void visbuf_shade_kernel(
                         if ((uint(frame.jitter_params.w) & 32768u) != 0u) {
                             hdr_out.write(float4(roughness, metallic, mat_ao, 1.0f), gid);
                             norm_out.write(float4(wn * 0.5f + 0.5f, roughness), gid);
+                            rt_recv_out.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
                             shaded = true;
                         } else {
                         float3 vc0 = float3(gv0.color.rgb) / 255.0f;
@@ -6019,6 +6028,7 @@ kernel void visbuf_shade_kernel(
 
                         hdr_out.write(float4(lit_out.color, lit_out.amb_ratio), gid);
                         norm_out.write(float4(wn * 0.5f + 0.5f, roughness), gid);
+                        rt_recv_out.write(float4(PackRecvRgb565ToRG8(lit_out.rt_recv), 0.0f, 1.0f), gid);
                         shaded = true;
                         }
                     }

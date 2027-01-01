@@ -183,7 +183,48 @@ struct PbrIndirectVSOut {
 struct PbrMRTOut {
     float4 hdr_color     [[color(0)]];
     float4 normal_rough  [[color(1)]];
+    float2 rt_recv       [[color(2)]];
 };
+
+// Issue #93: Compact 16-bit (2 B/px RG8Unorm) sqrt-encoded RGB565 packing for intrinsic linear
+// RT indirect receiver response. Always point-sample packed bytes (never bilinearly filter).
+static inline float2 PackRecvRgb565ToRG8(float3 linear_recv) {
+    float3 s = sqrt(clamp(linear_recv, float3(0.0f), float3(1.0f)));
+    uint r5 = min(31u, uint(round(s.r * 31.0f)));
+    uint g6 = min(63u, uint(round(s.g * 63.0f)));
+    uint b5 = min(31u, uint(round(s.b * 31.0f)));
+    uint w16 = (r5 << 11u) | (g6 << 5u) | b5;
+    return float2(float(w16 & 0xFFu) * (1.0f / 255.0f),
+                  float((w16 >> 8u) & 0xFFu) * (1.0f / 255.0f));
+}
+
+static inline float3 UnpackRecvRgb565FromRG8(float2 rg) {
+    uint lo = min(255u, uint(round(clamp(rg.x, 0.0f, 1.0f) * 255.0f)));
+    uint hi = min(255u, uint(round(clamp(rg.y, 0.0f, 1.0f) * 255.0f)));
+    uint w16 = lo | (hi << 8u);
+    float3 s = float3(float((w16 >> 11u) & 31u) * (1.0f / 31.0f),
+                      float((w16 >> 5u)  & 63u) * (1.0f / 63.0f),
+                      float(w16          & 31u) * (1.0f / 31.0f));
+    return s * s;
+}
+
+// Energy-conserving intrinsic receiving-surface response for indirect/RT light, independent of ambient/direct radiance.
+static inline float3 ComputeIntrinsicRtReceiverResponse(float3 albedo, float metallic, float rough,
+                                                        float mat_ao, float ndv, half2 brdf, half3 F_ibl) {
+    (void)ndv;
+    half3 albedo_h = half3(clamp(albedo, float3(0.0f), float3(1.0f)));
+    half metallic_h = half(clamp(metallic, 0.0f, 1.0f));
+    half3 F0_h = mix(half3(0.04h), albedo_h, metallic_h);
+    half3 F90_spec = mix(half3(saturate(50.0h * F0_h.g)), F0_h, metallic_h);
+    float3 spec_resp = float3(F0_h * brdf.x + F90_spec * brdf.y);
+    half3 kD_ibl = (1.0h - F_ibl) * (1.0h - metallic_h);
+    float3 diff_resp = float3(kD_ibl) * clamp(albedo, float3(0.0f), float3(1.0f)) * mix(0.55f, 1.0f, clamp(mat_ao, 0.0f, 1.0f));
+    float diff_share = clamp(rough * 0.85f, 0.15f, 0.90f);
+    float spec_share = 1.0f - diff_share;
+    float3 recv_dielectric = diff_resp * diff_share + spec_resp * spec_share;
+    float3 recv_conductor  = spec_resp;
+    return clamp(mix(recv_dielectric, recv_conductor, clamp(metallic, 0.0f, 1.0f)), float3(0.0f), float3(1.0f));
+}
 
 // Exact 3x3 cofactor/adjugate normal matrix (handles non-uniform scale & mirroring cleanly, Issue #65)
 static inline float3x3 ComputeNormalMatrix(float4x4 m, thread float& out_det_sign) {

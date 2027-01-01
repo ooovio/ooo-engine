@@ -7,6 +7,7 @@
 #include "ue/Engine/World.h"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace ooo {
@@ -67,13 +68,27 @@ public:
     size_t ParticleCount() const { return positions_.size(); }
     int GridWidth() const { return grid_nx_; }
     int GridHeight() const { return grid_ny_; }
-    const std::vector<FVector>& Positions() const { return positions_; }
-    const std::vector<FVector>& PrevPositions() const { return prev_positions_; }
-    const std::vector<FVector>& Velocities() const { return velocities_; }
+    const std::vector<FVector>& Positions() const {
+        FlushPendingGpuRead();
+        return positions_;
+    }
+    const std::vector<FVector>& PrevPositions() const {
+        FlushPendingGpuRead();
+        return prev_positions_;
+    }
+    const std::vector<FVector>& Velocities() const {
+        FlushPendingGpuRead();
+        return velocities_;
+    }
+    const std::vector<FVector>& RawPositionsNoSync() const { return positions_; }
+    const std::vector<FVector>& RawPrevPositionsNoSync() const { return prev_positions_; }
     const std::vector<double>& InvMasses() const { return inv_masses_; }
     const std::vector<uint32_t>& TriangleIndices() const { return tri_indices_; }
     const std::vector<FVioClothSphereCollider>& SphereColliders() const { return sphere_colliders_; }
     double SimTime() const { return sim_time_; }
+    void AdvanceSimTimeOnly(double dt) { sim_time_ += dt; }
+    void SetOnBeforeCpuRead(std::function<void()> cb) { on_before_cpu_read_ = std::move(cb); }
+    void ClearOnBeforeCpuRead() { on_before_cpu_read_ = nullptr; }
 
     template <typename Fn>
     void ForEachConstraint(Fn&& fn) const {
@@ -95,7 +110,28 @@ public:
         sim_time_ += dt;
     }
 
+    void ApplyExternalStatePreserveTime(const std::vector<FVector>& new_pos,
+                                        const std::vector<FVector>& new_prev,
+                                        double last_dt) {
+        const size_t n = std::min(positions_.size(), std::min(new_pos.size(), new_prev.size()));
+        const double inv_dt = (last_dt > 1e-6) ? (1.0 / last_dt) : 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            positions_[i] = new_pos[i];
+            prev_positions_[i] = new_prev[i];
+            velocities_[i] = (new_pos[i] - new_prev[i]) * inv_dt;
+        }
+    }
+
 private:
+    void FlushPendingGpuRead() const {
+        if (on_before_cpu_read_) {
+            auto fn = std::move(on_before_cpu_read_);
+            on_before_cpu_read_ = nullptr;
+            fn();
+        }
+    }
+
+    mutable std::function<void()> on_before_cpu_read_;
     struct DistanceConstraint {
         uint32_t i0 = 0;
         uint32_t i1 = 0;

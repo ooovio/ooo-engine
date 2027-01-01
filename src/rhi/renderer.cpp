@@ -1300,7 +1300,24 @@ void Renderer::Resize(int width, int height) {
     if (device_) device_->Resize(width, height);
 }
 
+void Renderer::AttachWorld(UWorld* world) {
+    if (!world || !device_) return;
+    if (bound_sim_world_id_.IsValid() && bound_sim_world_id_ != world->ObjectId) {
+        if (auto* prev_w = Cast<UWorld>(ObjectRegistry::Get().FindObjectById(bound_sim_world_id_))) {
+            if (prev_w->GpuSimDevice == device_.get()) prev_w->GpuSimDevice = nullptr;
+        }
+    }
+    world->GpuSimDevice = device_.get();
+    bound_sim_world_id_ = world->ObjectId;
+}
+
 void Renderer::Shutdown() {
+    if (bound_sim_world_id_.IsValid()) {
+        if (auto* prev_w = Cast<UWorld>(ObjectRegistry::Get().FindObjectById(bound_sim_world_id_))) {
+            if (prev_w->GpuSimDevice == device_.get()) prev_w->GpuSimDevice = nullptr;
+        }
+        bound_sim_world_id_ = Uuid7::Nil();
+    }
     auto& cs = CacheState();
     JoinAsyncShaderThreads(cs, true);
     StopAsyncMeshletWorkers(cs.async_meshlets);
@@ -2455,6 +2472,7 @@ FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
 
 bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, FrameMetrics& out_metrics) {
     if (!device_ || !world) return false;
+    AttachWorld(world);
     OOO_TRACE_SCOPE("Renderer::RenderWorld", "render");
     double t0 = FPlatformTime::Seconds();
     auto& cs = CacheState();
@@ -2472,10 +2490,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     gpu_scene_.SyncFromWorld(world);
     if (device_ && gpu_scene_.DirtyCount() > 0u) {
         device_->SyncGpuSceneBuffer(gpu_scene_);
-    }
-    bool gpu_cloth_hair_enabled = true;
-    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Physics.GpuClothHair"))) {
-        gpu_cloth_hair_enabled = (cv->GetInt() != 0);
     }
 
     // 1. Resolve active camera
@@ -3813,61 +3827,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 if (auto* lc = Cast<ULandscapeComponent>(pc)) {
                     lc->RebuildLodForCamera(cam_pos);
                 }
-                if (gpu_cloth_hair_enabled && device_->SupportsGpuClothAndHair()) {
-                    if (auto* cloth = dynamic_cast<UVioClothComponent*>(pc)) {
-                        const size_t np = cloth->Sim.ParticleCount();
-                        if (np > 0) {
-                            const auto& pos_v = cloth->Sim.Positions();
-                            const auto& prev_v = cloth->Sim.PrevPositions();
-                            const auto& inv_m = cloth->Sim.InvMasses();
-                            std::vector<GpuClothParticle> gpu_p(np);
-                            for (size_t pi = 0; pi < np; ++pi) {
-                                gpu_p[pi].pos_invmass[0] = static_cast<float>(pos_v[pi].X);
-                                gpu_p[pi].pos_invmass[1] = static_cast<float>(pos_v[pi].Y);
-                                gpu_p[pi].pos_invmass[2] = static_cast<float>(pos_v[pi].Z);
-                                gpu_p[pi].pos_invmass[3] = cloth->Sim.IsPinned(pi) ? 0.0f : static_cast<float>(inv_m[pi]);
-                                gpu_p[pi].prev_pos_pad[0] = static_cast<float>(prev_v[pi].X);
-                                gpu_p[pi].prev_pos_pad[1] = static_cast<float>(prev_v[pi].Y);
-                                gpu_p[pi].prev_pos_pad[2] = static_cast<float>(prev_v[pi].Z);
-                                gpu_p[pi].prev_pos_pad[3] = static_cast<float>(cloth->Sim.LinearDamping);
-                            }
-                            std::vector<GpuClothConstraint> gpu_c;
-                            cloth->Sim.ForEachConstraint([&](uint32_t i0, uint32_t i1, float rlen, float comp) {
-                                gpu_c.push_back(GpuClothConstraint{i0, i1, rlen, comp});
-                            });
-                            GpuClothStepParams cp{};
-                            constexpr float kClothDt = 1.0f / 60.0f;
-                            cp.gravity_dt[0] = static_cast<float>(cloth->Sim.Gravity.X);
-                            cp.gravity_dt[1] = static_cast<float>(cloth->Sim.Gravity.Y);
-                            cp.gravity_dt[2] = static_cast<float>(cloth->Sim.Gravity.Z);
-                            cp.gravity_dt[3] = kClothDt;
-                            const FVector wnd = cloth->Sim.GetWind();
-                            cp.wind_turb[0] = static_cast<float>(wnd.X);
-                            cp.wind_turb[1] = static_cast<float>(wnd.Y);
-                            cp.wind_turb[2] = static_cast<float>(wnd.Z);
-                            cp.wind_turb[3] = static_cast<float>(cloth->Sim.SimTime());
-                            if (!cloth->Sim.SphereColliders().empty()) {
-                                const auto& sc_col = cloth->Sim.SphereColliders()[0];
-                                cp.sphere_col[0] = static_cast<float>(sc_col.center.X);
-                                cp.sphere_col[1] = static_cast<float>(sc_col.center.Y);
-                                cp.sphere_col[2] = static_cast<float>(sc_col.center.Z);
-                                cp.sphere_col[3] = static_cast<float>(sc_col.radius);
-                            }
-                            cp.counts[0] = static_cast<uint32_t>(np);
-                            cp.counts[1] = static_cast<uint32_t>(gpu_c.size());
-                            cp.counts[2] = static_cast<uint32_t>(std::clamp(cloth->Sim.ConstraintIterations, 1, 12));
-                            cp.counts[3] = 1u;
-                            if (device_->StepClothXpbdGpu(cp, gpu_c, gpu_p)) {
-                                std::vector<FVector> new_pos(np), new_prev(np);
-                                for (size_t pi = 0; pi < np; ++pi) {
-                                    new_pos[pi] = FVector(gpu_p[pi].pos_invmass[0], gpu_p[pi].pos_invmass[1], gpu_p[pi].pos_invmass[2]);
-                                    new_prev[pi] = FVector(gpu_p[pi].prev_pos_pad[0], gpu_p[pi].prev_pos_pad[1], gpu_p[pi].prev_pos_pad[2]);
-                                }
-                                cloth->Sim.ApplyExternalState(new_pos, new_prev, static_cast<double>(kClothDt));
-                                cloth->SyncMeshSectionFromSim();
-                                ++gpu_cloth_steps_;
-                            }
-                        }
+                // Issue #136: Renderer is strictly read-only wrt cloth simulation time; sync dirty GPU pose ONCE per tick revision.
+                if (auto* cloth = Cast<UVioClothComponent>(pc)) {
+                    if (cloth->bGpuStatePendingSync || cloth->SimStepRevision != cloth->LastMeshSyncRevision) {
+                        cloth->SyncMeshSectionFromSim();
+                        cloth->UpdateBounds();
                     }
                 }
                 if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, pc->Bounds)) {
@@ -5057,81 +5021,18 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             }
 
             case EPrimitiveKind::Groom: {
+                auto* gc = static_cast<UVioGroomComponent*>(pc);
+                // Issue #136: Renderer is strictly read-only wrt groom simulation time; sync pending GPU pose & bounds without stepping.
+                if (gc->bGpuStatePendingSync || gc->SimStepRevision != gc->LastMeshSyncRevision) {
+                    gc->SyncFromGpuIfNeeded();
+                    gc->UpdateBounds();
+                    gc->LastMeshSyncRevision = gc->SimStepRevision;
+                }
                 if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, pc->Bounds)) {
                     draws_culled++;
                     break;
                 }
-                auto* gc = static_cast<UVioGroomComponent*>(pc);
-                if (gc->GetSimulatedStrands().empty()) break;
-
-                if (gpu_cloth_hair_enabled && device_->SupportsGpuClothAndHair()) {
-                    const size_t nstrands = gc->SimStrands.size();
-                    const size_t pps = gc->SimStrands[0].points.size();
-                    bool uniform = (pps >= 2u && gc->GetRestPositions().size() == nstrands &&
-                                    gc->GetRestSegmentLengths().size() == nstrands);
-                    for (size_t si = 0; uniform && si < nstrands; ++si) {
-                        if (gc->SimStrands[si].points.size() != pps ||
-                            gc->GetRestPositions()[si].size() != pps) {
-                            uniform = false;
-                        }
-                    }
-                    if (uniform) {
-                        std::vector<GpuHairPoint> rest_pts(nstrands * pps);
-                        std::vector<GpuHairPoint> cur_pts(nstrands * pps);
-                        for (size_t si = 0; si < nstrands; ++si) {
-                            const auto& st = gc->SimStrands[si];
-                            const auto& rp = gc->GetRestPositions()[si];
-                            const auto& rl = gc->GetRestSegmentLengths()[si];
-                            for (size_t j = 0; j < pps; ++j) {
-                                const size_t idx = si * pps + j;
-                                // Keep GPU groom simulation in component-local space (BuildStrandRibbonGeometry applies comp_xf once)
-                                rest_pts[idx].pos_invmass[0] = rp[j].X;
-                                rest_pts[idx].pos_invmass[1] = rp[j].Y;
-                                rest_pts[idx].pos_invmass[2] = rp[j].Z;
-                                rest_pts[idx].pos_invmass[3] = (j == 0u) ? 0.0f : 1.0f;
-                                const float rlen = (j > 0u && (j - 1u) < rl.size()) ? rl[j - 1u] : 2.0f;
-                                rest_pts[idx].prev_pos_restlen[3] = rlen;
-
-                                cur_pts[idx].pos_invmass[0] = st.points[j].X;
-                                cur_pts[idx].pos_invmass[1] = st.points[j].Y;
-                                cur_pts[idx].pos_invmass[2] = st.points[j].Z;
-                                cur_pts[idx].pos_invmass[3] = (j == 0u) ? 0.0f : 1.0f;
-                                const FVector3f pp = (j < st.prev_points.size()) ? st.prev_points[j] : st.points[j];
-                                cur_pts[idx].prev_pos_restlen[0] = pp.X;
-                                cur_pts[idx].prev_pos_restlen[1] = pp.Y;
-                                cur_pts[idx].prev_pos_restlen[2] = pp.Z;
-                                cur_pts[idx].prev_pos_restlen[3] = rlen;
-                            }
-                        }
-                        GpuHairStepParams hp{};
-                        constexpr float kHairDt = 1.0f / 60.0f;
-                        hp.gravity_dt[0] = static_cast<float>(gc->Gravity.X);
-                        hp.gravity_dt[1] = static_cast<float>(gc->Gravity.Y);
-                        hp.gravity_dt[2] = static_cast<float>(gc->Gravity.Z);
-                        hp.gravity_dt[3] = kHairDt;
-                        hp.wind_stiff[0] = 45.0f;
-                        hp.wind_stiff[1] = 18.0f;
-                        hp.wind_stiff[2] = 0.0f;
-                        hp.wind_stiff[3] = gc->Stiffness;
-                        hp.counts[0] = static_cast<uint32_t>(nstrands);
-                        hp.counts[1] = static_cast<uint32_t>(pps);
-                        hp.counts[2] = static_cast<uint32_t>(std::clamp(gc->ConstraintIterations, 1, 12));
-                        hp.counts[3] = static_cast<uint32_t>(std::max(0.0f, gc->SimTimeRef() * 1000.0f));
-                        if (device_->StepGroomHairGpu(hp, rest_pts, cur_pts)) {
-                            for (size_t si = 0; si < nstrands; ++si) {
-                                auto& st = gc->SimStrands[si];
-                                if (st.prev_points.size() != pps) st.prev_points.resize(pps);
-                                for (size_t j = 0; j < pps; ++j) {
-                                    const size_t idx = si * pps + j;
-                                    st.points[j] = FVector3f(cur_pts[idx].pos_invmass[0], cur_pts[idx].pos_invmass[1], cur_pts[idx].pos_invmass[2]);
-                                    st.prev_points[j] = FVector3f(cur_pts[idx].prev_pos_restlen[0], cur_pts[idx].prev_pos_restlen[1], cur_pts[idx].prev_pos_restlen[2]);
-                                }
-                            }
-                            gc->SimTimeRef() += kHairDt;
-                            ++gpu_groom_steps_;
-                        }
-                    }
-                }
+                if (gc->SimStrands.empty()) break;
 
                 cs.tmp_g_pos.clear();
                 cs.tmp_g_tan.clear();

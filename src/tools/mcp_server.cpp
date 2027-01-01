@@ -711,6 +711,10 @@ bool McpServer::Initialize(const McpServerConfig& config) {
         SetupDefaultScene();
     }
 
+    if (renderer_ && renderer_ready_ && world_) {
+        renderer_->AttachWorld(world_);
+    }
+
     active_sequence_ = NewObject<UVioLevelSequence>(world_, TEXT("McpSequence"));
     sequence_player_ = NewObject<UVioSequencePlayer>(world_, TEXT("McpSequencePlayer"));
     sequence_player_->SetWorld(world_);
@@ -741,6 +745,9 @@ bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
     cloth_sims_.clear();
     actor_custom_shaders_.clear();
     world_ = boot.world;
+    if (renderer_ && renderer_ready_ && world_) {
+        renderer_->AttachWorld(world_);
+    }
     hud_ = boot.hud;
     main_camera_ = boot.main_camera;
 
@@ -1458,6 +1465,7 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         hud_ = nullptr;
         world_ = NewObject<UWorld>(nullptr, TEXT("McpWorld"));
         SetupDefaultScene();
+        if (renderer_ && renderer_ready_ && world_) renderer_->AttachWorld(world_);
         if (sequence_player_) sequence_player_->SetWorld(world_);
         return "{\"ok\":true,\"world_id\":\"" + world_->ObjectId.ToString() + "\"}";
     }
@@ -7575,6 +7583,7 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         const auto gs = renderer_->GetGpuSceneBuffer().GetStats();
         const auto ind = renderer_->Device() ? renderer_->Device()->LastGpuDrivenStats() : GpuIndirectStats{};
         const auto vb = renderer_->Device() ? renderer_->Device()->LastVisBufStats() : GpuVisBufStats{};
+        const auto simd = renderer_->GetGpuClothHairDiagnostics();
         std::ostringstream ss;
         ss << "{\"ok\":true,\"scene_id\":\"" << gs.scene_id.ToString() << "\""
            << ",\"total_slots\":" << gs.total_slots
@@ -7589,7 +7598,16 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"visbuf_tiles_classified\":" << vb.tiles_classified
            << ",\"visbuf_material_buckets_active\":" << vb.material_buckets_active
            << ",\"gpu_cloth_steps\":" << renderer_->GetGpuClothStepCount()
-           << ",\"gpu_groom_steps\":" << renderer_->GetGpuGroomStepCount() << "}";
+           << ",\"gpu_groom_steps\":" << renderer_->GetGpuGroomStepCount()
+           << ",\"gpu_sim_batched_dispatches\":" << simd.batched_dispatches
+           << ",\"gpu_sim_solver_ms\":" << simd.total_solver_gpu_ms
+           << ",\"gpu_sim_cpu_wait_ms\":" << simd.total_cpu_wait_ms
+           << ",\"gpu_sim_bytes_uploaded\":" << simd.total_bytes_uploaded
+           << ",\"gpu_sim_bytes_downloaded\":" << simd.total_bytes_downloaded
+           << ",\"gpu_sim_resident_cloth\":" << simd.resident_cloth_count
+           << ",\"gpu_sim_resident_groom\":" << simd.resident_groom_count
+           << ",\"gpu_sim_resident_bytes\":" << simd.resident_gpu_bytes
+           << ",\"gpu_sim_offscreen_policy\":\"" << (simd.offscreen_policy ? simd.offscreen_policy : "deterministic_world_tick") << "\"}";
         return ss.str();
     }
 

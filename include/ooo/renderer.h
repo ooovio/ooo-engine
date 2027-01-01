@@ -90,8 +90,16 @@ public:
 
     FVioGpuSceneBuffer& GetGpuSceneBuffer() { return gpu_scene_; }
     const FVioGpuSceneBuffer& GetGpuSceneBuffer() const { return gpu_scene_; }
-    uint64_t GetGpuClothStepCount() const { return gpu_cloth_steps_; }
-    uint64_t GetGpuGroomStepCount() const { return gpu_groom_steps_; }
+    uint64_t GetGpuClothStepCount() const {
+        return device_ ? device_->GetGpuClothHairDiagnostics().cloth_steps : gpu_cloth_steps_;
+    }
+    uint64_t GetGpuGroomStepCount() const {
+        return device_ ? device_->GetGpuClothHairDiagnostics().groom_steps : gpu_groom_steps_;
+    }
+    IRHIDevice::GpuClothHairSimDiagnostics GetGpuClothHairDiagnostics() const {
+        return device_ ? device_->GetGpuClothHairDiagnostics() : IRHIDevice::GpuClothHairSimDiagnostics{};
+    }
+    void AttachWorld(UWorld* world);
 
     IRHIDevice* Device() const { return device_.get(); }
     const std::string& LastInitError() const { return last_init_error_; }
@@ -106,6 +114,7 @@ private:
     FVioGpuSceneBuffer gpu_scene_;
     uint64_t gpu_cloth_steps_ = 0;
     uint64_t gpu_groom_steps_ = 0;
+    Uuid7 bound_sim_world_id_ = Uuid7::Nil();
     int last_synced_ts_cvar_ = 1;
     int last_synced_prof_cvar_ = 0;
     float last_requested_fov_deg_ = 78.0f;

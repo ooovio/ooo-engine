@@ -144,12 +144,17 @@ void UVioGroomComponent::SetGroomAsset(UVioGroomAsset* InAsset) {
         }
     }
 
+    bGpuStatePendingSync = false;
+    PendingGpuSyncFn = nullptr;
+    ++CpuStateRevision;
+    ++SimStepRevision;
     ++GeometryRevision;
     UpdateBounds();
     MarkRenderStateDirty();
 }
 
 void UVioGroomComponent::TickGroom(float dt, const FVector& wind_cm_s) {
+    SyncFromGpuIfNeeded();
     if (SimStrands.empty() || dt <= 0.0f) return;
 
     const float clamped_dt = std::min(dt, 0.05f);
@@ -257,6 +262,8 @@ void UVioGroomComponent::TickGroom(float dt, const FVector& wind_cm_s) {
         st.prev_points[0] = rest[0];
     }
 
+    ++CpuStateRevision;
+    ++SimStepRevision;
     ++GeometryRevision;
     UpdateBounds();
     MarkRenderStateDirty();
@@ -268,6 +275,7 @@ void UVioGroomComponent::BuildStrandRibbonGeometry(const FVector& cam_pos,
                                                    std::vector<FVector2f>& out_uv,
                                                    std::vector<FColor>& out_col,
                                                    std::vector<uint32>& out_idx) const {
+    SyncFromGpuIfNeeded();
     out_pos.clear();
     out_tan.clear();
     out_uv.clear();
@@ -377,6 +385,7 @@ void UVioGroomComponent::BuildStrandRibbonGeometry(const FVector& cam_pos,
 }
 
 void UVioGroomComponent::UpdateBounds() {
+    SyncFromGpuIfNeeded();
     FBox box;
     const FTransform xf = GetComponentTransform();
     for (const auto& st : SimStrands) {

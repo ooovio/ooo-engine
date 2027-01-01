@@ -120,6 +120,12 @@ void UVioClothComponent::InitClothGrid(int Nx, int Ny, double SpacingCm, bool bP
     ComputeSmoothNormalsAndTangents(Sim.Positions(), compXf, localVerts, localNormals, tangents);
 
     CreateMeshSection(0, localVerts, triangles, localNormals, CachedUVs_, CachedColors_, tangents, false);
+    bGpuStatePendingSync = false;
+    PendingGpuSyncFn = nullptr;
+    Sim.ClearOnBeforeCpuRead();
+    ++CpuStateRevision;
+    ++SimStepRevision;
+    LastMeshSyncRevision = SimStepRevision;
 }
 
 void UVioClothComponent::SetWind(const FVector& Wind) {
@@ -127,7 +133,9 @@ void UVioClothComponent::SetWind(const FVector& Wind) {
 }
 
 void UVioClothComponent::SetPin(size_t Index, bool bPinned) {
+    SyncFromGpuIfNeeded();
     Sim.SetPin(Index, bPinned);
+    ++CpuStateRevision;
 }
 
 ooo::Uuid7 UVioClothComponent::AddSphereCollider(const FVector& Center, double Radius) {
@@ -139,22 +147,43 @@ ooo::Uuid7 UVioClothComponent::AddCapsuleCollider(const FVector& P0, const FVect
 }
 
 void UVioClothComponent::SyncMeshSectionFromSim() {
+    SyncFromGpuIfNeeded();
     if (Sim.ParticleCount() == 0) return;
 
     TArray<FVector> localVerts;
     TArray<FVector> localNormals;
     TArray<FProcMeshTangent> tangents;
-    ComputeSmoothNormalsAndTangents(Sim.Positions(), GetComponentTransform(),
+    ComputeSmoothNormalsAndTangents(Sim.RawPositionsNoSync(), GetComponentTransform(),
                                     localVerts, localNormals, tangents);
 
     UpdateMeshSection(0, localVerts, localNormals, CachedUVs_, CachedColors_, tangents);
     ++GeometryRevision;
+    LastMeshSyncRevision = SimStepRevision;
+}
+
+void UVioClothComponent::UpdateBounds() {
+    if (Sim.ParticleCount() > 0) {
+        const auto& pts = Sim.Positions();
+        FBox box;
+        for (const FVector& p : pts) {
+            box += p;
+        }
+        if (box.IsValid) {
+            Bounds = FBoxSphereBounds(box);
+            bBoundsValid = true;
+            return;
+        }
+    }
+    UProceduralMeshComponent::UpdateBounds();
 }
 
 void UVioClothComponent::TickCloth(float Dt, UWorld* World) {
     if (Dt <= 0.0f || Sim.ParticleCount() == 0) return;
 
+    SyncFromGpuIfNeeded();
     Sim.Step(static_cast<double>(Dt), World ? &World->Collision : nullptr, 2);
+    ++CpuStateRevision;
+    ++SimStepRevision;
     SyncMeshSectionFromSim();
 }
 

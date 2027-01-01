@@ -227,8 +227,10 @@ OOO_TEST(Wave8_Track5_LiveRendererGpuClothAndGroom) {
     }
 
     const FVector cloth_tip_before = cloth_comp->Sim.Positions().back();
+    renderer.AttachWorld(world);
     FrameMetrics fm{};
     for (int f = 0; f < 18; ++f) {
+        world->Tick(1.0f / 60.0f);
         CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
     }
     const FVector cloth_tip_after = cloth_comp->Sim.Positions().back();

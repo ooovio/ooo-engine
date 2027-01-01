@@ -1425,7 +1425,42 @@ public:
     virtual bool SyncGpuSceneBuffer(FVioGpuSceneBuffer& gpu_scene) { (void)gpu_scene; return false; }
     virtual GpuSceneRingStats LastGpuSceneRingStats() const { return {}; }
 
-    // Wave 7/8 Track 5: GPU Compute XPBD Cloth & Groom Hair Solver
+    // Wave 7/8 Track 5 + Issue #136: Resident Batched Async GPU Compute XPBD Cloth & Groom Hair Solver
+    struct GpuClothHairSimDiagnostics {
+        uint64_t batched_dispatches = 0;
+        uint64_t cloth_steps = 0;
+        uint64_t groom_steps = 0;
+        uint32_t resident_cloth_count = 0;
+        uint32_t resident_groom_count = 0;
+        uint64_t resident_gpu_bytes = 0;
+        double   total_solver_gpu_ms = 0.0;
+        double   last_solver_gpu_ms = 0.0;
+        double   total_cpu_wait_ms = 0.0;
+        double   last_cpu_wait_ms = 0.0;
+        uint64_t total_bytes_uploaded = 0;
+        uint64_t total_bytes_downloaded = 0;
+        const char* offscreen_policy = "deterministic_world_tick";
+    };
+
+    struct GpuResidentClothStepItem {
+        Uuid7 object_id;
+        uint64_t cpu_state_revision = 0;
+        GpuClothStepParams params{};
+        const GpuClothConstraint* constraints = nullptr;
+        uint32_t constraint_count = 0;
+        const GpuClothParticle* initial_particles = nullptr;
+        uint32_t particle_count = 0;
+    };
+
+    struct GpuResidentGroomStepItem {
+        Uuid7 object_id;
+        uint64_t cpu_state_revision = 0;
+        GpuHairStepParams params{};
+        const GpuHairPoint* rest_points = nullptr;
+        const GpuHairPoint* initial_points = nullptr;
+        uint32_t total_points = 0;
+    };
+
     virtual bool SupportsGpuClothAndHair() const { return false; }
     virtual bool StepClothXpbdGpu(const GpuClothStepParams& params,
                                   const std::vector<GpuClothConstraint>& constraints,
@@ -1437,6 +1472,20 @@ public:
                                   std::vector<GpuHairPoint>& io_points) {
         (void)params; (void)rest_points; (void)io_points; return false;
     }
+    virtual bool StepClothAndGroomBatchResidentGpu(const std::vector<GpuResidentClothStepItem>& cloths,
+                                                   const std::vector<GpuResidentGroomStepItem>& grooms) {
+        (void)cloths; (void)grooms; return false;
+    }
+    virtual bool ReadbackResidentClothGpu(const Uuid7& object_id,
+                                          std::vector<GpuClothParticle>& out_particles) {
+        (void)object_id; out_particles.clear(); return false;
+    }
+    virtual bool ReadbackResidentGroomGpu(const Uuid7& object_id,
+                                          std::vector<GpuHairPoint>& out_points) {
+        (void)object_id; out_points.clear(); return false;
+    }
+    virtual void ReleaseResidentClothGroomGpu(const Uuid7& object_id) { (void)object_id; }
+    virtual GpuClothHairSimDiagnostics GetGpuClothHairDiagnostics() const { return {}; }
 
     // Wave 7 Track 8: 2x2 Diagnostic G-Buffer Contact Sheet (Color / Normals / Depth / Velocity)
     virtual bool ReadbackGBufferContactSheetRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) {

@@ -18,6 +18,11 @@ struct IoStoreChunkId {
     bool operator==(const IoStoreChunkId& o) const;
 };
 
+struct IoStoreFileInput {
+    std::string virtual_path;
+    std::string disk_path;
+};
+
 struct PakEntryInfo {
     Uuid7 entry_id;
     std::string virtual_path;
@@ -67,6 +72,16 @@ public:
                                     uint32_t compression_block_size = 65536,
                                     std::vector<IoStoreChunkId>* out_chunk_ids = nullptr,
                                     std::string* out_err = nullptr);
+
+    // Stream sorted regular files directly from disk into a UE 5.x-compatible IoStore archive pair
+    // (.utoc + .ucas) in compression_block_size chunks without allocating full files in memory.
+    // Includes 0-byte files as valid 0-length entries and fails on virtual-path collisions or I/O errors.
+    static bool WriteIoStoreArchiveFromFiles(const std::string& utoc_path,
+                                             const std::vector<IoStoreFileInput>& files,
+                                             uint32_t compression_method = 1,
+                                             uint32_t compression_block_size = 65536,
+                                             std::vector<IoStoreChunkId>* out_chunk_ids = nullptr,
+                                             std::string* out_err = nullptr);
 
     // Cook all files in src_dir into a compressed IoStore (.utoc + .ucas) archive
     static bool CookDirectoryToIoStore(const std::string& src_dir,

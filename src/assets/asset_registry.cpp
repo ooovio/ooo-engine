@@ -2316,4 +2316,8 @@ bool LoadMeshFromDdcOrDisk(const std::string& ddc_key, const std::string& disk_p
     return false;
 }
 
+bool SaveMeshToDdc(const std::string& ddc_key, const ParsedUAsset& parsed) {
+    return StoreParsedMeshToDdc(ddc_key, parsed);
+}
+
 } // namespace ooo

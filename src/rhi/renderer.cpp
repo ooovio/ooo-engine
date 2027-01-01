@@ -2314,64 +2314,110 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     const uint32_t auto_tris = static_cast<uint32_t>(lod0_auto.GetNumTriangles());
                     const uint32_t auto_thresh = static_cast<uint32_t>(std::max(1024, cvarInt(TEXT("r.VioMeshlet.AutoThresholdTris"), 4096)));
                     const bool has_override_col_auto = !smc->LODData.IsEmpty() && smc->LODData[0].OverrideVertexColors != nullptr;
+                    const bool has_complete_cpu_auto = lod0_auto.HasCompleteRenderCpuBuffers();
+                    const bool can_reload_auto = !sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty();
                     if (!has_override_col_auto && lod0_auto.Sections.Num() > 1 && auto_tris >= auto_thresh &&
                         cs.multi_mat_meshlet_keys.find(sm->ObjectId) == cs.multi_mat_meshlet_keys.end() &&
-                        !sm->MeshletData && !lod0_auto.Positions.IsEmpty() && !lod0_auto.Indices.IsEmpty() &&
+                        !sm->MeshletData && (has_complete_cpu_auto || can_reload_auto) &&
                         cs.auto_meshlet_attempted.insert(sm->ObjectId).second) {
-                        const int32 nv0 = lod0_auto.Positions.Num();
-                        std::vector<GpuVertex> gverts(static_cast<size_t>(nv0));
-                        const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
-                        for (int32 i = 0; i < nv0; ++i) {
-                            auto& g = gverts[static_cast<size_t>(i)];
-                            g.pos[0] = lod0_auto.Positions[i].X; g.pos[1] = lod0_auto.Positions[i].Y; g.pos[2] = lod0_auto.Positions[i].Z;
-                            g.u = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].X : 0.f;
-                            g.v = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].Y : 0.f;
-                            FVector3f n = i < lod0_auto.Normals.Num() ? lod0_auto.Normals[i] : FVector3f(0, 0, 1);
-                            g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z); g.normal[3] = 0;
-                            FColor c = (static_cast<int32>(cbuf.GetNumVertices()) > i) ? cbuf.VertexColor(static_cast<uint32>(i)) : FColor::White;
-                            g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
-                        }
-                        std::vector<uint32_t> gidx(lod0_auto.Indices.GetData(), lod0_auto.Indices.GetData() + lod0_auto.Indices.Num());
+                        std::vector<GpuVertex> gverts;
+                        std::vector<uint32_t> gidx;
                         std::vector<VioMeshletMaterialSection> msects;
-                        msects.reserve(static_cast<size_t>(lod0_auto.Sections.Num()));
-                        for (const auto& s : lod0_auto.Sections) {
-                            if (s.IndexCount >= 3u) msects.push_back({s.MaterialIndex, s.FirstIndex, s.IndexCount});
+                        if (has_complete_cpu_auto) {
+                            const int32 nv0 = lod0_auto.Positions.Num();
+                            gverts.resize(static_cast<size_t>(nv0));
+                            const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
+                            for (int32 i = 0; i < nv0; ++i) {
+                                auto& g = gverts[static_cast<size_t>(i)];
+                                g.pos[0] = lod0_auto.Positions[i].X; g.pos[1] = lod0_auto.Positions[i].Y; g.pos[2] = lod0_auto.Positions[i].Z;
+                                g.u = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].X : 0.f;
+                                g.v = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].Y : 0.f;
+                                FVector3f n = i < lod0_auto.Normals.Num() ? lod0_auto.Normals[i] : FVector3f(0, 0, 1);
+                                g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z);
+                                g.normal[3] = lod0_auto.Tangents.IsValidIndex(i)
+                                    ? PackTangentAngleSNorm16(n.X, n.Y, n.Z,
+                                                              lod0_auto.Tangents[i].X, lod0_auto.Tangents[i].Y, lod0_auto.Tangents[i].Z, 1.f)
+                                    : 0;
+                                FColor c = (static_cast<int32>(cbuf.GetNumVertices()) > i) ? cbuf.VertexColor(static_cast<uint32>(i)) : FColor::White;
+                                g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
+                            }
+                            gidx.assign(lod0_auto.Indices.GetData(), lod0_auto.Indices.GetData() + lod0_auto.Indices.Num());
+                            msects.reserve(static_cast<size_t>(lod0_auto.Sections.Num()));
+                            for (const auto& s : lod0_auto.Sections) {
+                                if (s.IndexCount >= 3u) msects.push_back({s.MaterialIndex, s.FirstIndex, s.IndexCount});
+                            }
+                        } else {
+                            ParsedUAsset streamed;
+                            if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed) &&
+                                !streamed.mesh.positions.empty() && streamed.mesh.indices.size() >= 3u) {
+                                const size_t nv0 = streamed.mesh.positions.size();
+                                gverts.resize(nv0);
+                                for (size_t i = 0; i < nv0; ++i) {
+                                    auto& g = gverts[i];
+                                    g.pos[0] = streamed.mesh.positions[i].X; g.pos[1] = streamed.mesh.positions[i].Y; g.pos[2] = streamed.mesh.positions[i].Z;
+                                    g.u = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].X : 0.f;
+                                    g.v = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].Y : 0.f;
+                                    FVector3f n = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i] : FVector3f(0, 0, 1);
+                                    g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z);
+                                    g.normal[3] = i < streamed.mesh.tangents.size()
+                                        ? PackTangentAngleSNorm16(n.X, n.Y, n.Z,
+                                                                  streamed.mesh.tangents[i].X, streamed.mesh.tangents[i].Y, streamed.mesh.tangents[i].Z, 1.f)
+                                        : 0;
+                                    FColor c = i < streamed.mesh.colors.size() ? streamed.mesh.colors[i] : FColor::White;
+                                    g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
+                                }
+                                gidx = std::move(streamed.mesh.indices);
+                                if (!streamed.mesh.sections.empty()) {
+                                    msects.reserve(streamed.mesh.sections.size());
+                                    for (const auto& s : streamed.mesh.sections) {
+                                        if (s.index_count >= 3u) msects.push_back({s.material_index, s.first_index, s.index_count});
+                                    }
+                                } else {
+                                    msects.reserve(static_cast<size_t>(lod0_auto.Sections.Num()));
+                                    for (const auto& s : lod0_auto.Sections) {
+                                        if (s.IndexCount >= 3u) msects.push_back({s.MaterialIndex, s.FirstIndex, s.IndexCount});
+                                    }
+                                }
+                            }
                         }
-                        VioMeshletHierarchy hier = BuildMultiMaterialMeshletLodHierarchy(gverts, gidx, msects, 4u);
-                        if (!hier.gpu_mesh.meshlets.empty()) {
-                            if (!device_->HasStaticMesh(sm->ObjectId, 1u)) {
-                                if (device_->UploadStaticMesh(sm->ObjectId, gverts.data(), static_cast<uint32_t>(nv0),
-                                                              gidx.data(), static_cast<uint32_t>(gidx.size()), 1u)) {
-                                    lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
+                        if (!gverts.empty() && gidx.size() >= 3u && !msects.empty()) {
+                            VioMeshletHierarchy hier = BuildMultiMaterialMeshletLodHierarchy(gverts, gidx, msects, 4u);
+                            if (!hier.gpu_mesh.meshlets.empty()) {
+                                if (!device_->HasStaticMesh(sm->ObjectId, 1u)) {
+                                    if (device_->UploadStaticMesh(sm->ObjectId, gverts.data(), static_cast<uint32_t>(gverts.size()),
+                                                                  gidx.data(), static_cast<uint32_t>(gidx.size()), 1u) &&
+                                        has_complete_cpu_auto && can_reload_auto) {
+                                        lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
+                                    }
                                 }
+                                // Upload seam-stitched meshlets partitioned cleanly by material slot so every section keeps its exact PBR material
+                                std::unordered_map<uint32_t, std::vector<FVioMeshlet>> by_slot;
+                                for (const auto& ml : hier.gpu_mesh.meshlets) by_slot[ml.material_index].push_back(ml);
+                                std::vector<std::tuple<uint32_t, Uuid7, uint32_t>> slot_keys;
+                                for (auto& [slot_idx, slot_mls] : by_slot) {
+                                    uint32_t slot_lod0_tris = 0u;
+                                    uint32_t slot_all_tris = 0u;
+                                    for (const auto& ml : slot_mls) {
+                                        slot_all_tris += ml.triangle_count;
+                                        if (ml.lod_level == 0u) slot_lod0_tris += ml.triangle_count;
+                                    }
+                                    const uint32_t slot_idx_cnt = (slot_lod0_tris > 0u ? slot_lod0_tris : slot_all_tris) * 3u;
+                                    FVioMeshletMesh sub;
+                                    sub.lod_positions = hier.gpu_mesh.lod_positions;
+                                    sub.lod_normals = hier.gpu_mesh.lod_normals;
+                                    sub.lod_uvs = hier.gpu_mesh.lod_uvs;
+                                    sub.lod_colors = hier.gpu_mesh.lod_colors;
+                                    sub.meshlet_vertices = hier.gpu_mesh.meshlet_vertices;
+                                    sub.meshlet_triangles = hier.gpu_mesh.meshlet_triangles;
+                                    sub.meshlets = std::move(slot_mls);
+                                    sub.lod_count = hier.lod_count;
+                                    Uuid7 skey = Uuid7::New();
+                                    if (device_->UploadMeshletMesh(skey, sub)) {
+                                        slot_keys.emplace_back(slot_idx, skey, slot_idx_cnt);
+                                    }
+                                }
+                                if (!slot_keys.empty()) cs.multi_mat_meshlet_keys[sm->ObjectId] = std::move(slot_keys);
                             }
-                            // Upload seam-stitched meshlets partitioned cleanly by material slot so every section keeps its exact PBR material
-                            std::unordered_map<uint32_t, std::vector<FVioMeshlet>> by_slot;
-                            for (const auto& ml : hier.gpu_mesh.meshlets) by_slot[ml.material_index].push_back(ml);
-                            std::vector<std::tuple<uint32_t, Uuid7, uint32_t>> slot_keys;
-                            for (auto& [slot_idx, slot_mls] : by_slot) {
-                                uint32_t slot_lod0_tris = 0u;
-                                uint32_t slot_all_tris = 0u;
-                                for (const auto& ml : slot_mls) {
-                                    slot_all_tris += ml.triangle_count;
-                                    if (ml.lod_level == 0u) slot_lod0_tris += ml.triangle_count;
-                                }
-                                const uint32_t slot_idx_cnt = (slot_lod0_tris > 0u ? slot_lod0_tris : slot_all_tris) * 3u;
-                                FVioMeshletMesh sub;
-                                sub.lod_positions = hier.gpu_mesh.lod_positions;
-                                sub.lod_normals = hier.gpu_mesh.lod_normals;
-                                sub.lod_uvs = hier.gpu_mesh.lod_uvs;
-                                sub.lod_colors = hier.gpu_mesh.lod_colors;
-                                sub.meshlet_vertices = hier.gpu_mesh.meshlet_vertices;
-                                sub.meshlet_triangles = hier.gpu_mesh.meshlet_triangles;
-                                sub.meshlets = std::move(slot_mls);
-                                sub.lod_count = hier.lod_count;
-                                Uuid7 skey = Uuid7::New();
-                                if (device_->UploadMeshletMesh(skey, sub)) {
-                                    slot_keys.emplace_back(slot_idx, skey, slot_idx_cnt);
-                                }
-                            }
-                            if (!slot_keys.empty()) cs.multi_mat_meshlet_keys[sm->ObjectId] = std::move(slot_keys);
                         }
                     }
                     if (!has_override_col_auto) {
@@ -2397,69 +2443,102 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     }
                     if (!has_override_col_auto && lod0_auto.Sections.Num() <= 1 && auto_tris >= auto_thresh &&
                         !device_->HasMeshletMesh(sm->ObjectId) && !sm->MeshletData &&
-                        !lod0_auto.Positions.IsEmpty() && !lod0_auto.Indices.IsEmpty() &&
+                        (has_complete_cpu_auto || can_reload_auto) &&
                         cs.auto_meshlet_attempted.insert(sm->ObjectId).second) {
-                        std::string ml_key;
-                        auto mm = std::make_shared<FVioMeshletMesh>();
-                        bool ml_ready = false;
-                        if (ddc_enabled) {
-                            const uint64_t s0 = (static_cast<uint64_t>(lod0_auto.Positions.Num()) << 32) |
-                                                static_cast<uint32_t>(lod0_auto.Indices.Num());
-                            const size_t sb = std::min<size_t>(static_cast<size_t>(lod0_auto.Positions.Num()) * sizeof(FVector3f), 16384u);
-                            ml_key = DerivedDataCache::ComputeKey("meshlet_dag_v2", lod0_auto.Positions.GetData(), sb, s0,
-                                                                  static_cast<uint64_t>(lod0_auto.Indices[0]));
-                            std::vector<uint8_t> blob;
-                            if (DerivedDataCache::Get().Get(ml_key, blob)) {
-                                ml_ready = DeserializeMeshletMesh(blob.data(), blob.size(), *mm);
-                            }
-                        }
-                        if (!ml_ready) {
-                            std::vector<FColor> cols;
+                        const FVector3f* src_pos = nullptr;
+                        const FVector3f* src_nrm = nullptr;
+                        const FVector3f* src_tan = nullptr;
+                        const FVector2f* src_uv  = nullptr;
+                        const uint32*    src_idx = nullptr;
+                        uint32_t src_nv = 0u, src_ni = 0u;
+                        size_t src_nrm_cnt = 0u, src_tan_cnt = 0u, src_uv_cnt = 0u;
+                        std::vector<FColor> src_cols;
+                        ParsedUAsset streamed_ml;
+                        bool have_streams = false;
+                        if (has_complete_cpu_auto) {
+                            src_pos = lod0_auto.Positions.GetData();
+                            src_nv  = static_cast<uint32_t>(lod0_auto.Positions.Num());
+                            src_nrm = lod0_auto.Normals.IsEmpty() ? nullptr : lod0_auto.Normals.GetData();
+                            src_nrm_cnt = static_cast<size_t>(lod0_auto.Normals.Num());
+                            src_tan = lod0_auto.Tangents.IsEmpty() ? nullptr : lod0_auto.Tangents.GetData();
+                            src_tan_cnt = static_cast<size_t>(lod0_auto.Tangents.Num());
+                            src_uv  = lod0_auto.UVs.IsEmpty() ? nullptr : lod0_auto.UVs.GetData();
+                            src_uv_cnt  = static_cast<size_t>(lod0_auto.UVs.Num());
+                            src_idx = lod0_auto.Indices.GetData();
+                            src_ni  = static_cast<uint32_t>(lod0_auto.Indices.Num());
                             const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
-                            if (static_cast<int32>(cbuf.GetNumVertices()) >= lod0_auto.Positions.Num()) {
-                                cols.resize(static_cast<size_t>(lod0_auto.Positions.Num()));
-                                for (int32 ci = 0; ci < lod0_auto.Positions.Num(); ++ci) {
-                                    cols[static_cast<size_t>(ci)] = cbuf.VertexColor(static_cast<uint32>(ci));
-                                }
+                            if (static_cast<uint32_t>(cbuf.GetNumVertices()) >= src_nv) {
+                                src_cols.resize(src_nv);
+                                for (uint32_t ci = 0; ci < src_nv; ++ci) src_cols[ci] = cbuf.VertexColor(ci);
                             }
-                            BuildMeshletLodHierarchy(
-                                lod0_auto.Positions.GetData(),
-                                lod0_auto.Normals.IsEmpty() ? nullptr : lod0_auto.Normals.GetData(),
-                                lod0_auto.UVs.IsEmpty() ? nullptr : lod0_auto.UVs.GetData(),
-                                static_cast<uint32_t>(lod0_auto.Positions.Num()),
-                                lod0_auto.Indices.GetData(),
-                                static_cast<uint32_t>(lod0_auto.Indices.Num()),
-                                *mm, 4u, cols.empty() ? nullptr : cols.data());
-                            ml_ready = !mm->meshlets.empty();
-                            if (ml_ready && ddc_enabled && !ml_key.empty()) {
-                                std::vector<uint8_t> blob;
-                                if (SerializeMeshletMesh(*mm, blob)) {
-                                    DerivedDataCache::Get().Put(ml_key, blob.data(), blob.size());
-                                }
-                            }
+                            have_streams = (src_nv > 0u && src_ni >= 3u);
+                        } else if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed_ml) &&
+                                   !streamed_ml.mesh.positions.empty() && streamed_ml.mesh.indices.size() >= 3u) {
+                            src_pos = streamed_ml.mesh.positions.data();
+                            src_nv  = static_cast<uint32_t>(streamed_ml.mesh.positions.size());
+                            src_nrm = streamed_ml.mesh.normals.empty() ? nullptr : streamed_ml.mesh.normals.data();
+                            src_nrm_cnt = streamed_ml.mesh.normals.size();
+                            src_tan = streamed_ml.mesh.tangents.empty() ? nullptr : streamed_ml.mesh.tangents.data();
+                            src_tan_cnt = streamed_ml.mesh.tangents.size();
+                            src_uv  = streamed_ml.mesh.uvs.empty() ? nullptr : streamed_ml.mesh.uvs.data();
+                            src_uv_cnt  = streamed_ml.mesh.uvs.size();
+                            src_idx = streamed_ml.mesh.indices.data();
+                            src_ni  = static_cast<uint32_t>(streamed_ml.mesh.indices.size());
+                            src_cols = streamed_ml.mesh.colors;
+                            have_streams = true;
                         }
-                        if (ml_ready) {
-                            // Upload static mesh for CSM shadows, upload meshlet DAG for Metal 3 mesh shader, and release CPU copies
-                            if (!device_->HasStaticMesh(sm->ObjectId, 1u)) {
-                                const int32 nv0 = lod0_auto.Positions.Num();
-                                cs.tmp_verts.resize(static_cast<size_t>(nv0));
-                                const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
-                                for (int32 i = 0; i < nv0; ++i) {
-                                    auto& g = cs.tmp_verts[static_cast<size_t>(i)];
-                                    g.pos[0] = lod0_auto.Positions[i].X; g.pos[1] = lod0_auto.Positions[i].Y; g.pos[2] = lod0_auto.Positions[i].Z;
-                                    g.u = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].X : 0.f;
-                                    g.v = i < lod0_auto.UVs.Num() ? lod0_auto.UVs[i].Y : 0.f;
-                                    FVector3f n = i < lod0_auto.Normals.Num() ? lod0_auto.Normals[i] : FVector3f(0, 0, 1);
-                                    g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z); g.normal[3] = 0;
-                                    FColor c = (static_cast<int32>(cbuf.GetNumVertices()) > i) ? cbuf.VertexColor(static_cast<uint32>(i)) : FColor::White;
-                                    g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
-                                }
-                                if (device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv0),
-                                                              lod0_auto.Indices.GetData(), static_cast<uint32_t>(lod0_auto.Indices.Num()), 1u)) {
-                                    lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
+                        if (have_streams) {
+                            std::string ml_key;
+                            auto mm = std::make_shared<FVioMeshletMesh>();
+                            bool ml_ready = false;
+                            if (ddc_enabled) {
+                                const uint64_t s0 = (static_cast<uint64_t>(src_nv) << 32) | src_ni;
+                                const size_t sb = std::min<size_t>(static_cast<size_t>(src_nv) * sizeof(FVector3f), 16384u);
+                                ml_key = DerivedDataCache::ComputeKey("meshlet_dag_v2", src_pos, sb, s0,
+                                                                      static_cast<uint64_t>(src_idx[0]));
+                                std::vector<uint8_t> blob;
+                                if (DerivedDataCache::Get().Get(ml_key, blob)) {
+                                    ml_ready = DeserializeMeshletMesh(blob.data(), blob.size(), *mm);
                                 }
                             }
-                            device_->UploadMeshletMesh(sm->ObjectId, *mm);
+                            if (!ml_ready) {
+                                BuildMeshletLodHierarchy(
+                                    src_pos, src_nrm, src_uv, src_nv, src_idx, src_ni,
+                                    *mm, 4u, src_cols.size() >= src_nv ? src_cols.data() : nullptr);
+                                ml_ready = !mm->meshlets.empty();
+                                if (ml_ready && ddc_enabled && !ml_key.empty()) {
+                                    std::vector<uint8_t> blob;
+                                    if (SerializeMeshletMesh(*mm, blob)) {
+                                        DerivedDataCache::Get().Put(ml_key, blob.data(), blob.size());
+                                    }
+                                }
+                            }
+                            if (ml_ready) {
+                                // Upload static mesh for CSM shadows, upload meshlet DAG for Metal 3 mesh shader, and release CPU copies
+                                if (!device_->HasStaticMesh(sm->ObjectId, 1u)) {
+                                    cs.tmp_verts.resize(src_nv);
+                                    for (uint32_t i = 0; i < src_nv; ++i) {
+                                        auto& g = cs.tmp_verts[i];
+                                        g.pos[0] = src_pos[i].X; g.pos[1] = src_pos[i].Y; g.pos[2] = src_pos[i].Z;
+                                        g.u = (src_uv && i < src_uv_cnt) ? src_uv[i].X : 0.f;
+                                        g.v = (src_uv && i < src_uv_cnt) ? src_uv[i].Y : 0.f;
+                                        FVector3f n = (src_nrm && i < src_nrm_cnt) ? src_nrm[i] : FVector3f(0, 0, 1);
+                                        g.normal[0] = PackSNorm16(n.X); g.normal[1] = PackSNorm16(n.Y); g.normal[2] = PackSNorm16(n.Z);
+                                        g.normal[3] = (src_tan && i < src_tan_cnt)
+                                            ? PackTangentAngleSNorm16(n.X, n.Y, n.Z,
+                                                                      src_tan[i].X, src_tan[i].Y, src_tan[i].Z, 1.f)
+                                            : 0;
+                                        FColor c = (i < src_cols.size()) ? src_cols[i] : FColor::White;
+                                        g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
+                                    }
+                                    if (device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), src_nv,
+                                                                  src_idx, src_ni, 1u) &&
+                                        has_complete_cpu_auto && can_reload_auto) {
+                                        lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
+                                    }
+                                }
+                                device_->UploadMeshletMesh(sm->ObjectId, *mm);
+                            }
                         }
                     }
                     if (!has_override_col_auto && device_->HasMeshletMesh(sm->ObjectId)) {
@@ -2593,7 +2672,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 }
                 if (!device_->HasStaticMesh(key, rev)) {
                     const double t_sm0 = profile_frame1 ? FPlatformTime::Seconds() : 0.0;
-                    if (lod.Positions.IsEmpty() || lod.Indices.Num() < 3) {
+                    if (!lod.HasCompleteRenderCpuBuffers()) {
                         if (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty()) {
                             ParsedUAsset streamed;
                             if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed) &&
@@ -2609,7 +2688,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                     const float nx_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].X : 0.f;
                                     const float ny_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].Y : 0.f;
                                     const float nz_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].Z : 1.f;
-                                    g.normal[0] = PackSNorm16(nx_v); g.normal[1] = PackSNorm16(ny_v); g.normal[2] = PackSNorm16(nz_v); g.normal[3] = 0;
+                                    g.normal[0] = PackSNorm16(nx_v); g.normal[1] = PackSNorm16(ny_v); g.normal[2] = PackSNorm16(nz_v);
+                                    g.normal[3] = i < streamed.mesh.tangents.size()
+                                        ? PackTangentAngleSNorm16(nx_v, ny_v, nz_v,
+                                                                  streamed.mesh.tangents[i].X, streamed.mesh.tangents[i].Y, streamed.mesh.tangents[i].Z, 1.f)
+                                        : 0;
                                     FColor c = (colBuf && static_cast<size_t>(colBuf->GetNumVertices()) > i)
                                         ? colBuf->VertexColor(static_cast<uint32>(i))
                                         : (i < streamed.mesh.colors.size() ? streamed.mesh.colors[i] : FColor::White);
@@ -2654,7 +2737,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         }
                         if (device_->UploadStaticMesh(key, cs.tmp_verts.data(), static_cast<uint32_t>(nv),
                                                       lod.Indices.GetData(), static_cast<uint32_t>(lod.Indices.Num()), rev) &&
-                            !has_override_col && nv >= 256) {
+                            !has_override_col && nv >= 256 &&
+                            (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty())) {
                             lod.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
                         }
                     }
@@ -2776,7 +2860,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 uint64_t& rev = cs.static_revisions[key];
                 if (rev == 0) rev = 1;
                 if (!device_->HasStaticMesh(key, rev)) {
-                    if (lod.Positions.IsEmpty() || lod.Indices.Num() < 3) {
+                    if (!lod.HasCompleteRenderCpuBuffers()) {
                         if (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty()) {
                             ParsedUAsset streamed;
                             if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed) &&
@@ -2791,7 +2875,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                     const float nx_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].X : 0.f;
                                     const float ny_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].Y : 0.f;
                                     const float nz_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].Z : 1.f;
-                                    g.normal[0] = PackSNorm16(nx_v); g.normal[1] = PackSNorm16(ny_v); g.normal[2] = PackSNorm16(nz_v); g.normal[3] = 0;
+                                    g.normal[0] = PackSNorm16(nx_v); g.normal[1] = PackSNorm16(ny_v); g.normal[2] = PackSNorm16(nz_v);
+                                    g.normal[3] = i < streamed.mesh.tangents.size()
+                                        ? PackTangentAngleSNorm16(nx_v, ny_v, nz_v,
+                                                                  streamed.mesh.tangents[i].X, streamed.mesh.tangents[i].Y, streamed.mesh.tangents[i].Z, 1.f)
+                                        : 0;
                                     FColor c = i < streamed.mesh.colors.size() ? streamed.mesh.colors[i] : FColor::White;
                                     g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
                                 }
@@ -2824,7 +2912,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
                         }
                         if (device_->UploadStaticMesh(key, cs.tmp_verts.data(), static_cast<uint32_t>(nv),
-                                                      lod.Indices.GetData(), static_cast<uint32_t>(lod.Indices.Num()), rev)) {
+                                                      lod.Indices.GetData(), static_cast<uint32_t>(lod.Indices.Num()), rev) &&
+                            (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty())) {
                             lod.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
                         }
                     }
@@ -4518,9 +4607,14 @@ uint64_t Renderer::TrimCpuStagingMemory(UWorld* world) {
                 }
                 if (sm->GetRenderData() && !sm->GetRenderData()->LODResources.IsEmpty()) {
                     auto& lod = sm->GetRenderData()->LODResources[0];
-                    if ((device_->HasStaticMesh(sm->ObjectId, 1u) || !sm->DdcMeshKey.empty()) && lod.Positions.Num() >= 4096) {
-                        freed_bytes += static_cast<uint64_t>(lod.Positions.Num()) * (sizeof(FVector3f) * 2 + sizeof(FVector2f));
-                        lod.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
+                    const bool can_release_pos_idx = !sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr;
+                    const bool can_reload_sm = !sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty();
+                    const bool has_releasable_render = !lod.bRenderCpuBuffersReleased && lod.Positions.Num() >= 4096;
+                    const bool has_releasable_collision = can_release_pos_idx &&
+                        (lod.Positions.Num() >= 4096 || (!lod.Indices.IsEmpty() && lod.CachedVertexCount >= 4096u));
+                    if (can_reload_sm && (device_->HasStaticMesh(sm->ObjectId, 1u) || !sm->DdcMeshKey.empty()) &&
+                        (has_releasable_render || has_releasable_collision)) {
+                        freed_bytes += lod.ReleaseRenderCpuBuffers(can_release_pos_idx);
                     }
                 }
             }
@@ -4582,17 +4676,43 @@ std::unordered_map<uint32_t, Uuid7> Renderer::GetLastPickIdMap() const {
 bool UStaticMesh::BuildMeshletHierarchy(uint32_t MaxLods) {
     if (!RenderData || RenderData->LODResources.IsEmpty()) return false;
     const auto& lod = RenderData->LODResources[0];
-    if (lod.Positions.IsEmpty() || lod.Indices.Num() < 3) return false;
     auto mm = std::make_shared<ooo::FVioMeshletMesh>();
-    ooo::BuildMeshletLodHierarchy(
-        lod.Positions.GetData(),
-        lod.Normals.IsEmpty() ? nullptr : lod.Normals.GetData(),
-        lod.UVs.IsEmpty() ? nullptr : lod.UVs.GetData(),
-        static_cast<uint32_t>(lod.Positions.Num()),
-        lod.Indices.GetData(),
-        static_cast<uint32_t>(lod.Indices.Num()),
-        *mm,
-        MaxLods);
+    if (lod.HasCompleteRenderCpuBuffers()) {
+        std::vector<FColor> cols;
+        const auto& cbuf = lod.VertexBuffers.ColorVertexBuffer;
+        if (static_cast<int32>(cbuf.GetNumVertices()) >= lod.Positions.Num()) {
+            cols.resize(static_cast<size_t>(lod.Positions.Num()));
+            for (int32 i = 0; i < lod.Positions.Num(); ++i) cols[static_cast<size_t>(i)] = cbuf.VertexColor(static_cast<uint32>(i));
+        }
+        ooo::BuildMeshletLodHierarchy(
+            lod.Positions.GetData(),
+            lod.Normals.IsEmpty() ? nullptr : lod.Normals.GetData(),
+            lod.UVs.IsEmpty() ? nullptr : lod.UVs.GetData(),
+            static_cast<uint32_t>(lod.Positions.Num()),
+            lod.Indices.GetData(),
+            static_cast<uint32_t>(lod.Indices.Num()),
+            *mm,
+            MaxLods,
+            cols.empty() ? nullptr : cols.data());
+    } else if (!DdcMeshKey.empty() || !SourceDiskPath.empty()) {
+        ooo::ParsedUAsset streamed;
+        if (!ooo::LoadMeshFromDdcOrDisk(DdcMeshKey, SourceDiskPath, streamed) ||
+            streamed.mesh.positions.empty() || streamed.mesh.indices.size() < 3u) {
+            return false;
+        }
+        ooo::BuildMeshletLodHierarchy(
+            streamed.mesh.positions.data(),
+            streamed.mesh.normals.empty() ? nullptr : streamed.mesh.normals.data(),
+            streamed.mesh.uvs.empty() ? nullptr : streamed.mesh.uvs.data(),
+            static_cast<uint32_t>(streamed.mesh.positions.size()),
+            streamed.mesh.indices.data(),
+            static_cast<uint32_t>(streamed.mesh.indices.size()),
+            *mm,
+            MaxLods,
+            streamed.mesh.colors.size() >= streamed.mesh.positions.size() ? streamed.mesh.colors.data() : nullptr);
+    } else {
+        return false;
+    }
     if (mm->meshlets.empty()) return false;
     MeshletData = std::move(mm);
     return true;

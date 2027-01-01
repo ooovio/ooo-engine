@@ -27,10 +27,12 @@ std::string NormalizeVfsPath(const std::string& p) {
     r.reserve(p.size());
     for (char c : p) {
         if (c == '\\') c = '/';
+        if (c == '/' && !r.empty() && r.back() == '/') continue;
         r.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     while (!r.empty() && r.front() == '/') r.erase(r.begin());
     while (r.rfind("../", 0) == 0) r.erase(0, 3);
+    while (!r.empty() && r.back() == '/') r.pop_back();
     return r;
 }
 
@@ -317,12 +319,23 @@ bool PakVFS::WritePakArchive(const std::string& pak_path,
     return static_cast<bool>(f);
 }
 
-bool PakVFS::WriteIoStoreArchive(const std::string& utoc_path,
-                                 const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files,
-                                 uint32_t compression_method,
-                                 uint32_t compression_block_size,
-                                 std::vector<IoStoreChunkId>* out_chunk_ids,
-                                 std::string* out_err) {
+struct IoStoreUnifiedSource {
+    size_t input_index = 0;
+    std::string raw_vpath;
+    std::string norm_vpath;
+    const uint8_t* mem_data = nullptr;
+    uint64_t mem_size = 0;
+    std::string disk_path;
+    bool from_disk = false;
+};
+
+static bool WriteIoStoreArchiveInternal(const std::string& utoc_path,
+                                        std::vector<IoStoreUnifiedSource> sources,
+                                        uint32_t compression_method,
+                                        uint32_t compression_block_size,
+                                        std::vector<IoStoreChunkId>* out_chunk_ids,
+                                        std::string* out_err) {
+    namespace fs = std::filesystem;
     if (compression_block_size < 1024u) compression_block_size = 65536u;
     std::string ucas_path = utoc_path;
     if (ucas_path.size() >= 5 && ucas_path.substr(ucas_path.size() - 5) == ".utoc") {
@@ -331,24 +344,104 @@ bool PakVFS::WriteIoStoreArchive(const std::string& utoc_path,
         ucas_path += ".ucas";
     }
 
+    auto cleanupPartial = [&]() {
+        std::error_code rm_ec;
+        fs::remove(utoc_path, rm_ec);
+        fs::remove(ucas_path, rm_ec);
+    };
+
+    // Normalize virtual paths, sort deterministically, and reject empty paths or virtual-path collisions
+    for (auto& src : sources) {
+        src.norm_vpath = NormalizeVfsPath(src.raw_vpath);
+        if (src.norm_vpath.empty()) {
+            if (out_err) *out_err = "IoStore entry has empty virtual path";
+            return false;
+        }
+    }
+    std::sort(sources.begin(), sources.end(),
+              [](const IoStoreUnifiedSource& a, const IoStoreUnifiedSource& b) {
+                  return a.norm_vpath < b.norm_vpath;
+              });
+    for (size_t i = 1; i < sources.size(); ++i) {
+        if (sources[i].norm_vpath == sources[i - 1].norm_vpath) {
+            if (out_err) {
+                *out_err = "IoStore virtual path collision: '" + sources[i].norm_vpath + "'";
+            }
+            return false;
+        }
+    }
+
     std::ofstream ucas(ucas_path, std::ios::binary | std::ios::trunc);
     if (!ucas) {
         if (out_err) *out_err = "Failed to open IoStore .ucas for writing: " + ucas_path;
         return false;
     }
 
+    constexpr uint64_t kMaxU40 = 0xFFFFFFFFFFULL;
     std::vector<IoStoreChunkId> chunk_ids;
     std::vector<IoStoreChunkSpan> chunk_spans;
     std::vector<IoStoreCompressedBlock> blocks;
-    chunk_ids.reserve(files.size());
-    chunk_spans.reserve(files.size());
+    std::unordered_map<std::string, std::string> seen_chunk_ids;
+    chunk_ids.reserve(sources.size());
+    chunk_spans.reserve(sources.size());
 
     // Method table: index 1 = "Zlib", index 2 = "VioLZ"
     const std::vector<std::string> method_names = {"Zlib", "VioLZ"};
     uint64_t logical_cursor = 0;
 
-    for (size_t fi = 0; fi < files.size(); ++fi) {
-        const auto& [vpath, raw] = files[fi];
+    std::vector<uint8_t> read_buf(compression_block_size);
+    std::vector<uint8_t> comp_buf;
+
+    auto writeBlock = [&](const uint8_t* src_ptr, size_t chunk_len, const std::string& vpath) -> bool {
+        uint8_t used_method = 0;
+        if (compression_method == 1u) {
+            uLongf dlen = compressBound(static_cast<uLong>(chunk_len));
+            if (comp_buf.size() < dlen) comp_buf.resize(dlen);
+            if (compress2(comp_buf.data(), &dlen, src_ptr, static_cast<uLong>(chunk_len), Z_DEFAULT_COMPRESSION) == Z_OK &&
+                dlen < chunk_len) {
+                used_method = 1u; // Zlib block
+                comp_buf.resize(dlen);
+            }
+        } else if (compression_method == 2u) {
+            comp_buf.clear();
+            if (VioLZCompress(src_ptr, chunk_len, comp_buf) && comp_buf.size() < chunk_len) {
+                used_method = 2u; // Native VioLZ block
+            }
+        }
+
+        const std::streampos tell_pos = ucas.tellp();
+        if (tell_pos < 0) {
+            if (out_err) *out_err = "Failed querying .ucas write offset for '" + vpath + "'";
+            return false;
+        }
+        const uint64_t ucas_off = static_cast<uint64_t>(tell_pos);
+        if (ucas_off > kMaxU40) {
+            if (out_err) *out_err = "IoStore .ucas offset exceeds 40-bit limit while writing '" + vpath + "'";
+            return false;
+        }
+
+        IoStoreCompressedBlock blk{};
+        blk.offset = ucas_off;
+        blk.uncompressed_size = static_cast<uint32_t>(chunk_len);
+        blk.compression_method_index = used_method;
+        if (used_method != 0u) {
+            blk.compressed_size = static_cast<uint32_t>(comp_buf.size());
+            ucas.write(reinterpret_cast<const char*>(comp_buf.data()), static_cast<std::streamsize>(comp_buf.size()));
+        } else {
+            blk.compressed_size = static_cast<uint32_t>(chunk_len);
+            ucas.write(reinterpret_cast<const char*>(src_ptr), static_cast<std::streamsize>(chunk_len));
+        }
+        if (!ucas) {
+            if (out_err) *out_err = "Failed writing IoStore .ucas block for '" + vpath + "'";
+            return false;
+        }
+        blocks.push_back(blk);
+        logical_cursor += compression_block_size;
+        return true;
+    };
+
+    for (size_t fi = 0; fi < sources.size(); ++fi) {
+        const auto& src = sources[fi];
         // Align each chunk to block boundary in logical space for O(1) random access
         if (logical_cursor % compression_block_size != 0) {
             logical_cursor = ((logical_cursor / compression_block_size) + 1u) * compression_block_size;
@@ -356,62 +449,131 @@ bool PakVFS::WriteIoStoreArchive(const std::string& utoc_path,
         IoStoreChunkId cid{};
         uint64_t h1 = 14695981039346656037ULL;
         uint64_t h2 = 0x9E3779B97F4A7C15ULL;
-        for (unsigned char c : vpath) {
+        for (unsigned char c : src.raw_vpath) {
             h1 = (h1 ^ c) * 1099511628211ULL;
             h2 = ((h2 ^ (c + 0x9E3779B9u)) * 0xBF58476D1CE4E5B9ULL) ^ (h1 >> 17);
         }
         std::memcpy(cid.bytes, &h1, 8);
         std::memcpy(cid.bytes + 8, &h2, 3);
         cid.bytes[11] = 1u; // Bulk/ExportData chunk type
-        chunk_ids.push_back(cid);
-        chunk_spans.push_back({logical_cursor, static_cast<uint64_t>(raw.size())});
 
-        size_t pos = 0;
-        if (raw.empty()) {
+        const std::string cid_hex = cid.ToHex();
+        auto cit = seen_chunk_ids.find(cid_hex);
+        if (cit != seen_chunk_ids.end()) {
+            ucas.close();
+            cleanupPartial();
+            if (out_err) {
+                *out_err = "IoStore ChunkId collision between '" + cit->second + "' and '" + src.raw_vpath + "'";
+            }
+            return false;
+        }
+        seen_chunk_ids.emplace(cid_hex, src.raw_vpath);
+
+        uint64_t entry_len = 0;
+        std::ifstream disk_stream;
+        if (src.from_disk) {
+            std::error_code sz_ec;
+            if (!fs::is_regular_file(src.disk_path, sz_ec)) {
+                ucas.close();
+                cleanupPartial();
+                if (out_err) *out_err = "Missing or non-regular IoStore input file: " + src.disk_path;
+                return false;
+            }
+            entry_len = fs::file_size(src.disk_path, sz_ec);
+            if (sz_ec) {
+                ucas.close();
+                cleanupPartial();
+                if (out_err) *out_err = "Failed to query size of '" + src.disk_path + "': " + sz_ec.message();
+                return false;
+            }
+            disk_stream.open(src.disk_path, std::ios::binary);
+            if (!disk_stream) {
+                ucas.close();
+                cleanupPartial();
+                if (out_err) *out_err = "Failed to open IoStore input file for reading: " + src.disk_path;
+                return false;
+            }
+        } else {
+            entry_len = src.mem_size;
+        }
+
+        if (logical_cursor > kMaxU40 || entry_len > kMaxU40 || logical_cursor + entry_len > kMaxU40) {
+            ucas.close();
+            cleanupPartial();
+            if (out_err) *out_err = "IoStore logical offset/length exceeds 40-bit limit for '" + src.raw_vpath + "'";
+            return false;
+        }
+
+        chunk_ids.push_back(cid);
+        chunk_spans.push_back({logical_cursor, entry_len});
+
+        if (entry_len == 0u) {
+            // Explicit empty-file policy: preserve 0-byte regular files as valid 0-length entries
+            const std::streampos tell_pos = ucas.tellp();
+            if (tell_pos < 0) {
+                ucas.close();
+                cleanupPartial();
+                if (out_err) *out_err = "Failed querying .ucas offset for empty entry '" + src.raw_vpath + "'";
+                return false;
+            }
             IoStoreCompressedBlock blk{};
-            blk.offset = static_cast<uint64_t>(ucas.tellp());
+            blk.offset = static_cast<uint64_t>(tell_pos);
             blk.compressed_size = 0;
             blk.uncompressed_size = 0;
             blk.compression_method_index = 0;
             blocks.push_back(blk);
             logical_cursor += compression_block_size;
-        }
-        while (pos < raw.size()) {
-            const size_t chunk_len = std::min<size_t>(compression_block_size, raw.size() - pos);
-            const uint8_t* src_ptr = raw.data() + pos;
-            uint8_t used_method = 0;
-            std::vector<uint8_t> comp_buf;
-            if (compression_method == 1u) {
-                uLongf dlen = compressBound(static_cast<uLong>(chunk_len));
-                comp_buf.resize(dlen);
-                if (compress2(comp_buf.data(), &dlen, src_ptr, static_cast<uLong>(chunk_len), Z_DEFAULT_COMPRESSION) == Z_OK &&
-                    dlen < chunk_len) {
-                    comp_buf.resize(dlen);
-                    used_method = 1u; // Zlib block
+        } else if (src.from_disk) {
+            uint64_t remaining = entry_len;
+            while (remaining > 0u) {
+                const size_t want = static_cast<size_t>(std::min<uint64_t>(compression_block_size, remaining));
+                disk_stream.read(reinterpret_cast<char*>(read_buf.data()), static_cast<std::streamsize>(want));
+                const std::streamsize got = disk_stream.gcount();
+                if (got != static_cast<std::streamsize>(want) || (disk_stream.bad())) {
+                    ucas.close();
+                    cleanupPartial();
+                    if (out_err) {
+                        *out_err = "Short read or I/O error while streaming '" + src.disk_path +
+                                   "' (expected " + std::to_string(want) + " bytes, read " + std::to_string(got) + ")";
+                    }
+                    return false;
                 }
-            } else if (compression_method == 2u) {
-                if (VioLZCompress(src_ptr, chunk_len, comp_buf) && comp_buf.size() < chunk_len) {
-                    used_method = 2u; // Native VioLZ block
+                if (!writeBlock(read_buf.data(), want, src.raw_vpath)) {
+                    ucas.close();
+                    cleanupPartial();
+                    return false;
                 }
+                remaining -= static_cast<uint64_t>(want);
             }
-
-            IoStoreCompressedBlock blk{};
-            blk.offset = static_cast<uint64_t>(ucas.tellp());
-            blk.uncompressed_size = static_cast<uint32_t>(chunk_len);
-            blk.compression_method_index = used_method;
-            if (used_method != 0u) {
-                blk.compressed_size = static_cast<uint32_t>(comp_buf.size());
-                ucas.write(reinterpret_cast<const char*>(comp_buf.data()), static_cast<std::streamsize>(comp_buf.size()));
-            } else {
-                blk.compressed_size = static_cast<uint32_t>(chunk_len);
-                ucas.write(reinterpret_cast<const char*>(src_ptr), static_cast<std::streamsize>(chunk_len));
+            char extra = 0;
+            if (disk_stream.read(&extra, 1) && disk_stream.gcount() > 0) {
+                ucas.close();
+                cleanupPartial();
+                if (out_err) {
+                    *out_err = "Input file grew during IoStore streaming: " + src.disk_path;
+                }
+                return false;
             }
-            blocks.push_back(blk);
-            pos += chunk_len;
-            logical_cursor += compression_block_size;
+        } else {
+            uint64_t pos = 0;
+            while (pos < entry_len) {
+                const size_t chunk_len = static_cast<size_t>(std::min<uint64_t>(compression_block_size, entry_len - pos));
+                if (!writeBlock(src.mem_data + pos, chunk_len, src.raw_vpath)) {
+                    ucas.close();
+                    cleanupPartial();
+                    return false;
+                }
+                pos += chunk_len;
+            }
         }
     }
     ucas.flush();
+    if (!ucas) {
+        ucas.close();
+        cleanupPartial();
+        if (out_err) *out_err = "Failed flushing IoStore .ucas: " + ucas_path;
+        return false;
+    }
 
     // Build FIoDirectoryIndexResource:
     //   MountPoint (FString), DirectoryEntries (TArray<FIoDirectoryIndexEntry>),
@@ -440,8 +602,8 @@ bool PakVFS::WriteIoStoreArchive(const std::string& utoc_path,
         return idx;
     };
 
-    for (size_t fi = 0; fi < files.size(); ++fi) {
-        std::string norm = NormalizeVfsPath(files[fi].first);
+    for (size_t fi = 0; fi < sources.size(); ++fi) {
+        const std::string& norm = sources[fi].norm_vpath;
         std::vector<std::string> parts;
         size_t s = 0;
         while (s < norm.size()) {
@@ -508,6 +670,8 @@ bool PakVFS::WriteIoStoreArchive(const std::string& utoc_path,
     // Write .utoc
     std::ofstream utoc(utoc_path, std::ios::binary | std::ios::trunc);
     if (!utoc) {
+        ucas.close();
+        cleanupPartial();
         if (out_err) *out_err = "Failed to open IoStore .utoc for writing: " + utoc_path;
         return false;
     }
@@ -563,9 +727,65 @@ bool PakVFS::WriteIoStoreArchive(const std::string& utoc_path,
     if (!dir_index_blob.empty()) {
         utoc.write(reinterpret_cast<const char*>(dir_index_blob.data()), static_cast<std::streamsize>(dir_index_blob.size()));
     }
+    utoc.flush();
+    if (!utoc || !ucas) {
+        utoc.close();
+        ucas.close();
+        cleanupPartial();
+        if (out_err) *out_err = "Failed writing IoStore .utoc/.ucas archive: " + utoc_path;
+        return false;
+    }
 
-    if (out_chunk_ids) *out_chunk_ids = std::move(chunk_ids);
-    return static_cast<bool>(utoc) && static_cast<bool>(ucas);
+    if (out_chunk_ids) {
+        out_chunk_ids->assign(sources.size(), IoStoreChunkId{});
+        for (size_t i = 0; i < sources.size(); ++i) {
+            (*out_chunk_ids)[sources[i].input_index] = chunk_ids[i];
+        }
+    }
+    return true;
+}
+
+bool PakVFS::WriteIoStoreArchive(const std::string& utoc_path,
+                                 const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files,
+                                 uint32_t compression_method,
+                                 uint32_t compression_block_size,
+                                 std::vector<IoStoreChunkId>* out_chunk_ids,
+                                 std::string* out_err) {
+    std::vector<IoStoreUnifiedSource> sources;
+    sources.reserve(files.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& [vpath, raw] = files[i];
+        IoStoreUnifiedSource s{};
+        s.input_index = i;
+        s.raw_vpath = vpath;
+        s.mem_data = raw.empty() ? nullptr : raw.data();
+        s.mem_size = static_cast<uint64_t>(raw.size());
+        s.from_disk = false;
+        sources.push_back(std::move(s));
+    }
+    return WriteIoStoreArchiveInternal(utoc_path, std::move(sources), compression_method,
+                                       compression_block_size, out_chunk_ids, out_err);
+}
+
+bool PakVFS::WriteIoStoreArchiveFromFiles(const std::string& utoc_path,
+                                          const std::vector<IoStoreFileInput>& files,
+                                          uint32_t compression_method,
+                                          uint32_t compression_block_size,
+                                          std::vector<IoStoreChunkId>* out_chunk_ids,
+                                          std::string* out_err) {
+    std::vector<IoStoreUnifiedSource> sources;
+    sources.reserve(files.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& f = files[i];
+        IoStoreUnifiedSource s{};
+        s.input_index = i;
+        s.raw_vpath = f.virtual_path;
+        s.disk_path = f.disk_path;
+        s.from_disk = true;
+        sources.push_back(std::move(s));
+    }
+    return WriteIoStoreArchiveInternal(utoc_path, std::move(sources), compression_method,
+                                       compression_block_size, out_chunk_ids, out_err);
 }
 
 bool PakVFS::MountPak(const std::string& pak_path, const std::string& mount_prefix, std::string* out_err) {
@@ -972,24 +1192,39 @@ bool PakVFS::CookDirectoryToIoStore(const std::string& src_dir,
         if (out_err) *out_err = "Source directory does not exist: " + src_dir;
         return false;
     }
-    std::vector<fs::path> rel_paths;
-    for (const auto& entry : fs::recursive_directory_iterator(src_dir, ec)) {
-        if (!entry.is_regular_file()) continue;
-        rel_paths.push_back(fs::relative(entry.path(), src_dir, ec));
+    std::vector<IoStoreFileInput> files;
+    fs::recursive_directory_iterator it(src_dir, ec);
+    fs::recursive_directory_iterator end;
+    if (ec) {
+        if (out_err) *out_err = "Failed to enumerate directory '" + src_dir + "': " + ec.message();
+        return false;
     }
-    std::sort(rel_paths.begin(), rel_paths.end());
-
-    std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
-    files.reserve(rel_paths.size());
-    for (const auto& rp : rel_paths) {
-        std::ifstream f(fs::path(src_dir) / rp, std::ios::binary);
-        if (!f) continue;
-        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        std::string vpath = "/Game/" + rp.generic_string();
-        files.emplace_back(std::move(vpath), std::move(bytes));
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            if (out_err) *out_err = "Directory traversal error in '" + src_dir + "': " + ec.message();
+            return false;
+        }
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec)) {
+            if (f_ec) {
+                if (out_err) *out_err = "Failed to stat '" + it->path().string() + "': " + f_ec.message();
+                return false;
+            }
+            continue;
+        }
+        fs::path rp = fs::relative(it->path(), src_dir, f_ec);
+        if (f_ec) {
+            if (out_err) *out_err = "Failed to compute relative path for '" + it->path().string() + "': " + f_ec.message();
+            return false;
+        }
+        files.push_back({"/Game/" + rp.generic_string(), it->path().string()});
     }
+    std::sort(files.begin(), files.end(),
+              [](const IoStoreFileInput& a, const IoStoreFileInput& b) {
+                  return a.virtual_path < b.virtual_path;
+              });
     if (out_file_count) *out_file_count = files.size();
-    return WriteIoStoreArchive(out_utoc_path, files, compression_method, 65536u, nullptr, out_err);
+    return WriteIoStoreArchiveFromFiles(out_utoc_path, files, compression_method, 65536u, nullptr, out_err);
 }
 
 } // namespace ooo

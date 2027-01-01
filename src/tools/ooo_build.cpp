@@ -2155,35 +2155,101 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
 #endif
     }
 
-    // 4. Pack project Content/ into a standalone IoStore (.utoc + .ucas) archive
+    // 4. Stream ALL project Content/ regular files into a standalone IoStore (.utoc + .ucas) archive
+    //    (0-byte regular files are preserved as valid 0-length entries; user-specified caps fail loudly)
     fs::path content_src = proj_dir / "Content";
     if (opts.build_iostore && fs::is_directory(content_src, ec)) {
-        std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
-        for (const auto& ent : fs::recursive_directory_iterator(content_src, fs::directory_options::skip_permission_denied, ec)) {
-            if (!ent.is_regular_file(ec)) continue;
-            if (entries.size() >= opts.max_content_files) break;
-            std::ifstream cf(ent.path(), std::ios::binary | std::ios::ate);
-            if (!cf) continue;
-            auto sz = cf.tellg();
-            if (sz <= 0 || sz > 64 * 1024 * 1024) continue;
-            std::string vpath = "/Game/" + fs::relative(ent.path(), content_src, ec).generic_string();
-            std::vector<uint8_t> data(static_cast<size_t>(sz));
-            cf.seekg(0, std::ios::beg);
-            if (cf.read(reinterpret_cast<char*>(data.data()), sz)) {
-                entries.emplace_back(std::move(vpath), std::move(data));
-            }
+        struct PendingContentFile {
+            std::string virtual_path;
+            fs::path disk_path;
+            uint64_t bytes = 0;
+        };
+        std::vector<PendingContentFile> pending_files;
+        std::error_code walk_ec;
+        fs::recursive_directory_iterator it(content_src, walk_ec);
+        fs::recursive_directory_iterator end;
+        if (walk_ec) {
+            res.error = "Failed to enumerate Content directory '" + content_src.string() + "': " + walk_ec.message();
+            return res;
         }
-        if (!entries.empty()) {
-            fs::path utoc_p = content_out / "Content.utoc";
-            fs::path ucas_p = content_out / "Content.ucas";
-            if (PakVFS::WriteIoStoreArchive(utoc_p.string(), entries, opts.compress_iostore ? 1u : 0u)) {
-                res.iostore_utoc_path = utoc_p.string();
-                res.iostore_ucas_path = ucas_p.string();
-                res.iostore_entries = entries.size();
-                for (const auto& ip : {utoc_p, ucas_p}) {
-                    recordFile(ip);
+        for (; it != end; it.increment(walk_ec)) {
+            if (walk_ec) {
+                res.error = "Content directory traversal failed under '" + content_src.string() + "': " + walk_ec.message();
+                return res;
+            }
+            std::error_code stat_ec;
+            const bool is_reg = it->is_regular_file(stat_ec);
+            if (stat_ec) {
+                res.error = "Failed to inspect content entry '" + it->path().string() + "': " + stat_ec.message();
+                return res;
+            }
+            if (!is_reg) continue;
+
+            const fs::path rel = fs::relative(it->path(), content_src, stat_ec);
+            if (stat_ec) {
+                res.error = "Failed to resolve relative content path '" + it->path().string() + "': " + stat_ec.message();
+                return res;
+            }
+            const uint64_t sz = fs::file_size(it->path(), stat_ec);
+            if (stat_ec) {
+                res.error = "Failed to read content file size '" + it->path().string() + "': " + stat_ec.message();
+                return res;
+            }
+            std::ifstream probe(it->path(), std::ios::binary);
+            if (!probe) {
+                res.error = "Content file is unreadable: " + it->path().string();
+                return res;
+            }
+            pending_files.push_back({"/Game/" + rel.generic_string(), it->path(), sz});
+        }
+
+        std::sort(pending_files.begin(), pending_files.end(),
+                  [](const PendingContentFile& a, const PendingContentFile& b) {
+                      return a.virtual_path < b.virtual_path;
+                  });
+
+        if (opts.max_content_files > 0u && pending_files.size() > opts.max_content_files) {
+            const std::string& offending = pending_files[opts.max_content_files].virtual_path;
+            res.error = "Content directory exceeds max_content_files limit (" +
+                        std::to_string(pending_files.size()) + " files > limit " +
+                        std::to_string(opts.max_content_files) + "; offending path '" + offending + "')";
+            return res;
+        }
+        if (opts.max_content_file_bytes > 0u) {
+            for (const auto& pf : pending_files) {
+                if (pf.bytes > opts.max_content_file_bytes) {
+                    res.error = "Content file '" + pf.virtual_path + "' (" +
+                                std::to_string(pf.bytes) + " bytes) exceeds max_content_file_bytes limit (" +
+                                std::to_string(opts.max_content_file_bytes) + " bytes)";
+                    return res;
                 }
             }
+        }
+
+        if (!pending_files.empty()) {
+            std::vector<IoStoreFileInput> io_inputs;
+            io_inputs.reserve(pending_files.size());
+            for (const auto& pf : pending_files) {
+                io_inputs.push_back({pf.virtual_path, pf.disk_path.string()});
+            }
+            fs::path utoc_p = content_out / "Content.utoc";
+            fs::path ucas_p = content_out / "Content.ucas";
+            std::string io_err;
+            if (!PakVFS::WriteIoStoreArchiveFromFiles(
+                    utoc_p.string(), io_inputs, opts.compress_iostore ? 1u : 0u, 65536u, nullptr, &io_err)) {
+                res.error = "Failed to write IoStore content archive: " +
+                            (io_err.empty() ? std::string("unknown archive error") : io_err);
+                return res;
+            }
+            res.iostore_utoc_path = utoc_p.string();
+            res.iostore_ucas_path = ucas_p.string();
+            res.iostore_entries = io_inputs.size();
+            if (!recordFile(utoc_p) || !recordFile(ucas_p)) {
+                res.error = "Failed to record packaged IoStore archive (.utoc/.ucas) in manifest";
+                return res;
+            }
+            required_manifest_paths.push_back("Content/Content.utoc");
+            required_manifest_paths.push_back("Content/Content.ucas");
         }
     }
 

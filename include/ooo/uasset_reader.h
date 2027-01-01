@@ -306,6 +306,8 @@ UClass* LoadBlueprintClass(const std::string& asset_path);
 
 // Load parsed mesh payload from DDC cache first, falling back to full .uasset disk parse.
 bool LoadMeshFromDdcOrDisk(const std::string& ddc_key, const std::string& disk_path, ParsedUAsset& out);
+// Store a parsed static/skeletal mesh payload into the DerivedDataCache under ddc_key.
+bool SaveMeshToDdc(const std::string& ddc_key, const ParsedUAsset& parsed);
 
 // Resolve a UE5 /Game/... or plugin /<PluginName>/... content package path to a disk file path.
 std::string ResolveContentPackagePathToDisk(const std::string& raw_path, const char* ext = ".uasset");

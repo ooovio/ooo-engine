@@ -597,6 +597,7 @@ struct RendererCacheState {
     FVector gi_bmax = FVector::ZeroVector;
     int gi_nx = 8, gi_ny = 8, gi_nz = 3;
     uint64_t last_gi_frame = 0;
+    uint64_t last_gi_light_hash = 0;
     uint64_t frame_counter = 0;
     uint32_t prev_frame_tris = 0;
     bool has_prev_vp = false;
@@ -2491,6 +2492,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     frame.inv_view_proj = InvertMat4(frame.view_proj);
     SetActiveViewportProjection(frame.view_proj, width_, height_);
 
+    // Extract 6 view-frustum planes early so both light shadow selection and draw culling can use them
+    FrustumPlane frustum[6];
+    ExtractFrustumPlanes(frame.view_proj, frustum);
+
     auto halton = [](uint32_t index, uint32_t base) -> float {
         float f = 1.f, r = 0.f;
         uint32_t i = index;
@@ -2688,6 +2693,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         FVector pos;
         float radius;
         double dist_sq;
+        bool in_frustum;
     };
     std::vector<PointShadowCand> point_shadow_cands;
     bool has_any_dir_light = false, has_visible_dir_light = false;
@@ -2836,7 +2842,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 frame.point_lights[pl_cnt].color_inten[2] = pl->LightColor.B;
                 frame.point_lights[pl_cnt].color_inten[3] = gpu_inten;
                 if (pl->bCastShadows && pl->AttenuationRadius > 15.f) {
-                    point_shadow_cands.push_back({pl_cnt, p, pl->AttenuationRadius, (p - cam_pos).SizeSquared()});
+                    FBoxSphereBounds lb(p, FVector(pl->AttenuationRadius), pl->AttenuationRadius);
+                    const bool vis = IsBoundsInFrustum(frustum, lb);
+                    point_shadow_cands.push_back({pl_cnt, p, pl->AttenuationRadius, (p - cam_pos).SizeSquared(), vis});
                 }
                 pl_cnt++;
             }
@@ -2854,16 +2862,20 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     ActivePtShadowSphere active_pt_shadow_spheres[4]{};
     uint32_t active_pt_shadow_count = 0u;
     {
+        constexpr float kPtShadowNear = 15.0f;
         GpuPointShadowInfo ps_info{};
         GpuPointShadowFaceMatrices ps_mats{};
-        ps_info.near_far_cnt[0] = 10.f;
-        ps_info.near_far_cnt[1] = 0.0025f;
+        ps_info.near_far_cnt[0] = kPtShadowNear;
+        ps_info.near_far_cnt[1] = 0.004f; // linear view-space bias slope (cm/cm, floor 1.5 cm)
         ps_info.near_far_cnt[2] = 0.f;
         for (int i = 0; i < 16; ++i) ps_info.light_to_slot[i] = -1;
 
         if (!point_shadow_cands.empty() && cvarEnabled(TEXT("r.Shadow.Enable"))) {
             std::sort(point_shadow_cands.begin(), point_shadow_cands.end(),
-                      [](const PointShadowCand& a, const PointShadowCand& b) { return a.dist_sq < b.dist_sq; });
+                      [](const PointShadowCand& a, const PointShadowCand& b) {
+                          if (a.in_frustum != b.in_frustum) return a.in_frustum;
+                          return a.dist_sq < b.dist_sq;
+                      });
             const uint32_t nps = std::min<uint32_t>(static_cast<uint32_t>(point_shadow_cands.size()), 4u);
             active_pt_shadow_count = nps;
             ps_info.near_far_cnt[2] = static_cast<float>(nps);
@@ -2917,7 +2929,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 ps_info.pos_radius[slot][2] = static_cast<float>(c.pos.Z);
                 ps_info.pos_radius[slot][3] = c.radius;
                 if (c.pl_index < 16u) ps_info.light_to_slot[c.pl_index] = static_cast<int32_t>(slot);
-                GpuMat4 proj90 = MakePerspectiveMatrixZUp(90.0f, 1.0f, 10.0f, std::max(50.0f, c.radius));
+                GpuMat4 proj90 = MakePerspectiveMatrixZUp(90.0f, 1.0f, kPtShadowNear, std::max(50.0f, c.radius));
                 for (uint32_t f = 0; f < 6u; ++f) {
                     const float rx = kFaceRight[f][0], ry = kFaceRight[f][1], rz = kFaceRight[f][2];
                     const float ux = kFaceUp[f][0],    uy = kFaceUp[f][1],    uz = kFaceUp[f][2];
@@ -2969,11 +2981,30 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cs.dynamic_gi_probes.clear();
             }
         }
-        if (cvarEnabled(TEXT("r.VioGI.DynamicSDF")) &&
-            (cs.dynamic_gi_probes.empty() || cs.frame_counter - cs.last_gi_frame >= 4u)) {
-            if (device_->UpdateDynamicGIProbes(frame, cs.gi_bmin, cs.gi_bmax,
-                                               cs.gi_nx, cs.gi_ny, cs.gi_nz, &cs.dynamic_gi_probes)) {
-                cs.last_gi_frame = cs.frame_counter;
+        if (cvarEnabled(TEXT("r.VioGI.DynamicSDF"))) {
+            uint64_t gi_hash = 14695981039346656037ULL;
+            auto mixBytes = [&](const void* ptr, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(ptr);
+                for (size_t i = 0; i < n; ++i) {
+                    gi_hash ^= static_cast<uint64_t>(b[i]);
+                    gi_hash *= 1099511628211ULL;
+                }
+            };
+            mixBytes(&cs.uploaded_sdf_id, sizeof(cs.uploaded_sdf_id));
+            mixBytes(frame.sun_dir, sizeof(frame.sun_dir));
+            mixBytes(frame.sun_color, sizeof(frame.sun_color));
+            mixBytes(frame.sky_color, sizeof(frame.sky_color));
+            mixBytes(&pl_cnt, sizeof(pl_cnt));
+            for (uint32_t pi = 0u; pi < pl_cnt; ++pi) {
+                mixBytes(&frame.point_lights[pi], sizeof(frame.point_lights[pi]));
+            }
+            if (cs.dynamic_gi_probes.empty() ||
+                (gi_hash != cs.last_gi_light_hash && cs.frame_counter - cs.last_gi_frame >= 4u)) {
+                if (device_->UpdateDynamicGIProbes(frame, cs.gi_bmin, cs.gi_bmax,
+                                                   cs.gi_nx, cs.gi_ny, cs.gi_nz, &cs.dynamic_gi_probes)) {
+                    cs.last_gi_frame = cs.frame_counter;
+                    cs.last_gi_light_hash = gi_hash;
+                }
             }
         }
     }
@@ -3066,10 +3097,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     frame.shadow_params[2] = 1.f / 2048.f;
     frame.shadow_params[3] = kCascadeHalfExtents[2];
     const FVector far_shadow_center = cam_pos + cam_fwd * kCascadeFwdOffsets[2];
-
-    // Extract 6 view-frustum planes for fast AABB culling
-    FrustumPlane frustum[6];
-    ExtractFrustumPlanes(frame.view_proj, frustum);
 
     // 3. Collect draw items & batched GPU skin dispatches via O(1) PrimitiveKind dispatch (zero dynamic_cast!)
     std::vector<RenderDrawItem> draws;
@@ -3940,11 +3967,12 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             }
                         }
                     }
+                    const double cam_d2 = (pc->Bounds.Origin - cam_pos).SizeSquared();
                     const bool cast_offscreen_shadow = (frame.shadow_params[0] > 0.5f) &&
                                                        pc->bCastShadow &&
                                                        pc->bBoundsValid &&
-                                                       ((pc->Bounds.SphereRadius >= 40.0 &&
-                                                         (pc->Bounds.Origin - cam_pos).SizeSquared() <= 10000.0 * 10000.0) ||
+                                                       ((pc->Bounds.SphereRadius >= 15.0 && cam_d2 <= 3500.0 * 3500.0) ||
+                                                        (pc->Bounds.SphereRadius >= 40.0 && cam_d2 <= 10000.0 * 10000.0) ||
                                                         (pc->Bounds.SphereRadius >= 120.0 &&
                                                          ((pc->Bounds.Origin - far_shadow_center).SizeSquared() <= srad * srad)) ||
                                                         in_pt_shadow);
@@ -4372,6 +4400,63 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
 
                 const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
                 if (!in_view) {
+                    bool needs_per_section_shadow = false;
+                    if (!lod.Sections.IsEmpty()) {
+                        for (const auto& sec : lod.Sections) {
+                            if (sec.IndexCount < 3) continue;
+                            UMaterialInterface* smat = smc->GetMaterial(static_cast<int32>(sec.MaterialIndex));
+                            if (smat) {
+                                const EBlendMode bm = smat->GetEffectiveBlendMode();
+                                if (bm == BLEND_Translucent || bm == BLEND_Masked) {
+                                    needs_per_section_shadow = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (needs_per_section_shadow) {
+                        for (const auto& sec : lod.Sections) {
+                            if (sec.IndexCount < 3) continue;
+                            UMaterialInterface* smat = smc->GetMaterial(static_cast<int32>(sec.MaterialIndex));
+                            if (smat && smat->GetEffectiveBlendMode() == BLEND_Translucent) continue;
+                            RenderDrawItem item{};
+                            item.mesh_id = key;
+                            item.vertex_count = lod_vcount;
+                            item.first_index = sec.FirstIndex;
+                            item.index_count = sec.IndexCount;
+                            item.uniforms.model = model;
+                            item.geometry_revision = rev;
+                            item.shadow_only = true;
+                            item.translucent = false;
+                            item.uniforms.base_color[0] = 1.f;
+                            item.uniforms.base_color[1] = 1.f;
+                            item.uniforms.base_color[2] = 1.f;
+                            item.uniforms.base_color[3] = 1.f;
+                            item.uniforms.material_params[0] = 0.65f;
+                            if (smat) {
+                                FLinearColor tint = smat->GetEffectiveBaseColorTint();
+                                float warm_bal = std::clamp(smat->GetEffectiveScalar(kWarmBalance, 1.0f), 0.2f, 3.0f);
+                                item.uniforms.base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
+                                item.uniforms.base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
+                                item.uniforms.base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
+                                item.uniforms.material_params[0] = smat->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
+                                Uuid7 albedo_id = uploadTexWithFormat(smat->GetEffectiveBaseColorTexture(), true);
+                                if (albedo_id.IsValid()) {
+                                    item.texture_id = albedo_id;
+                                    item.uniforms.material_params[3] = 1.f;
+                                }
+                                if (smat->GetEffectiveBlendMode() == BLEND_Masked) {
+                                    item.masked = true;
+                                    item.opacity_mask_clip = smat->GetEffectiveOpacityMaskClipValue();
+                                    item.uniforms.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
+                                    item.uniforms.base_color[3] = std::clamp(tint.A, 0.f, 1.f);
+                                }
+                            }
+                            computeDistAndShadow(pc, item);
+                            draws.push_back(item);
+                        }
+                        break;
+                    }
                     UMaterialInterface* m0 = smc->GetMaterial(0);
                     if (m0 && m0->GetEffectiveBlendMode() == BLEND_Translucent) {
                         break;

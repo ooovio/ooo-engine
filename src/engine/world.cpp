@@ -107,6 +107,7 @@ struct ConsoleManagerState {
         regInt("r.Shadow.Enable", 1);
         regInt("r.VioMeshlet", 1);
         regInt("r.VioMeshlet.AutoBuild", 1);
+        regInt("r.VioMeshlet.ConeCull", 0);
         regInt("r.VioMeshlet.AutoThresholdTris", 4096);
         regFloat("r.VioMeshlet.ScreenErrorPx", 1.5f);
         regInt("r.VioMeshlet.MaxMeshletsPerPass", 12000);
@@ -126,7 +127,7 @@ struct ConsoleManagerState {
         regInt("r.RayTracing.MaxNewBlasPerFrame", 8);
         regInt("r.RayTracing.MaxNewBlasTrisPerFrame", 120000);
         regFloat("r.RayTracing.MaxBlasBuildMs", 4.0f);
-        regInt("r.RayTracing.MaxTlasInstances", 256);
+        regInt("r.RayTracing.MaxTlasInstances", 1536);
         regFloat("r.RayTracing.MaxBlasDistCm", 18000.0f);
         regInt("r.RayTracing.Denoise", 1);
         regInt("r.RayTracing.MultiBounce", 1);

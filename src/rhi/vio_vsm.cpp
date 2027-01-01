@@ -244,7 +244,8 @@ uint32_t FVioVirtualShadowMap::AllocatePhysicalPage(uint32_t level, uint32_t vx,
 
 void FVioVirtualShadowMap::ProcessPageRequests(const std::vector<uint32_t>& requested_masks,
                                                uint64_t frame_index,
-                                               std::vector<FVioVsmDirtyPage>& out_pages_to_render) {
+                                               std::vector<FVioVsmDirtyPage>& out_pages_to_render,
+                                               uint32_t max_dirty_pages) {
     out_pages_to_render.clear();
     const uint32_t total_pages = kClipmapLevels * kPagesPerClipmap;
 
@@ -270,6 +271,16 @@ void FVioVirtualShadowMap::ProcessPageRequests(const std::vector<uint32_t>& requ
                 physical_pool_[slot].last_used_frame = frame_index;
             }
             if (IsPageDirty(entry)) {
+                if (max_dirty_pages > 0u && out_pages_to_render.size() >= max_dirty_pages) {
+                    // Evict stale dirty page so GPU cleanly falls back to CSM until page budget allows re-rasterization
+                    page_table_[flat_idx] = 0u;
+                    if (slot < kMaxPhysicalPages && physical_pool_[slot].occupied) {
+                        physical_pool_[slot].occupied = false;
+                        physical_pool_[slot].last_used_frame = 0;
+                        free_physical_slots_.push_back(slot);
+                    }
+                    return;
+                }
                 // Re-rasterize dirty page in place into its existing physical tile
                 page_table_[flat_idx] = PackPageEntry(px, py, kPageFlagResident | kPageFlagRequested);
                 FVioVsmDirtyPage dp;
@@ -285,6 +296,10 @@ void FVioVirtualShadowMap::ProcessPageRequests(const std::vector<uint32_t>& requ
                 page_table_[flat_idx] = PackPageEntry(px, py, kPageFlagResident | kPageFlagRequested);
             }
         } else {
+            if (max_dirty_pages > 0u && out_pages_to_render.size() >= max_dirty_pages) {
+                // Leave overflow pages non-resident so GPU cleanly falls back to CSM
+                return;
+            }
             // Allocate physical tile via LRU and schedule rasterization
             const uint32_t slot = AllocatePhysicalPage(level, vx, vy, frame_index);
             const uint32_t px = physical_pool_[slot].phys_x;

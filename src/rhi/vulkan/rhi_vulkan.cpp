@@ -2658,7 +2658,7 @@ public:
                                 vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000800u, 0x00000800u, 0u, 1u, &b1, 0u, nullptr, 0u, nullptr);
                             }
 
-                            float aep[4] = {(frame.jitter_params[2] < 0.01f || frame_counter_ <= 1u) ? 1.0f : 0.0f, 0.194f, 0.45f, 3.00f};
+                            float aep[4] = {(frame.jitter_params[2] < 0.01f || frame_counter_ <= 1u) ? 1.0f : 0.0f, 0.194f, 0.40f, 4.15f};
                             vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointCompute, live_ae_adapt_pipeline_);
                             vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointCompute, compute_ae_adapt_layout_, 0u, 1u, &s_adapt, 0u, nullptr);
                             vk_.fn.vkCmdPushConstants(cmd_buf_, compute_ae_adapt_layout_, kVkStageComputeBit, 0u, sizeof(aep), aep);

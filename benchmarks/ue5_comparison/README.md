@@ -45,7 +45,7 @@ First run automatically:
 3. Measures fresh **UE cook** vs **`ooo-engine` package** time, output size, and engine disk footprint.
 4. Runs **UE 5 uncapped offscreen benchmark** + **MRQ 2160-frame 1080p60 capture**.
 5. Runs **`ooo-engine` uncapped headless benchmark** + **2160-frame 1080p60 RGBA capture**.
-6. Logs a per-second FPS comparison across the full 36-second timeline, runs an automated visual parity gate (`verify_visual_parity` — luminance delta, R/B color balance, dynamic range, SSIM, and Sobel edge correlation across matched timestamps, using OpenCV when installed or NumPy/PIL otherwise), saves `visual_parity_sheet.jpg` + `bench_results.json` + `captures/telemetry_bundle.json`, and runs `video/render.sh` if present in `<video_output_dir>`.
+6. Logs a per-second FPS comparison across the full 36-second timeline, runs an automated 11-gate localized visual parity check (`verify_visual_parity` — luminance delta, R/B color balance, average & worst-frame SSIM, Sobel edge correlation, per-pixel luma MAD, `|dLuma| > 35` shadow-outlier %, 8x8 tile RGB error max/P95, and chroma/purple outlier % across matched timestamps, using OpenCV when installed or NumPy/PIL otherwise), saves `visual_parity_sheet.jpg` + `bench_results.json` + `captures/telemetry_bundle.json`, and runs `video/render.sh` if present in `<video_output_dir>`.
 
 Useful flags:
 - `--rhi {auto,dx12,metal,vulkan,cuda}` — override graphics backend
@@ -65,6 +65,7 @@ Pre-rendered comparison video artifacts:
 - Windows RTX 4070 SUPER (DX12 + CUDA): [`videos/ooo_vs_ue5_bistro_4070_super_dx12.mp4`](../../videos/ooo_vs_ue5_bistro_4070_super_dx12.mp4)
 - Windows RTX 4070 SUPER (Vulkan 1.3): [`videos/ooo_vs_ue5_bistro_4070_super_vulkan.mp4`](../../videos/ooo_vs_ue5_bistro_4070_super_vulkan.mp4)
 - Linux NVIDIA L4 (Vulkan 1.3): [`videos/ooo_vs_ue5_bistro_l4_vulkan.mp4`](../../videos/ooo_vs_ue5_bistro_l4_vulkan.mp4)
+- macOS Apple M5 Max (Metal 3): [`videos/ooo_vs_ue5_bistro_m5_max_metal.mp4`](../../videos/ooo_vs_ue5_bistro_m5_max_metal.mp4)
 
 ## Reference Results (Windows 11, RTX 4070 SUPER)
 
@@ -120,6 +121,35 @@ Host: `Ubuntu 24.04.5 LTS`, `Intel(R) Xeon(R) CPU @ 2.20GHz` (`4C / 8T`), `31.34
 
 - **Unreal Engine 5.9.0**: DX12 SM6, Lumen GI & Reflections (HW RT), RT Shadows & Skylight, Virtual Shadow Maps, Virtual Textures, Mesh Distance Fields, Epic Scalability.
 - **ooo-engine (DX12)**: DX12 SM 6.5 / CUDA Interop, 3-MRT HDR G-buffer (`RGBA16F` hdr_color + `RGBA16F` normal_rough + `RGBA8` sqrt-albedo/metallic for physical albedo-multiplied GI & roughness/metallic Fresnel), exact IEC 61966-2-1 `SRGBToLinear`, inline DXR 1.1 `RayQuery` multi-bounce GI (with linear mean texture albedo per TLAS instance) + half-res sharp DXR specular reflections & 2-ray sky-visibility/cavity AO (`rt_refl_ao_cs` + bilateral/temporal denoiser) + ReSTIR temporal/spatial resampling + 2-pass SVGF temporal & À-Trous denoising ([issue #25](https://github.com/ooovio/ooo-engine/issues/25)), GPU 16K Virtual Shadow Maps (`FVioVirtualShadowMap` with Z-quantized clipmaps, scroll-immune physical tile mask, hardware slope-scaled depth bias & 4096×4096 atlas) + 3D Clustered Forward+ light culling + GPU Meshlet Cull + SM 6.5 Hardware Mesh Shaders + depth-masked 3D Volumetric Clouds ([issue #26](https://github.com/ooovio/ooo-engine/issues/26)), GPU Prefiltered Sky IBL (multi-scattering horizon haze) & GGX BRDF LUT, 3-Cascade CSM + Point Shadows (UE 5.9 `ELightUnits::Unitless` = `16/10000` parity), 5-mip GPU Hi-Z Pyramid, Half-Res GTAO + Contact Shadows + VioGI, 128×72×48 3D Froxel Volumetric Fog, 64-bin GPU Auto-Exposure, 5-pass 3-mip circular Dual-Kawase Bloom pyramid, VioTAA + exact UE 5.9 `ExpandGamut=1.0` / `BlueCorrection=0.6` / `FilmToneMap` ACES Filmic Tonemap, Sparse Brick SDF GI, GPU 3D Navier-Stokes Fluid, and real hardware `ID3D12QueryHeap` per-pass timestamps. Remaining open DX12 parity items: `r.VioVisBuf` ([issue #23](https://github.com/ooovio/ooo-engine/issues/23)) and standalone CUDA/OptiX renderer ([issue #24](https://github.com/ooovio/ooo-engine/issues/24)).
+
+## Reference Results (macOS, Apple M5 Max)
+
+Host: `Apple M5 Max` (`18C / 18T`), `128.0 GB` unified RAM, `Apple M5 Max` GPU (`Metal 3`, `Darwin 27.3.0`), `Unreal Engine 5.9.0`, `1920x1080` offscreen uncapped.
+
+| Metric | Unreal Engine 5.9.0 (Metal 3) | ooo-engine (Metal 3) | Metal 3 vs UE5 |
+|---|---:|---:|---:|
+| **Uncapped Avg FPS** | `39.6` | **`106.0`** | **2.68x faster** |
+| **1% Low FPS** | `10.5` | **`72.1`** | **6.87x smoother** |
+| **Frame Time (Avg / P95)** | `25.25 / 45.05 ms` | **`9.43 / 11.81 ms`** | **2.68x lower avg** |
+| **Per-Second Wins vs UE5** | — | **`36/36`** | — |
+| **Peak RAM RSS** | `3,513.9 MB` | **`401.3 MB`** | **8.76x less RAM** |
+| **Peak GPU VRAM** | `11,608.0 MB` | **`5,011.4 MB`** | **2.32x less VRAM** |
+| **Fresh Cook / Package Time** | `36.74 s` (`711.45 MB`) | **`2.10 s` (`107.04 MB`)** | **17.5x faster** |
+| **Launch to Frame 1** | `28.14 s` | **`0.98 s`** | **28.7x faster** |
+| **Engine Disk Footprint** | `44.55 GB` | **`53.89 MB`** | **846.5x smaller** |
+| **2160-Frame 1080p60 Capture** | `136.9 s` | **`51.5 s`** | **2.66x faster** |
+
+*Note: UE5 CSV profiler did not emit per-frame draw/triangle columns (`n/a`); `ooo-engine` averaged `511` visible draw calls and `1,202,398` visible triangles/frame on Metal 3.*
+
+### Strict 11-Gate Localized Visual Parity — macOS Metal 3 (Matched 4s / 14s / 24s / 34s Frames)
+
+- **Metal 3 Status**: **PASS** (`numpy+pil`; `avg_dL=4.15 <= 6.0`, `avg_dRB=0.023 <= 0.055`, `avg_ssim=0.783 >= 0.69`, `min_ssim=0.707 >= 0.65`, `avg_edge=0.839 >= 0.74`, `max_mad=20.77 <= 23.0`, `max_>35=16.52% <= 22.0%`, `maxT=80.4 <= 84.0`, `maxP95T=66.3 <= 73.0`, `maxChroma=0.414% <= 1.50%`, `maxPurp=0.000% <= 0.02%`)
+  - Per-timestamp Metal 3 breakdown: `t=4s` (`dL=4.7, mad=15.38, >35=10.32%, dRB=0.028, ssim=0.814, edge=0.841, maxT=65.7, p95T=42.9`), `t=14s` (`dL=2.8, mad=20.77, >35=16.52%, dRB=0.020, ssim=0.707, edge=0.808, maxT=80.4, p95T=61.6`), `t=24s` (`dL=6.2, mad=19.95, >35=15.41%, dRB=0.042, ssim=0.792, edge=0.861, maxT=75.1, p95T=66.3`), `t=34s` (`dL=2.9, mad=15.84, >35=10.17%, dRB=0.002, ssim=0.821, edge=0.847, maxT=69.4, p95T=43.4`).
+- **Key General Engine Shadow, Lighting & Metal 3 Fixes**:
+  - **VSM & Shadow Parity (Cross-Backend + Metal 3)**: Resident-page budget cap (`FVioVirtualShadowMap::ProcessPageRequests`), world-space clipmap/caster alignment with slope-scaled grazing normal offset (`SampleVirtualShadowMap`) and cached 2048px CSM cascade 0..2 fallback, plus matrix-cached CSM & point shadow cubemaps.
+  - **Exact Karis 2013 / UE5 Split-Sum `EnvBRDF` & IBL**: Replaced double-Fresnel (`F * brdf.x`) and rough-specular suppression with exact `F0 * brdf.x + F90 * brdf.y` and dielectric grazing horizon occlusion, synced across Metal, DX12, and Vulkan shaders.
+  - **Balanced Multi-Bounce RTGI & Exposure**: Neutral sky+sun multi-bounce RTGI (`rt_multi_bounce_gi_kernel`), sky-occluded `viogi_composite_fs`, capped GPU auto-exposure (`auto_exposure_adapt_kernel`), inverse-square SDF probe point-light bounce (`sdf_gi_probe_trace_kernel`), and light-hash-cached `UpdateDynamicGIProbes`.
+  - **Material & Post-Processing Parity**: BC5 2-channel normal map Z-reconstruction, Karis-weighted circular bloom downsample & energy-conserving upsample, opt-in meshlet normal-cone culling (`r.VioMeshlet.ConeCull`) & multi-material auto-meshlet (`r.VioMeshlet.AutoBuildMultiMaterial`) with GPU-driven `MTLIndirectCommandBuffer`, exact IEC 61966-2-1 `LinearToSRGB`, glTF 2.0 `MetallicRoughness`, translucent MRT alpha preservation, and 16x anisotropic sampling.
 
 ## Directory Layout
 

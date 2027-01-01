@@ -352,6 +352,10 @@ def create_flythrough_sequence(actor_subsys, keyframes, seq_pkg="/Game/Maps/Bist
     )
     cam.set_actor_label("Bistro_FlythroughCamera")
     cam.camera_component.set_editor_property("field_of_view", float(k0["fov"]))
+    cam_path = cam.get_path_name()
+    log(f"Bound flythrough camera actor: {cam_path}")
+    if "/Temp/" in cam_path:
+        raise RuntimeError(f"Flythrough camera spawned in transient map ({cam_path}); save map before creating sequence")
 
     binding = seq.add_possessable(cam)
     xform_track = binding.add_track(unreal.MovieScene3DTransformTrack)
@@ -449,6 +453,13 @@ def main():
     cam_json_path = root / "camera_path.json"
     cam_json_path.write_text(json.dumps(kfs, indent=2), encoding="utf-8")
     log(f"Wrote {len(kfs)} keyframes -> {cam_json_path}")
+
+    # Ensure the world is saved & loaded at map_pkg before binding LevelSequence possessables
+    # so the camera actor path resolves to /Game/Maps/BistroPlaza instead of /Temp/Untitled_*.
+    cur_world = unreal.EditorLevelLibrary.get_editor_world()
+    if cur_world is None or "/Temp/" in cur_world.get_path_name() or map_pkg not in cur_world.get_path_name():
+        unreal.EditorLoadingAndSavingUtils.save_map(cur_world, map_pkg)
+        unreal.EditorLoadingAndSavingUtils.load_map(map_pkg)
 
     # Remove old flythrough actors if rebuilding on an existing map
     for a in actor_subsys.get_all_level_actors() or []:

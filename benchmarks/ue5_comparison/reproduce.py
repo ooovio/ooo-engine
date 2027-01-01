@@ -137,6 +137,46 @@ def ue_binaries(ue_root: Path) -> tuple[Path, Path, str]:
     return b / "UnrealEditor", b / "UnrealEditor-Cmd", "Linux"
 
 
+def ue_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if sys.platform != "darwin":
+        return env
+    need_xcode = "DEVELOPER_DIR" not in env
+    if not need_xcode:
+        dev_dir = Path(env["DEVELOPER_DIR"])
+        if not (dev_dir / "usr" / "bin" / "xcodebuild").is_file():
+            need_xcode = True
+    else:
+        try:
+            cur = subprocess.check_output(["xcode-select", "-p"], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+            if cur and "CommandLineTools" not in cur and (Path(cur) / "usr" / "bin" / "xcodebuild").is_file():
+                need_xcode = False
+        except Exception:
+            pass
+    if need_xcode:
+        apps = [Path("/Applications/Xcode.app")] + sorted(Path("/Applications").glob("Xcode*.app"), reverse=True)
+        for app in apps:
+            dev = app / "Contents" / "Developer"
+            if (dev / "usr" / "bin" / "xcodebuild").is_file():
+                env["DEVELOPER_DIR"] = str(dev)
+                log(f"Using Xcode DEVELOPER_DIR={dev}")
+                break
+    try:
+        rc = subprocess.run(
+            ["xcrun", "-f", "metallib"], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        ).returncode
+        if rc != 0:
+            dev_hint = env.get("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer")
+            log(
+                "WARNING: Xcode MetalToolchain (metallib) not found; UE5 Metal SM6 shader compilation "
+                f"may fail. Install via: DEVELOPER_DIR={dev_hint} xcodebuild -downloadComponent MetalToolchain"
+            )
+    except Exception:
+        pass
+    return env
+
+
 def detect_rhi(requested: str) -> str:
     if requested != "auto":
         return requested
@@ -225,13 +265,12 @@ def sample_gpu_live() -> dict[str, float]:
     elif sys.platform == "darwin":
         try:
             out = subprocess.check_output(["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"], text=True, timeout=5)
-            for line in out.splitlines():
-                if '"In use system memory"' in line:
-                    val = line.split("=")[-1].strip().rstrip(",}")
-                    res["vram_used_mb"] = float(int(val)) / (1024 * 1024)
-                elif '"Device Utilization %"' in line:
-                    val = line.split("=")[-1].strip().rstrip(",}")
-                    res["gpu_pct"] = float(val)
+            m_mem = re.search(r'"In use system memory"=(\d+)', out)
+            if m_mem:
+                res["vram_used_mb"] = float(int(m_mem.group(1))) / (1024 * 1024)
+            m_util = re.search(r'"Device Utilization %"=(\d+)', out)
+            if m_util:
+                res["gpu_pct"] = float(int(m_util.group(1)))
         except Exception:
             pass
     return res
@@ -343,7 +382,14 @@ def _host_os_label() -> str:
     return f"{platform.system()} {platform.release()}"
 
 
-def ensure_bistro_project(work_dir: Path, ue_cmd: Path, ue_ver: str, skip_download: bool, skip_map_build: bool) -> None:
+def ensure_bistro_project(
+    work_dir: Path,
+    ue_cmd: Path,
+    ue_ver: str,
+    skip_download: bool,
+    skip_map_build: bool,
+    ue_env: dict[str, str] | None = None,
+) -> None:
     src_dir = work_dir / "SourceAssets"
     src_dir.mkdir(parents=True, exist_ok=True)
     glb = src_dir / "lumberyard_bistro.glb"
@@ -407,7 +453,7 @@ def ensure_bistro_project(work_dir: Path, ue_cmd: Path, ue_ver: str, skip_downlo
 
     if need_map_build:
         log("Building BistroPlaza.umap and BistroFlythrough sequence via UnrealEditor-Cmd")
-        env = os.environ.copy()
+        env = (ue_env or os.environ).copy()
         env["BISTRO_PROJECT_DIR"] = str(work_dir)
         env["BISTRO_GLB"] = str(glb)
         rc = subprocess.run([
@@ -418,9 +464,21 @@ def ensure_bistro_project(work_dir: Path, ue_cmd: Path, ue_ver: str, skip_downlo
         ], env=env).returncode
         if rc != 0:
             raise RuntimeError(f"build_bistro_map.py failed with exit code {rc}")
+        if not map_file.is_file() or not cam_json.is_file():
+            raise RuntimeError(
+                f"build_bistro_map.py exited 0 but did not produce {map_file} and {cam_json} "
+                "(check UE log bistro_build.log)"
+            )
 
 
-def measure_build_cook(work_dir: Path, ue_cmd: Path, ue_root: Path, ooo: Path, target_plat: str) -> dict[str, Any]:
+def measure_build_cook(
+    work_dir: Path,
+    ue_cmd: Path,
+    ue_root: Path,
+    ooo: Path,
+    target_plat: str,
+    ue_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     uproject = work_dir / "BistroShowcase.uproject"
     cooked_dir = work_dir / "Saved" / "Cooked"
     if cooked_dir.exists():
@@ -430,7 +488,7 @@ def measure_build_cook(work_dir: Path, ue_cmd: Path, ue_root: Path, ooo: Path, t
         def _run_linux_cook(use_nullrhi: bool) -> tuple[int, float, float]:
             if cooked_dir.exists():
                 shutil.rmtree(cooked_dir, ignore_errors=True)
-            env = os.environ.copy()
+            env = (ue_env or os.environ).copy()
             cmd = [
                 str(ue_cmd), str(uproject), "-run=Cook", f"-TargetPlatform={target_plat}",
                 "-Map=/Game/Maps/BistroPlaza", "-unattended", "-nop4", "-nosplash", "-NoSound",
@@ -463,7 +521,7 @@ def measure_build_cook(work_dir: Path, ue_cmd: Path, ue_root: Path, ooo: Path, t
             str(ue_cmd), str(uproject), "-run=Cook", f"-TargetPlatform={target_plat}",
             "-Map=/Game/Maps/BistroPlaza", "-Unattended", "-NoP4", "-NoSplash",
             "-notraceserver", "-notracestore", "-Log=bistro_cook.log",
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        ], env=ue_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
         ue_cook_s = round(time.perf_counter() - t0, 2)
         ue_cooked_mb = round(dir_size_bytes(cooked_dir) / (1024 * 1024), 2)
         if rc_ue != 0:
@@ -537,7 +595,8 @@ def stats_from_ms(frame_ms: list[float]) -> dict[str, float]:
 
 
 def bench_ue_uncapped(work_dir: Path, ue_exe: Path, width: int, height: int,
-                      flythrough_seconds: int = 36) -> dict[str, Any]:
+                      flythrough_seconds: int = 36,
+                      ue_env: dict[str, str] | None = None) -> dict[str, Any]:
     uproject = work_dir / "BistroShowcase.uproject"
     csv_dir = work_dir / "Saved" / "Profiling" / "CSV"
     csv_dir.mkdir(parents=True, exist_ok=True)
@@ -563,7 +622,7 @@ def bench_ue_uncapped(work_dir: Path, ue_exe: Path, width: int, height: int,
     ]
     log("Stage 3: Running UE5 uncapped offscreen benchmark")
     t0 = time.perf_counter()
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, env=ue_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     mon = ProcMonitor(proc.pid, t0, hz=4.0)
     mon.start()
 
@@ -724,11 +783,12 @@ def compute_video_mad(ffmpeg: Path, mp4: Path, width: int, height: int) -> float
 
 
 def capture_ue_mrq(work_dir: Path, ue_exe: Path, ffmpeg: Path, ffprobe: Path,
-                   out_mp4: Path, width: int, height: int, fps: int, n_frames: int) -> dict[str, Any]:
+                   out_mp4: Path, width: int, height: int, fps: int, n_frames: int,
+                   ue_env: dict[str, str] | None = None) -> dict[str, Any]:
     tmp_dir = Path(tempfile.mkdtemp(prefix="ue_bistro_mrq_"))
     ff_log = out_mp4.with_suffix(".ffmpeg.log")
     try:
-        env = os.environ.copy()
+        env = (ue_env or os.environ).copy()
         env["MRQ_OUT_DIR"] = str(tmp_dir)
         env["MRQ_WIDTH"] = str(width)
         env["MRQ_HEIGHT"] = str(height)
@@ -1099,6 +1159,9 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
         ue_luma = float(ue_gray.mean())
         ooo_luma = float(ooo_gray.mean())
         luma_delta = abs(ooo_luma - ue_luma)
+        luma_abs_diff = np.abs(ooo_gray - ue_gray)
+        mad_luma = float(luma_abs_diff.mean())
+        luma_outlier35_pct = 100.0 * float((luma_abs_diff > 35.0).mean())
         ue_rb = float(ue_mean[0] / max(ue_mean[2], 1.0))
         ooo_rb = float(ooo_mean[0] / max(ooo_mean[2], 1.0))
         rb_delta = abs(ooo_rb - ue_rb)
@@ -1141,8 +1204,9 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
         draw.rectangle([0, 0, tw, 18], fill=(0, 0, 0))
         draw.text(
             (6, 3),
-            f"t={t:.0f}s dL={luma_delta:.1f} dRB={rb_delta:.3f} ssim={ssim:.3f} "
-            f"edge={edge_corr:.3f} maxT={max_tile_rgb_err:.1f} p95={p95_tile_rgb_err:.1f} "
+            f"t={t:.0f}s dL={luma_delta:.1f} mad={mad_luma:.1f} >35={luma_outlier35_pct:.1f}% "
+            f"dRB={rb_delta:.3f} ssim={ssim:.3f} edge={edge_corr:.3f} "
+            f"maxT={max_tile_rgb_err:.1f} p95={p95_tile_rgb_err:.1f} "
             f"purp={purple_outlier_pct:.3f}%",
             fill=(255, 255, 255),
         )
@@ -1155,6 +1219,8 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
             "ue_luma": round(ue_luma, 1),
             "ooo_luma": round(ooo_luma, 1),
             "luma_delta": round(luma_delta, 1),
+            "mad_luma": round(mad_luma, 2),
+            "luma_outlier35_pct": round(luma_outlier35_pct, 2),
             "ue_rb": round(ue_rb, 3),
             "ooo_rb": round(ooo_rb, 3),
             "rb_ratio_delta": round(rb_delta, 3),
@@ -1172,6 +1238,7 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
         log(f"  t={t:4.1f}s | UE rgb={rec['ue_rgb']} luma={rec['ue_luma']:5.1f} R/B={rec['ue_rb']:.2f} "
             f"c={rec['ue_contrast']:5.1f} | ooo rgb={rec['ooo_rgb']} luma={rec['ooo_luma']:5.1f} "
             f"R/B={rec['ooo_rb']:.2f} c={rec['ooo_contrast']:5.1f} | dL={rec['luma_delta']:4.1f} "
+            f"mad={rec['mad_luma']:4.1f} >35={rec['luma_outlier35_pct']:4.1f}% "
             f"dRB={rec['rb_ratio_delta']:.3f} ssim={rec['ssim']:.3f} edge={rec['edge_corr']:.3f} "
             f"maxT={rec['max_tile_rgb_err']:5.1f} p95T={rec['p95_tile_rgb_err']:5.1f} "
             f"chroma={rec['chroma_outlier_pct']:.2f}% purp={rec['purple_outlier_pct']:.3f}%")
@@ -1184,7 +1251,10 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
     avg_luma_delta = round(float(np.mean([s["luma_delta"] for s in samples])), 2)
     avg_rb_delta = round(float(np.mean([s["rb_ratio_delta"] for s in samples])), 3)
     avg_ssim = round(float(np.mean([s["ssim"] for s in samples])), 3)
+    min_frame_ssim = round(float(min(s["ssim"] for s in samples)), 3)
     avg_edge_corr = round(float(np.mean([s["edge_corr"] for s in samples])), 3)
+    max_mad_luma = round(float(max(s["mad_luma"] for s in samples)), 2)
+    max_luma_outlier35_pct = round(float(max(s["luma_outlier35_pct"] for s in samples)), 2)
     max_tile_err = round(float(max(s["max_tile_rgb_err"] for s in samples)), 1)
     max_p95_tile_err = round(float(max(s["p95_tile_rgb_err"] for s in samples)), 1)
     max_chroma_pct = round(float(max(s["chroma_outlier_pct"] for s in samples)), 3)
@@ -1193,7 +1263,10 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
         "max_luma_delta": 6.0,
         "max_rb_delta": 0.055,
         "min_avg_ssim": 0.69,
+        "min_frame_ssim": 0.65,
         "min_edge_corr": 0.74,
+        "max_mad_luma": 23.0,
+        "max_luma_outlier35_pct": 22.0,
         "max_tile_rgb_err": 84.0,
         "max_p95_tile_rgb_err": 73.0,
         "max_chroma_outlier_pct": 1.5,
@@ -1206,8 +1279,16 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
         failures.append(f"avg_rb_delta={avg_rb_delta} > {thresholds['max_rb_delta']}")
     if avg_ssim < thresholds["min_avg_ssim"]:
         failures.append(f"avg_ssim={avg_ssim} < {thresholds['min_avg_ssim']}")
+    if min_frame_ssim < thresholds["min_frame_ssim"]:
+        failures.append(f"min_frame_ssim={min_frame_ssim} < {thresholds['min_frame_ssim']}")
     if avg_edge_corr < thresholds["min_edge_corr"]:
         failures.append(f"avg_edge_corr={avg_edge_corr} < {thresholds['min_edge_corr']}")
+    if max_mad_luma > thresholds["max_mad_luma"]:
+        failures.append(f"max_mad_luma={max_mad_luma} > {thresholds['max_mad_luma']}")
+    if max_luma_outlier35_pct > thresholds["max_luma_outlier35_pct"]:
+        failures.append(
+            f"max_luma_outlier35_pct={max_luma_outlier35_pct}% > {thresholds['max_luma_outlier35_pct']}%"
+        )
     if max_tile_err > thresholds["max_tile_rgb_err"]:
         failures.append(f"max_tile_rgb_err={max_tile_err} > {thresholds['max_tile_rgb_err']}")
     if max_p95_tile_err > thresholds["max_p95_tile_rgb_err"]:
@@ -1223,7 +1304,10 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
         "avg_luma_delta": avg_luma_delta,
         "avg_rb_delta": avg_rb_delta,
         "avg_ssim": avg_ssim,
+        "min_frame_ssim": min_frame_ssim,
         "avg_edge_corr": avg_edge_corr,
+        "max_mad_luma": max_mad_luma,
+        "max_luma_outlier35_pct": max_luma_outlier35_pct,
         "max_tile_rgb_err": max_tile_err,
         "max_p95_tile_rgb_err": max_p95_tile_err,
         "max_chroma_outlier_pct": max_chroma_pct,
@@ -1237,7 +1321,10 @@ def verify_visual_parity(ffmpeg: Path, ue_mp4: Path, ooo_mp4: Path,
     log(f"Visual parity {status}: avg_dL={avg_luma_delta} (<={thresholds['max_luma_delta']}), "
         f"avg_dRB={avg_rb_delta} (<={thresholds['max_rb_delta']}), "
         f"avg_ssim={avg_ssim} (>={thresholds['min_avg_ssim']}), "
+        f"min_ssim={min_frame_ssim} (>={thresholds['min_frame_ssim']}), "
         f"avg_edge={avg_edge_corr} (>={thresholds['min_edge_corr']}), "
+        f"max_mad={max_mad_luma} (<={thresholds['max_mad_luma']}), "
+        f"max_>35={max_luma_outlier35_pct}% (<={thresholds['max_luma_outlier35_pct']}%), "
         f"maxT={max_tile_err} (<={thresholds['max_tile_rgb_err']}), "
         f"maxP95T={max_p95_tile_err} (<={thresholds['max_p95_tile_rgb_err']}), "
         f"maxChroma={max_chroma_pct}% (<={thresholds['max_chroma_outlier_pct']}%), "
@@ -1312,11 +1399,12 @@ def main() -> None:
     log(f"Host: {platform.system()} {platform.release()} | CPU: {cpu_name} | RAM: {ram_total_gb} GB")
     log(f"GPU: {gpu_info['name']} ({gpu_info['vram_total_mb']} MB) | UE {ue_ver} | RHI: {rhi}")
 
-    ensure_bistro_project(work_dir, ue_cmd, ue_ver, args.skip_download, args.skip_map_build)
+    ue_env = ue_subprocess_env()
+    ensure_bistro_project(work_dir, ue_cmd, ue_ver, args.skip_download, args.skip_map_build, ue_env=ue_env)
 
     build_info: dict[str, Any] = {}
     if not args.skip_cook:
-        build_info = measure_build_cook(work_dir, ue_cmd, ue_root, ooo, target_plat)
+        build_info = measure_build_cook(work_dir, ue_cmd, ue_root, ooo, target_plat, ue_env=ue_env)
     else:
         prior_bundle = cap_dir / "telemetry_bundle.json"
         loaded_build: dict[str, Any] | None = None
@@ -1365,8 +1453,8 @@ def main() -> None:
         log_per_second_fps(ue_stats, ooo_stats, args.flythrough_seconds)
         ooo_cap = capture_ooo_raw(work_dir, ooo, rhi, ffmpeg, ffprobe, ooo_mp4, args.width, args.height, args.fps, n_frames)
     else:
-        ue_stats = bench_ue_uncapped(work_dir, ue_exe, args.width, args.height, args.flythrough_seconds)
-        ue_cap = capture_ue_mrq(work_dir, ue_exe, ffmpeg, ffprobe, ue_mp4, args.width, args.height, args.fps, n_frames)
+        ue_stats = bench_ue_uncapped(work_dir, ue_exe, args.width, args.height, args.flythrough_seconds, ue_env=ue_env)
+        ue_cap = capture_ue_mrq(work_dir, ue_exe, ffmpeg, ffprobe, ue_mp4, args.width, args.height, args.fps, n_frames, ue_env=ue_env)
 
         ooo_stats = bench_ooo_uncapped(work_dir, ooo, rhi, cap_dir / "ooo_frames.jsonl", args.width, args.height)
         log_per_second_fps(ue_stats, ooo_stats, args.flythrough_seconds)
@@ -1417,8 +1505,8 @@ def main() -> None:
             **ooo_stats,
             "capture": ooo_cap,
             "features": [
-                "DX12 SM 6.5 / CUDA Interop" if rhi == "dx12" else ("Vulkan 1.3 / CUDA Interop" if rhi == "vulkan" else f"{rhi.upper()}"),
-                "DXR 1.1 RayQuery + ReSTIR + SVGF GI" if rhi == "dx12" else "GPU ReSTIR + SVGF GI + RT/SDF Reflections",
+                "DX12 SM 6.5 / CUDA Interop" if rhi == "dx12" else ("Vulkan 1.3 / CUDA Interop" if rhi == "vulkan" else ("Metal 3 / Apple Silicon" if rhi == "metal" else f"{rhi.upper()}")),
+                "DXR 1.1 RayQuery + ReSTIR + SVGF GI" if rhi == "dx12" else ("Metal 3 HW RT + ReSTIR + SVGF GI" if rhi == "metal" else "GPU ReSTIR + SVGF GI + RT/SDF Reflections"),
                 "16K VSM + Clustered Forward+",
                 "GTAO + Contact Shadows + VioGI",
                 "3D Froxel Fog + 3-Mip Circular Bloom",
@@ -1450,6 +1538,11 @@ def main() -> None:
         )
 
     if not args.skip_render:
+        for vf in ("render.py", "render.sh"):
+            src_vf = SCRIPT_DIR / "video" / vf
+            dst_vf = video_dir / vf
+            if src_vf.is_file() and not dst_vf.is_file():
+                shutil.copy2(src_vf, dst_vf)
         render_sh = video_dir / "render.sh"
         if render_sh.is_file():
             bash_bin = None

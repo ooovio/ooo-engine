@@ -241,6 +241,13 @@ static inline short PackTangentIntoNormal(float3 N, float3 T, float sign) {
     return as_type<short>(code);
 }
 
+static inline float3 LinearToSRGB(float3 c) {
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(max(c, float3(1e-6f)), float3(1.0f / 2.4f)) - 0.055f;
+    return select(hi, lo, c <= float3(0.0031308f));
+}
+
 static inline float3 SRGBToLinear(float3 c) {
     c = clamp(c, 0.0f, 1.0f);
     float3 lo = c * (1.0f / 12.92f);
@@ -294,19 +301,33 @@ static inline float SampleVirtualShadowMap(depth2d<float> vsm_atlas,
                                            float3 world_pos,
                                            float ndl,
                                            float2 frag_xy,
-                                           thread bool& out_hit) {
+                                           thread bool& out_hit,
+                                           float3 world_normal = float3(0.0f),
+                                           float dist_cm = -1.0f) {
     out_hit = false;
     if (vsm_u.params.x == 0u) return 1.0f;
     uint pages_per_axis = max(vsm_u.params.y, 1u);
     uint phys_per_axis = max(vsm_u.params.z, 1u);
     uint pages_per_clipmap = pages_per_axis * pages_per_axis;
 
-    for (uint lvl = 0u; lvl < 4u; ++lvl) {
-        float4 sc = vsm_u.clipmap_vp[lvl] * float4(world_pos, 1.0f);
+    uint start_lvl = 0u;
+    if (dist_cm >= 0.0f) {
+        if (dist_cm < 600.0f) start_lvl = 0u;
+        else if (dist_cm < 1900.0f) start_lvl = 1u;
+        else if (dist_cm < 6600.0f) start_lvl = 2u;
+        else start_lvl = 3u;
+    }
+
+    const float kVsmNormalOff[4] = {0.38f, 1.05f, 2.8f, 7.5f};
+    const float ndl_c = clamp(ndl, 0.0f, 1.0f);
+    const float slope_f = 0.45f + 1.55f * (1.0f - ndl_c) * (1.0f - ndl_c);
+    for (uint lvl = start_lvl; lvl < 4u; ++lvl) {
+        float3 biased_wp = world_pos + world_normal * (kVsmNormalOff[lvl] * slope_f);
+        float4 sc = vsm_u.clipmap_vp[lvl] * float4(biased_wp, 1.0f);
         if (abs(sc.w) < 1e-5f) continue;
         float3 ndc = sc.xyz / sc.w;
         float2 suv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-        if (suv.x <= 0.01f || suv.x >= 0.99f || suv.y <= 0.01f || suv.y >= 0.99f ||
+        if (suv.x <= 0.002f || suv.x >= 0.998f || suv.y <= 0.002f || suv.y >= 0.998f ||
             ndc.z <= 0.0f || ndc.z >= 1.0f) {
             continue;
         }
@@ -315,6 +336,7 @@ static inline float SampleVirtualShadowMap(depth2d<float> vsm_atlas,
         uint vy = min(pages_per_axis - 1u, uint(floor(page_f.y)));
         uint entry = page_table[lvl * pages_per_clipmap + vy * pages_per_axis + vx];
         if ((entry & 0x00010000u) == 0u) {
+            if (dist_cm >= 0.0f) return 1.0f; // Fall back cleanly to CSM when target clipmap page isn't resident yet
             continue;
         }
         uint phys_x = entry & 0xFFu;
@@ -323,15 +345,15 @@ static inline float SampleVirtualShadowMap(depth2d<float> vsm_atlas,
         float2 frac_p = fract(page_f);
         float2 atlas_uv = (float2(float(phys_x), float(phys_y)) + frac_p) * inv_phys;
 
-        float tile_pad = 0.5f / float(max(vsm_atlas.get_width(), 1u));
+        float tile_pad = 1.5f / float(max(vsm_atlas.get_width(), 1u));
         float2 tile_min = float2(float(phys_x), float(phys_y)) * inv_phys + tile_pad;
         float2 tile_max = float2(float(phys_x + 1u), float(phys_y + 1u)) * inv_phys - tile_pad;
 
         constexpr sampler vsm_samp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
-        float lvl_bias = 0.00045f * (1.0f + float(lvl) * 0.45f);
-        float bias = lvl_bias + (1.0f - clamp(ndl, 0.0f, 1.0f)) * lvl_bias * 2.2f;
+        float bias = 0.00010f * (1.0f + float(lvl) * 0.25f);
         float z = ndc.z - bias;
         float texel = 1.0f / float(max(vsm_atlas.get_width(), 1u));
+        float filter_r = texel * (0.85f + float(lvl) * 0.20f);
         float ang = fract(52.9829189f * fract(dot(floor(frag_xy), float2(0.06711056f, 0.00583715f)))) * 6.2831853f;
         float ca = cos(ang), sa = sin(ang);
         const float2 pcf9[9] = {
@@ -342,7 +364,7 @@ static inline float SampleVirtualShadowMap(depth2d<float> vsm_atlas,
         };
         float vis = 0.0f;
         for (int i = 0; i < 9; ++i) {
-            float2 o = pcf9[i] * (texel * 1.25f);
+            float2 o = pcf9[i] * filter_r;
             float2 rot = float2(o.x * ca - o.y * sa, o.x * sa + o.y * ca);
             float2 tuv = clamp(atlas_uv + rot, tile_min, tile_max);
             vis += vsm_atlas.sample_compare(vsm_samp, tuv, z);
@@ -365,7 +387,7 @@ static inline float SampleCascadeShadowPCF(depth2d_array<float> shadow_arr,
     cidx = max(cidx, min_cascade);
 
     float texel_cm = (cidx == 0u) ? 2.5f : ((cidx == 1u) ? 9.5f : 32.0f);
-    float slope_n = 0.75f + 1.5f * (1.0f - clamp(ndl, 0.0f, 1.0f));
+    float slope_n = 0.45f + 0.85f * (1.0f - clamp(ndl, 0.0f, 1.0f));
     float3 biased_wp = world_pos + world_normal * (texel_cm * slope_n);
     float4 sc = frame.cascade_view_proj[cidx] * float4(biased_wp, 1.0f);
     float3 ndc = sc.xyz / max(abs(sc.w), 1e-5f);
@@ -386,10 +408,9 @@ static inline float SampleCascadeShadowPCF(depth2d_array<float> shadow_arr,
         }
     }
     constexpr sampler shadow_samp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
-    float cascade_bias_scale = (cidx == 0u) ? 0.55f : ((cidx == 1u) ? 0.85f : 1.35f);
-    float bias = (frame.shadow_params.y + (1.0f - clamp(ndl, 0.0f, 1.0f)) * frame.shadow_params.y * 1.8f) * cascade_bias_scale;
+    float bias = (0.00018f + (1.0f - clamp(ndl, 0.0f, 1.0f)) * 0.00025f) * ((cidx == 2u) ? 1.25f : 1.0f);
     float z = ndc.z - bias;
-    float radius = frame.shadow_params.z * ((cidx == 0u) ? 2.4f : ((cidx == 1u) ? 2.0f : 1.6f));
+    float radius = frame.shadow_params.z * ((cidx == 0u) ? 1.40f : ((cidx == 1u) ? 1.25f : 1.10f));
     float ang = fract(52.9829189f * fract(dot(floor(frag_xy), float2(0.06711056f, 0.00583715f)))) * 6.2831853f;
     float ca = cos(ang), sa = sin(ang);
     const float2 poisson[16] = {
@@ -474,10 +495,11 @@ static inline float SamplePointShadowPCF(depthcube_array<float> point_shadow_arr
     float near_z = max(psu.near_far_cnt.x, 1.0f);
     float far_z = max(radius, near_z + 1.0f);
     if (z_eye <= near_z || z_eye >= far_z) return 1.0f;
-    float z_ndc = (far_z / (far_z - near_z)) - (far_z * near_z / (far_z - near_z)) / z_eye;
-    float z_cmp = clamp(z_ndc - psu.near_far_cnt.y, 0.0f, 1.0f);
+    float bias_scale = (psu.near_far_cnt.y > 1e-5f) ? psu.near_far_cnt.y : 0.004f;
+    float z_biased = max(near_z + 0.1f, z_eye - max(1.5f, z_eye * bias_scale));
+    float z_cmp = clamp((far_z / (far_z - near_z)) - (far_z * near_z / (far_z - near_z)) / z_biased, 0.0f, 1.0f);
     constexpr sampler psamp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);
-    float spread = z_eye * 0.008f;
+    float spread = z_eye * 0.0028f;
     const float3 offs[8] = {
         float3( 1, 1, 1), float3(-1, 1, 1), float3( 1,-1, 1), float3(-1,-1, 1),
         float3( 1, 1,-1), float3(-1, 1,-1), float3( 1,-1,-1), float3(-1,-1,-1)

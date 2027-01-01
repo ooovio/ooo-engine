@@ -333,7 +333,11 @@ def frame(t, ue_im=None, ooo_im=None):
     return im
 
 if __name__ == '__main__':
-    synth_audio(ROOT / 'build' / 'audio.wav')
+    if '--audio-only' in sys.argv:
+        synth_audio(ROOT / 'build' / 'audio.wav')
+        sys.exit(0)
+    if not (ROOT / 'build' / 'audio.wav').is_file():
+        synth_audio(ROOT / 'build' / 'audio.wav')
     ff = find_ff()
     p_ue = open_decoder(ff, CAP / 'ue_raw.mp4')
     p_ooo = open_decoder(ff, CAP / 'ooo_raw.mp4')

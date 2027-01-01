@@ -88,7 +88,8 @@ public:
     // or packed 32-bit bitmasks (kClipmapLevels * kPagesPerClipmap / 32 entries).
     void ProcessPageRequests(const std::vector<uint32_t>& requested_masks,
                              uint64_t frame_index,
-                             std::vector<FVioVsmDirtyPage>& out_pages_to_render);
+                             std::vector<FVioVsmDirtyPage>& out_pages_to_render,
+                             uint32_t max_dirty_pages = 0u);
 
     // Marks resident pages overlapped by a moving/dynamic object's world AABB as dirty.
     void InvalidateRegion(const FBox& world_bounds);

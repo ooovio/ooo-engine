@@ -309,6 +309,17 @@ OOO_TEST(Issue114_Metal3StationaryBoundaryNoOscillationAndControlRecovery) {
     };
 
     // 1. Verify immediate explicit overrides: 1 (low), 2 (medium), 3 (high), 0 (off), -1 (auto)
+    const bool has_dedicated_hw = srv.GetRenderer()->Device()->GetRayTracingCapabilities().HasDedicatedAcceleration();
+    const char* max_auto_tier_str = has_dedicated_hw ? "high" : "medium";
+    auto tierRank = [](const std::string& t) -> int {
+        if (t == "low") return 1;
+        if (t == "medium") return 2;
+        if (t == "high") return 3;
+        return 0;
+    };
+    const int max_auto_rank = tierRank(max_auto_tier_str);
+    const uint64_t max_expected_demotes = has_dedicated_hw ? 2u : 1u;
+
     double low_steady_ms = 0.0;
     double med_steady_ms = 0.0;
     {
@@ -318,7 +329,7 @@ OOO_TEST(Issue114_Metal3StationaryBoundaryNoOscillationAndControlRecovery) {
             {2, "medium", 960, 540},
             {3, "high",   960, 540},
             {0, "off",      0,   0},
-            {-1, "medium", 960, 540}
+            {-1, max_auto_tier_str, 960, 540}
         };
         for (const auto& s : seq) {
             CHECK(CallMcp114(srv, ++req_id, "console_set_cvar",
@@ -361,8 +372,8 @@ OOO_TEST(Issue114_Metal3StationaryBoundaryNoOscillationAndControlRecovery) {
     CHECK(rt_before->TryGetNumberField(TEXT("auto_transition_count"), auto_tr_before));
     CHECK(rt_before->TryGetNumberField(TEXT("grid_resize_count"), resize_before));
 
-    bool ever_low = false;
-    int oscillations_after_low = 0;
+    int min_tier_rank = max_auto_rank;
+    int oscillations_after_demote = 0;
     std::string final_stress_tier;
     std::string final_stress_reason;
     for (int iter = 0; iter < 32; ++iter) {
@@ -372,8 +383,9 @@ OOO_TEST(Issue114_Metal3StationaryBoundaryNoOscillationAndControlRecovery) {
         FString tier, reason;
         CHECK(rt->TryGetStringField(TEXT("quality_tier"), tier));
         CHECK(rt->TryGetStringField(TEXT("quality_reason"), reason));
-        if (tier.Std() == "low") ever_low = true;
-        if (ever_low && tier.Std() != "low") oscillations_after_low++;
+        const int rk = tierRank(tier.Std());
+        if (rk < min_tier_rank) min_tier_rank = rk;
+        else if (rk > min_tier_rank) oscillations_after_demote++;
         final_stress_tier = tier.Std();
         final_stress_reason = reason.Std();
     }
@@ -393,20 +405,24 @@ OOO_TEST(Issue114_Metal3StationaryBoundaryNoOscillationAndControlRecovery) {
                 final_stress_tier.c_str(), final_stress_reason.c_str(), rej_cost_after_stress,
                 static_cast<unsigned long long>(stress_auto_delta),
                 static_cast<unsigned long long>(stress_resize_delta),
-                oscillations_after_low);
+                oscillations_after_demote);
 
     if (ref_med_ms > 1.20) {
-        CHECK(ever_low);
-        CHECK_EQ(final_stress_tier, std::string("low"));
-        CHECK_EQ(stress_auto_delta, 1u);
-        CHECK_EQ(stress_resize_delta, 1u);
+        CHECK(min_tier_rank < max_auto_rank);
+        CHECK_EQ(tierRank(final_stress_tier), min_tier_rank);
+        CHECK(stress_auto_delta >= 1u && stress_auto_delta <= max_expected_demotes);
+        if (final_stress_tier == "low") {
+            CHECK_EQ(stress_resize_delta, 1u);
+        } else {
+            CHECK_EQ(stress_resize_delta, 0u);
+        }
         CHECK(rej_cost_after_stress > stress_target_ms);
     }
-    CHECK_EQ(oscillations_after_low, 0);
-    CHECK(stress_auto_delta <= 1u);
+    CHECK_EQ(oscillations_after_demote, 0);
+    CHECK(stress_auto_delta <= max_expected_demotes);
     CHECK(stress_resize_delta <= 1u);
 
-    // 3. Control at 16.6 ms: must promote back to Medium once sustained headroom is observed and stay rock-solid!
+    // 3. Control at 16.6 ms: must promote back up once sustained headroom is observed and stay rock-solid!
     CHECK(CallMcp114(srv, ++req_id, "console_set_cvar", R"({"name":"r.RayTracing.TargetFrameMs","float_val":16.6})") != nullptr);
     for (int iter = 0; iter < 12; ++iter) {
         CHECK(CallMcp114(srv, ++req_id, "render_hardware_benchmark", R"({"frames":2,"warmup_frames":0})") != nullptr);
@@ -417,7 +433,14 @@ OOO_TEST(Issue114_Metal3StationaryBoundaryNoOscillationAndControlRecovery) {
     double ctrl_auto_tr = 0.0;
     CHECK(rt_ctrl->TryGetStringField(TEXT("quality_tier"), ctrl_tier));
     CHECK(rt_ctrl->TryGetNumberField(TEXT("auto_transition_count"), ctrl_auto_tr));
-    CHECK_EQ(ctrl_tier.Std(), std::string("medium"));
+    if (!has_dedicated_hw) {
+        CHECK_EQ(ctrl_tier.Std(), std::string("medium"));
+    } else {
+        CHECK(tierRank(ctrl_tier.Std()) >= 2);
+        if (min_tier_rank < max_auto_rank) {
+            CHECK(tierRank(ctrl_tier.Std()) > min_tier_rank);
+        }
+    }
 
     // Confirm profiler_pass_breakdown also exposes the transition & churn counters
     auto pbd = CallMcp114(srv, ++req_id, "profiler_pass_breakdown", R"({"render_fresh_frame":false})");

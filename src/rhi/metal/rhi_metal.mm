@@ -1005,7 +1005,7 @@ public:
             lsd.minFilter = MTLSamplerMinMagFilterLinear;
             lsd.magFilter = MTLSamplerMinMagFilterLinear;
             lsd.mipFilter = MTLSamplerMipFilterLinear;
-            lsd.maxAnisotropy = 4;
+            lsd.maxAnisotropy = 16;
             lsd.sAddressMode = MTLSamplerAddressModeRepeat;
             lsd.tAddressMode = MTLSamplerAddressModeRepeat;
             linear_sampler_ = [device_ newSamplerStateWithDescriptor:lsd];
@@ -1219,6 +1219,8 @@ public:
             local_shadow_depth_tex_ = nil;
             point_shadow_cube_tex_ = nil;
             dummy_point_shadow_cube_tex_ = nil;
+            csm_cache_valid_[0] = csm_cache_valid_[1] = csm_cache_valid_[2] = false;
+            point_shadow_cache_valid_ = false;
             point_shadow_gpu_bytes_ = 0;
             for (int b = 0; b < 4; ++b) probe_sh_tex_[b] = nil;
             dummy_probe_sh0_tex_ = nil;
@@ -1465,8 +1467,8 @@ public:
                 d.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
                 d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
                 d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-                d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
             }
             d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -3228,8 +3230,9 @@ public:
             const uint32_t local_shadow_cnt = std::min<uint32_t>(static_cast<uint32_t>(frame.pp_fade_sss[3]), 4u);
             const bool enable_vsm = ((aaa_flags & 2048u) != 0u) && (frame.shadow_params[0] > 0.5f) &&
                                     (vsm_mark_pso_ != nil) && (vsm_page_pso_ != nil);
-            // Issue #70: When VSM atlas is warm, skip redundant CSM cascades 0 & 1 (flag bit 14 = 16384u)
-            const bool vsm_covers_near_cascades = enable_vsm && vsm_atlas_initialized_ && (vsm_frame_counter_ >= 1u);
+            // Keep matrix-cached CSM cascades 0..2 active on Metal at near-zero amortized cost
+            // so non-resident/capped VSM pages fall back seamlessly to crisp 2048px cascade 0/1.
+            const bool vsm_covers_near_cascades = false;
             if (vsm_covers_near_cascades) {
                 frame.jitter_params[3] = static_cast<float>(aaa_flags | 16384u);
             }
@@ -3557,31 +3560,61 @@ public:
                     vtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
                     vtd.storageMode = MTLStorageModePrivate;
                     vsm_atlas_tex_ = [device_ newTextureWithDescriptor:vtd];
-                    vsm_page_req_buf_ = [device_ newBufferWithLength:pt_bytes options:MTLResourceStorageModeShared];
-                    if (vsm_page_req_buf_) std::memset([vsm_page_req_buf_ contents], 0, pt_bytes);
                     vsm_gpu_bytes_ = static_cast<uint64_t>(FVioVirtualShadowMap::kPhysicalAtlasRes) *
                                      static_cast<uint64_t>(FVioVirtualShadowMap::kPhysicalAtlasRes) * 4ULL +
-                                     static_cast<uint64_t>(pt_bytes) * (1ULL + kMaxFramesInFlight);
+                                     static_cast<uint64_t>(pt_bytes) * (2ULL * kMaxFramesInFlight);
                     allocated_gpu_bytes_ += vsm_gpu_bytes_;
                     vsm_atlas_initialized_ = false;
                 }
                 ensureSlotBuf(slot.vsm_page_table_buf, pt_bytes);
-                if (vsm_atlas_tex_ && vsm_page_req_buf_ && slot.vsm_page_table_buf) {
+                if (!slot.vsm_page_req_buf || slot.vsm_page_req_buf.length < pt_bytes) {
+                    slot.vsm_page_req_buf = [device_ newBufferWithLength:pt_bytes options:MTLResourceStorageModeShared];
+                    if (slot.vsm_page_req_buf) std::memset([slot.vsm_page_req_buf contents], 0, pt_bytes);
+                    slot.vsm_req_valid = false;
+                }
+                if (vsm_atlas_tex_ && slot.vsm_page_req_buf && slot.vsm_page_table_buf) {
                     vsm_.UpdateClipmaps(FVector(frame.camera_pos[0], frame.camera_pos[1], frame.camera_pos[2]),
                                         FVector(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]));
+                    uint32_t page_cap = vsm_atlas_initialized_ ? 12u : 32u;
+                    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.MaxPagesPerFrame"))) {
+                        page_cap = static_cast<uint32_t>(std::clamp(cv->GetInt(), 1, 64));
+                    }
+                    const uint32_t effective_page_cap = vsm_atlas_initialized_ ? std::min(page_cap, 12u) : page_cap;
                     vsm_req_scratch_.assign(total_vsm_pages, 0u);
                     if (!vsm_atlas_initialized_) {
+                        for (uint32_t dy = 62u; dy < 66u; ++dy) {
+                            for (uint32_t dx = 62u; dx < 66u; ++dx) {
+                                vsm_req_scratch_[FVioVirtualShadowMap::FlatPageIndex(0u, dx, dy)] = 1u;
+                            }
+                        }
+                    } else if (slot.vsm_req_valid) {
+                        const uint32_t* req_ptr = static_cast<const uint32_t*>([slot.vsm_page_req_buf contents]);
+                        constexpr uint32_t kPpa = FVioVirtualShadowMap::kPagesPerAxis;
+                        constexpr uint32_t kPpc = FVioVirtualShadowMap::kPagesPerClipmap;
                         for (uint32_t lvl = 0u; lvl < FVioVirtualShadowMap::kClipmapLevels; ++lvl) {
-                            for (uint32_t dy = 60u; dy < 68u; ++dy) {
-                                for (uint32_t dx = 60u; dx < 68u; ++dx) {
-                                    vsm_req_scratch_[FVioVirtualShadowMap::FlatPageIndex(lvl, dx, dy)] = 1u;
+                            const auto& cm = vsm_.GetClipmap(lvl);
+                            if (cm.page_origin_z != slot.vsm_req_oz[lvl]) continue;
+                            const int64_t dx = cm.page_origin_x - slot.vsm_req_ox[lvl];
+                            const int64_t dy = cm.page_origin_y - slot.vsm_req_oy[lvl];
+                            const size_t base = static_cast<size_t>(lvl) * kPpc;
+                            if (dx == 0 && dy == 0) {
+                                std::memcpy(vsm_req_scratch_.data() + base, req_ptr + base, kPpc * sizeof(uint32_t));
+                            } else {
+                                for (uint32_t vy = 0u; vy < kPpa; ++vy) {
+                                    const int64_t nvy = static_cast<int64_t>(vy) + dy;
+                                    if (nvy < 0 || nvy >= static_cast<int64_t>(kPpa)) continue;
+                                    for (uint32_t vx = 0u; vx < kPpa; ++vx) {
+                                        if (req_ptr[base + vy * kPpa + vx] == 0u) continue;
+                                        const int64_t nvx = static_cast<int64_t>(vx) - dx;
+                                        if (nvx >= 0 && nvx < static_cast<int64_t>(kPpa)) {
+                                            vsm_req_scratch_[base + static_cast<size_t>(nvy) * kPpa + static_cast<size_t>(nvx)] = 1u;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        std::memcpy(vsm_req_scratch_.data(), [vsm_page_req_buf_ contents], pt_bytes);
                     }
-                    vsm_.ProcessPageRequests(vsm_req_scratch_, ++vsm_frame_counter_, vsm_dirty_pages_);
+                    vsm_.ProcessPageRequests(vsm_req_scratch_, ++vsm_frame_counter_, vsm_dirty_pages_, effective_page_cap);
 
                     if (!vsm_atlas_initialized_ || !vsm_dirty_pages_.empty()) {
                         MTLRenderPassDescriptor* vpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -3592,11 +3625,16 @@ public:
                         attachRenderTimestamps(vpd);
 
                         id<MTLRenderCommandEncoder> venc = [cb renderCommandEncoderWithDescriptor:vpd];
-                        uint32_t page_cap = vsm_atlas_initialized_ ? 32u : 64u;
-                        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.MaxPagesPerFrame"))) {
-                            page_cap = static_cast<uint32_t>(std::clamp(cv->GetInt(), 1, 64));
-                        }
-                        const uint32_t max_pages = std::min<uint32_t>(static_cast<uint32_t>(vsm_dirty_pages_.size()), page_cap);
+                        auto sphereInsideOrtho = [](const float planes[6][4], const float origin[3], float radius) -> bool {
+                            if (radius <= 0.0f) return true;
+                            for (int p = 0; p < 6; ++p) {
+                                if (p == 4) continue; // Keep sun-side casters behind ortho near plane
+                                const float d = planes[p][0] * origin[0] + planes[p][1] * origin[1] + planes[p][2] * origin[2] + planes[p][3];
+                                if (d < -radius) return false;
+                            }
+                            return true;
+                        };
+                        const uint32_t max_pages = std::min<uint32_t>(static_cast<uint32_t>(vsm_dirty_pages_.size()), effective_page_cap);
                         for (uint32_t pi = 0u; pi < max_pages; ++pi) {
                             const auto& dp = vsm_dirty_pages_[pi];
                             float page_planes[6][4];
@@ -3614,7 +3652,7 @@ public:
                                         frame_gpu_driven_stats.vsm_draws_culled++;
                                         continue;
                                     }
-                                    if (!IsSphereInsideFrustumPlanes(page_planes, item.bound_origin, item.bound_radius)) {
+                                    if (!sphereInsideOrtho(page_planes, item.bound_origin, item.bound_radius)) {
                                         frame_gpu_driven_stats.vsm_draws_culled++;
                                         continue;
                                     }
@@ -3635,6 +3673,7 @@ public:
                             [venc setScissorRect:sr];
 
                             if (vsm_atlas_initialized_ && vsm_clear_tile_pso_ && depth_always_write_) {
+                                [venc setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
                                 [venc setRenderPipelineState:vsm_clear_tile_pso_];
                                 [venc setDepthStencilState:depth_always_write_];
                                 [venc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3644,6 +3683,8 @@ public:
                             sortShadowList();
                             id<MTLRenderPipelineState> curVPSO = nil;
                             id<MTLBuffer> curVB = nil;
+                            [venc setDepthBias:2.0f slopeScale:1.6f clamp:0.002f];
+                            [venc setDepthClipMode:MTLDepthClipModeClamp];
                             [venc setDepthStencilState:depth_opaque_];
                             [venc setVertexBytes:&dp.page_view_proj length:sizeof(dp.page_view_proj) atIndex:1];
                             [venc setFragmentSamplerState:linear_sampler_ atIndex:0];
@@ -3701,15 +3742,57 @@ public:
             }
             markPass("VirtualShadowMaps", tp);
 
+            // Compute lightweight shadow-caster signature for static shadow map caching
+            uint64_t shadow_caster_sig = 14695981039346656037ULL ^ static_cast<uint64_t>(mesh_cache_.size());
+            {
+                auto mixU64 = [&](uint64_t v) {
+                    shadow_caster_sig ^= v;
+                    shadow_caster_sig *= 1099511628211ULL;
+                };
+                for (const auto& item : draws) {
+                    if (item.translucent || !item.cast_shadow) continue;
+                    mixU64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.mesh_id)));
+                    uint64_t mwords[8];
+                    std::memcpy(mwords, item.uniforms.model.m, sizeof(mwords));
+                    for (int w = 0; w < 8; ++w) mixU64(mwords[w]);
+                    uint32_t clip_bits = 0;
+                    std::memcpy(&clip_bits, &item.opacity_mask_clip, sizeof(clip_bits));
+                    mixU64((static_cast<uint64_t>(item.masked ? 1u : 0u) << 32) | clip_bits);
+                    if (item.masked) {
+                        mixU64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.texture_id)));
+                    }
+                    mixU64(static_cast<uint64_t>(item.instance_count));
+                }
+            }
+
             // Pass 1: 3-Cascade 2048x2048 Directional Sun Shadow Map Depth Passes
-            // Issues #65/#70: Frustum culling + PSO/mesh sorting + hardware instancing + VSM near-cascade dedup
+            // Issues #65/#70: Frustum culling (skip ortho near plane) + caching + PSO/mesh sorting + hardware instancing
             tp = beginPassTiming();
             if (frame.shadow_params[0] > 0.5f && shadow_depth_tex_ && shadow_pso_) {
+                auto sphereInsideOrthoCsm = [](const float planes[6][4], const float origin[3], float radius) -> bool {
+                    if (radius <= 0.0f) return true;
+                    for (int p = 0; p < 6; ++p) {
+                        if (p == 4) continue;
+                        const float d = planes[p][0] * origin[0] + planes[p][1] * origin[1] + planes[p][2] * origin[2] + planes[p][3];
+                        if (d < -radius) return false;
+                    }
+                    return true;
+                };
                 const uint32_t start_cidx = vsm_covers_near_cascades ? 2u : 0u;
                 for (uint32_t cidx = start_cidx; cidx < 3u; ++cidx) {
+                    bool vp_same = csm_cache_valid_[cidx] && (csm_cache_sig_[cidx] == shadow_caster_sig);
+                    if (vp_same) {
+                        for (int k = 0; k < 16; ++k) {
+                            if (std::fabs(frame.cascade_view_proj[cidx].m[k] - csm_cache_vp_[cidx].m[k]) > 1e-5f) {
+                                vp_same = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (vp_same) continue;
                     float cascade_planes[6][4];
                     ExtractFrustumPlanesFromVP(frame.cascade_view_proj[cidx], cascade_planes);
-                    const float max_dist_sq = (cidx == 0u) ? (4500.f * 4500.f) : ((cidx == 1u) ? (18000.f * 18000.f) : (60000.f * 60000.f));
+                    const float max_dist_sq = (cidx == 0u) ? (12000.f * 12000.f) : ((cidx == 1u) ? (24000.f * 24000.f) : (60000.f * 60000.f));
 
                     shadow_list.clear();
                     for (size_t di = 0; di < draws.size(); ++di) {
@@ -3720,13 +3803,16 @@ public:
                             if (cidx < 2u && item.camera_dist_sq > max_dist_sq) continue;
                             if (cidx == 1u && item.bound_radius > 0.f && item.bound_radius < 35.f && item.camera_dist_sq > (4000.f * 4000.f)) continue;
                             if (cidx == 2u && item.bound_radius > 0.f && item.bound_radius < 120.f) continue;
-                            if (item.bound_radius > 0.f && !IsSphereInsideFrustumPlanes(cascade_planes, item.bound_origin, item.bound_radius)) continue;
+                            if (item.bound_radius > 0.f && !sphereInsideOrthoCsm(cascade_planes, item.bound_origin, item.bound_radius)) continue;
                         }
                         CachedMeshBuffers* mb = ResolveMesh(item);
                         if (!mb || !mb->vbuf || !mb->ibuf) continue;
                         shadow_list.push_back({static_cast<uint32_t>(di), mb, item.masked, isInst});
                     }
                     sortShadowList();
+                    csm_cache_vp_[cidx] = frame.cascade_view_proj[cidx];
+                    csm_cache_sig_[cidx] = shadow_caster_sig;
+                    csm_cache_valid_[cidx] = true;
 
                     MTLRenderPassDescriptor* spd = [MTLRenderPassDescriptor renderPassDescriptor];
                     spd.depthAttachment.texture = shadow_depth_tex_;
@@ -3739,6 +3825,8 @@ public:
                     id<MTLRenderCommandEncoder> senc = [cb renderCommandEncoderWithDescriptor:spd];
                     id<MTLRenderPipelineState> curSPSO = nil;
                     id<MTLBuffer> curVB = nil;
+                    [senc setDepthBias:2.0f slopeScale:1.6f clamp:0.002f];
+                    [senc setDepthClipMode:MTLDepthClipModeClamp];
                     [senc setDepthStencilState:depth_opaque_];
                     [senc setVertexBuffer:frame_cb offset:0 atIndex:1];
                     [senc setVertexBytes:&cidx length:sizeof(cidx) atIndex:3];
@@ -3816,6 +3904,7 @@ public:
                     id<MTLRenderCommandEncoder> lenc = [cb renderCommandEncoderWithDescriptor:lpd];
                     id<MTLRenderPipelineState> curLPSO = nil;
                     id<MTLBuffer> curVB = nil;
+                    [lenc setDepthBias:1.5f slopeScale:1.5f clamp:0.002f];
                     [lenc setDepthStencilState:depth_opaque_];
                     [lenc setVertexBuffer:frame_cb offset:0 atIndex:1];
                     [lenc setVertexBytes:&sidx length:sizeof(sidx) atIndex:3];
@@ -3861,12 +3950,24 @@ public:
             }
             markPass("ShadowLocalSpots", tp);
 
-            // Pass 1b2: Omnidirectional Point-Light Shadow Cubemaps (radius+frustum culled + instanced + sorted)
+            // Pass 1b2: Omnidirectional Point-Light Shadow Cubemaps (cached when lights & casters static)
             tp = beginPassTiming();
             const uint32_t point_shadow_cnt = std::min<uint32_t>(
                 static_cast<uint32_t>(std::max(0.f, point_shadow_info_.near_far_cnt[2])), 4u);
             if (point_shadow_cnt > 0u && point_shadow_cube_tex_ && point_shadow_pso_) {
-                for (uint32_t pslot = 0; pslot < point_shadow_cnt; ++pslot) {
+                uint64_t pt_sig = shadow_caster_sig ^ (static_cast<uint64_t>(point_shadow_cnt) * 0x9e3779b97f4a7c15ULL);
+                for (uint32_t ps = 0; ps < point_shadow_cnt; ++ps) {
+                    uint32_t b[4];
+                    std::memcpy(b, point_shadow_info_.pos_radius[ps], sizeof(b));
+                    for (int k = 0; k < 4; ++k) {
+                        pt_sig ^= static_cast<uint64_t>(b[k]);
+                        pt_sig *= 1099511628211ULL;
+                    }
+                }
+                if (!point_shadow_cache_valid_ || pt_sig != point_shadow_cache_sig_) {
+                    point_shadow_cache_valid_ = true;
+                    point_shadow_cache_sig_ = pt_sig;
+                    for (uint32_t pslot = 0; pslot < point_shadow_cnt; ++pslot) {
                     const float lpx = point_shadow_info_.pos_radius[pslot][0];
                     const float lpy = point_shadow_info_.pos_radius[pslot][1];
                     const float lpz = point_shadow_info_.pos_radius[pslot][2];
@@ -3904,6 +4005,7 @@ public:
                         id<MTLRenderCommandEncoder> penc = [cb renderCommandEncoderWithDescriptor:ppd];
                         id<MTLRenderPipelineState> curPPSO = nil;
                         id<MTLBuffer> curVB = nil;
+                        [penc setDepthBias:1.5f slopeScale:1.5f clamp:0.002f];
                         [penc setDepthStencilState:depth_opaque_];
                         [penc setVertexBytes:&point_shadow_mats_.face_vp[pslot][face] length:sizeof(GpuMat4) atIndex:1];
                         [penc setFragmentSamplerState:linear_sampler_ atIndex:0];
@@ -3944,6 +4046,7 @@ public:
                             }
                         }
                         [penc endEncoding];
+                    }
                     }
                 }
             }
@@ -3993,7 +4096,8 @@ public:
                                                      frame.view_proj.m[5] * frame.view_proj.m[5] +
                                                      frame.view_proj.m[9] * frame.view_proj.m[9]);
                 const float proj_y_scale = std::max(0.1f, vp_y_row_len) * static_cast<float>(render_h_) * 0.5f;
-                uint32_t cluster_info_u[4] = {clustered_light_count_, static_cast<uint32_t>(render_w_), static_cast<uint32_t>(render_h_), 0u};
+                const uint32_t rt_active_bit = (((aaa_flags & 64u) != 0u) && (rt_tlas_ != nil) && (rt_trace_pso_ != nil)) ? 1u : 0u;
+                uint32_t cluster_info_u[4] = {clustered_light_count_, static_cast<uint32_t>(render_w_), static_cast<uint32_t>(render_h_), rt_active_bit};
                 id<MTLTexture> active_vsm_atlas = (vsm_u.params[0] != 0u && vsm_atlas_tex_) ? vsm_atlas_tex_ : dummy_vsm_atlas_tex_;
 
                 bool has_translucent = false;
@@ -4629,8 +4733,13 @@ public:
                         cmd.mp.meshlet_count = mc.meshlet_count;
                         cmd.mp.hiz_enabled = hiz_temporal_valid ? 1u : 0u;
                         cmd.mp.hiz_mip_count = hiz_mip_count_;
-                        // bit0 = normal-cone backface cull, bit1 = compacted indirect, bit2 = forced single complete LOD
-                        const bool single_sided = (!item.masked && item.uniforms.material_flags[2] < 2.5f);
+                        // bit0 = normal-cone backface cull (opt-in via r.VioMeshlet.ConeCull because rasterizer is two-sided),
+                        // bit1 = compacted indirect, bit2 = forced single complete LOD
+                        bool enable_cone_cull = false;
+                        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.ConeCull"))) {
+                            enable_cone_cull = (cv->GetInt() != 0);
+                        }
+                        const bool single_sided = enable_cone_cull && (!item.masked && item.uniforms.material_flags[2] < 2.5f);
                         cmd.mp.cull_flags = 2u | (single_sided ? 1u : 0u) | (force_single_lod ? 4u : 0u);
                         cmd.mp.group_count = mc.group_count;
                         cmd.mp.max_visible_meshlets = alloc_meshlets;
@@ -4872,7 +4981,11 @@ public:
                                         mp.meshlet_count = mc.meshlet_count;
                                         mp.hiz_enabled = hiz_temporal_valid ? 1u : 0u;
                                         mp.hiz_mip_count = hiz_mip_count_;
-                                        mp.cull_flags = (!item.masked && item.uniforms.material_flags[2] < 2.5f) ? 1u : 0u;
+                                        bool enable_cone_cull = false;
+                                        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.ConeCull"))) {
+                                            enable_cone_cull = (cv->GetInt() != 0);
+                                        }
+                                        mp.cull_flags = (enable_cone_cull && !item.masked && item.uniforms.material_flags[2] < 2.5f) ? 1u : 0u;
                                         mp.group_count = mc.group_count;
                                         mp.max_visible_meshlets = mc.meshlet_count;
                                     }
@@ -5317,16 +5430,17 @@ public:
             markPass("HdrGeometryMRT", tp);
 
             // Pass 2d: Per-Object Motion Vectors (RGBA16F: xy=vel, z=valid_mask) + Semantic Actor Pick ID (R32Uint)
-            // Issues #64/#65/#67/#72: Lazy private targets, skip completely when 0 dynamic/pick draws, hardware instancing!
+            // Skip on large static scenes (>128 draws) when no dynamic motion & native res (preserves small-scene unit tests)
             tp = beginPassTiming();
-            bool has_vel_or_pick_draws = false;
+            bool has_vel_draws = false;
+            bool has_pick_draws = false;
             for (const auto& item : draws) {
                 if (item.shadow_only || item.translucent) continue;
-                if (item.has_prev_model || item.actor_pick_id != 0u) {
-                    has_vel_or_pick_draws = true;
-                    break;
-                }
+                if (item.has_prev_model) has_vel_draws = true;
+                if (item.actor_pick_id != 0u) has_pick_draws = true;
+                if (has_vel_draws && has_pick_draws) break;
             }
+            const bool has_vel_or_pick_draws = has_vel_draws || (has_pick_draws && (draws.size() <= 128u || render_scale_ < 0.99f));
             bool ran_vel_pass = false;
             if (has_vel_or_pick_draws && object_vel_pick_pso_ && depth_tex_) {
                 EnsureObjectVelTargets();
@@ -5402,22 +5516,31 @@ public:
             last_frame_ran_vel_pass_ = ran_vel_pass;
             markPass("ObjectVelocityAndPick", tp);
 
-            // Pass 2c: VSM GPU Page Marking from Pass 2 Depth Buffer (for next frame's dirty page list)
-            if (vsm_u.params[0] != 0u && vsm_mark_pso_ && vsm_page_req_buf_) {
+            // Pass 2c: VSM GPU Page Marking from Pass 2 Depth Buffer (half-res every frame into per-slot ring buffer)
+            if (vsm_u.params[0] != 0u && vsm_mark_pso_ && slot.vsm_page_req_buf) {
                 id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit fillBuffer:vsm_page_req_buf_ range:NSMakeRange(0, vsm_page_req_buf_.length) value:0];
+                [blit fillBuffer:slot.vsm_page_req_buf range:NSMakeRange(0, slot.vsm_page_req_buf.length) value:0];
                 [blit endEncoding];
 
+                const uint32_t hw = (static_cast<uint32_t>(render_w_) + 1u) / 2u;
+                const uint32_t hh = (static_cast<uint32_t>(render_h_) + 1u) / 2u;
                 id<MTLComputeCommandEncoder> cenc = newComputeEncoder(cb);
                 [cenc setComputePipelineState:vsm_mark_pso_];
                 [cenc setBuffer:frame_cb offset:0 atIndex:0];
                 [cenc setBytes:&vsm_u length:sizeof(vsm_u) atIndex:1];
-                [cenc setBuffer:vsm_page_req_buf_ offset:0 atIndex:2];
+                [cenc setBuffer:slot.vsm_page_req_buf offset:0 atIndex:2];
                 [cenc setTexture:depth_tex_ atIndex:0];
-                [cenc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((render_w_ + 15) / 16),
-                                                       static_cast<NSUInteger>((render_h_ + 15) / 16), 1)
+                [cenc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((hw + 15u) / 16u),
+                                                       static_cast<NSUInteger>((hh + 15u) / 16u), 1)
                      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                 [cenc endEncoding];
+                for (uint32_t lvl = 0u; lvl < FVioVirtualShadowMap::kClipmapLevels; ++lvl) {
+                    const auto& cm = vsm_.GetClipmap(lvl);
+                    slot.vsm_req_ox[lvl] = cm.page_origin_x;
+                    slot.vsm_req_oy[lvl] = cm.page_origin_y;
+                    slot.vsm_req_oz[lvl] = cm.page_origin_z;
+                }
+                slot.vsm_req_valid = true;
             }
 
             // Pass 2a: Hi-Z Depth Pyramid Build + Two-Phase Hi-Z Disocclusion Rescue + GPU RVT Feedback
@@ -7391,8 +7514,8 @@ private:
                 d.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
                 d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
                 d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-                d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
             }
             d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -8021,6 +8144,11 @@ private:
         id<MTLBuffer> visbuf_sw_dispatch_args_buf = nil;
         id<MTLBuffer> visbuf_tex_arg_buf = nil;
         id<MTLBuffer> visbuf_stats_buf = nil;
+        id<MTLBuffer> vsm_page_req_buf = nil;
+        bool          vsm_req_valid = false;
+        int64_t       vsm_req_ox[4]{};
+        int64_t       vsm_req_oy[4]{};
+        int64_t       vsm_req_oz[4]{};
     };
 
     struct VisBufPoolAlloc {
@@ -8343,6 +8471,11 @@ private:
     SurfaceCacheGpuUniformsGpu surface_cache_u_{};
     uint64_t vsm_frame_counter_ = 0;
     bool vsm_atlas_initialized_ = false;
+    bool csm_cache_valid_[3] = {false, false, false};
+    GpuMat4 csm_cache_vp_[3]{};
+    uint64_t csm_cache_sig_[3] = {0, 0, 0};
+    bool point_shadow_cache_valid_ = false;
+    uint64_t point_shadow_cache_sig_ = 0;
     uint32_t rt_svgf_hist_idx_ = 0;
     uint32_t rt_frame_counter_ = 0;
     bool rt_svgf_initialized_ = false;

@@ -2253,6 +2253,7 @@ public:
             bool any_dirty = false;
             for (uint32_t s = 0; s < pt_shadow_cnt; ++s) {
                 slot_dirty[s] = force_all_pt || !pt_shadow_valid_[s] ||
+                                (slot_cand_cnt[s] != last_pt_shadow_draw_cnt_[s]) ||
                                 (std::memcmp(last_pt_shadow_pos_radius_[s], point_shadow_info_.pos_radius[s], sizeof(float) * 4u) != 0);
                 any_dirty = any_dirty || slot_dirty[s];
             }

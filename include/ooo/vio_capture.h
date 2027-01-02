@@ -294,7 +294,7 @@ private:
     void EnqueueEncodeJobBounded(EncodeJob&& job,
                                  double& io_wait_ms,
                                  bool& io_backpressure_waited);
-    void JoinWorkersAndCloseStream();
+    bool JoinWorkersAndCloseStream();
     void BuildSummary(FVioCaptureSequenceSummary& out_summary) const;
 
     IRHIDevice* device_ = nullptr;

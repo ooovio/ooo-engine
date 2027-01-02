@@ -1040,7 +1040,300 @@ OOO_TEST(Issue155_AsyncStagingRingAndOddRowWidth_Vulkan13) {
     CHECK_EQ(dec.size(), out2.rgba8.size());
     CHECK_EQ(std::memcmp(dec.data(), out2.rgba8.data(), dec.size()), 0);
 
+    // Verify DiscardAsyncFrameCapture + DiscardAllAsyncFrameCaptures + re-arm work cleanly under sync validation
+    CHECK(vk->ArmAsyncFrameCapture(103u, 3u, 30u, 4u));
+    CHECK(vk->RenderFrame(frame, {item}, {}, nullptr));
+    vk->DiscardAsyncFrameCapture(103u);
+    CHECK(!vk->IsAsyncCaptureReady(103u));
+    vk->DiscardAllAsyncFrameCaptures();
+    CHECK(vk->ArmAsyncFrameCapture(104u, 4u, 40u, 2u));
+    CHECK(vk->RenderFrame(frame, {item}, {}, nullptr));
+    GpuAsyncCaptureReadback out4{};
+    CHECK(vk->ResolveAsyncFrameCapture(104u, true, out4));
+    CHECK(out4.ok && out4.width == 640 && out4.height == 360);
+    vk->DiscardAllAsyncFrameCaptures();
+
     std::printf("  [Issue155 Vulkan13] 321x181 & 640x360 async staging ring bit-exact parity OK (rb1=%.3f ms, rb2=%.3f ms)\n",
                 out1.readback_ms, out2.readback_ms);
     vk->Shutdown();
+}
+
+// ============================================================================
+// 6. Adversarial Edge Cases: Incompressible Noise PNG, Overflow, GPU Memory,
+//    Atomic Start Failure, Serialized Stream, Non-Async Fallback & ~McpServer()
+// ============================================================================
+OOO_TEST(Issue155_AdversarialEdgeCases_PngNoiseFallbackCancelAndGpuMemory_Metal) {
+    ScopedTempDir155 tmp("adversarial");
+
+    // 1. EncodeRGBA8ToPngBytes across levels 0,1,2,6,9 on extreme odd dimensions AND 1080p incompressible noise
+    {
+        const std::pair<int, int> kEdgeDims[] = {
+            {1, 1}, {1, 128}, {1, 1080}, {1919, 1}, {129, 129}, {321, 181}, {1920, 1080}
+        };
+        const int kLevels[] = {0, 1, 2, 6, 9};
+        for (const auto& [w, h] : kEdgeDims) {
+            const size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+            std::vector<uint8_t> noise(nbytes);
+            uint64_t rng = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(w) << 16) ^ static_cast<uint64_t>(h);
+            for (size_t i = 0; i < nbytes; ++i) {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                noise[i] = static_cast<uint8_t>((rng * 0x2545F4914F6CDD1DULL) >> 56);
+            }
+            for (int lvl : kLevels) {
+                if (w == 1920 && h == 1080 && (lvl == 2 || lvl == 6 || lvl == 9)) continue; // keep test fast; test 0 & 1 at 1080p noise
+                std::vector<uint8_t> png1, png2;
+                CHECK(EncodeRGBA8ToPngBytes(noise.data(), w, h, png1, lvl));
+                CHECK(EncodeRGBA8ToPngBytes(noise.data(), w, h, png2, lvl));
+                // Bit-exact deterministic output across runs!
+                CHECK_EQ(png1.size(), png2.size());
+                CHECK_EQ(std::memcmp(png1.data(), png2.data(), png1.size()), 0);
+                int dw = 0, dh = 0;
+                std::vector<uint8_t> dec;
+                CHECK(DecodePngToRGBA8(png1.data(), png1.size(), dw, dh, dec));
+                CHECK_EQ(dw, w);
+                CHECK_EQ(dh, h);
+                CHECK_EQ(dec.size(), noise.size());
+                CHECK_EQ(std::memcmp(dec.data(), noise.data(), noise.size()), 0);
+            }
+        }
+    }
+
+    // 2. Malformed raw_framed integer-overflow header rejection (0x80000000 x 0x80000000 * 4 wraps to 0!)
+    {
+        const std::string bad_stream = (tmp.path / "overflow.oooraw").string();
+        FVioRawFramedHeader bad_hdr{};
+        bad_hdr.seq_index = 0u;
+        bad_hdr.width = 0x80000000u;
+        bad_hdr.height = 0x80000000u;
+        bad_hdr.frame_id = 1u;
+        bad_hdr.tick_id = 1u;
+        bad_hdr.crc32 = ComputeCrc32(nullptr, 0u);
+        uint8_t hbytes[kRawFramedHeaderBytes]{};
+        SerializeRawFramedHeader(bad_hdr, hbytes);
+        CHECK(WriteBytesToFile(bad_stream, hbytes, kRawFramedHeaderBytes));
+        std::vector<FVioRawFramedReadFrame> out_frames;
+        std::string rerr;
+        CHECK(!ReadRawFramedStreamFile(bad_stream, out_frames, &rerr));
+        CHECK(!rerr.empty());
+    }
+
+    // 3. Non-async fallback RHI (SupportsAsyncFrameCapture() == false via CUDA CPU fallback on macOS)
+#if defined(__APPLE__) && !defined(OOO_ENABLE_CUDA)
+    {
+        McpServer fb_srv;
+        McpServerConfig fcfg{};
+        fcfg.width = 64;
+        fcfg.height = 64;
+        fcfg.headless = true;
+        fcfg.require_initialize = false;
+        fcfg.rhi_backend = RHIBackendPreference::CUDA;
+        if (fb_srv.Initialize(fcfg) && fb_srv.GetRenderer() && fb_srv.GetRenderer()->Device() &&
+            !fb_srv.GetRenderer()->Device()->SupportsAsyncFrameCapture()) {
+            int fid = 0;
+            const std::string fb_dir = (tmp.path / "non_async_fb").string();
+            auto st = CallMcp155(fb_srv, fid, "capture_sequence",
+                                 "{\"action\":\"start\",\"format\":\"png\",\"max_staging_buffers\":2,\"max_encode_queue\":2,"
+                                 "\"worker_threads\":1,\"write_delay_ms\":8.0,\"width\":64,\"height\":64,"
+                                 "\"output_dir\":\"" + JsonEscapePath(fb_dir) + "\"}");
+            CHECK(st.IsValid());
+            bool async_sup = true;
+            CHECK(st->TryGetBoolField(TEXT("async_gpu_supported"), async_sup) && !async_sup);
+
+            const fs::path blocker = tmp.path / "fb_blocker";
+            { std::ofstream bf(blocker, std::ios::binary | std::ios::trunc); bf << "x"; }
+            for (int i = 0; i < 6; ++i) {
+                std::string a = "{\"action\":\"capture\",\"advance_ticks\":1";
+                if (i == 3) a += ",\"output_path\":\"" + JsonEscapePath((blocker / "bad.png").string()) + "\"";
+                a += "}";
+                CHECK(CallMcp155(fb_srv, fid, "capture_sequence", a).IsValid());
+            }
+            auto fin = CallMcp155(fb_srv, fid, "capture_sequence", R"({"action":"finish"})");
+            CHECK(fin.IsValid());
+            bool ok = true;
+            double bp = 0, peq = 0, comp = 0, fail = 0;
+            CHECK(fin->TryGetBoolField(TEXT("ok"), ok) && !ok);
+            CHECK(fin->TryGetNumberField(TEXT("backpressure_waits"), bp) && bp > 0.0);
+            CHECK(fin->TryGetNumberField(TEXT("peak_encode_queue_depth"), peq) && peq <= 2.0);
+            CHECK(fin->TryGetNumberField(TEXT("completed_frames"), comp) && static_cast<int>(comp) == 5);
+            CHECK(fin->TryGetNumberField(TEXT("failed_frames"), fail) && static_cast<int>(fail) == 1);
+            fb_srv.Shutdown();
+        }
+    }
+#endif
+
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Issue155_AdversarialEdgeCases_PngNoiseFallbackCancelAndGpuMemory_Metal");
+
+    ScopedCvarRestore155 cvar_guard;
+    McpServer srv;
+    McpServerConfig cfg{};
+    cfg.width = 1920;
+    cfg.height = 1080;
+    cfg.headless = true;
+    cfg.require_initialize = false;
+    cfg.rhi_backend = ooo_test::PlatformTestBackendPref();
+    CHECK(srv.Initialize(cfg));
+    CHECK(srv.GetRenderer() != nullptr && srv.GetRenderer()->Device() != nullptr);
+
+    int req_id = 0;
+    const std::string sphere_id = SetupIssue155SingleDrawSphereScene(srv, req_id);
+
+    // 4. GPU memory cleanup after 1080p capture_sequence Finish() AND Cancel() (zero staging ring leak!)
+    {
+        const std::string warm_p = (tmp.path / "gpu_warm.png").string();
+        CHECK(CallMcp155(srv, req_id, "render_frame_and_capture",
+                         "{\"width\":1920,\"height\":1080,\"output_path\":\"" + JsonEscapePath(warm_p) + "\"}").IsValid());
+        const uint64_t baseline_gpu_bytes = srv.GetRenderer()->Device()->AllocatedGpuBytes();
+
+        const std::string st_path = (tmp.path / "mem_check.oooraw").string();
+        CHECK(CallMcp155(srv, req_id, "capture_sequence",
+                         "{\"action\":\"start\",\"format\":\"raw_framed\",\"max_staging_buffers\":8,\"max_encode_queue\":4,"
+                         "\"worker_threads\":2,\"width\":1920,\"height\":1080,"
+                         "\"stream_path\":\"" + JsonEscapePath(st_path) + "\"}").IsValid());
+        for (int i = 0; i < 10; ++i) {
+            SetSphereMaterialForStep(srv, req_id, sphere_id, i);
+            CHECK(CallMcp155(srv, req_id, "capture_sequence", R"({"action":"capture","advance_ticks":1})").IsValid());
+        }
+        auto fin = CallMcp155(srv, req_id, "capture_sequence", R"({"action":"finish"})");
+        CHECK(fin.IsValid());
+        bool ok = false;
+        CHECK(fin->TryGetBoolField(TEXT("ok"), ok) && ok);
+        const uint64_t after_finish_gpu_bytes = srv.GetRenderer()->Device()->AllocatedGpuBytes();
+        CHECK_EQ(after_finish_gpu_bytes, baseline_gpu_bytes);
+
+        // 5. Atomic failed Start(): must NOT corrupt previous finished sequence_id / stream_path / frames!
+        FString prev_seq_id, prev_stream_path;
+        CHECK(fin->TryGetStringField(TEXT("sequence_id"), prev_seq_id));
+        CHECK(fin->TryGetStringField(TEXT("stream_path"), prev_stream_path));
+
+        const fs::path blocker = tmp.path / "start_fail_blocker";
+        { std::ofstream bf(blocker, std::ios::binary | std::ios::trunc); bf << "x"; }
+        bool is_err = false;
+        auto bad_start = CallMcp155(srv, req_id, "capture_sequence",
+                                    "{\"action\":\"start\",\"format\":\"raw_framed\","
+                                    "\"stream_path\":\"" + JsonEscapePath((blocker / "nope.oooraw").string()) + "\"}",
+                                    &is_err);
+        CHECK(is_err);
+        auto st_after = CallMcp155(srv, req_id, "capture_sequence", R"({"action":"status"})");
+        CHECK(st_after.IsValid());
+        FString cur_seq_id, cur_stream_path;
+        double cur_sub = 0;
+        CHECK(st_after->TryGetStringField(TEXT("sequence_id"), cur_seq_id));
+        CHECK(st_after->TryGetStringField(TEXT("stream_path"), cur_stream_path));
+        CHECK(st_after->TryGetNumberField(TEXT("submitted_frames"), cur_sub));
+        CHECK_EQ(cur_seq_id.Std(), prev_seq_id.Std());
+        CHECK_EQ(cur_stream_path.Std(), prev_stream_path.Std());
+        CHECK_EQ(static_cast<int>(cur_sub), 10);
+    }
+
+    // 6. Serialized stream_mode write_delay_ms + mid-flight Cancel() integrity + GPU memory release on Cancel()
+    {
+        const std::string sp = (tmp.path / "serial_stream.oooraw").string();
+        CHECK(CallMcp155(srv, req_id, "capture_sequence",
+                         "{\"action\":\"start\",\"format\":\"raw_framed\",\"max_staging_buffers\":4,\"max_encode_queue\":4,"
+                         "\"worker_threads\":4,\"write_delay_ms\":12.0,\"width\":320,\"height\":180,"
+                         "\"stream_path\":\"" + JsonEscapePath(sp) + "\"}").IsValid());
+        for (int i = 0; i < 6; ++i) {
+            SetSphereMaterialForStep(srv, req_id, sphere_id, i);
+            CHECK(CallMcp155(srv, req_id, "capture_sequence", R"({"action":"capture","advance_ticks":1})").IsValid());
+        }
+        auto fin = CallMcp155(srv, req_id, "capture_sequence", R"({"action":"finish"})");
+        CHECK(fin.IsValid());
+        bool ok = false;
+        double wall_ms = 0.0;
+        CHECK(fin->TryGetBoolField(TEXT("ok"), ok) && ok);
+        // 6 serialized 12ms writes must take >= ~60ms (not collapsed by 4x parallel workers!)
+        CHECK(fin->TryGetNumberField(TEXT("wall_elapsed_ms"), wall_ms) && wall_ms >= 55.0);
+
+        const uint64_t baseline_320_gpu_bytes = srv.GetRenderer()->Device()->AllocatedGpuBytes();
+
+        // Now cancel mid-flight on raw_framed and verify partial stream parses cleanly with exact completed count
+        const std::string sp_canc = (tmp.path / "cancel_stream.oooraw").string();
+        CHECK(CallMcp155(srv, req_id, "capture_sequence",
+                         "{\"action\":\"start\",\"format\":\"raw_framed\",\"max_staging_buffers\":3,\"max_encode_queue\":3,"
+                         "\"worker_threads\":2,\"write_delay_ms\":20.0,\"width\":320,\"height\":180,"
+                         "\"stream_path\":\"" + JsonEscapePath(sp_canc) + "\"}").IsValid());
+        for (int i = 0; i < 10; ++i) {
+            SetSphereMaterialForStep(srv, req_id, sphere_id, i);
+            CHECK(CallMcp155(srv, req_id, "capture_sequence", R"({"action":"capture","advance_ticks":1})").IsValid());
+        }
+        auto canc = CallMcp155(srv, req_id, "capture_sequence", R"({"action":"cancel"})");
+        CHECK(canc.IsValid());
+        double comp_c = 0.0, canc_c = 0.0;
+        CHECK(canc->TryGetNumberField(TEXT("completed_frames"), comp_c));
+        CHECK(canc->TryGetNumberField(TEXT("cancelled_frames"), canc_c) && canc_c > 0.0);
+        std::vector<FVioRawFramedReadFrame> parsed;
+        std::string perr;
+        CHECK(ReadRawFramedStreamFile(sp_canc, parsed, &perr));
+        CHECK_EQ(parsed.size(), static_cast<size_t>(comp_c));
+        for (size_t i = 0; i < parsed.size(); ++i) {
+            CHECK_EQ(parsed[i].header.seq_index, static_cast<uint32_t>(i));
+        }
+        CHECK_EQ(srv.GetRenderer()->Device()->AllocatedGpuBytes(), baseline_320_gpu_bytes);
+    }
+
+    // 7. Single-frame raw_framed + return_base64=true + dimension upper-bound rejection + min-bounds (1/1/1)
+    {
+        const std::string single_rf = (tmp.path / "single_rf.oooraw").string();
+        bool has_img = false;
+        auto rr = CallMcp155(srv, req_id, "render_frame_and_capture",
+                             "{\"width\":321,\"height\":181,\"format\":\"raw_framed\",\"return_base64\":true,"
+                             "\"output_path\":\"" + JsonEscapePath(single_rf) + "\"}",
+                             nullptr, &has_img);
+        CHECK(rr.IsValid());
+        CHECK(has_img);
+        std::vector<FVioRawFramedReadFrame> rf;
+        std::string rerr;
+        CHECK(ReadRawFramedStreamFile(single_rf, rf, &rerr) && rf.size() == 1u);
+        CHECK_EQ(rf[0].header.width, 321u);
+        CHECK_EQ(rf[0].header.height, 181u);
+
+        bool dim_err = false;
+        auto bad_dim = CallMcp155(srv, req_id, "render_frame_and_capture",
+                                  R"({"width":50000,"height":50000})", &dim_err);
+        CHECK(dim_err);
+        CHECK(bad_dim.IsValid());
+
+        const std::string min_dir = (tmp.path / "min_1_1_1").string();
+        CHECK(CallMcp155(srv, req_id, "capture_sequence",
+                         "{\"action\":\"start\",\"format\":\"png\",\"max_staging_buffers\":1,\"max_encode_queue\":1,"
+                         "\"worker_threads\":1,\"write_delay_ms\":5.0,\"output_dir\":\"" + JsonEscapePath(min_dir) + "\"}").IsValid());
+        const std::pair<int, int> kMinRes[] = {{321, 181}, {640, 360}, {17, 13}, {1, 1}};
+        for (const auto& [mw, mh] : kMinRes) {
+            auto c = CallMcp155(srv, req_id, "capture_sequence",
+                                "{\"action\":\"capture\",\"width\":" + std::to_string(mw) + ",\"height\":" + std::to_string(mh) + "}");
+            CHECK(c.IsValid());
+        }
+        auto fin_min = CallMcp155(srv, req_id, "capture_sequence", R"({"action":"finish"})");
+        CHECK(fin_min.IsValid());
+        bool ok_min = false;
+        double pstg = 0, peq = 0;
+        CHECK(fin_min->TryGetBoolField(TEXT("ok"), ok_min) && ok_min);
+        CHECK(fin_min->TryGetNumberField(TEXT("peak_staging_in_flight"), pstg) && pstg <= 1.0);
+        CHECK(fin_min->TryGetNumberField(TEXT("peak_encode_queue_depth"), peq) && peq <= 1.0);
+    }
+
+    srv.Shutdown();
+
+    // 8. ~McpServer() destructor safety WITHOUT explicit Shutdown() while a slow capture_sequence is actively running!
+    {
+        McpServer dtor_srv;
+        McpServerConfig dcfg{};
+        dcfg.width = 320;
+        dcfg.height = 180;
+        dcfg.headless = true;
+        dcfg.require_initialize = false;
+        dcfg.rhi_backend = ooo_test::PlatformTestBackendPref();
+        CHECK(dtor_srv.Initialize(dcfg));
+        int did = 0;
+        const std::string ddir = (tmp.path / "dtor_slow").string();
+        CHECK(CallMcp155(dtor_srv, did, "capture_sequence",
+                         "{\"action\":\"start\",\"format\":\"png\",\"max_staging_buffers\":3,\"max_encode_queue\":3,"
+                         "\"worker_threads\":2,\"write_delay_ms\":40.0,\"output_dir\":\"" + JsonEscapePath(ddir) + "\"}").IsValid());
+        for (int i = 0; i < 8; ++i) {
+            CHECK(CallMcp155(dtor_srv, did, "capture_sequence", R"({"action":"capture","advance_ticks":1})").IsValid());
+        }
+        // Intentionally drop out of scope without calling finish/cancel/Shutdown!
+    }
 }

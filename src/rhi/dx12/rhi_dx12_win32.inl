@@ -5687,6 +5687,7 @@ public:
                         cmd_list_->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
                         cap_slot.width = width_;
                         cap_slot.height = height_;
+                        cap_slot.copy_bytes = total_bytes;
                         cap_slot.footprint = fp;
                         cap_slot.armed = false;
                         cap_slot.failed = false;
@@ -8068,7 +8069,8 @@ public:
             }
 
             const double tr0 = FPlatformTime::Seconds();
-            D3D12_RANGE read_range{0u, static_cast<SIZE_T>(s.buf_bytes)};
+            const UINT64 map_bytes = (s.copy_bytes > 0u && s.copy_bytes <= s.buf_bytes) ? s.copy_bytes : s.buf_bytes;
+            D3D12_RANGE read_range{0u, static_cast<SIZE_T>(map_bytes)};
             uint8_t* mapped = nullptr;
             if (FAILED(s.staging_buf->Map(0u, &read_range, reinterpret_cast<void**>(&mapped))) || !mapped) {
                 releaseSlot();
@@ -11677,6 +11679,7 @@ PSOut aux_skin_ps(VSOut i) {
         int height = 0;
         UINT64 fence_val = 0u;
         UINT64 buf_bytes = 0u;
+        UINT64 copy_bytes = 0u;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         ComPtr<ID3D12Resource> staging_buf;
     };

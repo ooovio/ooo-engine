@@ -1627,12 +1627,6 @@ public:
                         const std::vector<GpuDecalItem>& decals,
                         const std::vector<GpuHudQuad>& hud_quads,
                         void* drawable_layer) override {
-        struct ArmedCaptureFailGuardVk {
-            VulkanRHIDevice* dev;
-            ~ArmedCaptureFailGuardVk() {
-                if (dev) dev->FailArmedAsyncCaptureIfPending();
-            }
-        } armed_capture_guard{this};
         if (!skin_dispatches.empty()) {
             for (int i = 0; i < 3; ++i) csm_valid_[i] = false;
             for (int i = 0; i < 4; ++i) pt_shadow_valid_[i] = false;
@@ -1742,6 +1736,12 @@ public:
                              const std::vector<GpuHudQuad>& hud_quads,
                              void* drawable_layer) {
         (void)hud_quads; (void)drawable_layer;
+        struct ArmedCaptureFailGuardVk {
+            VulkanRHIDevice* dev;
+            ~ArmedCaptureFailGuardVk() {
+                if (dev) dev->FailArmedAsyncCaptureIfPending();
+            }
+        } armed_capture_guard{this};
         if (!initialized_) return false;
         const double t0 = FPlatformTime::Seconds();
         last_pass_timings_.clear();
@@ -4014,9 +4014,13 @@ public:
                     endTsPass(ts_mock_pbr);
                 }
 
-                // Copy offscreen RGBA8 target into host-visible readback staging buffer lazily (skip on uncapped benchmarks!)
-                const bool need_inline_rb = vk_.from_custom_test || (frame_counter_ == 1u) ||
-                                            (draws.size() <= 64u) || capture_readback_active_;
+                // Copy offscreen RGBA8 target into host-visible readback staging buffer lazily (skip on uncapped benchmarks
+                // and when an async capture staging slot is already armed for this command buffer!)
+                const bool async_cap_armed = (armed_capture_slot_idx_ >= 0 &&
+                                              armed_capture_slot_idx_ < static_cast<int>(async_capture_slots_.size()));
+                const bool need_inline_rb = vk_.from_custom_test ||
+                                            (!async_cap_armed &&
+                                             ((frame_counter_ == 1u) || (draws.size() <= 64u) || capture_readback_active_));
                 if (need_inline_rb && vk_.fn.vkCmdCopyImageToBuffer &&
                     offscreen_color_.image != VIO_VK_NULL_HANDLE &&
                     readback_buf_.buffer != VIO_VK_NULL_HANDLE) {

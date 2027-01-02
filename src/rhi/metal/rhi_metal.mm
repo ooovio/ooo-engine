@@ -10211,7 +10211,11 @@ public:
                     [blit endEncoding];
                     [rbCb commit];
                     [rbCb waitUntilCompleted];
-                    last_submitted_cb_ = nil;
+                    // Keep last_submitted_cb_ intact if its completion handler hasn't published completed_frame_seq_ yet
+                    // so EnsureLatestSynced() / EnsureFrame0Synced() never miss in-flight stats/timings.
+                    if (completed_frame_seq_.load(std::memory_order_acquire) >= submitted_frame_seq_) {
+                        last_submitted_cb_ = nil;
+                    }
                     out_wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
                     if (rbCb.status != MTLCommandBufferStatusCompleted) return false;
 
@@ -10227,7 +10231,9 @@ public:
             const double tw0 = FPlatformTime::Seconds();
             if (last_submitted_cb_) {
                 [last_submitted_cb_ waitUntilCompleted];
-                last_submitted_cb_ = nil;
+                if (completed_frame_seq_.load(std::memory_order_acquire) >= submitted_frame_seq_) {
+                    last_submitted_cb_ = nil;
+                }
             }
             out_wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
 

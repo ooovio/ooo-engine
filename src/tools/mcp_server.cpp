@@ -1919,6 +1919,9 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         const double t_total0 = FPlatformTime::Seconds();
         int w = static_cast<int>(GetNum(args, "width", config_.width));
         int h = static_cast<int>(GetNum(args, "height", config_.height));
+        if (w > 16384 || h > 16384) {
+            return fail("Requested capture dimensions exceed maximum supported texture size (16384x16384)");
+        }
         if (w > 0 && h > 0 && (w != renderer_->Width() || h != renderer_->Height())) {
             renderer_->Resize(w, h);
         }
@@ -8359,6 +8362,9 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
             cfg.worker_threads = static_cast<uint32_t>(std::clamp(static_cast<int>(GetNum(args, "worker_threads", 2.0)), 1, 8));
             cfg.default_width = static_cast<int>(GetNum(args, "width", 0.0));
             cfg.default_height = static_cast<int>(GetNum(args, "height", 0.0));
+            if (cfg.default_width > 16384 || cfg.default_height > 16384) {
+                return fail("Requested capture_sequence dimensions exceed maximum supported texture size (16384x16384)");
+            }
             cfg.write_delay_ms = std::max(0.0, GetNum(args, "write_delay_ms", 0.0));
 
             std::string start_err;
@@ -8394,6 +8400,9 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
             req.output_path = GetStr(args, "output_path", "");
             req.width = static_cast<int>(GetNum(args, "width", 0.0));
             req.height = static_cast<int>(GetNum(args, "height", 0.0));
+            if (req.width > 16384 || req.height > 16384) {
+                return fail("Requested capture frame dimensions exceed maximum supported texture size (16384x16384)");
+            }
             FVioCaptureStepResult step{};
             if (!capture_sequence_.CaptureFrame(renderer_.get(), world_, hud_,
                                                 window_ ? window_->GetNativeHandle() : nullptr,

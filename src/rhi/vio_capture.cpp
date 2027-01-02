@@ -182,11 +182,15 @@ bool EncodeRGBA8ToPngBytes(const uint8_t* rgba8,
                            int compression_level) {
     out_png.clear();
     if (!rgba8 || width <= 0 || height <= 0) return false;
+    if (static_cast<uint64_t>(width) > 0x1FFFFFFFULL) return false;
     const int level = std::clamp(compression_level, 0, 9);
 
-    const size_t row_bytes = static_cast<size_t>(width) * 4u;
-    const size_t scanline_bytes = row_bytes + 1u;
-    const size_t raw_total = scanline_bytes * static_cast<size_t>(height);
+    const uint64_t row_bytes64 = static_cast<uint64_t>(width) * 4ULL;
+    const uint64_t scanline_bytes64 = row_bytes64 + 1ULL;
+    if (static_cast<uint64_t>(height) > 0x7FFFFFFFULL / scanline_bytes64) return false;
+    const size_t row_bytes = static_cast<size_t>(row_bytes64);
+    const size_t scanline_bytes = static_cast<size_t>(scanline_bytes64);
+    const size_t raw_total = static_cast<size_t>(scanline_bytes64 * static_cast<uint64_t>(height));
 
     // 1. PNG Signature (RFC 2083) + IHDR chunk (8-bit RGBA color_type=6)
     static const uint8_t kSig[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
@@ -275,6 +279,7 @@ bool EncodeRGBA8ToPngBytes(const uint8_t* rgba8,
                         if (flush == Z_FINISH) {
                             if (ret == Z_STREAM_END) break;
                             if (ret != Z_OK && ret != Z_BUF_ERROR) { ok = false; break; }
+                            if (ret == Z_BUF_ERROR && zs.avail_out > 0u) { ok = false; break; }
                         } else if (flush == Z_FULL_FLUSH) {
                             if (ret != Z_OK && ret != Z_BUF_ERROR) { ok = false; break; }
                             if (zs.avail_in == 0u && zs.avail_out > 0u) break;
@@ -596,6 +601,10 @@ bool ReadRawFramedStreamFile(const std::string& stream_path,
             if (out_error) *out_error = "Invalid zero frame dimensions in raw_framed header";
             return false;
         }
+        if (rf.header.width > 65536u || rf.header.height > 65536u) {
+            if (out_error) *out_error = "Frame dimensions exceed safety limit";
+            return false;
+        }
         const uint64_t payload_bytes = static_cast<uint64_t>(rf.header.width) *
                                        static_cast<uint64_t>(rf.header.height) * 4ULL;
         if (payload_bytes > (2ULL << 30)) {
@@ -660,31 +669,33 @@ bool FVioCaptureSequenceManager::Start(IRHIDevice* device,
     // Ensure any previous worker pool is completely torn down
     JoinWorkersAndCloseStream();
 
-    device_ = device;
-    sequence_id_ = Uuid7::New();
-    config_ = cfg;
-    config_.compression_level = std::clamp(cfg.compression_level, 0, 9);
-    config_.max_staging_buffers = std::clamp<uint32_t>(cfg.max_staging_buffers, 1u, 16u);
-    config_.max_encode_queue = std::clamp<uint32_t>(cfg.max_encode_queue, 1u, 32u);
-    config_.worker_threads = std::clamp<uint32_t>(cfg.worker_threads, 1u, 8u);
-    config_.write_delay_ms = std::max(0.0, cfg.write_delay_ms);
+    // Validate and prepare destination resources into locals BEFORE mutating state (atomic Start on failure)
+    const Uuid7 new_seq_id = Uuid7::New();
+    FVioCaptureSequenceConfig new_cfg = cfg;
+    new_cfg.compression_level = std::clamp(cfg.compression_level, 0, 9);
+    new_cfg.max_staging_buffers = std::clamp<uint32_t>(cfg.max_staging_buffers, 1u, 16u);
+    new_cfg.max_encode_queue = std::clamp<uint32_t>(cfg.max_encode_queue, 1u, 32u);
+    new_cfg.worker_threads = std::clamp<uint32_t>(cfg.worker_threads, 1u, 8u);
+    new_cfg.write_delay_ms = std::max(0.0, cfg.write_delay_ms);
 
     std::error_code ec;
-    fallback_temp_dir_ = (fs::temp_directory_path(ec) / ("ooo_capture_" + sequence_id_.ToString())).string();
+    const std::string new_fallback_temp_dir =
+        (fs::temp_directory_path(ec) / ("ooo_capture_" + new_seq_id.ToString())).string();
 
-    stream_mode_ = (config_.format == EVioCaptureFormat::RawFramed) ||
-                   (config_.format == EVioCaptureFormat::RawRgba8 && !config_.stream_path.empty());
+    const bool new_stream_mode = (new_cfg.format == EVioCaptureFormat::RawFramed) ||
+                                 (new_cfg.format == EVioCaptureFormat::RawRgba8 && !new_cfg.stream_path.empty());
 
-    if (config_.format == EVioCaptureFormat::RawFramed && config_.stream_path.empty()) {
-        if (!config_.output_dir.empty()) {
-            config_.stream_path = (fs::path(config_.output_dir) / "capture_stream.oooraw").string();
+    if (new_cfg.format == EVioCaptureFormat::RawFramed && new_cfg.stream_path.empty()) {
+        if (!new_cfg.output_dir.empty()) {
+            new_cfg.stream_path = (fs::path(new_cfg.output_dir) / "capture_stream.oooraw").string();
         } else {
-            config_.stream_path = (fs::path(fallback_temp_dir_) / "capture_stream.oooraw").string();
+            new_cfg.stream_path = (fs::path(new_fallback_temp_dir) / "capture_stream.oooraw").string();
         }
     }
 
-    if (stream_mode_) {
-        fs::path sp(config_.stream_path);
+    std::ofstream new_stream_file;
+    if (new_stream_mode) {
+        fs::path sp(new_cfg.stream_path);
         if (sp.has_parent_path()) {
             fs::create_directories(sp.parent_path(), ec);
             if (ec) {
@@ -692,18 +703,25 @@ bool FVioCaptureSequenceManager::Start(IRHIDevice* device,
                 return false;
             }
         }
-        stream_file_.open(sp, std::ios::binary | std::ios::trunc);
-        if (!stream_file_) {
-            if (out_error) *out_error = "Failed to open capture stream file: " + config_.stream_path;
+        new_stream_file.open(sp, std::ios::binary | std::ios::trunc);
+        if (!new_stream_file) {
+            if (out_error) *out_error = "Failed to open capture stream file: " + new_cfg.stream_path;
             return false;
         }
-    } else if (!config_.output_dir.empty()) {
-        fs::create_directories(fs::path(config_.output_dir), ec);
+    } else if (!new_cfg.output_dir.empty()) {
+        fs::create_directories(fs::path(new_cfg.output_dir), ec);
         if (ec) {
             if (out_error) *out_error = "Failed to create capture output_dir: " + ec.message();
             return false;
         }
     }
+
+    device_ = device;
+    sequence_id_ = new_seq_id;
+    config_ = std::move(new_cfg);
+    fallback_temp_dir_ = new_fallback_temp_dir;
+    stream_mode_ = new_stream_mode;
+    stream_file_ = std::move(new_stream_file);
 
     gpu_in_flight_.clear();
     peak_staging_in_flight_ = 0u;
@@ -1080,20 +1098,9 @@ void FVioCaptureSequenceManager::WorkerLoop() {
             }
         }
 
-        // 2. Write stage (strictly ordered for single-stream mode; concurrent per-frame files otherwise)
-        const double tw0 = FPlatformTime::Seconds();
-        if (config_.write_delay_ms > 0.0) {
-            std::unique_lock<std::mutex> lk(mtx_);
-            cv_cancel_.wait_for(lk,
-                                std::chrono::duration<double, std::milli>(config_.write_delay_ms),
-                                [&]() { return cancel_requested_; });
-            if (cancel_requested_) was_cancelled = true;
-        } else {
-            std::lock_guard<std::mutex> lk(mtx_);
-            if (cancel_requested_) was_cancelled = true;
-        }
-
-        if (!was_cancelled && stream_mode_) {
+        // 2. Write stage (strictly ordered for single-stream mode without holding mtx_ during disk I/O;
+        //    concurrent per-frame files otherwise)
+        if (stream_mode_) {
             std::unique_lock<std::mutex> lk(mtx_);
             cv_stream_order_.wait(lk, [&]() {
                 return next_stream_write_seq_ == job.seq_index || cancel_requested_;
@@ -1101,7 +1108,17 @@ void FVioCaptureSequenceManager::WorkerLoop() {
             if (cancel_requested_) {
                 was_cancelled = true;
             } else {
-                if (ok) {
+                const double tw0 = FPlatformTime::Seconds();
+                if (config_.write_delay_ms > 0.0) {
+                    cv_cancel_.wait_for(lk,
+                                        std::chrono::duration<double, std::milli>(config_.write_delay_ms),
+                                        [&]() { return cancel_requested_; });
+                    if (cancel_requested_) was_cancelled = true;
+                }
+                // Release mtx_ across blocking disk write: next_stream_write_seq_ == job.seq_index
+                // guarantees exclusive ownership of stream_file_ until we advance next_stream_write_seq_.
+                lk.unlock();
+                if (!was_cancelled && ok) {
                     if (!stream_file_.is_open() || !stream_file_.good()) {
                         ok = false;
                         err = "Capture stream file is not writable";
@@ -1128,27 +1145,42 @@ void FVioCaptureSequenceManager::WorkerLoop() {
                         }
                     }
                 }
+                write_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+                lk.lock();
                 ++next_stream_write_seq_;
                 lk.unlock();
                 cv_stream_order_.notify_all();
             }
-        } else if (!was_cancelled && ok) {
-            if (config_.format == EVioCaptureFormat::Png) {
-                if (WriteBytesToFile(job.output_path, encoded_png.data(), encoded_png.size(), &err)) {
-                    bytes_written = static_cast<uint64_t>(encoded_png.size());
-                } else {
-                    ok = false;
-                }
+        } else {
+            const double tw0 = FPlatformTime::Seconds();
+            if (config_.write_delay_ms > 0.0) {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_cancel_.wait_for(lk,
+                                    std::chrono::duration<double, std::milli>(config_.write_delay_ms),
+                                    [&]() { return cancel_requested_; });
+                if (cancel_requested_) was_cancelled = true;
             } else {
-                // Per-frame raw_rgba8 file
-                if (WriteBytesToFile(job.output_path, job.rgba8.data(), job.rgba8.size(), &err)) {
-                    bytes_written = static_cast<uint64_t>(job.rgba8.size());
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (cancel_requested_) was_cancelled = true;
+            }
+            if (!was_cancelled && ok) {
+                if (config_.format == EVioCaptureFormat::Png) {
+                    if (WriteBytesToFile(job.output_path, encoded_png.data(), encoded_png.size(), &err)) {
+                        bytes_written = static_cast<uint64_t>(encoded_png.size());
+                    } else {
+                        ok = false;
+                    }
                 } else {
-                    ok = false;
+                    // Per-frame raw_rgba8 file
+                    if (WriteBytesToFile(job.output_path, job.rgba8.data(), job.rgba8.size(), &err)) {
+                        bytes_written = static_cast<uint64_t>(job.rgba8.size());
+                    } else {
+                        ok = false;
+                    }
                 }
             }
+            write_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
         }
-        write_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
 
         // Release large pixel buffers immediately before notifying cv_not_full_
         job.rgba8.clear();
@@ -1185,15 +1217,18 @@ void FVioCaptureSequenceManager::WorkerLoop() {
     }
 }
 
-void FVioCaptureSequenceManager::JoinWorkersAndCloseStream() {
+bool FVioCaptureSequenceManager::JoinWorkersAndCloseStream() {
     for (auto& t : workers_) {
         if (t.joinable()) t.join();
     }
     workers_.clear();
+    bool flush_ok = true;
     if (stream_file_.is_open()) {
         stream_file_.flush();
+        flush_ok = stream_file_.good();
         stream_file_.close();
     }
+    return flush_ok;
 }
 
 bool FVioCaptureSequenceManager::PollStatus(FVioCaptureSequenceSummary& out_summary) {
@@ -1223,7 +1258,22 @@ bool FVioCaptureSequenceManager::Finish(FVioCaptureSequenceSummary& out_summary)
         finish_requested_ = true;
     }
     cv_not_empty_.notify_all();
-    JoinWorkersAndCloseStream();
+    const bool stream_flush_ok = JoinWorkersAndCloseStream();
+    if (!stream_flush_ok) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto it = frames_.rbegin(); it != frames_.rend(); ++it) {
+            if (it->status == EVioCaptureFrameStatus::Completed) {
+                it->status = EVioCaptureFrameStatus::Failed;
+                it->error = "Failed flushing capture stream file: " + config_.stream_path;
+                break;
+            }
+        }
+    }
+
+    // Release GPU staging ring allocations so VRAM returns cleanly to baseline after Finish()
+    if (device_) {
+        device_->DiscardAllAsyncFrameCaptures();
+    }
 
     end_time_s_ = FPlatformTime::Seconds();
     active_ = false;
@@ -1260,7 +1310,7 @@ bool FVioCaptureSequenceManager::Cancel(FVioCaptureSequenceSummary& out_summary)
 
     JoinWorkersAndCloseStream();
 
-    // Discard all remaining GPU staging slots cleanly on the render thread
+    // Discard all remaining GPU staging slots and release staging ring buffers cleanly on the render thread
     while (!gpu_in_flight_.empty()) {
         const PendingGpuSlot slot = gpu_in_flight_.front();
         gpu_in_flight_.pop_front();
@@ -1272,6 +1322,9 @@ bool FVioCaptureSequenceManager::Cancel(FVioCaptureSequenceSummary& out_summary)
             frames_[slot.seq_index].status = EVioCaptureFrameStatus::Cancelled;
             frames_[slot.seq_index].error = "cancelled";
         }
+    }
+    if (device_) {
+        device_->DiscardAllAsyncFrameCaptures();
     }
 
     {

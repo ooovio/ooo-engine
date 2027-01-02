@@ -930,12 +930,20 @@ def bench_ooo_uncapped(work_dir: Path, ooo: Path, rhi: str, jsonl_path: Path,
 
     startup_s = round(max(0.1, (first_frame_ts_ms / 1000.0) - t0_epoch), 2) if first_frame_ts_ms else 0.0
     body = frames[2:] if len(frames) > 4 else frames[1:]
-    frame_ms = [
-        (float(f["render_ms"]) + float(f.get("cpu_ms", 0.0)))
-        if "render_ms" in f
-        else float(f.get("frame_ms", f.get("total_ms", 0.0)))
-        for f in body
-    ]
+    # Prefer actual wall-clock frame interval (dt_s * 1000) so multi-frame pipelining or
+    # post-RenderWorld waits cannot deflate reported frame_ms / inflate FPS (#159).
+    frame_ms = []
+    for f in body:
+        dt_ms = float(f.get("dt_s", 0.0)) * 1000.0
+        rec_ms = (
+            (float(f["render_ms"]) + float(f.get("cpu_ms", 0.0)))
+            if "render_ms" in f
+            else float(f.get("frame_ms", f.get("total_ms", 0.0)))
+        )
+        if 0.05 < dt_ms < 5000.0:
+            frame_ms.append(max(dt_ms, rec_ms))
+        else:
+            frame_ms.append(rec_ms)
     gpu_ms = [float(f.get("gpu_ms", 0.0)) for f in body if float(f.get("gpu_ms", 0.0)) > 0]
     cpu_ms = [float(f.get("cpu_ms", f.get("cpu_tick_ms", 0.0))) for f in body]
     draws = [float(f.get("draws", f.get("draw_calls", 0))) for f in body]

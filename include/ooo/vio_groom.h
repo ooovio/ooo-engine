@@ -7,9 +7,15 @@
 #include <functional>
 #include <vector>
 
+enum class EVioGroomRadiusSpace : uint8_t {
+    LocalSpace = 0, // root_radius / tip_radius are in component-local cm (scales with component transform)
+    WorldSpace = 1, // root_radius / tip_radius are in constant world-space cm
+};
+
 struct FVioHairStrand {
     std::vector<FVector3f> points;
     std::vector<FVector3f> prev_points;
+    // Cross-section radii interpreted in UVioGroomComponent::RadiusSpace (default LocalSpace, cm).
     float root_radius = 0.35f;
     float tip_radius = 0.08f;
     FLinearColor root_color = FLinearColor(0.08f, 0.05f, 0.03f, 1.0f);
@@ -42,6 +48,7 @@ public:
     float Damping = 0.96f;
     float Stiffness = 0.22f;
     int ConstraintIterations = 3;
+    EVioGroomRadiusSpace RadiusSpace = EVioGroomRadiusSpace::LocalSpace;
     uint64 GeometryRevision = 0;
     bool bSimulateInWorldTick = true;
     uint64_t CpuStateRevision = 1;
@@ -63,6 +70,17 @@ public:
 
     void SetGroomAsset(UVioGroomAsset* InAsset);
     UVioGroomAsset* GetGroomAsset() const { return GroomAsset; }
+    void SetRadiusSpace(EVioGroomRadiusSpace InRadiusSpace) {
+        if (RadiusSpace == InRadiusSpace) return;
+        RadiusSpace = InRadiusSpace;
+        if (bGpuStatePendingSync) {
+            bBoundsValid = false;
+        } else {
+            UpdateBounds();
+        }
+        MarkRenderStateDirty();
+    }
+    bool AreBoundsStaleForRadiusSpace() const { return LastBoundsRadiusSpace_ != RadiusSpace; }
     const std::vector<FVioHairStrand>& GetSimulatedStrands() const {
         SyncFromGpuIfNeeded();
         return SimStrands;
@@ -93,5 +111,7 @@ private:
     std::vector<std::vector<float>> RestSegmentLengths_;
     FBox RestRootLocalBox_;
     float MaxStrandLengthCm_ = 0.0f;
+    float MaxStrandRadiusCm_ = 0.0f;
+    EVioGroomRadiusSpace LastBoundsRadiusSpace_ = EVioGroomRadiusSpace::LocalSpace;
     float SimTime_ = 0.0f;
 };

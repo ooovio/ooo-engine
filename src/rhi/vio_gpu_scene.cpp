@@ -1,6 +1,8 @@
 #include "ooo/vio_gpu_scene.h"
 #include "ooo/rhi.h"
+#include "ooo/vio_groom.h"
 #include "ooo/vio_mass_ecs.h"
+#include "ooo/vio_sim_ext.h"
 
 #include "ue/Components/StaticMeshComponent.h"
 #include "ue/Engine/World.h"
@@ -540,7 +542,10 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
         }
 
         const FTransform world_xf = pc->GetComponentTransform();
-        if (!pc->bBoundsValid) {
+        const auto* groom_pc = (pc->PrimitiveKind == EPrimitiveKind::Groom) ? Cast<UVioGroomComponent>(pc) : nullptr;
+        const auto* cloth_pc = (pc->PrimitiveKind == EPrimitiveKind::ProceduralMesh) ? Cast<UVioClothComponent>(pc) : nullptr;
+        const bool pending_gpu_sim = (groom_pc && groom_pc->bGpuStatePendingSync) || (cloth_pc && cloth_pc->bGpuStatePendingSync);
+        if (!pending_gpu_sim && (!pc->bBoundsValid || (groom_pc && groom_pc->AreBoundsStaleForRadiusSpace()))) {
             pc->UpdateBounds();
         }
 
@@ -548,7 +553,23 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
         float by = static_cast<float>(world_xf.Translation.Y);
         float bz = static_cast<float>(world_xf.Translation.Z);
         float br = ComputeFallbackRadius(world_xf);
-        if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0) {
+        if (groom_pc && groom_pc->bGpuStatePendingSync) {
+            const FBoxSphereBounds cb = groom_pc->GetConservativeBoundsNoGpuSync();
+            if (cb.SphereRadius > 0.0) {
+                bx = static_cast<float>(cb.Origin.X);
+                by = static_cast<float>(cb.Origin.Y);
+                bz = static_cast<float>(cb.Origin.Z);
+                br = static_cast<float>(cb.SphereRadius);
+            }
+        } else if (cloth_pc && cloth_pc->bGpuStatePendingSync) {
+            const FBoxSphereBounds cb = cloth_pc->GetConservativeBoundsNoGpuSync();
+            if (cb.SphereRadius > 0.0) {
+                bx = static_cast<float>(cb.Origin.X);
+                by = static_cast<float>(cb.Origin.Y);
+                bz = static_cast<float>(cb.Origin.Z);
+                br = static_cast<float>(cb.SphereRadius);
+            }
+        } else if (pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0) {
             bx = static_cast<float>(pc->Bounds.Origin.X);
             by = static_cast<float>(pc->Bounds.Origin.Y);
             bz = static_cast<float>(pc->Bounds.Origin.Z);

@@ -3100,7 +3100,7 @@ static inline float4 EvaluateVioGiCompositeCore(
     // Hardware Ray Tracing (Metal 3 TLAS inline RayQuery): decoupled linear multi-bounce diffuse GI + physical Fresnel specular
     if (rt_on) {
         if (rt_decoupled) {
-            if ((flags & 512u) != 0u) {
+            if (((flags & 512u) != 0u) || ((flags & 1048576u) != 0u)) {
                 float3 rt_gi_rad = max(rt_tex.sample(linear_samp, uv).rgb, float3(0.0f));
                 // Strictly physical linear multi-bounce GI + energy-conserving rough-dielectric local specular (#93):
                 // - Conductors have ZERO Lambertian diffuse bounce: only rough conductors (rough >= 0.35) receive
@@ -3141,7 +3141,7 @@ static inline float4 EvaluateVioGiCompositeCore(
             }
         } else {
             float3 legacy_recv = is_conductor ? rt_recv : mix(diel_fresnel, rt_recv, clamp(rough * 0.85f, 0.15f, 0.90f));
-            float rt_scale = ((flags & 512u) != 0u)
+            float rt_scale = (((flags & 512u) != 0u) || ((flags & 1048576u) != 0u))
                 ? (0.46f * mix(0.55f, 1.0f, ao) * mix(0.55f, 1.0f, sky_occ_rt))
                 : clamp((1.0f - rough) * 0.42f, 0.04f, 0.36f);
             col += max(rt_legacy.rgb, float3(0.0f)) * legacy_recv * rt_scale;
@@ -4852,6 +4852,18 @@ struct GpuRtDiagCounters {
 };
 #endif
 
+static inline float RtLuminance(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+static inline float3 FireflySoftClamp(float3 rgb, float knee, float cap) {
+    float l = RtLuminance(rgb);
+    if (l <= knee) return rgb;
+    float span = max(cap - knee, 1e-3f);
+    float mapped = knee + span * (1.0f - exp(-(l - knee) / span));
+    return rgb * (mapped / max(l, 1e-5f));
+}
+
 kernel void rt_shadows_reflections_gi_kernel(
     constant GpuFrameConstants& frame                          [[buffer(0)]],
     raytracing::instance_acceleration_structure tlas           [[buffer(1)]],
@@ -4910,20 +4922,55 @@ kernel void rt_shadows_reflections_gi_kernel(
         float u2 = RtHash12(float2(gid) + float2(5.31f, 19.83f));
         float u3 = RtHash12(float2(gid) + float2(29.11f, 3.43f));
         float u4 = RtHash12(float2(gid) + float2(11.47f, 41.29f));
+        const bool preserve_low_gi = ((uint(frame.jitter_params.w) & 1048576u) != 0u);
 
         float vis_long = 1.0f;
+        float3 low_gi_col = float3(0.0f);
         {
             raytracing::ray sray;
             sray.origin = P + N * 2.0f;
             sray.direction = CosineSampleHemisphereMsl(N, u1, u2);
             sray.min_distance = 1.5f;
             sray.max_distance = 3500.0f;
-            isect.accept_any_intersection(true);
+            isect.accept_any_intersection(!preserve_low_gi);
             auto hit = isect.intersect(sray, tlas);
 #ifdef OOO_RT_DIAG_COUNTERS
             d_sky += 1u;
 #endif
-            if (hit.type == raytracing::intersection_type::triangle) vis_long = 0.0f;
+            if (hit.type == raytracing::intersection_type::triangle) {
+                vis_long = 0.0f;
+                if (preserve_low_gi) {
+                    float3 hp = sray.origin + sray.direction * hit.distance;
+                    float4 hclip = frame.view_proj * float4(hp, 1.0f);
+                    float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
+                    float hit_ndc_z = hclip.z / max(abs(hclip.w), 1e-4f);
+                    bool used_screen = false;
+                    if (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f) {
+                        float scene_d = depth_tex.sample(nearest_samp, huv);
+                        if (abs(hit_ndc_z - scene_d) < 0.010f) {
+                            low_gi_col = min(hdr_tex.sample(nearest_samp, huv).rgb, float3(3.0f));
+                            used_screen = true;
+                        }
+                    }
+                    if (!used_screen) {
+                        float3 L = normalize(frame.sun_dir.xyz);
+                        float sun_elev = clamp(L.z, 0.0f, 1.0f);
+                        float3 sun_trans = frame.sun_color.rgb * exp(-float3(0.022f, 0.115f, 0.340f) / max(sun_elev, 0.22f));
+                        float sky_s = max(frame.sun_color.w, 0.0f) * 0.38f;
+                        float3 sky_atmo = frame.sky_color.rgb * mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
+                        low_gi_col = float3(0.55f) * (sun_trans * (frame.sun_dir.w * (0.18f * sun_elev + 0.03f * sun_elev)) + sky_atmo * (sky_s * 1.15f));
+                    }
+                }
+            } else if (preserve_low_gi) {
+                float3 L = normalize(frame.sun_dir.xyz);
+                float sun_elev = clamp(L.z, 0.0f, 1.0f);
+                float sky_s = max(frame.sun_color.w, 0.0f) * 0.38f;
+                float3 sky_atmo = frame.sky_color.rgb * mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
+                low_gi_col = sky_atmo * (sky_s * 0.65f);
+            }
+            if (preserve_low_gi) {
+                low_gi_col = FireflySoftClamp(low_gi_col, 1.55f, 3.30f);
+            }
         }
         float vis_short = 1.0f;
         {
@@ -4972,7 +5019,10 @@ kernel void rt_shadows_reflections_gi_kernel(
             }
         }
 
-        out_rt_tex.write(float4(refl_col, sky_vis), gid);
+        float3 out_rgb = preserve_low_gi
+            ? mix(refl_col, low_gi_col, clamp(clamp(nr.a, 0.05f, 0.98f) * 0.85f, 0.15f, 0.90f))
+            : refl_col;
+        out_rt_tex.write(float4(out_rgb, sky_vis), gid);
     }
 
 #ifdef OOO_RT_DIAG_COUNTERS
@@ -5013,18 +5063,6 @@ kernel void rt_shadows_reflections_gi_kernel(
 #endif
 }
 
-static inline float RtLuminance(float3 c) {
-    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
-}
-
-static inline float3 FireflySoftClamp(float3 rgb, float knee, float cap) {
-    float l = RtLuminance(rgb);
-    if (l <= knee) return rgb;
-    float span = max(cap - knee, 1e-3f);
-    float mapped = knee + span * (1.0f - exp(-(l - knee) / span));
-    return rgb * (mapped / max(l, 1e-5f));
-}
-
 static inline float RestirTargetPdf(float3 rgb) {
     return max(RtLuminance(rgb), 0.01f);
 }
@@ -5032,6 +5070,15 @@ static inline float RestirTargetPdf(float3 rgb) {
 static inline float RtIgnNoise(float2 p, uint frame_idx) {
     float2 q = p + float2(float(frame_idx & 63u) * 5.588238f, float(frame_idx & 63u) * 3.719147f);
     return fract(52.9829189f * fract(dot(q, float2(0.06711056f, 0.00583715f))));
+}
+
+// Unbiased 2D low-discrepancy blue-noise pair: orthogonal IGN spatial dithering + R2 plastic temporal sequence
+// (avoids collapsing CosineSampleHemisphere into a 1D spiral across frames!).
+static inline float2 RtIgnPair2D(float2 p, uint frame_idx) {
+    float s1 = fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));
+    float s2 = fract(52.9829189f * fract(dot(p.yx + float2(17.3f, 31.7f), float2(0.06711056f, 0.00583715f))));
+    float f = float(frame_idx & 255u);
+    return fract(float2(s1 + f * 0.7548776662f, s2 + f * 0.5698402910f));
 }
 
 // Quarter-Res Decoupled Infinite-Bounce Diffuse RTGI (IGN ray + previous-frame multi-bounce radiosity feedback +
@@ -5091,8 +5138,9 @@ kernel void rt_diffuse_gi_kernel(
     isect.assume_geometry_type(raytracing::geometry_type::triangle);
 
     uint gi_cands = clamp(rt_params.w & 0xFFFFu, 1u, 2u);
-    float base_u1 = RtIgnNoise(float2(gid), rt_params.x);
-    float base_u2 = RtIgnNoise(float2(gid) + float2(17.3f, 31.7f), rt_params.x + 13u);
+    float2 base_u = RtIgnPair2D(float2(gid), rt_params.x);
+    float base_u1 = base_u.x;
+    float base_u2 = base_u.y;
 
     float3 res_rad = float3(0.0f);
     float3 res_dir = N;
@@ -5194,10 +5242,13 @@ kernel void rt_diffuse_gi_kernel(
 }
 
 // Half-Res (1/div) Sharp Glossy Reflections (0.06 <= rough < 0.35) + 2-Ray IGN Sky Visibility / Cavity AO
+// Issue #152: On Low (eff_gi_cands == 0 with MultiBounce requested, rt_params.w != 0), reuses the already-traced
+// hemisphere sky visibility ray (ZERO extra RT rays, ZERO secondary RT rays!) to populate out_low_gi_tex with
+// energy-matched diffuse bounce fill so Low <-> Medium transitions preserve shadow brightness seamlessly.
 kernel void rt_refl_ao_kernel(
     constant GpuFrameConstants& frame                          [[buffer(0)]],
     raytracing::instance_acceleration_structure tlas           [[buffer(1)]],
-    constant uint4& rt_params                                  [[buffer(2)]], // x = frame_counter, y = meta_count, z = max_refl_bounces
+    constant uint4& rt_params                                  [[buffer(2)]], // x = frame_counter, y = meta_count, z = max_refl_bounces, w = preserve_low_gi (0/1)
     device const GpuRtInstanceMeta* inst_meta                  [[buffer(3)]],
     device const GpuRtInstanceGeom* inst_geom                  [[buffer(4)]],
     depth2d<float, access::sample> depth_tex                   [[texture(0)]],
@@ -5206,6 +5257,7 @@ kernel void rt_refl_ao_kernel(
     depth2d_array<float, access::sample> shadow_arr            [[texture(3)]],
     texturecube<float, access::sample> sky_ibl_cubemap         [[texture(4)]],
     texture2d<float, access::write> out_refl_ao_tex            [[texture(5)]],
+    texture2d<float, access::write> out_low_gi_tex             [[texture(6)]],
     sampler nearest_samp                                       [[sampler(0)]],
     sampler linear_samp                                        [[sampler(1)]],
     uint2 gid [[thread_position_in_grid]])
@@ -5214,11 +5266,23 @@ kernel void rt_refl_ao_kernel(
     uint h = out_refl_ao_tex.get_height();
     if (gid.x >= w || gid.y >= h) return;
 
+    const bool preserve_low_gi = (rt_params.w != 0u);
+    const uint gi_w = out_low_gi_tex.get_width();
+    const uint gi_h = out_low_gi_tex.get_height();
+    const bool same_gi_dim = (w == gi_w && h == gi_h);
+    const bool write_low_gi = preserve_low_gi &&
+                              (same_gi_dim ||
+                               (((gid.x & 1u) == 0u) && ((gid.y & 1u) == 0u) && ((gid.x >> 1) < gi_w) && ((gid.y >> 1) < gi_h)));
+    const uint2 gi_coord = same_gi_dim ? gid : (gid >> 1);
+
     float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
     float d = depth_tex.sample(nearest_samp, uv);
     float4 nr = normal_rough_tex.sample(nearest_samp, uv);
     if (d >= 0.9998f || nr.a <= 0.001f) {
         out_refl_ao_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+        if (write_low_gi) {
+            out_low_gi_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gi_coord);
+        }
         return;
     }
 
@@ -5230,21 +5294,80 @@ kernel void rt_refl_ao_kernel(
     raytracing::intersector<raytracing::triangle_data, raytracing::instancing> isect;
     isect.assume_geometry_type(raytracing::geometry_type::triangle);
 
-    // IGN-dithered 2-Ray Hemisphere Sky Visibility (35m any-hit) + Near-Field Cavity AO (1.4m)
-    float su1 = RtIgnNoise(float2(gid), rt_params.x);
-    float su2 = RtIgnNoise(float2(gid) + float2(11.7f, 23.1f), rt_params.x + 7u);
-    float su3 = RtIgnNoise(float2(gid) + float2(29.3f, 5.9f),  rt_params.x + 19u);
-    float su4 = RtIgnNoise(float2(gid) + float2(7.1f,  41.3f), rt_params.x + 31u);
+    // IGN-dithered 2-Ray Hemisphere Sky Visibility (35m) + Near-Field Cavity AO (1.4m)
+    // Uses the exact same unbiased 2D R2-IGN sampler as rt_diffuse_gi_kernel so Low <-> Medium match in expectation!
+    float2 su_long  = RtIgnPair2D(float2(gid), rt_params.x);
+    float2 su_short = RtIgnPair2D(float2(gid) + float2(29.3f, 5.9f), rt_params.x + 19u);
+    float su1 = su_long.x;
+    float su2 = su_long.y;
+    float su3 = su_short.x;
+    float su4 = su_short.y;
 
     float vis_long = 1.0f;
+    float3 low_gi_col = float3(0.0f);
     {
         raytracing::ray sray;
         sray.origin = P + N * 2.0f;
         sray.direction = CosineSampleHemisphereMsl(N, su1, su2);
         sray.min_distance = 1.5f;
         sray.max_distance = 3500.0f;
-        isect.accept_any_intersection(true);
-        if (isect.intersect(sray, tlas).type == raytracing::intersection_type::triangle) vis_long = 0.0f;
+        isect.accept_any_intersection(!write_low_gi);
+        auto shit = isect.intersect(sray, tlas);
+        if (shit.type == raytracing::intersection_type::triangle) {
+            vis_long = 0.0f;
+            if (write_low_gi) {
+                float3 L = normalize(frame.sun_dir.xyz);
+                float sun_elev = clamp(L.z, 0.0f, 1.0f);
+                float3 sun_trans = frame.sun_color.rgb * exp(-float3(0.022f, 0.115f, 0.340f) / max(sun_elev, 0.22f));
+                float sky_s = max(frame.sun_color.w, 0.0f) * 0.38f;
+                float3 sky_atmo = frame.sky_color.rgb * mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
+                float3 warm_bounce_sky = mix(sky_atmo * sky_s,
+                                             sun_trans * clamp(frame.sun_dir.w * 0.34f, 0.0f, 2.5f) * float3(1.16f, 0.98f, 0.65f), 0.58f);
+
+                uint meta_cnt = rt_params.y;
+                float3 hit_albedo = SampleRtHitAlbedoMsl(
+                    shit.instance_id, shit.primitive_id, shit.triangle_barycentric_coord,
+                    shit.distance, 0.65f, inst_meta, inst_geom, meta_cnt, float3(0.75f));
+                float3 hit_emissive = float3(0.0f);
+                if (meta_cnt > 0u) {
+                    uint midx = min(shit.instance_id, meta_cnt - 1u);
+                    hit_emissive = inst_meta[midx].emissive_flags.rgb;
+                }
+                float3 hp = sray.origin + sray.direction * shit.distance;
+                bool used_screen = false;
+                {
+                    float4 hclip = frame.view_proj * float4(hp, 1.0f);
+                    float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
+                    float hit_ndc_z = hclip.z / max(abs(hclip.w), 1e-4f);
+                    if (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f) {
+                        float scene_d = depth_tex.sample(nearest_samp, huv);
+                        if (abs(hit_ndc_z - scene_d) < 0.010f) {
+                            low_gi_col = FireflySoftClamp(max(hdr_tex.sample(nearest_samp, huv).rgb, float3(0.0f)) * 1.00f + hit_emissive * 1.00f, 1.95f, 3.60f);
+                            used_screen = true;
+                        }
+                    }
+                }
+                if (!used_screen) {
+                    // ZERO secondary RT rays: evaluate already-bound CSM shadow_arr at hp!
+                    float3 shadow_p = hp - sray.direction * 2.0f + L * 4.0f;
+                    float hit_sun = SampleCascadeShadow1Tap(shadow_arr, frame, shadow_p, length(hp - frame.camera_pos.xyz));
+                    float3 direct_hit = sun_trans * (frame.sun_dir.w * (0.42f * hit_sun + 0.060f * sun_elev));
+                    float3 indirect_hit = warm_bounce_sky * ((hit_sun > 0.5f) ? 1.06f : 1.34f);
+                    low_gi_col = hit_albedo * (direct_hit + indirect_hit) + hit_emissive * 1.05f;
+                }
+            }
+        } else if (write_low_gi) {
+            float3 L = normalize(frame.sun_dir.xyz);
+            float sun_elev = clamp(L.z, 0.0f, 1.0f);
+            float3 sun_trans = frame.sun_color.rgb * exp(-float3(0.022f, 0.115f, 0.340f) / max(sun_elev, 0.22f));
+            float sky_s = max(frame.sun_color.w, 0.0f) * 0.38f;
+            float3 sky_atmo = frame.sky_color.rgb * mix(float3(0.95f, 0.97f, 1.02f), float3(0.86f, 0.94f, 1.06f), sun_elev);
+            low_gi_col = mix(sky_atmo, sun_trans * float3(1.14f, 1.00f, 0.72f), 0.44f) * (sky_s * 0.24f);
+        }
+        if (write_low_gi) {
+            low_gi_col = FireflySoftClamp(low_gi_col, 1.75f, 3.45f);
+            out_low_gi_tex.write(float4(low_gi_col, 1.0f), gi_coord);
+        }
     }
     float vis_short = 1.0f;
     {
@@ -5428,7 +5551,16 @@ kernel void rt_multi_bounce_gi_kernel(
         isect.assume_geometry_type(raytracing::geometry_type::triangle);
 
         // 1. 2-Ray Hardware RT Hemisphere Sky Visibility (35 m) + Near-Field Cavity AO (1.4 m) — matches DX12 rt_refl_ao_cs
+        const bool preserve_low_gi = (gi_cand_count == 0u) && ((uint(frame.jitter_params.w) & 1048576u) != 0u);
         float sky_vis = 1.0f;
+        float3 low_gi_dir = N;
+        float3 low_gi_col = float3(0.0f);
+        bool low_gi_hit = false;
+        uint low_gi_inst = 0u;
+        uint low_gi_prim = 0u;
+        float2 low_gi_bary = float2(0.0f);
+        float low_gi_dist = 0.0f;
+        float3 low_gi_origin = P + N * 2.0f;
         {
             float s_seed = float(rt_params.x & 255u);
             float su1 = RtHash12(float2(gid) + float2(s_seed * 13.71f, s_seed * 7.19f));
@@ -5439,16 +5571,26 @@ kernel void rt_multi_bounce_gi_kernel(
             float vis_long = 1.0f;
             {
                 raytracing::ray sray;
-                sray.origin = P + N * 2.0f;
+                sray.origin = low_gi_origin;
                 sray.direction = CosineSampleHemisphereMsl(N, su1, su2);
+                low_gi_dir = sray.direction;
                 sray.min_distance = 1.5f;
                 sray.max_distance = 3500.0f;
-                isect.accept_any_intersection(true);
+                isect.accept_any_intersection(!preserve_low_gi);
                 auto hit = isect.intersect(sray, tlas);
 #ifdef OOO_RT_DIAG_COUNTERS
                 d_sky += 1u;
 #endif
-                if (hit.type == raytracing::intersection_type::triangle) vis_long = 0.0f;
+                if (hit.type == raytracing::intersection_type::triangle) {
+                    vis_long = 0.0f;
+                    if (preserve_low_gi) {
+                        low_gi_hit = true;
+                        low_gi_inst = hit.instance_id;
+                        low_gi_prim = hit.primitive_id;
+                        low_gi_bary = hit.triangle_barycentric_coord;
+                        low_gi_dist = hit.distance;
+                    }
+                }
             }
             float vis_short = 1.0f;
             {
@@ -5684,6 +5826,44 @@ kernel void rt_multi_bounce_gi_kernel(
             if (!use_restir) {
                 float3 gi_eval = FireflySoftClamp(res_rad * res_W, 1.6f, 3.6f);
                 out_rgb = mix(refl_col, gi_eval, clamp(rough * 0.85f, 0.15f, 0.90f));
+            }
+        } else if (preserve_low_gi) {
+            // Issue #152: Zero-extra-ray Low diffuse fill from already-traced sray (d_gi == 0, d_sec == 0!)
+            if (low_gi_hit) {
+                float3 hit_albedo = SampleRtHitAlbedoMsl(
+                    low_gi_inst, low_gi_prim, low_gi_bary,
+                    low_gi_dist, 0.65f, inst_meta, inst_geom, meta_cnt, float3(0.75f));
+                float3 hit_emissive = float3(0.0f);
+                if (meta_cnt > 0u) {
+                    uint midx = min(low_gi_inst, meta_cnt - 1u);
+                    hit_emissive = inst_meta[midx].emissive_flags.rgb;
+                }
+                float3 hp = low_gi_origin + low_gi_dir * low_gi_dist;
+                float4 hclip = frame.view_proj * float4(hp, 1.0f);
+                float2 huv = hclip.xy / max(abs(hclip.w), 1e-4f) * float2(0.5f, -0.5f) + 0.5f;
+                float hit_ndc_z = hclip.z / max(abs(hclip.w), 1e-4f);
+                bool used_screen = false;
+                if (hclip.w > 0.1f && huv.x > 0.01f && huv.x < 0.99f && huv.y > 0.01f && huv.y < 0.99f) {
+                    float scene_d = depth_tex.sample(nearest_samp, huv);
+                    if (abs(hit_ndc_z - scene_d) < 0.010f) {
+                        low_gi_col = min(hdr_tex.sample(nearest_samp, huv).rgb + hit_emissive * 0.85f, float3(3.0f));
+                        used_screen = true;
+                    }
+                }
+                if (!used_screen) {
+                    float hit_sun = clamp(sky_vis * 0.55f + sun_elev * 0.45f, 0.0f, 1.0f);
+                    low_gi_col = hit_albedo * (sun_trans * (frame.sun_dir.w * (0.18f * hit_sun + 0.03f * sun_elev)) + sky_atmo * (sky_s * ((hit_sun > 0.5f) ? 1.05f : 1.35f))) + hit_emissive * 0.95f;
+                }
+            } else {
+                low_gi_col = sky_atmo * (sky_s * 0.65f);
+            }
+            low_gi_col = FireflySoftClamp(low_gi_col, 1.55f, 3.30f);
+            res_rad = low_gi_col;
+            res_dir = low_gi_dir;
+            res_W = 1.0f;
+            res_M = 1.0f;
+            if (!use_restir) {
+                out_rgb = mix(refl_col, low_gi_col, clamp(rough * 0.85f, 0.15f, 0.90f));
             }
         }
 

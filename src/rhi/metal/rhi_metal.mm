@@ -1441,11 +1441,13 @@ public:
             froxel_accum_tex_ = nil;
             dummy_froxel_tex_ = nil;
             rt_out_tex_ = nil;
+            dummy_write_tex_ = nil;
             rt_refl_ao_raw_tex_ = nil;
             rt_refl_ao_hist_[0] = nil;
             rt_refl_ao_hist_[1] = nil;
             rt_refl_ao_idx_ = 0;
             rt_refl_ao_initialized_ = false;
+            rt_refl_ao_target_gpu_bytes_ = 0u;
             rt_target_gpu_bytes_ = 0u;
             rt_sun_shadow_raw_tex_ = nil;
             rt_sun_shadow_hist_[0] = nil; rt_sun_shadow_hist_[1] = nil;
@@ -2139,10 +2141,17 @@ public:
         const uint32_t clamped = (divisor >= 4u) ? 4u : 2u;
         if (clamped == rt_res_divisor_) return;
         rt_res_divisor_ = clamped;
-        if (initialized_ && rt_out_tex_) {
+        if (initialized_ && (rt_out_tex_ || rt_refl_ao_raw_tex_)) {
             @autoreleasepool {
                 DrainInFlightFrames();
-                ReleaseRtTargets();
+                // Issue #152: In decoupled mode, 1/4-res diffuse GI / SVGF history + 1/2-res GBuffer history
+                // + full-res direct RT targets have fixed dimensions independent of rt_res_divisor_.
+                // Only reallocate the 1/div-res rt_refl_ao_* targets so diffuse GI history transitions seamlessly!
+                if (rt_diag_enabled_) {
+                    ReleaseRtTargets();
+                } else {
+                    ReleaseRtDivisorTargets();
+                }
             }
         }
     }
@@ -7388,7 +7397,11 @@ public:
                                           (rt_restir_temporal_pso_ != nil) && (rt_restir_spatial_pso_ != nil) &&
                                           rt_restir_rad_[0] && rt_restir_rad_[1] && rt_restir_meta_[0] && rt_restir_meta_[1] &&
                                           rt_prev_depth_tex_ && rt_prev_normal_tex_;
-            const bool enable_rt_denoise = (use_decoupled_rt ? (enable_rt_multibounce && eff_gi_cands > 0u) : enable_rt) &&
+            const bool enable_rt_low_gi_preserve = use_decoupled_rt && (eff_gi_cands == 0u) &&
+                                                   ((aaa_flags & kRhiAaaFlagRtDiffuseFillPreserve) != 0u) &&
+                                                   (rt_out_tex_ != nil);
+            const bool has_decoupled_diffuse_gi = (enable_rt_multibounce && eff_gi_cands > 0u) || enable_rt_low_gi_preserve;
+            const bool enable_rt_denoise = (use_decoupled_rt ? has_decoupled_diffuse_gi : enable_rt) &&
                                            ((aaa_flags & 1024u) != 0u) &&
                                            (rt_svgf_temporal_pso_ != nil) && (rt_svgf_atrous_pso_ != nil) && (rt_copy_gbuf_pso_ != nil) &&
                                            rt_hist_tex_[0] && rt_hist_tex_[1] && rt_moments_tex_[0] && rt_moments_tex_[1] &&
@@ -7452,10 +7465,14 @@ public:
                     }
 
                     // Step A2: Half-res (1/div) Sharp Glossy RT Reflections (0.06 <= rough < 0.35) + 2-Ray Sky/Cavity AO
+                    // Issue #152: When enable_rt_low_gi_preserve is active on Low, reuses the existing sky-vis ray
+                    // (ZERO extra rays!) to write energy-matched Low diffuse fill directly to rt_out_tex_.
+                    uint32_t ra_params[4] = {frame_rt_seq, rt_instance_meta_count_, eff_max_refl_bounces,
+                                             enable_rt_low_gi_preserve ? 1u : 0u};
                     [cenc setComputePipelineState:rt_refl_ao_pso_];
                     [cenc setBuffer:frame_cb offset:0 atIndex:0];
                     [cenc setAccelerationStructure:rt_tlas_ atBufferIndex:1];
-                    [cenc setBytes:rt_params length:sizeof(rt_params) atIndex:2];
+                    [cenc setBytes:ra_params length:sizeof(ra_params) atIndex:2];
                     [cenc setBuffer:rt_instance_meta_buf_ offset:0 atIndex:3];
                     [cenc setBuffer:rt_instance_geom_buf_ offset:0 atIndex:4];
                     [cenc setTexture:depth_tex_ atIndex:0];
@@ -7464,6 +7481,7 @@ public:
                     [cenc setTexture:shadow_depth_tex_ atIndex:3];
                     [cenc setTexture:(sky_ibl_cubemap_ ? sky_ibl_cubemap_ : dummy_sky_cubemap_) atIndex:4];
                     [cenc setTexture:rt_refl_ao_raw_tex_ atIndex:5];
+                    [cenc setTexture:(enable_rt_low_gi_preserve ? rt_out_tex_ : (dummy_write_tex_ ? dummy_write_tex_ : rt_out_tex_)) atIndex:6];
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
                     [cenc setSamplerState:clamp_linear_sampler_ atIndex:1];
                     [cenc dispatchThreadgroups:raGroups threadsPerThreadgroup:rtTg];
@@ -7559,6 +7577,8 @@ public:
                     rt_restir_idx_ = r_read;
                     rt_restir_initialized_ = true;
                     final_rt_tex = rt_denoise_tex_[1];
+                } else {
+                    rt_restir_initialized_ = false;
                 }
 
                 if (enable_rt_denoise) {
@@ -7605,10 +7625,13 @@ public:
                     final_rt_tex = atrous_dst[atrous_passes - 1];
                     rt_svgf_hist_idx_ = write_idx;
                     rt_svgf_initialized_ = true;
+                } else {
+                    rt_svgf_initialized_ = false;
                 }
 
-                // Update 1/div-res depth/normal history for next frame's ReSTIR, SVGF, Soft Sun Shadow & Refl/AO temporal reprojection
+                // Update depth/normal history (sized from rt_prev_depth_tex_) for next frame's ReSTIR, SVGF, Soft Sun Shadow & Refl/AO temporal reprojection
                 if ((use_decoupled_rt || enable_rt_restir || enable_rt_denoise || enable_rt_soft_sun || enable_restir_di) && rt_copy_gbuf_pso_ && rt_prev_depth_tex_ && rt_prev_normal_tex_) {
+                    const MTLSize gbGroups = MTLSizeMake((rt_prev_depth_tex_.width + 7u) / 8u, (rt_prev_depth_tex_.height + 7u) / 8u, 1);
                     [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
                     [cenc setComputePipelineState:rt_copy_gbuf_pso_];
                     [cenc setTexture:depth_tex_ atIndex:0];
@@ -7616,7 +7639,7 @@ public:
                     [cenc setTexture:rt_prev_depth_tex_ atIndex:2];
                     [cenc setTexture:rt_prev_normal_tex_ atIndex:3];
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
-                    [cenc dispatchThreadgroups:raGroups threadsPerThreadgroup:rtTg];
+                    [cenc dispatchThreadgroups:gbGroups threadsPerThreadgroup:rtTg];
                 }
                 [cenc endEncoding];
             } else if ((enable_rt_soft_sun || enable_restir_di) && rt_copy_gbuf_pso_ && rt_prev_depth_tex_ && rt_prev_normal_tex_) {
@@ -9983,11 +10006,13 @@ private:
         visbuf_resolved_depth_tex_ = nil;
         visbuf_sw_vis64_buf_ = nil;
         rt_out_tex_ = nil;
+        dummy_write_tex_ = nil;
         rt_refl_ao_raw_tex_ = nil;
         rt_refl_ao_hist_[0] = nil; rt_refl_ao_hist_[1] = nil;
         rt_refl_ao_idx_ = 0;
         rt_refl_ao_initialized_ = false;
         rt_target_gpu_bytes_ = 0u;
+        rt_refl_ao_target_gpu_bytes_ = 0u;
         rt_sun_shadow_raw_tex_ = nil;
         rt_sun_shadow_hist_[0] = nil; rt_sun_shadow_hist_[1] = nil;
         rt_sun_shadow_idx_ = 0u;
@@ -10273,13 +10298,25 @@ private:
         }
     }
 
+    void ReleaseRtDivisorTargets() {
+        if (target_gpu_bytes_ >= rt_refl_ao_target_gpu_bytes_) target_gpu_bytes_ -= rt_refl_ao_target_gpu_bytes_;
+        if (allocated_gpu_bytes_ >= rt_refl_ao_target_gpu_bytes_) allocated_gpu_bytes_ -= rt_refl_ao_target_gpu_bytes_;
+        rt_refl_ao_target_gpu_bytes_ = 0u;
+        rt_refl_ao_raw_tex_ = nil;
+        rt_refl_ao_hist_[0] = nil; rt_refl_ao_hist_[1] = nil;
+        rt_refl_ao_idx_ = 0;
+        rt_refl_ao_initialized_ = false;
+    }
+
     void ReleaseRtTargets() {
-        const uint64_t total_rt_bytes = rt_target_gpu_bytes_ + rt_direct_target_gpu_bytes_;
+        const uint64_t total_rt_bytes = rt_target_gpu_bytes_ + rt_refl_ao_target_gpu_bytes_ + rt_direct_target_gpu_bytes_;
         if (target_gpu_bytes_ >= total_rt_bytes) target_gpu_bytes_ -= total_rt_bytes;
         if (allocated_gpu_bytes_ >= total_rt_bytes) allocated_gpu_bytes_ -= total_rt_bytes;
         rt_target_gpu_bytes_ = 0u;
+        rt_refl_ao_target_gpu_bytes_ = 0u;
         rt_direct_target_gpu_bytes_ = 0u;
         rt_out_tex_ = nil;
+        dummy_write_tex_ = nil;
         rt_refl_ao_raw_tex_ = nil;
         rt_refl_ao_hist_[0] = nil; rt_refl_ao_hist_[1] = nil;
         rt_refl_ao_idx_ = 0;
@@ -10313,36 +10350,46 @@ private:
         const int div = (rt_res_divisor_ >= 4u) ? 4 : 2;
         const int rhw = std::max(1, render_w_ / div);
         const int rhh = std::max(1, render_h_ / div);
-        const int giw = rt_diag_enabled_ ? rhw : std::max(1, render_w_ / 4);
-        const int gih = rt_diag_enabled_ ? rhh : std::max(1, render_h_ / 4);
-        const uint64_t bytes_before = target_gpu_bytes_;
-        // Quarter-res diffuse Multi-Bounce RTGI + ReSTIR + 2-pass 3x3 SVGF (or 1/div-res in Issue #123 diagnostic mode)
-        rt_out_tex_          = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_restir_init_rad_  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_restir_init_meta_ = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_restir_rad_[0]    = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_restir_rad_[1]    = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_restir_meta_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_restir_meta_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_hist_tex_[0]      = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_hist_tex_[1]      = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_moments_tex_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_moments_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_denoise_tex_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        rt_denoise_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
-        // Half-res (1/div) Sharp Specular Reflections + 2-Ray Sky/Cavity AO + G-Buffer History
-        rt_refl_ao_raw_tex_  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_refl_ao_hist_[0]  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_refl_ao_hist_[1]  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
-        rt_prev_depth_tex_   = MakeLazyTarget2D(MTLPixelFormatR32Float,    rhw, rhh, 4, MTLTextureUsageShaderWrite);
-        rt_prev_normal_tex_  = MakeLazyTarget2D(MTLPixelFormatRGBA8Unorm,  rhw, rhh, 4, MTLTextureUsageShaderWrite);
-        rt_target_gpu_bytes_ = (target_gpu_bytes_ >= bytes_before) ? (target_gpu_bytes_ - bytes_before) : 0u;
-        rt_restir_initialized_ = false;
-        rt_restir_idx_ = 0;
-        rt_svgf_initialized_ = false;
-        rt_svgf_hist_idx_ = 0;
-        rt_refl_ao_initialized_ = false;
-        rt_refl_ao_idx_ = 0;
+        if (!rt_out_tex_) {
+            const int giw = rt_diag_enabled_ ? rhw : std::max(1, render_w_ / 4);
+            const int gih = rt_diag_enabled_ ? rhh : std::max(1, render_h_ / 4);
+            const int gbw = rt_diag_enabled_ ? rhw : std::max(1, render_w_ / 2);
+            const int gbh = rt_diag_enabled_ ? rhh : std::max(1, render_h_ / 2);
+            const uint64_t bytes_before = target_gpu_bytes_;
+            // Quarter-res diffuse Multi-Bounce RTGI + ReSTIR + 2-pass 3x3 SVGF (or 1/div-res in Issue #123 diagnostic mode)
+            rt_out_tex_          = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            dummy_write_tex_     = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, 1,   1,   8, MTLTextureUsageShaderWrite);
+            rt_restir_init_rad_  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_restir_init_meta_ = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_restir_rad_[0]    = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_restir_rad_[1]    = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_restir_meta_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_restir_meta_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_hist_tex_[0]      = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_hist_tex_[1]      = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_moments_tex_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_moments_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_denoise_tex_[0]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            rt_denoise_tex_[1]   = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, giw, gih, 8, MTLTextureUsageShaderWrite);
+            // Fixed 1/2-res GBuffer history (preserved across Low <-> Medium divisor changes!)
+            rt_prev_depth_tex_   = MakeLazyTarget2D(MTLPixelFormatR32Float,    gbw, gbh, 4, MTLTextureUsageShaderWrite);
+            rt_prev_normal_tex_  = MakeLazyTarget2D(MTLPixelFormatRGBA8Unorm,  gbw, gbh, 4, MTLTextureUsageShaderWrite);
+            rt_target_gpu_bytes_ = (target_gpu_bytes_ >= bytes_before) ? (target_gpu_bytes_ - bytes_before) : 0u;
+            rt_restir_initialized_ = false;
+            rt_restir_idx_ = 0;
+            rt_svgf_initialized_ = false;
+            rt_svgf_hist_idx_ = 0;
+        }
+        if (!rt_refl_ao_raw_tex_) {
+            const uint64_t bytes_before = target_gpu_bytes_;
+            // 1/div-res Sharp Specular Reflections + 2-Ray Sky/Cavity AO
+            rt_refl_ao_raw_tex_  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
+            rt_refl_ao_hist_[0]  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
+            rt_refl_ao_hist_[1]  = MakeLazyTarget2D(MTLPixelFormatRGBA16Float, rhw, rhh, 8, MTLTextureUsageShaderWrite);
+            rt_refl_ao_target_gpu_bytes_ = (target_gpu_bytes_ >= bytes_before) ? (target_gpu_bytes_ - bytes_before) : 0u;
+            rt_refl_ao_initialized_ = false;
+            rt_refl_ao_idx_ = 0;
+        }
     }
 
     void EnsureRtSunShadowTargets() {
@@ -10763,10 +10810,12 @@ private:
     id<MTLTexture> froxel_accum_tex_ = nil;
     id<MTLTexture> dummy_froxel_tex_ = nil;
     id<MTLTexture> rt_out_tex_ = nil;
+    id<MTLTexture> dummy_write_tex_ = nil;
     id<MTLTexture> rt_refl_ao_raw_tex_ = nil;
     id<MTLTexture> rt_refl_ao_hist_[2] = {nil, nil};
     uint32_t rt_refl_ao_idx_ = 0u;
     bool rt_refl_ao_initialized_ = false;
+    uint64_t rt_refl_ao_target_gpu_bytes_ = 0u;
     id<MTLTexture> rt_sun_shadow_raw_tex_ = nil;
     id<MTLTexture> rt_sun_shadow_hist_[2] = {nil, nil};
     uint32_t rt_sun_shadow_idx_ = 0u;

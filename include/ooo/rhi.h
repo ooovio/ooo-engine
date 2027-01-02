@@ -331,6 +331,7 @@ static constexpr uint32_t kRhiAaaFlagRtSoftShadows       = 65536u;
 static constexpr uint32_t kRhiAaaFlagRtRestirDI          = 131072u;
 static constexpr uint32_t kRhiAaaFlagCameraCut           = 262144u; // Bit 18 (exact in float32 jitter_params[3])
 static constexpr uint32_t kRhiAaaFlagSpecularAA          = 524288u; // Bit 19 (exact in float32 jitter_params[3])
+static constexpr uint32_t kRhiAaaFlagRtDiffuseFillPreserve = 1048576u; // Bit 20 (exact in float32 jitter_params[3])
 
 struct GpuSkyAtmosphereLutSnapshot {
     bool               valid = false;

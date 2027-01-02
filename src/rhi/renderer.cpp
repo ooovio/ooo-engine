@@ -2814,6 +2814,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     if (enable_rt_restir_di)                          aaa_flags |= kRhiAaaFlagRtRestirDI;
     if (camera_cut)                                   aaa_flags |= kRhiAaaFlagCameraCut;
     if (cvarInt(TEXT("r.SpecularAA"), 1) != 0)        aaa_flags |= kRhiAaaFlagSpecularAA;
+    if (enable_rt_now && rt_budget_in.allow_multibounce && rt_budget.gi_candidates_per_px == 0u)
+                                                      aaa_flags |= kRhiAaaFlagRtDiffuseFillPreserve;
     if ((aaa_flags & 8u) == 0u) {
         frame.jitter_params[0] = 0.f;
         frame.jitter_params[1] = 0.f;

@@ -622,7 +622,9 @@ void viogi_composite_fs() {
     }
     if ((flags & 64u) != 0u) {
         vec4 rt = texture(g_rt_tex, v_uv);
-        col += rt.rgb * 0.22;
+        if (((flags & 512u) != 0u) || ((flags & 1048576u) != 0u)) {
+            col += rt.rgb * 0.22;
+        }
         col *= mix(0.65, 1.0, rt.a);
     }
     o_lit_hdr = vec4(col, hdr.a);
@@ -4655,10 +4657,18 @@ void main() {
         vec3 hit_emissive = (iid < rt_meta.length()) ? rt_meta[iid].emissive_flags.rgb : vec3(0.0);
         vec3 L = normalize(u_frame.sun_dir.xyz);
         vec3 hp = (P + N * 2.0) + R * hit_t;
-        rayQueryEXT sq;
-        rayQueryInitializeEXT(sq, u_rt_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0x09u, hp - R * 3.0, 3.0, L, 12000.0);
-        while (rayQueryProceedEXT(sq)) {}
-        float sun_vis = (rayQueryGetIntersectionTypeEXT(sq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+        uint rt_flags = uint(u_frame.jitter_params.w);
+        bool preserve_low_gi = ((rt_flags & 1048576u) != 0u) && ((rt_flags & 512u) == 0u);
+        float sun_vis = 1.0;
+        if (preserve_low_gi) {
+            // Issue #152: Low diffuse-fill preservation uses zero secondary RT shadow rays.
+            sun_vis = clamp(L.z * 0.85 + 0.15, 0.0, 1.0);
+        } else {
+            rayQueryEXT sq;
+            rayQueryInitializeEXT(sq, u_rt_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0x09u, hp - R * 3.0, 3.0, L, 12000.0);
+            while (rayQueryProceedEXT(sq)) {}
+            sun_vis = (rayQueryGetIntersectionTypeEXT(sq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+        }
         refl_col = hit_albedo * (u_frame.sun_color.rgb * (u_frame.sun_dir.w * (0.28 * sun_vis + 0.06)) + u_frame.sky_color.rgb * 0.25) + hit_emissive;
     }
     imageStore(u_rt_refl_out, gid, vec4(clamp(refl_col, vec3(0.0), vec3(16.0)), 1.0));

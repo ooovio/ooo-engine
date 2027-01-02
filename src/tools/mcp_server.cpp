@@ -215,6 +215,93 @@ static TSharedPtr<FJsonValue> FindJsonField(const TSharedPtr<FJsonObject>& obj, 
     return (v && *v) ? *v : nullptr;
 }
 
+static void AppendCaptureRtMetadataJson(std::ostringstream& ss, const FVioCaptureRtMetadata& rt) {
+    ss << "{\"policy\":\"" << EscapeJsonStr(rt.policy) << "\""
+       << ",\"requested_tier\":\"" << EscapeJsonStr(rt.requested_tier) << "\""
+       << ",\"effective_tier\":\"" << EscapeJsonStr(rt.effective_tier) << "\""
+       << ",\"selection_reason\":\"" << EscapeJsonStr(rt.selection_reason) << "\""
+       << ",\"acceleration_tier\":\"" << EscapeJsonStr(rt.acceleration_tier) << "\""
+       << ",\"resolution_divisor\":" << rt.resolution_divisor
+       << ",\"internal_width\":" << rt.internal_width
+       << ",\"internal_height\":" << rt.internal_height
+       << ",\"capability_fallback\":" << (rt.capability_fallback ? "true" : "false")
+       << "}";
+}
+
+static bool ParseSingleCaptureRtPinValue(const TSharedPtr<FJsonValue>& val,
+                                         const char* field_name,
+                                         EVioCaptureRtPinMode& out_mode,
+                                         std::string& out_error) {
+    if (!val.IsValid()) return true;
+    if (val->Type == EJson::String) {
+        const std::string s = val->AsString().Std();
+        if (!ParseCaptureRtPinModeString(s, out_mode)) {
+            out_error = std::string("Invalid ") + field_name + " '" + s +
+                        "' (expected \"auto\", \"off\", \"low\", \"medium\", \"high\", or integer -1=auto, 0=off, 1=low, 2=medium, 3=high)";
+            return false;
+        }
+        return true;
+    }
+    if (val->Type == EJson::Number) {
+        const double d = val->AsNumber();
+        if (!std::isfinite(d) || std::floor(d) != d || d < -1.0 || d > 3.0) {
+            out_error = std::string("Invalid numeric ") + field_name +
+                        " (expected integer -1=auto, 0=off, 1=low, 2=medium, 3=high)";
+            return false;
+        }
+        if (!ParseCaptureRtPinModeInt(static_cast<int>(d), out_mode)) {
+            out_error = std::string("Invalid numeric ") + field_name +
+                        " (expected integer -1=auto, 0=off, 1=low, 2=medium, 3=high)";
+            return false;
+        }
+        return true;
+    }
+    out_error = std::string("Invalid type for ") + field_name +
+                " (expected string \"auto\"|\"off\"|\"low\"|\"medium\"|\"high\" or integer -1|0|1|2|3)";
+    return false;
+}
+
+static bool ParseCaptureRtPinArgs(const TSharedPtr<FJsonObject>& args,
+                                  EVioCaptureRtPinMode& out_mode,
+                                  std::string& out_error) {
+    out_mode = EVioCaptureRtPinMode::None;
+    const auto v_pin = FindJsonField(args, "pin_rt_tier");
+    const auto v_alias = FindJsonField(args, "rt_quality");
+    EVioCaptureRtPinMode m_pin = EVioCaptureRtPinMode::None;
+    EVioCaptureRtPinMode m_alias = EVioCaptureRtPinMode::None;
+    if (v_pin.IsValid()) {
+        if (!ParseSingleCaptureRtPinValue(v_pin, "pin_rt_tier", m_pin, out_error)) return false;
+    }
+    if (v_alias.IsValid()) {
+        if (!ParseSingleCaptureRtPinValue(v_alias, "rt_quality", m_alias, out_error)) return false;
+    }
+    if (v_pin.IsValid() && v_alias.IsValid() && m_pin != m_alias) {
+        out_error = "Conflicting pin_rt_tier and rt_quality values provided";
+        return false;
+    }
+    out_mode = v_pin.IsValid() ? m_pin : m_alias;
+    return true;
+}
+
+static bool ParseWarmupFramesArg(const TSharedPtr<FJsonObject>& args,
+                                 int& out_warmup,
+                                 std::string& out_error) {
+    out_warmup = 0;
+    const auto v = FindJsonField(args, "warmup_frames");
+    if (!v.IsValid()) return true;
+    if (v->Type != EJson::Number) {
+        out_error = "Invalid warmup_frames (expected integer 0..120)";
+        return false;
+    }
+    const double d = v->AsNumber();
+    if (!std::isfinite(d) || std::floor(d) != d || d < 0.0 || d > 120.0) {
+        out_error = "Invalid warmup_frames (expected integer in range 0..120)";
+        return false;
+    }
+    out_warmup = static_cast<int>(d);
+    return true;
+}
+
 static void AppendNullableDouble(std::ostringstream& ss, bool has_val, double val) {
     if (has_val && std::isfinite(val)) ss << val;
     else ss << "null";
@@ -1916,12 +2003,28 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         }
         const int comp_level = std::clamp(static_cast<int>(GetNum(args, "compression_level", 1.0)), 0, 9);
 
-        const double t_total0 = FPlatformTime::Seconds();
+        EVioCaptureRtPinMode pin_mode = EVioCaptureRtPinMode::None;
+        std::string arg_err;
+        if (!ParseCaptureRtPinArgs(args, pin_mode, arg_err)) {
+            return fail(arg_err);
+        }
+        int warmup_frames = 0;
+        if (!ParseWarmupFramesArg(args, warmup_frames, arg_err)) {
+            return fail(arg_err);
+        }
+
         int w = static_cast<int>(GetNum(args, "width", config_.width));
         int h = static_cast<int>(GetNum(args, "height", config_.height));
-        if (w > 16384 || h > 16384) {
+        if (w < 0 || h < 0 || w > 16384 || h > 16384) {
             return fail("Requested capture dimensions exceed maximum supported texture size (16384x16384)");
         }
+
+        // Issue #158: Pin RT tier BEFORE warmup and capture, guaranteeing restoration on all exit paths.
+        FVioScopedRtPolicyPin rt_pin;
+        if (pin_mode != EVioCaptureRtPinMode::None) {
+            rt_pin.Apply(pin_mode);
+        }
+
         if (w > 0 && h > 0 && (w != renderer_->Width() || h != renderer_->Height())) {
             renderer_->Resize(w, h);
         }
@@ -1932,13 +2035,23 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         std::string out_path = GetStr(args, "output_path", (fs::temp_directory_path(tmp_ec) / default_fname).string());
         bool ret_b64 = GetBool(args, "return_base64", false);
 
+        void* native_layer = window_ ? window_->GetNativeHandle() : nullptr;
+        for (int wi = 0; wi < warmup_frames; ++wi) {
+            FrameMetrics warmup_metrics{};
+            if (!renderer_->RenderWorld(world_, hud_, native_layer, warmup_metrics)) {
+                return fail("RenderWorld failed during render_frame_and_capture warmup");
+            }
+        }
+
+        const double t_total0 = FPlatformTime::Seconds();
         const double t_sub0 = FPlatformTime::Seconds();
-        if (!renderer_->RenderWorld(world_, hud_, window_ ? window_->GetNativeHandle() : nullptr, last_metrics_)) {
+        if (!renderer_->RenderWorld(world_, hud_, native_layer, last_metrics_)) {
             return fail("RenderWorld failed");
         }
         const double submit_ms = (FPlatformTime::Seconds() - t_sub0) * 1000.0;
         const uint64_t frame_id = renderer_->CurrentFrameId();
         const uint64_t tick_id = world_ ? world_->TickCount : 0u;
+        const FVioCaptureRtMetadata rt_meta = renderer_->LastSubmittedRtMetadata();
 
         std::vector<uint8_t> rgba;
         int rw = 0, rh = 0;
@@ -2002,6 +2115,8 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
             }
         }
 
+        rt_pin.Restore();
+
         const double total_ms = (FPlatformTime::Seconds() - t_total0) * 1000.0;
         const double render_stage_ms = submit_ms + wait_ms;
         const double render_fps = (render_stage_ms > 1e-6) ? (1000.0 / render_stage_ms) : 0.0;
@@ -2013,7 +2128,12 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << "\",\"width\":" << rw << ",\"height\":" << rh
            << ",\"frame_id\":" << frame_id
            << ",\"tick_id\":" << tick_id
-           << ",\"format\":\"" << CaptureFormatName(fmt) << "\""
+           << ",\"warmup_frames\":" << warmup_frames
+           << ",\"pinned_rt_tier\":\"" << CaptureRtPinModeName(pin_mode) << "\""
+           << ",\"rt_policy_restored\":" << (rt_pin.WasRestored() ? "true" : "false")
+           << ",\"ray_tracing\":";
+        AppendCaptureRtMetadataJson(ss, rt_meta);
+        ss << ",\"format\":\"" << CaptureFormatName(fmt) << "\""
            << ",\"compression_level\":" << comp_level
            << ",\"bytes_written\":" << bytes_written
            << ",\"render_ms\":" << last_metrics_.render_ms
@@ -8316,7 +8436,14 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                    << ",\"output_path\":\"" << EscapeJsonStr(fl.output_path) << "\""
                    << ",\"error\":\"" << EscapeJsonStr(fl.error) << "\"}";
             }
-            ss << "]";
+            ss << "],\"rt_tier_transitions\":" << s.rt_tier_transitions
+               << ",\"pinned_rt_tier\":\"" << EscapeJsonStr(s.pinned_rt_tier) << "\""
+               << ",\"capability_fallback\":" << (s.capability_fallback ? "true" : "false")
+               << ",\"rt_policy_restored\":" << (s.rt_policy_restored ? "true" : "false");
+            if (s.last_rt_metadata.valid) {
+                ss << ",\"last_rt_metadata\":";
+                AppendCaptureRtMetadataJson(ss, s.last_rt_metadata);
+            }
             if (include_frames) {
                 ss << ",\"frames\":[";
                 for (size_t i = 0; i < s.frames.size(); ++i) {
@@ -8335,7 +8462,9 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                        << ",\"encode_ms\":" << fr.encode_ms
                        << ",\"write_ms\":" << fr.write_ms
                        << ",\"total_ms\":" << fr.total_ms
-                       << ",\"status\":\"" << CaptureFrameStatusName(fr.status) << "\"";
+                       << ",\"status\":\"" << CaptureFrameStatusName(fr.status) << "\""
+                       << ",\"ray_tracing\":";
+                    AppendCaptureRtMetadataJson(ss, fr.rt_metadata);
                     if (!fr.error.empty()) {
                         ss << ",\"error\":\"" << EscapeJsonStr(fr.error) << "\"";
                     }
@@ -8349,6 +8478,9 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
 
         const std::string action = LowerStr(GetStr(args, "action", "status"));
         if (action == "start") {
+            if (capture_sequence_.IsActive()) {
+                return fail("A capture sequence is already active; call finish or cancel first");
+            }
             FVioCaptureSequenceConfig cfg{};
             cfg.output_dir = GetStr(args, "output_dir", "");
             cfg.stream_path = GetStr(args, "stream_path", "");
@@ -8362,15 +8494,47 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
             cfg.worker_threads = static_cast<uint32_t>(std::clamp(static_cast<int>(GetNum(args, "worker_threads", 2.0)), 1, 8));
             cfg.default_width = static_cast<int>(GetNum(args, "width", 0.0));
             cfg.default_height = static_cast<int>(GetNum(args, "height", 0.0));
-            if (cfg.default_width > 16384 || cfg.default_height > 16384) {
+            if (cfg.default_width < 0 || cfg.default_height < 0 ||
+                cfg.default_width > 16384 || cfg.default_height > 16384) {
                 return fail("Requested capture_sequence dimensions exceed maximum supported texture size (16384x16384)");
             }
             cfg.write_delay_ms = std::max(0.0, GetNum(args, "write_delay_ms", 0.0));
+
+            std::string arg_err;
+            if (!ParseCaptureRtPinArgs(args, cfg.pin_rt_tier, arg_err)) {
+                return fail(arg_err);
+            }
+            int warmup_frames = 0;
+            if (!ParseWarmupFramesArg(args, warmup_frames, arg_err)) {
+                return fail(arg_err);
+            }
 
             std::string start_err;
             if (!capture_sequence_.Start(renderer_->Device(), cfg, &start_err)) {
                 return fail(start_err.empty() ? "Failed to start capture_sequence" : start_err);
             }
+
+            // Issue #158: Warm up temporal/SVGF/denoiser history AFTER pinning the requested RT tier.
+            if (warmup_frames > 0) {
+                if (cfg.default_width > 0 && cfg.default_height > 0 &&
+                    (cfg.default_width != renderer_->Width() || cfg.default_height != renderer_->Height())) {
+                    renderer_->Resize(cfg.default_width, cfg.default_height);
+                }
+                void* native_layer = window_ ? window_->GetNativeHandle() : nullptr;
+                for (int wi = 0; wi < warmup_frames; ++wi) {
+                    FrameMetrics warmup_metrics{};
+                    if (!renderer_->RenderWorld(world_, hud_, native_layer, warmup_metrics)) {
+                        capture_sequence_.Cancel();
+                        return fail("RenderWorld failed during capture_sequence warmup");
+                    }
+                }
+            }
+
+            const FVioCaptureRtMetadata start_rt = (warmup_frames > 0)
+                ? renderer_->LastSubmittedRtMetadata()
+                : renderer_->PreviewCaptureRtMetadata(cfg.default_width, cfg.default_height);
+            capture_sequence_.SetStartRtMetadata(start_rt);
+
             const auto& ac = capture_sequence_.Config();
             std::ostringstream ss;
             ss.imbue(std::locale::classic());
@@ -8383,7 +8547,15 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"max_encode_queue\":" << ac.max_encode_queue
                << ",\"worker_threads\":" << ac.worker_threads
                << ",\"write_delay_ms\":" << ac.write_delay_ms
-               << ",\"async_gpu_supported\":" << (renderer_->Device()->SupportsAsyncFrameCapture() ? "true" : "false")
+               << ",\"warmup_frames\":" << warmup_frames
+               << ",\"pinned_rt_tier\":\"" << CaptureRtPinModeName(ac.pin_rt_tier) << "\""
+               << ",\"capability_fallback\":" << (start_rt.capability_fallback ? "true" : "false")
+               << ",\"requested_tier\":\"" << EscapeJsonStr(start_rt.requested_tier) << "\""
+               << ",\"effective_tier\":\"" << EscapeJsonStr(start_rt.effective_tier) << "\""
+               << ",\"selection_reason\":\"" << EscapeJsonStr(start_rt.selection_reason) << "\""
+               << ",\"ray_tracing\":";
+            AppendCaptureRtMetadataJson(ss, start_rt);
+            ss << ",\"async_gpu_supported\":" << (renderer_->Device()->SupportsAsyncFrameCapture() ? "true" : "false")
                << "}";
             return ss.str();
         }
@@ -8400,7 +8572,7 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
             req.output_path = GetStr(args, "output_path", "");
             req.width = static_cast<int>(GetNum(args, "width", 0.0));
             req.height = static_cast<int>(GetNum(args, "height", 0.0));
-            if (req.width > 16384 || req.height > 16384) {
+            if (req.width < 0 || req.height < 0 || req.width > 16384 || req.height > 16384) {
                 return fail("Requested capture frame dimensions exceed maximum supported texture size (16384x16384)");
             }
             FVioCaptureStepResult step{};
@@ -8423,7 +8595,10 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"encode_queue_depth\":" << step.encode_queue_depth
                << ",\"backpressure_waited\":" << (step.backpressure_waited ? "true" : "false")
                << ",\"completed_frames\":" << step.completed_frames
-               << ",\"failed_frames\":" << step.failed_frames << "}";
+               << ",\"failed_frames\":" << step.failed_frames
+               << ",\"ray_tracing\":";
+            AppendCaptureRtMetadataJson(ss, step.rt_metadata);
+            ss << "}";
             return ss.str();
         }
         if (action == "status") {
@@ -8467,7 +8642,7 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"actor_set_property","description":"Mutate actor material/light/decal/visibility properties or assign a compiled custom_shader_id by actor_id (UUIDv7).","inputSchema":{"type":"object","required":["actor_id"],"properties":{"actor_id":{"type":"string"},"hidden":{"type":"boolean"},"base_color":{"type":"array","items":{"type":"number"}},"roughness":{"type":"number"},"metallic":{"type":"number"},"light_intensity":{"type":"number"},"light_color":{"type":"array","items":{"type":"number"}},"custom_shader_id":{"type":"string"}}}},
     {"name":"actor_destroy","description":"Destroy an actor by actor_id (UUIDv7).","inputSchema":{"type":"object","required":["actor_id"],"properties":{"actor_id":{"type":"string"}}}},
     {"name":"camera_set_view","description":"Move and aim the active camera (location, rotation or look_at, fov, exposure, bloom, vignette).","inputSchema":{"type":"object","properties":{"location":{"type":"array","items":{"type":"number"}},"rotation":{"type":"array","items":{"type":"number"}},"look_at":{"type":"array","items":{"type":"number"}},"fov":{"type":"number"},"exposure":{"type":"number"},"bloom":{"type":"number"},"vignette":{"type":"number"}}}},
-    {"name":"render_frame_and_capture","description":"Render a live GPU frame (Metal 3 / DX12 / Vulkan / CUDA AAA pipeline) to deterministic PNG, raw_rgba8, or raw_framed with separated per-stage timings (submit/wait/readback/encode/write/total), frame_id/tick_id, render_fps vs capture_fps, and optional base64 image/png.","inputSchema":{"type":"object","properties":{"output_path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"format":{"type":"string"},"compression_level":{"type":"integer"},"return_base64":{"type":"boolean"}}}},
+    {"name":"render_frame_and_capture","description":"Render a live GPU frame (Metal 3 / DX12 / Vulkan / CUDA AAA pipeline) to deterministic PNG, raw_rgba8, or raw_framed with separated per-stage timings (submit/wait/readback/encode/write/total), frame_id/tick_id, submission-time ray_tracing metadata (policy, requested_tier, effective_tier, selection_reason, acceleration_tier, resolution_divisor, internal_width/height, capability_fallback), render_fps vs capture_fps, and optional base64 image/png. For reproducible visual diffs pass pin_rt_tier (alias rt_quality: auto|off|low|medium|high or -1|0|1|2|3, auto-restored on completion/error) with optional warmup_frames (0..120), or pin via console_set_cvar r.RayTracing.Quality 1|2|3.","inputSchema":{"type":"object","properties":{"output_path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"format":{"type":"string"},"compression_level":{"type":"integer"},"return_base64":{"type":"boolean"},"pin_rt_tier":{"description":"Optional RT tier pin applied before warmup/capture and restored automatically on exit: auto|off|low|medium|high or integer -1=auto,0=off,1=low,2=medium,3=high"},"rt_quality":{"description":"Alias for pin_rt_tier"},"warmup_frames":{"type":"integer","description":"Optional history warmup frames (0..120) rendered at the pinned RT tier before capturing"}}}},
     {"name":"physics_raycast","description":"Cast a visibility ray against the world BVH and return hit impact point, normal, distance, and hit actor UUIDv7.","inputSchema":{"type":"object","required":["start","end"],"properties":{"start":{"type":"array","items":{"type":"number"}},"end":{"type":"array","items":{"type":"number"}}}}},
     {"name":"physics_overlap","description":"Query all colliding actors overlapping a world-space sphere.","inputSchema":{"type":"object","required":["center","radius"],"properties":{"center":{"type":"array","items":{"type":"number"}},"radius":{"type":"number"}}}},
     {"name":"physics_add_rigid_body","description":"Add a GJK/EPA + CCD rigid body (box, sphere, capsule) to the articulated physics world and return body_id (UUIDv7).","inputSchema":{"type":"object","properties":{"shape":{"type":"string"},"position":{"type":"array","items":{"type":"number"}},"half_extents":{"type":"array","items":{"type":"number"}},"radius":{"type":"number"},"mass":{"type":"number"},"dynamic":{"type":"boolean"},"ccd":{"type":"boolean"}}}},
@@ -8582,7 +8757,7 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"net_run_rollback_determinism_test","description":"Simulate delayed remote inputs against an oracle world using FVioDeterministicRollbackManager, trigger multi-frame rollbacks and resimulations, and assert bit-exact BLAKE3 world-state hash convergence.","inputSchema":{"type":"object","properties":{"total_frames":{"type":"integer"},"rollback_delay_frames":{"type":"integer"},"seed":{"type":"integer"}}}},
     {"name":"render_configure_uber_visbuf","description":"Toggle zero-stutter Uber-Material VioVisBuf, 16x16 tile material classification, and SW+HW depth resolve on the active GPU RHI and return live VisBuf telemetry.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"tile_classification":{"type":"boolean"},"sw_depth_resolve":{"type":"boolean"}}}},
     {"name":"project_preflight","description":"Static read-only per-module C++ compatibility preflight BEFORE dispatching a compiler. Reports unavailable headers, first consuming file and line, include chains, public header providers, guarded warnings, transitive module blockers, and the buildable dependency closure with compiled=false.","inputSchema":{"type":"object","required":["uproject_path"],"properties":{"uproject_path":{"type":"string"},"engine_root":{"type":"string"}}}},
-    {"name":"capture_sequence","description":"Ordered async capture sequence with bounded GPU staging ring, bounded parallel encode queue, backpressure, cancellation, explicit finish drain, per-stage timings, and png / raw_rgba8 / raw_framed output.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"output_dir":{"type":"string"},"stream_path":{"type":"string"},"output_path":{"type":"string"},"format":{"type":"string"},"compression_level":{"type":"integer"},"max_staging_buffers":{"type":"integer"},"max_encode_queue":{"type":"integer"},"worker_threads":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"},"advance_ticks":{"type":"integer"},"dt":{"type":"number"},"write_delay_ms":{"type":"number"}}}}
+    {"name":"capture_sequence","description":"Ordered async capture sequence with bounded GPU staging ring, bounded parallel encode queue, backpressure, cancellation, explicit finish drain, per-stage timings, per-frame submission-time ray_tracing metadata preserved across queued readbacks, sequence rt_tier_transitions, and png / raw_rgba8 / raw_framed output. For reproducible sequences pass pin_rt_tier (alias rt_quality: auto|off|low|medium|high or -1|0|1|2|3) and optional warmup_frames (0..120) on action=start (prior r.RayTracing / r.RayTracing.Quality CVars are restored automatically on finish, cancel, failed start, or server shutdown), or pin globally via console_set_cvar r.RayTracing.Quality 1|2|3.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"output_dir":{"type":"string"},"stream_path":{"type":"string"},"output_path":{"type":"string"},"format":{"type":"string"},"compression_level":{"type":"integer"},"max_staging_buffers":{"type":"integer"},"max_encode_queue":{"type":"integer"},"worker_threads":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"},"advance_ticks":{"type":"integer"},"dt":{"type":"number"},"write_delay_ms":{"type":"number"},"pin_rt_tier":{"description":"Optional RT tier pin on action=start applied before warmup_frames and restored automatically on finish/cancel/failure/shutdown: auto|off|low|medium|high or integer -1=auto,0=off,1=low,2=medium,3=high"},"rt_quality":{"description":"Alias for pin_rt_tier"},"warmup_frames":{"type":"integer","description":"Optional history warmup frames (0..120) rendered at the pinned RT tier on action=start before capturing"}}}}
   ]
 })"
     };

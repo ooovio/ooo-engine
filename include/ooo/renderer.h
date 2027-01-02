@@ -2,6 +2,7 @@
 
 #include "ooo/rhi.h"
 #include "ooo/telemetry.h"
+#include "ooo/vio_capture.h"
 #include "ooo/vio_gpu_scene.h"
 #include "ue/Engine/World.h"
 #include "ue/GameFramework/HUD.h"
@@ -190,6 +191,8 @@ public:
     }
     GpuRvtStats GetLastRvtStats() const;
     GpuRtStats GetLastRtStats() const;
+    const FVioCaptureRtMetadata& LastSubmittedRtMetadata() const { return last_submitted_rt_metadata_; }
+    FVioCaptureRtMetadata PreviewCaptureRtMetadata(int width_override = 0, int height_override = 0) const;
     Uuid7 LookupActorIdByPickId(uint32_t pick_id) const;
     std::unordered_map<uint32_t, Uuid7> GetLastPickIdMap() const;
 
@@ -229,6 +232,7 @@ private:
     int width_ = 1280;
     int height_ = 720;
     uint64_t frame_id_ = 0u;
+    FVioCaptureRtMetadata last_submitted_rt_metadata_{};
     std::vector<std::shared_ptr<IVioViewExtension>> view_extensions_;
     std::vector<FVioCustomSkinnedGeometryInput> pending_custom_skinned_inputs_;
     std::unordered_map<Uuid7, uint64_t> custom_skinned_asset_revs_;

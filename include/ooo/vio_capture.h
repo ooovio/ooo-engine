@@ -31,6 +31,78 @@ enum class EVioCaptureFormat : uint8_t {
 const char* CaptureFormatName(EVioCaptureFormat fmt);
 bool ParseCaptureFormat(const std::string& name, EVioCaptureFormat& out_fmt);
 
+// Issue #158: Reproducible RT tier pinning mode for capture_sequence / render_frame_and_capture.
+// Integer mapping matches r.RayTracing.Quality (-1=auto, 0=off, 1=low, 2=medium, 3=high).
+enum class EVioCaptureRtPinMode : uint8_t {
+    None   = 0,
+    Auto   = 1,
+    Off    = 2,
+    Low    = 3,
+    Medium = 4,
+    High   = 5
+};
+
+const char* CaptureRtPinModeName(EVioCaptureRtPinMode mode);
+bool ParseCaptureRtPinModeString(const std::string& name, EVioCaptureRtPinMode& out_mode);
+bool ParseCaptureRtPinModeInt(int value, EVioCaptureRtPinMode& out_mode);
+
+// Issue #158: Submission-time ray tracing policy & tier snapshot captured per rendered frame
+// without any extra CPU/GPU synchronization.
+struct FVioCaptureRtMetadata {
+    std::string policy;            // "auto", "fixed_off", "fixed_low", "fixed_medium", "fixed_high"
+    std::string requested_tier;    // "auto", "off", "low", "medium", "high"
+    std::string effective_tier;    // "off", "low", "medium", "high"
+    std::string selection_reason;  // exact rt_budget.selection_reason or pass-skip reason
+    std::string acceleration_tier; // RayTracingAccelerationTierName(...)
+    uint32_t resolution_divisor = 0u;
+    uint32_t internal_width = 0u;
+    uint32_t internal_height = 0u;
+    bool capability_fallback = false;
+    bool valid = false;
+};
+
+FVioCaptureRtMetadata BuildCaptureRtMetadata(const GpuRtBudget& rt_budget,
+                                             int rt_mode,
+                                             int rt_quality_cvar,
+                                             bool allow_multibounce,
+                                             const GpuRayTracingCapabilities& rt_cap,
+                                             bool pass_ran,
+                                             bool has_tlas,
+                                             uint32_t actual_rt_w = 0u,
+                                             uint32_t actual_rt_h = 0u);
+
+FVioCaptureRtMetadata PreviewCaptureRtMetadata(const GpuRtBudgetInput& budget_in);
+
+// Issue #158: RAII / sequence-scoped RT policy pin that saves prior r.RayTracing and
+// r.RayTracing.Quality CVar integers and guarantees restoration on completion, cancellation,
+// failure, or destruction.
+class FVioScopedRtPolicyPin {
+public:
+    FVioScopedRtPolicyPin() = default;
+    ~FVioScopedRtPolicyPin() { Restore(); }
+
+    FVioScopedRtPolicyPin(const FVioScopedRtPolicyPin&) = delete;
+    FVioScopedRtPolicyPin& operator=(const FVioScopedRtPolicyPin&) = delete;
+
+    bool Apply(EVioCaptureRtPinMode pin_mode);
+    bool Restore();
+
+    bool IsPinned() const { return active_; }
+    bool WasApplied() const { return applied_; }
+    bool WasRestored() const { return restored_; }
+    EVioCaptureRtPinMode Mode() const { return mode_; }
+    int SavedRtMode() const { return saved_rt_mode_; }
+    int SavedRtQuality() const { return saved_rt_quality_; }
+
+private:
+    EVioCaptureRtPinMode mode_ = EVioCaptureRtPinMode::None;
+    bool applied_ = false;
+    bool active_ = false;
+    bool restored_ = false;
+    int saved_rt_mode_ = 1;
+    int saved_rt_quality_ = -1;
+};
+
 // Fast ARM64 NEON SIMD (vld4q_u8/vst4q_u8 with exact scalar tail) & portable BGRA8 -> RGBA8 conversion.
 // Safe for both out-of-place and in-place (src == dst) buffers and arbitrary odd widths.
 void ConvertBgraToRgbaRow(const uint8_t* src_bgra, uint8_t* dst_rgba, int width);
@@ -124,6 +196,7 @@ struct FVioCaptureSequenceConfig {
     int default_width = 0;
     int default_height = 0;
     double write_delay_ms = 0.0;       // optional deterministic slow-destination knob
+    EVioCaptureRtPinMode pin_rt_tier = EVioCaptureRtPinMode::None;
 };
 
 struct FVioCaptureFrameRequest {
@@ -157,6 +230,7 @@ struct FVioCaptureFrameResult {
     double total_ms = 0.0;
     EVioCaptureFrameStatus status = EVioCaptureFrameStatus::Pending;
     std::string error;
+    FVioCaptureRtMetadata rt_metadata{};
 };
 
 struct FVioCaptureFailure {
@@ -183,6 +257,7 @@ struct FVioCaptureStepResult {
     bool backpressure_waited = false;
     uint32_t completed_frames = 0u;
     uint32_t failed_frames = 0u;
+    FVioCaptureRtMetadata rt_metadata{};
 };
 
 struct FVioCaptureSequenceSummary {
@@ -224,6 +299,12 @@ struct FVioCaptureSequenceSummary {
     std::vector<uint32_t> missing_frame_indices;
     std::vector<FVioCaptureFailure> failures;
     std::vector<FVioCaptureFrameResult> frames;
+
+    uint32_t rt_tier_transitions = 0u;
+    std::string pinned_rt_tier;
+    bool capability_fallback = false;
+    bool rt_policy_restored = false;
+    FVioCaptureRtMetadata last_rt_metadata{};
 };
 
 // Ordered asynchronous capture pipeline with bounded GPU staging ring, bounded CPU encode queue,
@@ -245,6 +326,8 @@ public:
     bool Start(IRHIDevice* device,
                const FVioCaptureSequenceConfig& cfg,
                std::string* out_error = nullptr);
+
+    void SetStartRtMetadata(const FVioCaptureRtMetadata& meta);
 
     bool CaptureFrame(Renderer* renderer,
                       UWorld* world,
@@ -269,6 +352,7 @@ private:
         int height = 0;
         double submit_ms = 0.0;
         std::string output_path;
+        FVioCaptureRtMetadata rt_metadata{};
     };
 
     struct EncodeJob {
@@ -284,6 +368,7 @@ private:
         std::vector<uint8_t> rgba8;
         bool readback_failed = false;
         std::string readback_error;
+        FVioCaptureRtMetadata rt_metadata{};
     };
 
     void WorkerLoop();
@@ -334,6 +419,9 @@ private:
     std::ofstream stream_file_;
     std::vector<FVioCaptureFrameResult> frames_;
     std::vector<std::thread> workers_;
+
+    FVioScopedRtPolicyPin rt_policy_pin_;
+    FVioCaptureRtMetadata start_rt_metadata_{};
 };
 
 } // namespace ooo

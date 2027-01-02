@@ -2076,6 +2076,7 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.rt_ema_reset_countdown = 0u;
     cs.smoothed_gpu_ms = 0.0;
     cs.has_rendered_frame = false;
+    last_submitted_rt_metadata_ = FVioCaptureRtMetadata{};
     last_synced_ts_cvar_ = 1;
     last_synced_prof_cvar_ = 0;
     cs.streaming_pool.Clear();
@@ -2170,6 +2171,7 @@ void Renderer::Shutdown() {
     cs.rt_ema_reset_countdown = 0u;
     cs.smoothed_gpu_ms = 0.0;
     cs.has_rendered_frame = false;
+    last_submitted_rt_metadata_ = FVioCaptureRtMetadata{};
     last_synced_ts_cvar_ = 1;
     last_synced_prof_cvar_ = 0;
     cs.streaming_pool.Clear();
@@ -2395,7 +2397,8 @@ static void PopulateRtBudgetForTier(GpuRtBudget& b, const GpuRtBudgetInput& in) 
 
 GpuRtBudget SelectRayTracingBudget(const GpuRtBudgetInput& in) {
     GpuRtBudget b{};
-    if (!in.caps.api_supported) {
+    if (!in.caps.api_supported ||
+        in.caps.acceleration_tier == ERayTracingAccelerationTier::Unsupported) {
         b.tier = ERayTracingQualityTier::Off;
         b.selection_reason = "backend_rt_api_unsupported";
         PopulateRtBudgetForTier(b, in);
@@ -7800,6 +7803,17 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             cs.rt_stats.restir_enabled = false;
             cs.rt_stats.denoise_enabled = false;
         }
+        // Issue #158: Submission-time RT policy & effective tier snapshot (zero extra GPU sync/readback).
+        last_submitted_rt_metadata_ = BuildCaptureRtMetadata(
+            rt_budget,
+            rt_mode,
+            rt_quality_override,
+            rt_budget_in.allow_multibounce,
+            rt_cap,
+            pass_ran,
+            cs.rt_stats.has_tlas,
+            actual_rt_w,
+            actual_rt_h);
     }
     uint32_t visible_draws = 0;
     for (const auto& d : sorted_draws) {
@@ -8410,6 +8424,61 @@ GpuRtStats Renderer::GetLastRtStats() const {
         st.selection_reason = "no_frame_rendered_yet";
     }
     return st;
+}
+
+FVioCaptureRtMetadata Renderer::PreviewCaptureRtMetadata(int width_override, int height_override) const {
+    if (!device_) {
+        FVioCaptureRtMetadata m{};
+        m.policy = "fixed_off";
+        m.requested_tier = "off";
+        m.effective_tier = "off";
+        m.selection_reason = "renderer_not_initialized";
+        m.acceleration_tier = RayTracingAccelerationTierName(ERayTracingAccelerationTier::Unsupported);
+        m.valid = true;
+        return m;
+    }
+    auto& cm = IConsoleManager::Get();
+    auto getInt = [&](const TCHAR* name, int def) {
+        IConsoleVariable* cv = cm.FindConsoleVariable(name);
+        return cv ? cv->GetInt() : def;
+    };
+    auto getFloat = [&](const TCHAR* name, float def) {
+        IConsoleVariable* cv = cm.FindConsoleVariable(name);
+        return cv ? cv->GetFloat() : def;
+    };
+    const int rt_mode = getInt(TEXT("r.RayTracing"), 1);
+    const int rt_quality_override = getInt(TEXT("r.RayTracing.Quality"), -1);
+    const double rt_target_ms = std::max(1.0, static_cast<double>(getFloat(TEXT("r.RayTracing.TargetFrameMs"), 16.6f)));
+    const GpuRayTracingCapabilities rt_cap = device_->GetRayTracingCapabilities();
+    const float cur_rscale = std::clamp(device_->GetRenderScale(), 0.25f, 1.0f);
+    const int eff_w = (width_override > 0) ? width_override : width_;
+    const int eff_h = (height_override > 0) ? height_override : height_;
+
+    const auto& cs = CacheState();
+    GpuRtBudgetInput rt_budget_in{};
+    rt_budget_in.caps              = rt_cap;
+    rt_budget_in.rt_cvar_mode      = rt_mode;
+    rt_budget_in.quality_override  = rt_quality_override;
+    rt_budget_in.allow_multibounce = (getInt(TEXT("r.RayTracing.MultiBounce"), 1) != 0);
+    rt_budget_in.allow_restir      = (getInt(TEXT("r.RayTracing.ReSTIR"), 1) != 0);
+    rt_budget_in.allow_denoise     = (getInt(TEXT("r.RayTracing.Denoise"), 1) != 0);
+    rt_budget_in.render_width      = static_cast<uint32_t>(std::max(1.0f, std::floor(static_cast<float>(eff_w) * cur_rscale + 0.5f)));
+    rt_budget_in.render_height     = static_cast<uint32_t>(std::max(1.0f, std::floor(static_cast<float>(eff_h) * cur_rscale + 0.5f)));
+    rt_budget_in.measured_gpu_ms   = cs.smoothed_gpu_ms;
+    rt_budget_in.target_frame_ms   = rt_target_ms;
+
+    // Evaluate on a non-mutating copy of the live adaptive controller state
+    GpuRtQualityControllerState ctrl_copy = cs.rt_quality_ctrl;
+    const GpuRtBudget rt_budget = SelectRayTracingBudgetAdaptive(rt_budget_in, FPlatformTime::Seconds(), ctrl_copy);
+    return BuildCaptureRtMetadata(rt_budget,
+                                  rt_mode,
+                                  rt_quality_override,
+                                  rt_budget_in.allow_multibounce,
+                                  rt_cap,
+                                  rt_budget.tier != ERayTracingQualityTier::Off,
+                                  true,
+                                  rt_budget.internal_width,
+                                  rt_budget.internal_height);
 }
 
 Uuid7 Renderer::LookupActorIdByPickId(uint32_t pick_id) const {

@@ -1,6 +1,7 @@
 #include "ooo/vio_capture.h"
 #include "ooo/job_system.h"
 #include "ooo/renderer.h"
+#include "ue/Engine/Engine.h"
 #include "ue/Engine/World.h"
 
 #include <zlib.h>
@@ -110,6 +111,184 @@ const char* CaptureFrameStatusName(EVioCaptureFrameStatus st) {
         case EVioCaptureFrameStatus::Cancelled: return "cancelled";
     }
     return "unknown";
+}
+
+const char* CaptureRtPinModeName(EVioCaptureRtPinMode mode) {
+    switch (mode) {
+        case EVioCaptureRtPinMode::None:   return "";
+        case EVioCaptureRtPinMode::Auto:   return "auto";
+        case EVioCaptureRtPinMode::Off:    return "off";
+        case EVioCaptureRtPinMode::Low:    return "low";
+        case EVioCaptureRtPinMode::Medium: return "medium";
+        case EVioCaptureRtPinMode::High:   return "high";
+    }
+    return "";
+}
+
+bool ParseCaptureRtPinModeString(const std::string& name, EVioCaptureRtPinMode& out_mode) {
+    std::string low;
+    low.reserve(name.size());
+    for (char c : name) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (low == "auto")   { out_mode = EVioCaptureRtPinMode::Auto;   return true; }
+    if (low == "off")    { out_mode = EVioCaptureRtPinMode::Off;    return true; }
+    if (low == "low")    { out_mode = EVioCaptureRtPinMode::Low;    return true; }
+    if (low == "medium") { out_mode = EVioCaptureRtPinMode::Medium; return true; }
+    if (low == "high")   { out_mode = EVioCaptureRtPinMode::High;   return true; }
+    return false;
+}
+
+bool ParseCaptureRtPinModeInt(int value, EVioCaptureRtPinMode& out_mode) {
+    switch (value) {
+        case -1: out_mode = EVioCaptureRtPinMode::Auto;   return true;
+        case 0:  out_mode = EVioCaptureRtPinMode::Off;    return true;
+        case 1:  out_mode = EVioCaptureRtPinMode::Low;    return true;
+        case 2:  out_mode = EVioCaptureRtPinMode::Medium; return true;
+        case 3:  out_mode = EVioCaptureRtPinMode::High;   return true;
+        default: return false;
+    }
+}
+
+FVioCaptureRtMetadata BuildCaptureRtMetadata(const GpuRtBudget& rt_budget,
+                                             int rt_mode,
+                                             int rt_quality_cvar,
+                                             bool allow_multibounce,
+                                             const GpuRayTracingCapabilities& rt_cap,
+                                             bool pass_ran,
+                                             bool has_tlas,
+                                             uint32_t actual_rt_w,
+                                             uint32_t actual_rt_h) {
+    FVioCaptureRtMetadata m{};
+    m.valid = true;
+    m.acceleration_tier = RayTracingAccelerationTierName(rt_cap.acceleration_tier);
+
+    bool is_explicit_fixed = false;
+    ERayTracingQualityTier requested_fixed_tier = ERayTracingQualityTier::Off;
+    if (rt_mode <= 0 || rt_quality_cvar == 0) {
+        m.policy = "fixed_off";
+        m.requested_tier = "off";
+        is_explicit_fixed = true;
+        requested_fixed_tier = ERayTracingQualityTier::Off;
+    } else if (rt_quality_cvar == 1) {
+        m.policy = "fixed_low";
+        m.requested_tier = "low";
+        is_explicit_fixed = true;
+        requested_fixed_tier = ERayTracingQualityTier::Low;
+    } else if (rt_quality_cvar == 2) {
+        m.policy = "fixed_medium";
+        m.requested_tier = "medium";
+        is_explicit_fixed = true;
+        requested_fixed_tier = ERayTracingQualityTier::Medium;
+    } else if (rt_quality_cvar == 3) {
+        m.policy = "fixed_high";
+        m.requested_tier = "high";
+        is_explicit_fixed = true;
+        requested_fixed_tier = ERayTracingQualityTier::High;
+    } else if (rt_mode >= 2) {
+        requested_fixed_tier = allow_multibounce ? ERayTracingQualityTier::High : ERayTracingQualityTier::Medium;
+        m.policy = (requested_fixed_tier == ERayTracingQualityTier::High) ? "fixed_high" : "fixed_medium";
+        m.requested_tier = RayTracingQualityTierName(requested_fixed_tier);
+        is_explicit_fixed = true;
+    } else {
+        m.policy = "auto";
+        m.requested_tier = "auto";
+    }
+
+    ERayTracingQualityTier eff_tier = ERayTracingQualityTier::Off;
+    if (pass_ran && rt_budget.tier != ERayTracingQualityTier::Off) {
+        eff_tier = rt_budget.tier;
+        m.selection_reason = rt_budget.selection_reason;
+        m.resolution_divisor = rt_budget.resolution_divisor;
+        m.internal_width = (actual_rt_w > 0u) ? actual_rt_w : rt_budget.internal_width;
+        m.internal_height = (actual_rt_h > 0u) ? actual_rt_h : rt_budget.internal_height;
+    } else {
+        eff_tier = ERayTracingQualityTier::Off;
+        if (rt_budget.tier == ERayTracingQualityTier::Off) {
+            m.selection_reason = rt_budget.selection_reason;
+        } else if (!has_tlas) {
+            m.selection_reason = "no_live_tlas_geometry";
+        } else {
+            m.selection_reason = "rt_pipeline_unavailable";
+        }
+        m.resolution_divisor = 0u;
+        m.internal_width = 0u;
+        m.internal_height = 0u;
+    }
+    m.effective_tier = RayTracingQualityTierName(eff_tier);
+
+    const bool requested_rt_active = (!is_explicit_fixed) || (requested_fixed_tier != ERayTracingQualityTier::Off);
+    const bool device_lacks_rt = (!rt_cap.api_supported) ||
+                                 (rt_cap.acceleration_tier == ERayTracingAccelerationTier::Unsupported);
+    const bool pipeline_unavailable = (rt_budget.tier != ERayTracingQualityTier::Off && !pass_ran && has_tlas);
+    const bool fixed_tier_demoted_by_cap =
+        is_explicit_fixed &&
+        requested_fixed_tier != ERayTracingQualityTier::Off &&
+        (static_cast<uint8_t>(eff_tier) < static_cast<uint8_t>(requested_fixed_tier)) &&
+        (m.selection_reason != "no_live_tlas_geometry");
+    m.capability_fallback = (requested_rt_active && (device_lacks_rt || pipeline_unavailable)) ||
+                            fixed_tier_demoted_by_cap;
+    return m;
+}
+
+FVioCaptureRtMetadata PreviewCaptureRtMetadata(const GpuRtBudgetInput& budget_in) {
+    const GpuRtBudget b = SelectRayTracingBudget(budget_in);
+    return BuildCaptureRtMetadata(b,
+                                  budget_in.rt_cvar_mode,
+                                  budget_in.quality_override,
+                                  budget_in.allow_multibounce,
+                                  budget_in.caps,
+                                  b.tier != ERayTracingQualityTier::Off,
+                                  true,
+                                  b.internal_width,
+                                  b.internal_height);
+}
+
+bool FVioScopedRtPolicyPin::Apply(EVioCaptureRtPinMode pin_mode) {
+    Restore();
+    mode_ = EVioCaptureRtPinMode::None;
+    applied_ = false;
+    active_ = false;
+    restored_ = false;
+    if (pin_mode == EVioCaptureRtPinMode::None) {
+        return false;
+    }
+    auto& cm = IConsoleManager::Get();
+    IConsoleVariable* cv_rt = cm.FindConsoleVariable(TEXT("r.RayTracing"));
+    IConsoleVariable* cv_q  = cm.FindConsoleVariable(TEXT("r.RayTracing.Quality"));
+    saved_rt_mode_ = cv_rt ? cv_rt->GetInt() : 1;
+    saved_rt_quality_ = cv_q ? cv_q->GetInt() : -1;
+
+    int target_rt = 1;
+    int target_q = -1;
+    switch (pin_mode) {
+        case EVioCaptureRtPinMode::Auto:   target_rt = 1; target_q = -1; break;
+        case EVioCaptureRtPinMode::Off:    target_rt = 0; target_q = 0;  break;
+        case EVioCaptureRtPinMode::Low:    target_rt = 1; target_q = 1;  break;
+        case EVioCaptureRtPinMode::Medium: target_rt = 1; target_q = 2;  break;
+        case EVioCaptureRtPinMode::High:   target_rt = 1; target_q = 3;  break;
+        case EVioCaptureRtPinMode::None:   return false;
+    }
+    if (cv_rt) cv_rt->Set(target_rt, ECVF_SetByCode);
+    if (cv_q)  cv_q->Set(target_q, ECVF_SetByCode);
+
+    mode_ = pin_mode;
+    applied_ = true;
+    active_ = true;
+    restored_ = false;
+    return true;
+}
+
+bool FVioScopedRtPolicyPin::Restore() {
+    if (!active_) return false;
+    auto& cm = IConsoleManager::Get();
+    if (IConsoleVariable* cv_rt = cm.FindConsoleVariable(TEXT("r.RayTracing"))) {
+        cv_rt->Set(saved_rt_mode_, ECVF_SetByCode);
+    }
+    if (IConsoleVariable* cv_q = cm.FindConsoleVariable(TEXT("r.RayTracing.Quality"))) {
+        cv_q->Set(saved_rt_quality_, ECVF_SetByCode);
+    }
+    active_ = false;
+    restored_ = true;
+    return true;
 }
 
 void ConvertBgraToRgbaRow(const uint8_t* src_bgra, uint8_t* dst_rgba, int width) {
@@ -742,7 +921,10 @@ bool FVioCaptureSequenceManager::Start(IRHIDevice* device,
         cancel_requested_ = false;
         cancelled_ = false;
         frames_.clear();
+        start_rt_metadata_ = FVioCaptureRtMetadata{};
     }
+
+    rt_policy_pin_.Apply(config_.pin_rt_tier);
 
     active_ = true;
     finished_ = false;
@@ -752,6 +934,11 @@ bool FVioCaptureSequenceManager::Start(IRHIDevice* device,
         workers_.emplace_back([this]() { WorkerLoop(); });
     }
     return true;
+}
+
+void FVioCaptureSequenceManager::SetStartRtMetadata(const FVioCaptureRtMetadata& meta) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    start_rt_metadata_ = meta;
 }
 
 void FVioCaptureSequenceManager::EnqueueEncodeJobBounded(EncodeJob&& job,
@@ -813,6 +1000,7 @@ void FVioCaptureSequenceManager::ResolveAndEnqueueOldestGpuSlot(bool wait_if_pen
     job.wait_ms = rb.wait_ms;
     job.readback_ms = rb.readback_ms;
     job.output_path = slot.output_path;
+    job.rt_metadata = slot.rt_metadata;
     if (resolved && rb.ok && !rb.rgba8.empty()) {
         job.rgba8 = std::move(rb.rgba8);
     } else {
@@ -923,6 +1111,7 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
         const uint64_t actual_frame_id = renderer->CurrentFrameId();
         const int actual_w = renderer->Width();
         const int actual_h = renderer->Height();
+        const FVioCaptureRtMetadata rt_meta = renderer->LastSubmittedRtMetadata();
 
         ++next_seq_index_;
 
@@ -935,6 +1124,7 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
         slot.height = actual_h;
         slot.submit_ms = submit_ms;
         slot.output_path = frame_out_path;
+        slot.rt_metadata = rt_meta;
         gpu_in_flight_.push_back(slot);
         peak_staging_in_flight_ = std::max(peak_staging_in_flight_, static_cast<uint32_t>(gpu_in_flight_.size()));
 
@@ -949,6 +1139,7 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
             fr.output_path = frame_out_path;
             fr.submit_ms = submit_ms;
             fr.status = EVioCaptureFrameStatus::Pending;
+            fr.rt_metadata = rt_meta;
             frames_.push_back(std::move(fr));
         }
 
@@ -966,6 +1157,7 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
         out_step.wait_ms = step_wait_ms;
         out_step.staging_in_flight = static_cast<uint32_t>(gpu_in_flight_.size());
         out_step.backpressure_waited = step_bp_waited;
+        out_step.rt_metadata = rt_meta;
     } else {
         // Portable fallback for backends without GPU async staging ring (still uses bounded encode queue!)
         const double t_sub0 = FPlatformTime::Seconds();
@@ -976,6 +1168,7 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
             return false;
         }
         const uint64_t actual_frame_id = renderer->CurrentFrameId();
+        const FVioCaptureRtMetadata rt_meta = renderer->LastSubmittedRtMetadata();
         std::vector<uint8_t> rgba;
         int rw = 0, rh = 0;
         double rb_wait_ms = 0.0, rb_ms = 0.0;
@@ -997,6 +1190,7 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
             fr.wait_ms = rb_wait_ms;
             fr.readback_ms = rb_ms;
             fr.status = EVioCaptureFrameStatus::Pending;
+            fr.rt_metadata = rt_meta;
             frames_.push_back(std::move(fr));
         }
 
@@ -1010,6 +1204,7 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
         job.wait_ms = rb_wait_ms;
         job.readback_ms = rb_ms;
         job.output_path = frame_out_path;
+        job.rt_metadata = rt_meta;
         if (rb_ok && !rgba.empty()) {
             job.rgba8 = std::move(rgba);
         } else {
@@ -1029,6 +1224,7 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
         out_step.wait_ms = step_wait_ms;
         out_step.staging_in_flight = 0u;
         out_step.backpressure_waited = step_bp_waited;
+        out_step.rt_metadata = rt_meta;
     }
 
     {
@@ -1200,6 +1396,9 @@ void FVioCaptureSequenceManager::WorkerLoop() {
                 fr.write_ms = write_ms;
                 fr.total_ms = fr.submit_ms + fr.wait_ms + fr.readback_ms + fr.encode_ms + fr.write_ms;
                 fr.bytes_written = bytes_written;
+                if (job.rt_metadata.valid) {
+                    fr.rt_metadata = job.rt_metadata;
+                }
                 if (was_cancelled) {
                     fr.status = EVioCaptureFrameStatus::Cancelled;
                     fr.error = "cancelled";
@@ -1275,6 +1474,8 @@ bool FVioCaptureSequenceManager::Finish(FVioCaptureSequenceSummary& out_summary)
         device_->DiscardAllAsyncFrameCaptures();
     }
 
+    rt_policy_pin_.Restore();
+
     end_time_s_ = FPlatformTime::Seconds();
     active_ = false;
     finished_ = true;
@@ -1338,6 +1539,8 @@ bool FVioCaptureSequenceManager::Cancel(FVioCaptureSequenceSummary& out_summary)
         encode_in_flight_ = 0u;
     }
 
+    rt_policy_pin_.Restore();
+
     end_time_s_ = FPlatformTime::Seconds();
     active_ = false;
     finished_ = true;
@@ -1385,9 +1588,23 @@ void FVioCaptureSequenceManager::BuildSummary(FVioCaptureSequenceSummary& out) c
     total_v.reserve(frames_.size());
 
     double total_submit_ms = 0.0;
+    bool has_prev_rt_tier = false;
+    std::string prev_rt_tier;
+    bool any_cap_fallback = start_rt_metadata_.valid && start_rt_metadata_.capability_fallback;
     for (const auto& f : frames_) {
         submit_v.push_back(f.submit_ms);
         total_submit_ms += f.submit_ms;
+        if (f.rt_metadata.valid) {
+            if (has_prev_rt_tier && f.rt_metadata.effective_tier != prev_rt_tier) {
+                ++out.rt_tier_transitions;
+            }
+            prev_rt_tier = f.rt_metadata.effective_tier;
+            has_prev_rt_tier = true;
+            if (f.rt_metadata.capability_fallback) {
+                any_cap_fallback = true;
+            }
+            out.last_rt_metadata = f.rt_metadata;
+        }
         if (f.status == EVioCaptureFrameStatus::Completed) {
             ++out.completed_frames;
             out.total_bytes_written += f.bytes_written;
@@ -1428,6 +1645,10 @@ void FVioCaptureSequenceManager::BuildSummary(FVioCaptureSequenceSummary& out) c
     out.encode_ms = ComputeCaptureTimingStats(encode_v);
     out.write_ms = ComputeCaptureTimingStats(write_v);
     out.total_ms = ComputeCaptureTimingStats(total_v);
+
+    out.pinned_rt_tier = CaptureRtPinModeName(rt_policy_pin_.Mode());
+    out.capability_fallback = any_cap_fallback;
+    out.rt_policy_restored = rt_policy_pin_.WasRestored();
 
     out.ok = (!out.cancelled && out.failed_frames == 0u && out.missing_frame_indices.empty());
 }

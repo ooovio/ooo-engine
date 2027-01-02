@@ -194,18 +194,30 @@ IConsoleVariable* IConsoleManager::FindConsoleVariable(const TCHAR* Name) {
 IConsoleVariable* IConsoleManager::RegisterConsoleVariable(const TCHAR* Name, int32 DefaultValue) {
     auto& S = GetConsoleState();
     std::lock_guard<std::mutex> lk(S.Mutex);
+    std::string key = LowerStr(Name);
+    auto it = S.Vars.find(key);
+    if (it != S.Vars.end() && it->second) {
+        it->second->Set(DefaultValue, ECVF_SetByCode);
+        return it->second.get();
+    }
     auto cv = std::make_unique<ConsoleVarImpl>(DefaultValue);
     auto* raw = cv.get();
-    S.Vars[LowerStr(Name)] = std::move(cv);
+    S.Vars[std::move(key)] = std::move(cv);
     return raw;
 }
 
 IConsoleVariable* IConsoleManager::RegisterConsoleVariable(const TCHAR* Name, float DefaultValue) {
     auto& S = GetConsoleState();
     std::lock_guard<std::mutex> lk(S.Mutex);
+    std::string key = LowerStr(Name);
+    auto it = S.Vars.find(key);
+    if (it != S.Vars.end() && it->second) {
+        it->second->Set(DefaultValue, ECVF_SetByCode);
+        return it->second.get();
+    }
     auto cv = std::make_unique<ConsoleVarImpl>(DefaultValue);
     auto* raw = cv.get();
-    S.Vars[LowerStr(Name)] = std::move(cv);
+    S.Vars[std::move(key)] = std::move(cv);
     return raw;
 }
 

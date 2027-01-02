@@ -897,14 +897,131 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
     CHECK(dev->UploadStaticMesh(floor_id, floor_v.data(), static_cast<uint32_t>(floor_v.size()), floor_i.data(), static_cast<uint32_t>(floor_i.size()), 1u));
     CHECK(dev->UploadStaticMesh(water_id, water_v.data(), static_cast<uint32_t>(water_v.size()), water_i.data(), static_cast<uint32_t>(water_i.size()), 1u));
 
-    const bool hw_rt = dev->GetRayTracingCapabilities().api_supported;
-    if (hw_rt) {
+    const GpuRayTracingCapabilities rt_caps = dev->GetRayTracingCapabilities();
+    const bool rt_api_supported = rt_caps.api_supported;
+    const char* rt_accel_tier_label = "Unavailable";
+    if (rt_api_supported) {
+        switch (rt_caps.acceleration_tier) {
+            case ERayTracingAccelerationTier::DedicatedHardware: rt_accel_tier_label = "DedicatedHardware"; break;
+            case ERayTracingAccelerationTier::ShaderEmulated:    rt_accel_tier_label = "ShaderEmulated";    break;
+            case ERayTracingAccelerationTier::Unknown:           rt_accel_tier_label = "Unknown";           break;
+            case ERayTracingAccelerationTier::Unsupported:
+            default:                                             rt_accel_tier_label = "Unavailable";       break;
+        }
+    }
+    if (rt_api_supported) {
         CHECK(dev->BuildRayTracingBLAS(floor_id));
     }
 
     std::vector<GpuSkinDispatchItem> no_skin;
     std::vector<GpuDecalItem> no_decals;
     std::vector<GpuHudQuad> no_hud;
+
+    // Issue #154: Dedicated TLAS-only refracted target fixture that proves the ray path is genuinely active
+    // and that BuildRayTracingTLAS({}) clears stale TLAS state (cannot be satisfied by screen-space fallback!).
+    bool ray_path_active = false;
+    if (rt_api_supported) {
+        std::vector<GpuVertex> target_v;
+        std::vector<uint32_t> target_i;
+        BuildHorizontalQuadP2(target_v, target_i, 420.0f, 420.0f, 0.0f, 1.0f);
+        const Uuid7 target_id = Uuid7::New();
+        CHECK(dev->UploadStaticMesh(target_id, target_v.data(), static_cast<uint32_t>(target_v.size()),
+                                    target_i.data(), static_cast<uint32_t>(target_i.size()), 1u));
+        CHECK(dev->BuildRayTracingBLAS(target_id));
+
+        auto runTlasOnlyProbe = [&](bool request_rt_flag, bool populate_tlas,
+                                    double& out_r, double& out_g, double& out_b) {
+            const float eye[3] = {-110.0f, 0.0f, 285.0f};
+            const float at[3]  = {  35.0f, 0.0f, 175.0f};
+            const float sun[3] = {  0.15f, 0.10f, 0.98f};
+
+            // Dark neutral rasterized floor at z=0 (ONLY floor + water are rasterized; target is NOT in draws!)
+            RenderDrawItem fl{};
+            fl.mesh_id = floor_id;
+            fl.index_count = static_cast<uint32_t>(floor_i.size());
+            fl.vertex_count = static_cast<uint32_t>(floor_v.size());
+            fl.uniforms.model = MakeIdentityP2();
+            fl.uniforms.base_color[0] = 0.04f; fl.uniforms.base_color[1] = 0.04f;
+            fl.uniforms.base_color[2] = 0.04f; fl.uniforms.base_color[3] = 1.0f;
+            fl.uniforms.material_params[0] = 0.85f;
+
+            RenderDrawItem wa{};
+            wa.mesh_id = water_id;
+            wa.translucent = true;
+            wa.index_count = static_cast<uint32_t>(water_i.size());
+            wa.vertex_count = static_cast<uint32_t>(water_v.size());
+            wa.uniforms.model = MakeTranslationP2(0.0f, 0.0f, 200.0f);
+            wa.uniforms.base_color[0] = 0.05f; wa.uniforms.base_color[1] = 0.22f;
+            wa.uniforms.base_color[2] = 0.30f; wa.uniforms.base_color[3] = 0.72f;
+            wa.uniforms.material_params[0] = 0.05f;
+            wa.uniforms.material_flags[2] = 1.0f; // water domain
+
+            if (populate_tlas) {
+                RtInstanceDesc fl_inst{};
+                fl_inst.mesh_id = floor_id;
+                fl_inst.transform = MakeIdentityP2();
+                fl_inst.albedo[0] = 0.04f; fl_inst.albedo[1] = 0.04f; fl_inst.albedo[2] = 0.04f;
+                fl_inst.roughness = 0.85f;
+                fl_inst.first_index = 0u;
+                fl_inst.index_count = static_cast<uint32_t>(floor_i.size());
+
+                // Distinctive bright magenta emissive target placed ONLY in RT TLAS beneath water (z=175)
+                RtInstanceDesc tgt_inst{};
+                tgt_inst.mesh_id = target_id;
+                tgt_inst.transform = MakeTranslationP2(0.0f, 0.0f, 175.0f);
+                tgt_inst.albedo[0] = 0.95f; tgt_inst.albedo[1] = 0.10f; tgt_inst.albedo[2] = 0.90f;
+                tgt_inst.emissive[0] = 5.0f; tgt_inst.emissive[1] = 0.3f; tgt_inst.emissive[2] = 4.0f;
+                tgt_inst.roughness = 0.40f;
+                tgt_inst.first_index = 0u;
+                tgt_inst.index_count = static_cast<uint32_t>(target_i.size());
+
+                CHECK(dev->BuildRayTracingTLAS({fl_inst, tgt_inst}));
+                CHECK(dev->HasRayTracingTLAS());
+            } else {
+                CHECK(!dev->BuildRayTracingTLAS({}));
+                CHECK(!dev->HasRayTracingTLAS());
+            }
+
+            const uint32_t flags = kRhiAaaFlagSpecularAA | (request_rt_flag ? 64u : 0u);
+            GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye, at, sun, 3.2f, 1.4f, flags);
+            std::vector<RenderDrawItem> draws = {fl, wa};
+            CHECK(dev->RenderFrameAAA(fc, no_skin, draws, no_decals, no_hud, nullptr));
+            std::vector<uint8_t> rgba;
+            int rw = 0, rh = 0;
+            CHECK(dev->ReadbackColorRGBA8(rgba, rw, rh));
+            double lm, ls;
+            PatchStatsP2(rgba, rw, rh, 110, 75, 210, 135, out_r, out_g, out_b, lm, ls);
+        };
+
+        double rt_r = 0.0, rt_g = 0.0, rt_b = 0.0;
+        double ss_r = 0.0, ss_g = 0.0, ss_b = 0.0;
+        double clr_r = 0.0, clr_g = 0.0, clr_b = 0.0;
+        // (a) Ray path enabled + populated TLAS containing TLAS-only magenta target
+        runTlasOnlyProbe(true,  true,  rt_r,  rt_g,  rt_b);
+        // (b) Screen-space fallback (flag 64u OFF, even with TLAS populated) -> target MUST NOT appear
+        runTlasOnlyProbe(false, true,  ss_r,  ss_g,  ss_b);
+        // (c) Ray path requested (flag 64u ON) + BuildRayTracingTLAS({}) -> target MUST be LOST!
+        runTlasOnlyProbe(true,  false, clr_r, clr_g, clr_b);
+
+        ray_path_active = (rt_r > ss_r + 35.0) && (rt_b > ss_b + 25.0);
+        std::printf("  [Phase2 Water RT Probe] requested_ray_path=true ray_path_active=%s acceleration_tier=%s | (a)RT_TLAS=(%.1f,%.1f,%.1f) (b)ScreenSpace=(%.1f,%.1f,%.1f) (c)RT_ClearedTLAS=(%.1f,%.1f,%.1f)\n",
+                    ray_path_active ? "true" : "false", rt_accel_tier_label,
+                    rt_r, rt_g, rt_b, ss_r, ss_g, ss_b, clr_r, clr_g, clr_b);
+
+        // Strict Issue #154 assertions:
+        CHECK(ray_path_active);
+        CHECK(rt_r > ss_r + 35.0);
+        CHECK(rt_b > ss_b + 25.0);
+        CHECK(ss_r < rt_r - 35.0);
+        CHECK(clr_r < rt_r - 35.0);
+        CHECK(clr_b < rt_b - 25.0);
+        CHECK(std::abs(clr_r - ss_r) < 5.0);
+        CHECK(std::abs(clr_g - ss_g) < 5.0);
+        CHECK(std::abs(clr_b - ss_b) < 5.0);
+    } else {
+        std::printf("  [Phase2 Water RT Probe] requested_ray_path=false ray_path_active=false acceleration_tier=%s (ray-traced refraction skipped: RT API unsupported)\n",
+                    rt_accel_tier_label);
+    }
 
     auto renderWaterDepth = [&](float water_z_cm, bool use_rt, double& out_r, double& out_g, double& out_b) {
         const float eye[3] = {-180.0f, 0.0f, water_z_cm + 220.0f};
@@ -931,7 +1048,7 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
         wa.uniforms.material_params[0] = 0.06f;
         wa.uniforms.material_flags[2] = 1.0f; // water domain
 
-        if (hw_rt) {
+        if (rt_api_supported) {
             if (use_rt) {
                 RtInstanceDesc inst{};
                 inst.mesh_id = floor_id;
@@ -942,11 +1059,11 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
                 inst.index_count = static_cast<uint32_t>(floor_i.size());
                 CHECK(dev->BuildRayTracingTLAS({inst}));
             } else {
-                dev->BuildRayTracingTLAS({});
+                CHECK(!dev->BuildRayTracingTLAS({}));
             }
         }
-        // Bit 6 (64u) enables Hardware RT TLAS (NOT bit 4 / 16u which is fog!)
-        const uint32_t flags = kRhiAaaFlagSpecularAA | (use_rt && hw_rt ? 64u : 0u);
+        // Bit 6 (64u) enables RT TLAS (NOT bit 4 / 16u which is fog!)
+        const uint32_t flags = kRhiAaaFlagSpecularAA | (use_rt && rt_api_supported ? 64u : 0u);
         GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye, at, sun, 3.2f, 1.4f, flags);
         std::vector<RenderDrawItem> draws = {fl, wa};
         CHECK(dev->RenderFrameAAA(fc, no_skin, draws, no_decals, no_hud, nullptr));
@@ -963,8 +1080,8 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
         PatchStatsP2(rgba, rw, rh, 110, 75, 210, 135, out_r, out_g, out_b, lm, ls);
     };
 
-    // Test both HW RT refraction ray path and screen-space depth-buffer fallback!
-    for (int mode = 0; mode < (hw_rt ? 2 : 1); ++mode) {
+    // Test both RT refraction ray path (when supported) and screen-space depth-buffer fallback!
+    for (int mode = 0; mode < (rt_api_supported ? 2 : 1); ++mode) {
         const bool use_rt = (mode == 1);
         double sr, sg, sb, dr, dg, db;
         renderWaterDepth(15.0f,  use_rt, sr, sg, sb);  // shallow 0.15 m
@@ -973,8 +1090,11 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
         const double deep_br    = db - dr;
         const double shallow_ratio = sb / std::max(sr, 1.0);
         const double deep_ratio    = db / std::max(dr, 1.0);
-        std::printf("  [Phase2 Water %s] shallow(0.15m)=(%.1f,%.1f,%.1f) deep(4.20m)=(%.1f,%.1f,%.1f) B/R: %.2f -> %.2f\n",
-                    use_rt ? "HW_RT" : "ScreenSpace", sr, sg, sb, dr, dg, db, shallow_ratio, deep_ratio);
+        std::printf("  [Phase2 Water requested_ray_path=%s ray_path_active=%s acceleration_tier=%s] shallow(0.15m)=(%.1f,%.1f,%.1f) deep(4.20m)=(%.1f,%.1f,%.1f) B/R: %.2f -> %.2f\n",
+                    use_rt ? "true" : "false",
+                    (use_rt && ray_path_active) ? "true" : "false",
+                    rt_accel_tier_label,
+                    sr, sg, sb, dr, dg, db, shallow_ratio, deep_ratio);
         // Beer-Lambert: deep water absorbs red much faster than blue!
         CHECK(dr < sr - 20.0);
         CHECK(deep_br > shallow_br + 12.0);
@@ -1029,7 +1149,7 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
                 wa.uniforms.material_flags[2] = 1.0f;
                 draws.push_back(wa);
             }
-            if (hw_rt) {
+            if (rt_api_supported) {
                 if (use_rt) {
                     RtInstanceDesc inst{};
                     inst.mesh_id = floor_id;
@@ -1041,10 +1161,10 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
                     inst.index_count = static_cast<uint32_t>(floor_i.size());
                     CHECK(dev->BuildRayTracingTLAS({inst}));
                 } else {
-                    dev->BuildRayTracingTLAS({});
+                    CHECK(!dev->BuildRayTracingTLAS({}));
                 }
             }
-            const uint32_t flags = kRhiAaaFlagSpecularAA | (use_rt && hw_rt ? 64u : 0u);
+            const uint32_t flags = kRhiAaaFlagSpecularAA | (use_rt && rt_api_supported ? 64u : 0u);
             GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye, at, sun, 3.2f, 1.0f, flags);
             CHECK(dev->RenderFrameAAA(fc, no_skin, draws, no_decals, no_hud, nullptr));
             std::vector<uint8_t> rgba; int rw = 0, rh = 0;
@@ -1071,12 +1191,12 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
 
         const double y_air = measureStripeCentroidY(false, false);
         const double y_ss  = measureStripeCentroidY(true,  false);
-        const double y_rt  = hw_rt ? measureStripeCentroidY(true, true) : y_ss;
-        std::printf("  [Phase2 Snell IOR 1.333 Shift Metal3] airY=%.2f -> ssWaterY=%.2f (dY=%.2f) rtWaterY=%.2f (dY=%.2f)\n",
-                    y_air, y_ss, y_ss - y_air, y_rt, y_rt - y_air);
+        const double y_rt  = rt_api_supported ? measureStripeCentroidY(true, true) : y_ss;
+        std::printf("  [Phase2 Snell IOR 1.333 Shift Metal3 acceleration_tier=%s] airY=%.2f -> ssWaterY=%.2f (dY=%.2f) rtWaterY=%.2f (dY=%.2f)\n",
+                    rt_accel_tier_label, y_air, y_ss, y_ss - y_air, y_rt, y_rt - y_air);
         // Snell's law makes submerged objects appear shallower (higher on screen = smaller Y)!
         CHECK(y_ss < y_air - 2.0);
-        if (hw_rt) {
+        if (rt_api_supported) {
             CHECK(y_rt < y_air - 2.0);
         }
     }
@@ -1455,6 +1575,21 @@ OOO_TEST(Phase2_Vulkan13_WaterGlassBeerLambertRefraction) {
                 cr, cg, cb, er, eg, eb);
     CHECK(cr > 160.0 && cg > 160.0 && cb > 160.0);
     CHECK(eg > er + 25.0 && eg > eb + 20.0);
+
+    // Issue #154: Verify Vulkan BuildRayTracingTLAS({}) actively clears stale TLAS state.
+    {
+        CHECK(dev->BuildRayTracingBLAS(floor_id));
+        RtInstanceDesc inst{};
+        inst.mesh_id = floor_id;
+        inst.transform = MakeIdentityP2();
+        inst.albedo[0] = 0.9f; inst.albedo[1] = 0.9f; inst.albedo[2] = 0.9f;
+        inst.roughness = 0.8f;
+        inst.index_count = static_cast<uint32_t>(floor_i.size());
+        CHECK(dev->BuildRayTracingTLAS({inst}));
+        CHECK(dev->HasRayTracingTLAS());
+        CHECK(!dev->BuildRayTracingTLAS({}));
+        CHECK(!dev->HasRayTracingTLAS());
+    }
 
     dev->Shutdown();
 }

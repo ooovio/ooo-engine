@@ -2566,7 +2566,22 @@ public:
     }
 
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
-        if (!SupportsRayTracingApi() || instances.empty()) return false;
+        if (!SupportsRayTracingApi()) return false;
+        if (instances.empty()) {
+            // Issue #154: Empty instance list must actively clear stale TLAS state so ray queries cannot hit prior geometry.
+            @autoreleasepool {
+                DrainInFlightFrames();
+                allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, rt_tlas_gpu_bytes_);
+                rt_tlas_gpu_bytes_ = 0u;
+                rt_tlas_ = nil;
+                rt_instance_meta_buf_ = nil;
+                rt_instance_geom_buf_ = nil;
+                rt_bindless_resources_.clear();
+                rt_tlas_has_masked_ = false;
+                rt_instance_meta_count_ = 0u;
+            }
+            return false;
+        }
         if (@available(macOS 12.0, *)) {
             @autoreleasepool {
                 FlushPendingUploads(false);

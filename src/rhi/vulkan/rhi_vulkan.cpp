@@ -3876,7 +3876,23 @@ public:
     }
 
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
-        if (!initialized_ || instances.empty()) return false;
+        if (!initialized_) return false;
+        if (instances.empty()) {
+            // Issue #154: Empty instance list must actively clear stale TLAS state so ray queries cannot hit prior geometry.
+            if (stats_.hardware_active && device_) {
+                if (queue_ && vk_.fn.vkQueueWaitIdle) vk_.fn.vkQueueWaitIdle(queue_);
+                if (rt_tlas_.as != VIO_VK_NULL_HANDLE && vk_.fn.vkDestroyAccelerationStructureKHR) {
+                    vk_.fn.vkDestroyAccelerationStructureKHR(device_, rt_tlas_.as, nullptr);
+                    rt_tlas_.as = VIO_VK_NULL_HANDLE;
+                }
+                DestroyBuffer(rt_tlas_.backing);
+                DestroyBuffer(rt_inst_geom_buf_);
+            }
+            rt_tlas_instances_.clear();
+            rt_inst_geoms_.clear();
+            rt_tlas_has_masked_ = false;
+            return false;
+        }
         rt_tlas_instances_ = instances;
         rt_inst_geoms_.clear();
         rt_inst_geoms_.reserve(instances.size());

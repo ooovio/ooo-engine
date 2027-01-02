@@ -6901,7 +6901,23 @@ public:
     }
 
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
-        if (!SupportsRayTracingApi() || instances.empty()) return false;
+        if (!SupportsRayTracingApi()) return false;
+        if (instances.empty()) {
+            // Issue #154: Empty instance list must actively clear stale TLAS state so ray queries cannot hit prior geometry.
+            WaitForGpu();
+            rt_tlas_.Reset();
+            rt_tlas_scratch_.Reset();
+            rt_tlas_inst_buf_.Reset();
+            rt_inst_meta_buf_.Reset();
+            rt_inst_geom_buf_.Reset();
+            rt_tlas_cap_ = 0u;
+            rt_tlas_scratch_cap_ = 0u;
+            rt_tlas_inst_cap_ = 0u;
+            rt_inst_meta_cap_ = 0u;
+            rt_inst_geom_cap_ = 0u;
+            rt_tlas_has_masked_ = false;
+            return false;
+        }
         FlushPendingDefaultUploads();
         ComPtr<ID3D12Device5> dev5;
         ComPtr<ID3D12GraphicsCommandList4> cl4;

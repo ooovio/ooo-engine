@@ -8443,6 +8443,44 @@ public:
         }
     }
 
+    // Issue #87: Readback private Depth32Float scene depth buffer (NDC depth in [0, 1]) via on-demand blit.
+    bool SupportsSceneDepthReadback() const override {
+        return initialized_ && depth_tex_ != nil;
+    }
+
+    bool ReadbackSceneDepthR32F(std::vector<float>& out_depth, int& out_w, int& out_h) override {
+        if (!initialized_ || !depth_tex_ || !device_ || !queue_) return false;
+        @autoreleasepool {
+            DrainInFlightFrames();
+            out_w = static_cast<int>(depth_tex_.width);
+            out_h = static_cast<int>(depth_tex_.height);
+            if (out_w <= 0 || out_h <= 0) return false;
+            const NSUInteger bpr = static_cast<NSUInteger>(out_w) * sizeof(float);
+            const size_t bytes = static_cast<size_t>(bpr) * static_cast<size_t>(out_h);
+            id<MTLBuffer> staging = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if (!staging) return false;
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:depth_tex_
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(static_cast<NSUInteger>(out_w), static_cast<NSUInteger>(out_h), 1)
+                         toBuffer:staging
+                destinationOffset:0
+           destinationBytesPerRow:bpr
+         destinationBytesPerImage:bytes
+                          options:MTLBlitOptionNone];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return false;
+            out_depth.resize(static_cast<size_t>(out_w) * static_cast<size_t>(out_h));
+            std::memcpy(out_depth.data(), [staging contents], bytes);
+            return true;
+        }
+    }
+
     // Wave 7 Track 2 + Issue #73: 3D R16Float Hardware-Filtered Sparse Brick Atlas + O(1) World-Space Radiance Cache
     bool UploadSparseSdfAndRadianceCache(const FVioSparseSdfBrickGrid& sdf,
                                          const FVioRadianceCache& cache) override {

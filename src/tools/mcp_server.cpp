@@ -700,15 +700,38 @@ bool McpServer::Initialize(const McpServerConfig& config) {
 
     if (!config_.uproject_path.empty()) {
         std::string info, err;
-        if (!LoadProjectIntoSession(config_.uproject_path, config_.project_args, info, err, config_.map_override, config_.module_dir_override)) {
-            Telemetry::Get().EmitLog("LogOooMcp", LogSeverity::Warning, "Project load fallback to sandbox: " + err);
-            world_ = NewObject<UWorld>(nullptr, TEXT("McpWorld"));
-            SetupDefaultScene();
+        std::error_code sec;
+        fs::path uproj_p = fs::absolute(config_.uproject_path, sec).lexically_normal();
+        std::string preflight_json;
+        if (!sec && fs::is_directory(uproj_p.parent_path() / "Source", sec)) {
+            FProjectPreflightReport pf = PreflightProjectCompatibility(uproj_p.string());
+            if (pf.ok) {
+                preflight_json = FormatProjectPreflightJson(pf);
+                if (!pf.project_complete) {
+                    Telemetry::Get().EmitLog("LogOooMcp", LogSeverity::Error,
+                        "Project preflight blocked startup for " + uproj_p.string() +
+                        " (refusing silent fallback to default world): " + preflight_json);
+                    if (renderer_) { renderer_->Shutdown(); renderer_.reset(); }
+                    if (window_) { window_->Destroy(); window_.reset(); }
+                    renderer_ready_ = false;
+                    return false;
+                }
+            }
+        }
+        if (!LoadProjectIntoSession(config_.uproject_path, config_.project_args, info, err,
+                                    config_.map_override, config_.module_dir_override, {}, preflight_json)) {
+            Telemetry::Get().EmitLog("LogOooMcp", LogSeverity::Error,
+                "Project load failed during MCP initialization (refusing silent fallback to default world): " + err);
+            if (renderer_) { renderer_->Shutdown(); renderer_.reset(); }
+            if (window_) { window_->Destroy(); window_.reset(); }
+            renderer_ready_ = false;
+            return false;
         }
     } else {
         world_ = NewObject<UWorld>(nullptr, TEXT("McpWorld"));
         if (!world_) return false;
         SetupDefaultScene();
+        project_session_state_ = FProjectSessionState{};
     }
 
     if (renderer_ && renderer_ready_ && world_) {
@@ -724,18 +747,53 @@ bool McpServer::Initialize(const McpServerConfig& config) {
     return true;
 }
 
+std::string McpServer::FormatSessionCompletenessFieldsJson() const {
+    auto writeArr = [](std::ostringstream& ss, const std::vector<std::string>& v) {
+        ss << "[";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i > 0) ss << ",";
+            ss << "\"" << EscapeJsonStr(v[i]) << "\"";
+        }
+        ss << "]";
+    };
+    std::ostringstream ss;
+    ss << "\"project_complete\":" << (project_session_state_.project_complete ? "true" : "false")
+       << ",\"partial_load\":" << (project_session_state_.partial_load ? "true" : "false")
+       << ",\"loaded_modules\":";
+    writeArr(ss, project_session_state_.loaded_modules);
+    ss << ",\"excluded_modules\":";
+    writeArr(ss, project_session_state_.excluded_modules);
+    ss << ",\"missing_capabilities\":";
+    writeArr(ss, project_session_state_.missing_capabilities);
+    return ss.str();
+}
+
+std::string McpServer::InjectSessionCompletenessIntoObjectJson(const std::string& obj_json) const {
+    const size_t close_pos = obj_json.rfind('}');
+    if (close_pos == std::string::npos) return obj_json;
+    std::string out;
+    out.reserve(obj_json.size() + 192u);
+    out.append(obj_json, 0, close_pos);
+    out.push_back(',');
+    out.append(FormatSessionCompletenessFieldsJson());
+    out.append(obj_json, close_pos, std::string::npos);
+    return out;
+}
+
 bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
                                        const std::vector<std::string>& project_args,
                                        std::string& out_info,
                                        std::string& out_error,
                                        const std::string& map_override,
-                                       const std::string& module_dir_override) {
+                                       const std::string& module_dir_override,
+                                       const std::vector<std::string>& selected_modules,
+                                       const std::string& preflight_json) {
     const int vw = (renderer_ready_ && renderer_ && renderer_->Width() > 0) ? renderer_->Width() : config_.width;
     const int vh = (renderer_ready_ && renderer_ && renderer_->Height() > 0) ? renderer_->Height() : config_.height;
 
     const std::string& effective_mod_dir = !module_dir_override.empty() ? module_dir_override : config_.module_dir_override;
     ProjectBootstrapResult boot;
-    if (!BootstrapProjectWorld(uproject_path, map_override, project_args, vw, vh, boot, effective_mod_dir)) {
+    if (!BootstrapProjectWorld(uproject_path, map_override, project_args, vw, vh, boot, effective_mod_dir, selected_modules)) {
         out_error = boot.error;
         return false;
     }
@@ -751,15 +809,25 @@ bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
     hud_ = boot.hud;
     main_camera_ = boot.main_camera;
 
+    project_session_state_.has_loaded_project = true;
+    project_session_state_.uproject_path = uproject_path;
+    project_session_state_.project_name = boot.project_name;
+    project_session_state_.project_complete = boot.project_complete;
+    project_session_state_.partial_load = boot.partial_load;
+    project_session_state_.loaded_modules = boot.loaded_modules;
+    project_session_state_.excluded_modules = boot.excluded_modules;
+    project_session_state_.missing_capabilities = boot.missing_capabilities;
+
     // Wire Blueprint OpenLevel / OpenLevelBySoftObjectPtr to perform a live project map transition
     const std::string proj_path_copy = uproject_path;
     const std::vector<std::string> pargs_copy = project_args;
     const std::string mod_dir_copy = effective_mod_dir;
-    SetOpenLevelHandler([this, proj_path_copy, pargs_copy, mod_dir_copy](UWorld*, const std::string& level_name) -> bool {
+    const std::vector<std::string> sel_mods_copy = selected_modules;
+    SetOpenLevelHandler([this, proj_path_copy, pargs_copy, mod_dir_copy, sel_mods_copy](UWorld*, const std::string& level_name) -> bool {
         std::string target = level_name;
         if (!target.empty() && target[0] != '/') target = "/Game/" + target;
         std::string info, err;
-        return LoadProjectIntoSession(proj_path_copy, pargs_copy, info, err, target, mod_dir_copy);
+        return LoadProjectIntoSession(proj_path_copy, pargs_copy, info, err, target, mod_dir_copy, sel_mods_copy);
     });
 
     std::ostringstream ss;
@@ -771,7 +839,12 @@ bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
        << ",\"has_player_start\":" << (boot.map_result.has_player_start ? "true" : "false")
        << ",\"world_id\":\"" << world_->ObjectId.ToString()
        << "\",\"actor_count\":" << world_->Actors.Num()
-       << ",\"primitive_count\":" << world_->PrimitiveComponents.Num() << "}";
+       << ",\"primitive_count\":" << world_->PrimitiveComponents.Num()
+       << "," << FormatSessionCompletenessFieldsJson();
+    if (!preflight_json.empty()) {
+        ss << ",\"preflight\":" << preflight_json;
+    }
+    ss << "}";
     out_info = ss.str();
     return true;
 }
@@ -811,6 +884,7 @@ void McpServer::Shutdown() {
     hud_ = nullptr;
     active_sequence_ = nullptr;
     sequence_player_ = nullptr;
+    project_session_state_ = FProjectSessionState{};
     renderer_ready_ = false;
     initialized_ = false;
 }
@@ -1244,7 +1318,7 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
     out_ok = true;
     if (uri == "ooo://world/snapshot") {
         auto snap = CaptureWorldSnapshot(world_);
-        return FormatWorldSnapshotJson(snap);
+        return InjectSessionCompletenessIntoObjectJson(FormatWorldSnapshotJson(snap));
     }
     if (uri == "ooo://metrics/frame") {
         std::ostringstream ss;
@@ -1389,7 +1463,7 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         Uuid7 sid = snap.snapshot_id;
         snapshots_[sid] = snap;
         last_snapshot_id_ = sid;
-        return FormatWorldSnapshotJson(snap);
+        return InjectSessionCompletenessIntoObjectJson(FormatWorldSnapshotJson(snap));
     }
 
     // 2. world_diff
@@ -1465,6 +1539,7 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         hud_ = nullptr;
         world_ = NewObject<UWorld>(nullptr, TEXT("McpWorld"));
         SetupDefaultScene();
+        project_session_state_ = FProjectSessionState{};
         if (renderer_ && renderer_ready_ && world_) renderer_->AttachWorld(world_);
         if (sequence_player_) sequence_player_->SetWorld(world_);
         return "{\"ok\":true,\"world_id\":\"" + world_->ObjectId.ToString() + "\"}";
@@ -2334,10 +2409,33 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         return ReadResourceUri("ooo://metrics/frame", ok);
     }
 
+    // 121. project_preflight (Issue #87: pure static read-only pre-compile compatibility scan)
+    if (tool_name == "project_preflight") {
+        std::string path = GetStr(args, "uproject_path");
+        if (path.empty()) return fail("uproject_path is required");
+        std::string engine_root = GetStr(args, "engine_root");
+        FProjectPreflightReport pf = PreflightProjectCompatibility(path, engine_root);
+        if (!pf.ok) {
+            out_is_error = true;
+            return FormatProjectPreflightJson(pf);
+        }
+        return FormatProjectPreflightJson(pf);
+    }
+
     // 27. project_load
     if (tool_name == "project_load") {
         std::string path = GetStr(args, "uproject_path");
         if (path.empty()) return fail("uproject_path is required");
+        const bool preflight_only = GetBool(args, "preflight_only", false);
+        if (preflight_only) {
+            std::string engine_root = GetStr(args, "engine_root");
+            FProjectPreflightReport pf = PreflightProjectCompatibility(path, engine_root);
+            if (!pf.ok) {
+                out_is_error = true;
+            }
+            return FormatProjectPreflightJson(pf);
+        }
+
         std::string map_path = GetStr(args, "map");
         std::string mod_dir = GetStr(args, "module_dir");
         std::vector<std::string> pargs;
@@ -2347,8 +2445,155 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                 if (v.IsValid() && v->Type == EJson::String) pargs.push_back(v->AsString().Std());
             }
         }
+        std::vector<std::string> selected_mods;
+        const TArray<TSharedPtr<FJsonValue>>* sel_arr = nullptr;
+        if (args->TryGetArrayField(TEXT("selected_modules"), sel_arr) && sel_arr) {
+            for (const auto& v : *sel_arr) {
+                if (v.IsValid() && v->Type == EJson::String) {
+                    std::string sm = v->AsString().Std();
+                    if (!sm.empty()) selected_mods.push_back(std::move(sm));
+                }
+            }
+        }
+        bool allow_partial_set = false;
+        bool allow_partial_val = false;
+        if (args->TryGetBoolField(TEXT("allow_partial_modules"), allow_partial_val)) {
+            allow_partial_set = true;
+        }
+
+        auto failWithPreflight = [&](const std::string& msg, const FProjectPreflightReport& pf,
+                                     const std::string& pf_json, bool compiled_flag) -> std::string {
+            out_is_error = true;
+            auto writeArr = [](std::ostringstream& s, const std::vector<std::string>& v) {
+                s << "[";
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (i > 0) s << ",";
+                    s << "\"" << EscapeJsonStr(v[i]) << "\"";
+                }
+                s << "]";
+            };
+            std::ostringstream ss;
+            ss << "{\"ok\":false,\"compiled\":" << (compiled_flag ? "true" : "false")
+               << ",\"project_complete\":false,\"partial_load\":false"
+               << ",\"error\":\"" << EscapeJsonStr(msg) << "\""
+               << ",\"blocked_modules\":";
+            writeArr(ss, pf.blocked_modules);
+            ss << ",\"buildable_dependency_closure\":";
+            writeArr(ss, pf.buildable_dependency_closure);
+            ss << ",\"missing_capabilities\":";
+            writeArr(ss, pf.missing_capabilities);
+            if (!pf_json.empty()) {
+                ss << ",\"preflight\":" << pf_json;
+            }
+            ss << "}";
+            return ss.str();
+        };
+
+        std::string preflight_json;
+        FProjectPreflightReport pf;
+        bool ran_preflight = false;
+        std::error_code sec;
+        fs::path uproj_p = fs::absolute(path, sec).lexically_normal();
+        if (!sec && fs::is_regular_file(uproj_p, sec) && fs::is_directory(uproj_p.parent_path() / "Source", sec)) {
+            pf = PreflightProjectCompatibility(uproj_p.string());
+            if (pf.ok) {
+                ran_preflight = true;
+                preflight_json = FormatProjectPreflightJson(pf);
+
+                if (selected_mods.empty()) {
+                    if (allow_partial_set && allow_partial_val && !pf.project_complete) {
+                        return failWithPreflight(
+                            "allow_partial_modules=true requires an explicit non-empty selected_modules array from buildable_dependency_closure",
+                            pf, preflight_json, false);
+                    }
+                    if (!pf.project_complete) {
+                        // Short-circuit BEFORE compiler dispatch for known unsupported engine capabilities,
+                        // missing cross-module dependencies, missing module sources, or any multi-module project.
+                        bool has_known_preflight_blocker = (pf.runtime_module_count >= 2);
+                        for (const auto& cap : pf.missing_capabilities) {
+                            if (cap != "unsupported_header") {
+                                has_known_preflight_blocker = true;
+                                break;
+                            }
+                        }
+                        if (has_known_preflight_blocker) {
+                            std::ostringstream em;
+                            em << "Project preflight blocked before compilation (project_complete=false): ";
+                            for (size_t i = 0; i < pf.blocked_modules.size(); ++i) {
+                                if (i > 0) em << ", ";
+                                em << pf.blocked_modules[i];
+                            }
+                            if (!pf.missing_capabilities.empty()) {
+                                em << " [missing capabilities: ";
+                                for (size_t i = 0; i < pf.missing_capabilities.size(); ++i) {
+                                    if (i > 0) em << ", ";
+                                    em << pf.missing_capabilities[i];
+                                }
+                                em << "]";
+                            }
+                            return failWithPreflight(em.str(), pf, preflight_json, false);
+                        }
+                    }
+                } else {
+                    // Explicit partial-module selection: validate every requested module is in buildable_dependency_closure
+                    std::unordered_map<std::string, const FModulePreflightReport*> mod_by_name;
+                    for (const auto& m : pf.modules) mod_by_name[m.name] = &m;
+                    for (const auto& req : selected_mods) {
+                        auto it = mod_by_name.find(req);
+                        if (it == mod_by_name.end() || !it->second->is_runtime) {
+                            return failWithPreflight(
+                                "Selected module '" + req + "' is not a declared runtime module in " + uproj_p.string(),
+                                pf, preflight_json, false);
+                        }
+                        if (!it->second->compatible) {
+                            return failWithPreflight(
+                                "Selected module '" + req + "' is blocked by preflight (" + it->second->status + ")",
+                                pf, preflight_json, false);
+                        }
+                    }
+                    // Expand transitive compatible project dependencies so selected closure is complete
+                    std::unordered_set<std::string> closure_set(selected_mods.begin(), selected_mods.end());
+                    std::vector<std::string> work = selected_mods;
+                    for (size_t wi = 0; wi < work.size(); ++wi) {
+                        auto it = mod_by_name.find(work[wi]);
+                        if (it == mod_by_name.end()) continue;
+                        for (const auto& dep : it->second->project_dependencies) {
+                            auto dit = mod_by_name.find(dep);
+                            if (dit != mod_by_name.end() && dit->second->is_runtime) {
+                                if (!dit->second->compatible) {
+                                    return failWithPreflight(
+                                        "Selected module closure depends on blocked module '" + dep + "'",
+                                        pf, preflight_json, false);
+                                }
+                                if (closure_set.insert(dep).second) work.push_back(dep);
+                            }
+                        }
+                    }
+                    std::vector<std::string> ordered_sel;
+                    for (const auto& bm : pf.buildable_dependency_closure) {
+                        if (closure_set.count(bm)) ordered_sel.push_back(bm);
+                    }
+                    selected_mods = std::move(ordered_sel);
+                    const bool is_partial =
+                        (static_cast<int>(selected_mods.size()) < pf.runtime_module_count) || !pf.project_complete;
+                    if (is_partial && allow_partial_set && !allow_partial_val) {
+                        return failWithPreflight(
+                            "Partial module selection rejected because allow_partial_modules is explicitly false",
+                            pf, preflight_json, false);
+                    }
+                }
+            }
+        } else if (allow_partial_set && allow_partial_val && selected_mods.empty()) {
+            return fail("allow_partial_modules=true requires an explicit non-empty selected_modules array");
+        }
+
         std::string info, err;
-        if (!LoadProjectIntoSession(path, pargs, info, err, map_path, mod_dir)) return fail(err);
+        if (!LoadProjectIntoSession(path, pargs, info, err, map_path, mod_dir, selected_mods, preflight_json)) {
+            if (ran_preflight) {
+                return failWithPreflight(err, pf, preflight_json, true);
+            }
+            return fail(err);
+        }
         return info;
     }
 
@@ -3946,6 +4191,8 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"vioscript_natives\":" << VioScriptVM::Get().RegisteredNativeCount()
            << ",\"pending_async_shaders\":" << (renderer_ ? renderer_->PendingAsyncShaderCount() : 0u)
            << ",\"rss_mb\":" << GetProcessRSSMB()
+           << ",\"project_loaded\":" << (project_session_state_.has_loaded_project ? "true" : "false")
+           << "," << FormatSessionCompletenessFieldsJson()
            << ",\"rhi\":{";
         if (dev) {
             const GpuRayTracingCapabilities rt_cap = dev->GetRayTracingCapabilities();
@@ -3999,6 +4246,10 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"mesh_shaders\":" << (dev->SupportsMeshShaders() ? "true" : "false")
                << ",\"indirect_draw\":" << (dev->SupportsIndirectDraw() ? "true" : "false")
                << ",\"temporal_upscaler\":" << (dev->SupportsTemporalUpscaler() ? "true" : "false")
+               << ",\"scene_depth_readback\":" << ((renderer_ && renderer_->SupportsSceneDepthReadback()) ? "true" : "false")
+               << ",\"custom_skinned_geometry\":" << ((renderer_ && renderer_->SupportsCustomSkinnedGeometry()) ? "true" : "false")
+               << ",\"native_view_extensions\":" << ((renderer_ && renderer_->SupportsNativeViewExtensions()) ? "true" : "false")
+               << ",\"registered_view_extensions\":" << (renderer_ ? renderer_->ViewExtensionCount() : 0u)
                << ",\"render_scale\":" << dev->GetRenderScale()
                << ",\"shader_cache_hit\":" << (dev->WasLastShaderCacheHit() ? "true" : "false")
                << ",\"last_gpu_ms\":" << dev->LastFrameGpuMs()
@@ -7845,7 +8096,7 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"vioscript_eval","description":"Compile and execute a VioScriptVM bytecode expression (add, sub, mul, div, lt, gt, eq) on the live engine VM.","inputSchema":{"type":"object","required":["op","a","b"],"properties":{"op":{"type":"string"},"a":{"type":"number"},"b":{"type":"number"}}}},
     {"name":"profiler_get_metrics","description":"Return live frame metrics, RSS MB, GPU MB, draw/cull counts, and per-pass VioRDG timings.","inputSchema":{"type":"object","properties":{}}},
 )",
-        R"(    {"name":"project_load","description":"Dynamically load a compiled .uproject module, spawn its GlobalDefaultGameMode, GameInstance, HUD, and optional map, and run StartPlay().","inputSchema":{"type":"object","required":["uproject_path"],"properties":{"uproject_path":{"type":"string"},"map":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}}}},
+        R"(    {"name":"project_load","description":"Preflight and dynamically load a compiled .uproject module (or an explicit compatible selected_modules closure), spawn its GlobalDefaultGameMode, GameInstance, HUD, and optional map, and run StartPlay().","inputSchema":{"type":"object","required":["uproject_path"],"properties":{"uproject_path":{"type":"string"},"map":{"type":"string"},"module_dir":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"preflight_only":{"type":"boolean"},"selected_modules":{"type":"array","items":{"type":"string"}},"allow_partial_modules":{"type":"boolean"}}}},
     {"name":"world_load_level","description":"Load a .umap binary level or JSON level descriptor into the live UWorld.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},
     {"name":"world_update_streaming","description":"Update open-world OFPA cell streaming and HLOD visibility around a viewer location.","inputSchema":{"type":"object","properties":{"viewer_location":{"type":"array","items":{"type":"number"}},"load_radius_cm":{"type":"number"},"unload_radius_cm":{"type":"number"}}}},
     {"name":"input_inject","description":"Inject keyboard (key_down/key_up/key_tap) and mouse (mouse_delta/mouse_pos) inputs into FirstPlayerController and step N frames.","inputSchema":{"type":"object","properties":{"key_down":{"type":"string"},"key_up":{"type":"string"},"key_tap":{"type":"string"},"mouse_delta":{"type":"array","items":{"type":"number"}},"mouse_pos":{"type":"array","items":{"type":"number"}},"steps":{"type":"integer"},"dt":{"type":"number"}}}},
@@ -7941,7 +8192,8 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"render_inspect_gpu_scene_soa","description":"Inspect the persistent UUIDv7-keyed GPU-Resident Scene SoA instance table, sparse dirty-bit upload count, VRAM footprint, GPU cloth/groom step counts, and tile-classified VisBuf metrics.","inputSchema":{"type":"object","properties":{"sync_first":{"type":"boolean"}}}},
     {"name":"jit_benchmark_pcg_and_script","description":"Compile and benchmark native ARM64 NEON / x86-64 AVX2 JIT vs scalar/interpreter execution for PCG density/transform batches and Blueprint numeric loops.","inputSchema":{"type":"object","properties":{"point_count":{"type":"integer"},"script_iters":{"type":"integer"}}}},
     {"name":"net_run_rollback_determinism_test","description":"Simulate delayed remote inputs against an oracle world using FVioDeterministicRollbackManager, trigger multi-frame rollbacks and resimulations, and assert bit-exact BLAKE3 world-state hash convergence.","inputSchema":{"type":"object","properties":{"total_frames":{"type":"integer"},"rollback_delay_frames":{"type":"integer"},"seed":{"type":"integer"}}}},
-    {"name":"render_configure_uber_visbuf","description":"Toggle zero-stutter Uber-Material VioVisBuf, 16x16 tile material classification, and SW+HW depth resolve on the active GPU RHI and return live VisBuf telemetry.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"tile_classification":{"type":"boolean"},"sw_depth_resolve":{"type":"boolean"}}}}
+    {"name":"render_configure_uber_visbuf","description":"Toggle zero-stutter Uber-Material VioVisBuf, 16x16 tile material classification, and SW+HW depth resolve on the active GPU RHI and return live VisBuf telemetry.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"tile_classification":{"type":"boolean"},"sw_depth_resolve":{"type":"boolean"}}}},
+    {"name":"project_preflight","description":"Static read-only per-module C++ compatibility preflight BEFORE dispatching a compiler. Reports unavailable headers, first consuming file and line, include chains, public header providers, guarded warnings, transitive module blockers, and the buildable dependency closure with compiled=false.","inputSchema":{"type":"object","required":["uproject_path"],"properties":{"uproject_path":{"type":"string"},"engine_root":{"type":"string"}}}}
   ]
 })"
     };

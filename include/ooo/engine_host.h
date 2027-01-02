@@ -63,16 +63,25 @@ struct ProjectBootstrapResult {
     ACameraActor* main_camera = nullptr;
     APawn* player_pawn = nullptr;
     UMapLoadResult map_result{};
+    // Issue #87: Explicit partial-module completeness reporting
+    bool project_complete = true;
+    bool partial_load = false;
+    std::vector<std::string> loaded_modules;
+    std::vector<std::string> excluded_modules;
+    std::vector<std::string> missing_capabilities;
 };
 
-// Shared project loader used by both `ooo run` and `ooo mcp`
+// Shared project loader used by both `ooo run` and `ooo mcp`.
+// When `selected_modules` is non-empty, builds and loads ONLY that explicit runtime module closure
+// (never silently skipping blocked modules) and reports partial-load completeness metadata on `out`.
 bool BootstrapProjectWorld(const std::string& uproject_path,
                            const std::string& map_override,
                            const std::vector<std::string>& project_args,
                            int viewport_width,
                            int viewport_height,
                            ProjectBootstrapResult& out,
-                           const std::string& module_dir_override = "");
+                           const std::string& module_dir_override = "",
+                           const std::vector<std::string>& selected_modules = {});
 
 int RunProject(const RunOptions& opts);
 

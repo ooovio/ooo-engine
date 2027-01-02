@@ -49,6 +49,7 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -291,7 +292,8 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
                            int viewport_width,
                            int viewport_height,
                            ProjectBootstrapResult& out,
-                           const std::string& module_dir_override) {
+                           const std::string& module_dir_override,
+                           const std::vector<std::string>& selected_modules) {
     out = ProjectBootstrapResult{};
     fs::path uproj = fs::absolute(uproject_path).lexically_normal();
     fs::path proj_dir = uproj.parent_path();
@@ -330,23 +332,103 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
 
     // Resolve ABI-matching module binaries (auto-rebuilding out-of-tree into cache if stale/missing)
     const auto& mods = root->GetArrayField(TEXT("Modules"));
+    auto isRuntimeMod = [](const std::string& mod_type) -> bool {
+        return mod_type.empty() || mod_type == "Runtime" || mod_type == "RuntimeNoCommandlet" ||
+               mod_type == "RuntimeAndProgram" || mod_type == "ClientOnly" ||
+               mod_type == "ClientOnlyNoCommandlet" || mod_type == "ServerOnly";
+    };
+
+    std::vector<std::string> all_runtime_mods;
+    for (int32 i = 0; i < mods.Num(); ++i) {
+        if (!mods[i] || mods[i]->Type != EJson::Object) continue;
+        auto mod_obj = mods[i]->AsObject();
+        std::string mod_name = mod_obj->GetStringField(TEXT("Name")).Std();
+        std::string mod_type = mod_obj->GetStringField(TEXT("Type")).Std();
+        if (!mod_name.empty() && isRuntimeMod(mod_type)) {
+            all_runtime_mods.push_back(std::move(mod_name));
+        }
+    }
+
+    std::vector<std::string> modules_to_load = all_runtime_mods;
+    std::vector<std::string> missing_caps;
+    if (!selected_modules.empty()) {
+        std::unordered_set<std::string> all_rt_set(all_runtime_mods.begin(), all_runtime_mods.end());
+        for (const auto& req : selected_modules) {
+            if (!all_rt_set.count(req)) {
+                out.error = "Selected module '" + req + "' is not a declared runtime module in " + uproj.string();
+                return false;
+            }
+        }
+        std::error_code src_ec;
+        if (fs::is_directory(proj_dir / "Source", src_ec)) {
+            FProjectPreflightReport pf = PreflightProjectCompatibility(uproj.string());
+            if (!pf.ok) {
+                out.error = "Preflight failed: " + pf.error;
+                return false;
+            }
+            missing_caps = pf.missing_capabilities;
+            std::unordered_map<std::string, const FModulePreflightReport*> pf_by_name;
+            for (const auto& m : pf.modules) pf_by_name[m.name] = &m;
+
+            std::unordered_set<std::string> closure_set;
+            std::vector<std::string> work;
+            for (const auto& req : selected_modules) {
+                auto it = pf_by_name.find(req);
+                if (it == pf_by_name.end() || !it->second->is_runtime || !it->second->compatible) {
+                    out.error = "Selected module '" + req + "' is blocked by preflight (" +
+                                ((it != pf_by_name.end()) ? it->second->status : std::string("unknown")) + ")";
+                    return false;
+                }
+                if (closure_set.insert(req).second) work.push_back(req);
+            }
+            for (size_t wi = 0; wi < work.size(); ++wi) {
+                auto it = pf_by_name.find(work[wi]);
+                if (it == pf_by_name.end()) continue;
+                for (const auto& dep : it->second->project_dependencies) {
+                    auto dit = pf_by_name.find(dep);
+                    if (dit == pf_by_name.end() || !dit->second->is_runtime) continue;
+                    if (!dit->second->compatible) {
+                        out.error = "Selected module closure depends on blocked module '" + dep + "'";
+                        return false;
+                    }
+                    if (closure_set.insert(dep).second) work.push_back(dep);
+                }
+            }
+            // Order selected closure using preflight's topological buildable_dependency_closure
+            modules_to_load.clear();
+            for (const auto& bm : pf.buildable_dependency_closure) {
+                if (closure_set.count(bm)) modules_to_load.push_back(bm);
+            }
+        } else {
+            modules_to_load.clear();
+            std::unordered_set<std::string> seen;
+            for (const auto& req : selected_modules) {
+                if (seen.insert(req).second) modules_to_load.push_back(req);
+            }
+        }
+    } else {
+        // Order full runtime modules topologically when sources exist so dependencies load before dependents
+        std::error_code src_ec;
+        if (all_runtime_mods.size() > 1u && fs::is_directory(proj_dir / "Source", src_ec)) {
+            FProjectPreflightReport pf = PreflightProjectCompatibility(uproj.string());
+            if (pf.ok && pf.project_complete && pf.buildable_dependency_closure.size() == all_runtime_mods.size()) {
+                modules_to_load = pf.buildable_dependency_closure;
+            }
+        }
+    }
+
     std::string mod_resolve_err;
-    std::string resolved_mod_dir = ResolveOrBuildProjectModules(uproj.string(), module_dir_override, &mod_resolve_err);
+    std::string resolved_mod_dir = ResolveOrBuildProjectModules(
+        uproj.string(), module_dir_override, &mod_resolve_err, nullptr, nullptr,
+        selected_modules.empty() ? std::vector<std::string>{} : modules_to_load);
     if (!mod_resolve_err.empty()) {
         out.error = mod_resolve_err;
         return false;
     }
     const std::string expected_abi = ComputeEngineAbiSignature();
 
-    // Load all runtime project module shared libraries (skipping Editor / non-runtime modules)
-    for (int32 i = 0; i < mods.Num(); ++i) {
-        auto mod_obj = mods[i]->AsObject();
-        std::string mod_name = mod_obj->GetStringField(TEXT("Name")).Std();
-        std::string mod_type = mod_obj->GetStringField(TEXT("Type")).Std();
-        if (!mod_type.empty() && mod_type != "Runtime" && mod_type != "RuntimeNoCommandlet" &&
-            mod_type != "RuntimeAndProgram" && mod_type != "ClientOnly" && mod_type != "ServerOnly") {
-            continue;
-        }
+    // Load target runtime project module shared libraries in topological dependency order
+    for (const auto& mod_name : modules_to_load) {
         fs::path module_bin_dir = !resolved_mod_dir.empty()
             ? fs::absolute(resolved_mod_dir).lexically_normal()
             : (proj_dir / "Binaries" / "Ooo");
@@ -412,6 +494,20 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
             if (IModuleInterface* mi = fn()) mi->StartupModule();
         }
 #endif
+    }
+
+    // Record exact loaded vs excluded runtime module state (Issue #87)
+    out.loaded_modules = modules_to_load;
+    {
+        std::unordered_set<std::string> loaded_set(modules_to_load.begin(), modules_to_load.end());
+        out.excluded_modules.clear();
+        for (const auto& m : all_runtime_mods) {
+            if (!loaded_set.count(m)) out.excluded_modules.push_back(m);
+        }
+        std::sort(out.excluded_modules.begin(), out.excluded_modules.end());
+        out.partial_load = !out.excluded_modules.empty();
+        out.project_complete = !out.partial_load && missing_caps.empty();
+        out.missing_capabilities = std::move(missing_caps);
     }
 
     if (!GEngine) {

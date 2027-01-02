@@ -10,8 +10,99 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace ooo {
+
+class Renderer;
+
+// Issue #87: Native hardware scene depth snapshot (NDC + linear view-space depth in cm).
+struct FVioSceneDepthSnapshot {
+    int width = 0;
+    int height = 0;
+    float near_clip_cm = 2.0f;
+    float far_clip_cm = 250000.0f;
+    std::vector<float> ndc_depth; // Row-major [y * width + x], values in [0, 1] (0 = near, 1 = far/sky)
+    std::vector<float> linear_cm; // Row-major [y * width + x], linear view-space distance in cm
+
+    bool IsValid() const {
+        return width > 0 && height > 0 &&
+               ndc_depth.size() == static_cast<size_t>(width) * static_cast<size_t>(height) &&
+               linear_cm.size() == ndc_depth.size();
+    }
+
+    float SampleNdc(int x, int y) const {
+        if (!IsValid()) return 1.0f;
+        const int cx = std::clamp(x, 0, width - 1);
+        const int cy = std::clamp(y, 0, height - 1);
+        return ndc_depth[static_cast<size_t>(cy) * static_cast<size_t>(width) + static_cast<size_t>(cx)];
+    }
+
+    float SampleLinearCm(int x, int y) const {
+        if (!IsValid()) return far_clip_cm;
+        const int cx = std::clamp(x, 0, width - 1);
+        const int cy = std::clamp(y, 0, height - 1);
+        return linear_cm[static_cast<size_t>(cy) * static_cast<size_t>(width) + static_cast<size_t>(cx)];
+    }
+};
+
+// Issue #87: Native custom dynamic/skinned vertex stream input feeding live GPU skinning in RenderWorld.
+struct FVioCustomSkinnedGeometryInput {
+    Uuid7 asset_id = Uuid7::New();
+    Uuid7 instance_id = Uuid7::New();
+    uint64_t geometry_revision = 1u;
+    std::vector<GpuSkinVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<GpuMat4> bone_matrices;
+    std::vector<GpuMat4> prev_bone_matrices;
+    std::vector<GpuMorphDelta> morph_deltas;
+    FTransform world_transform = FTransform::Identity;
+    FLinearColor base_color = FLinearColor(0.85f, 0.85f, 0.85f, 1.0f);
+    float roughness = 0.45f;
+    float metallic = 0.0f;
+    bool use_vertex_color = true;
+    bool translucent = false;
+    bool cast_shadow = true;
+    bool reset_motion_history = false;
+};
+
+// Issue #87: Per-view hook context supplied to IVioViewExtension callbacks during RenderWorld.
+struct FVioViewHookContext {
+    Renderer* renderer = nullptr;
+    UWorld* world = nullptr;
+    uint64_t frame_index = 0u;
+    int viewport_width = 0;
+    int viewport_height = 0;
+    float horizontal_fov_deg = 78.0f;
+    float near_clip_cm = 2.0f;
+    float far_clip_cm = 250000.0f;
+    FVector camera_location = FVector::ZeroVector;
+    FRotator camera_rotation = FRotator::ZeroRotator;
+    FVector camera_forward = FVector::ForwardVector;
+    FVector camera_right = FVector::RightVector;
+    FVector camera_up = FVector::UpVector;
+    GpuMat4 view_matrix{};
+    GpuMat4 projection_matrix{};
+    GpuMat4 view_projection_matrix{};
+    GpuMat4 inv_view_projection_matrix{};
+
+    bool ReadSceneDepthBuffer(FVioSceneDepthSnapshot& out_depth) const;
+};
+
+// Issue #87: Native engine per-view render extension interface.
+class IVioViewExtension {
+public:
+    virtual ~IVioViewExtension() = default;
+    // Fired after camera/view matrices are computed and before GPU draw submission.
+    // Extensions may submit custom skinned geometry for this view via ctx.renderer->SubmitCustomSkinnedGeometry().
+    virtual void OnPreRenderView(const FVioViewHookContext& ctx) { (void)ctx; }
+    // Fired after the GPU frame completes; extensions may inspect view matrices and read back
+    // the hardware scene depth buffer via ctx.ReadSceneDepthBuffer().
+    virtual void OnPostRenderView(const FVioViewHookContext& ctx) { (void)ctx; }
+};
+
+using FVioRenderViewExtension = IVioViewExtension;
 
 // Issue #130: Single canonical safe horizontal FOV policy shared by projection, culling, picking,
 // screen bounds, camera modifiers, and MCP reporting (supports telephoto down to 1° and wide up to 170°).
@@ -64,6 +155,17 @@ public:
     bool RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, FrameMetrics& out_metrics);
     bool SaveScreenshotPNG(const std::string& path);
     bool ReadbackRGBA8(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h);
+
+    // Issue #87: Native per-view hooks, hardware scene depth readback, and custom skinned geometry submission.
+    void RegisterViewExtension(const std::shared_ptr<IVioViewExtension>& extension);
+    void UnregisterViewExtension(const IVioViewExtension* extension);
+    size_t ViewExtensionCount() const { return view_extensions_.size(); }
+    void SubmitCustomSkinnedGeometry(FVioCustomSkinnedGeometryInput input);
+    void ClearPendingCustomSkinnedGeometry();
+    bool SupportsSceneDepthReadback() const;
+    bool SupportsCustomSkinnedGeometry() const;
+    bool SupportsNativeViewExtensions() const;
+    bool ReadSceneDepthBuffer(FVioSceneDepthSnapshot& out_depth) const;
     bool CompileMaterialGraph(class UMaterialInterface* mat);
     uint32_t PrewarmWorldMaterials(UWorld* world, bool allow_async = false);
     size_t PendingAsyncShaderCount() const;
@@ -119,8 +221,13 @@ private:
     int last_synced_prof_cvar_ = 0;
     float last_requested_fov_deg_ = 78.0f;
     float last_effective_fov_deg_ = 78.0f;
+    float last_near_clip_cm_ = 2.0f;
+    float last_far_clip_cm_ = 250000.0f;
     int width_ = 1280;
     int height_ = 720;
+    std::vector<std::shared_ptr<IVioViewExtension>> view_extensions_;
+    std::vector<FVioCustomSkinnedGeometryInput> pending_custom_skinned_inputs_;
+    std::unordered_map<Uuid7, uint64_t> custom_skinned_asset_revs_;
 };
 
 } // namespace ooo

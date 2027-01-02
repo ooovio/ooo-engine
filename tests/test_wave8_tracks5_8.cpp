@@ -487,7 +487,7 @@ OOO_TEST(Wave8_Track8_McpAllSixWave8ToolsAnd120Count) {
     const TSharedPtr<FJsonObject>* res_obj = nullptr;
     const TArray<TSharedPtr<FJsonValue>>* tools = nullptr;
     CHECK(tl->TryGetObjectField(TEXT("result"), res_obj) && (*res_obj)->TryGetArrayField(TEXT("tools"), tools));
-    CHECK_EQ(tools->Num(), 120);
+    CHECK_EQ(tools->Num(), 121);
 
     // 1. render_inspect_gpu_scene_soa
     if (srv.GetRenderer() && srv.GetRenderer()->Device()) {

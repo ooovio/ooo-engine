@@ -1226,6 +1226,7 @@ void UWorld::Tick(float DeltaSeconds) {
     const double t_tick_start = FPlatformTime::Seconds();
     this->DeltaSeconds = DeltaSeconds;
     TimeSeconds += static_cast<double>(DeltaSeconds);
+    ++TickCount;
     RaycastCountThisFrame = 0;
     OverlapCountThisFrame = 0;
     const double t_timers0 = FPlatformTime::Seconds();

@@ -854,6 +854,7 @@ bool McpServer::LoadProjectIntoSession(const std::string& uproject_path,
 }
 
 void McpServer::Shutdown() {
+    capture_sequence_.Cancel();
     if (!initialized_) return;
     mcp_protocol_initialized_ = false;
     snapshots_.clear();
@@ -960,6 +961,40 @@ UStaticMesh* McpServer::CreatePrimitiveMesh(const std::string& shape_in, double 
     lod.CachedVertexCount = static_cast<uint32>(lod.Positions.Num());
     lod.CachedIndexCount = static_cast<uint32>(lod.Indices.Num());
     return sm;
+}
+
+void McpServer::StepWorldTicks(int steps, double dt) {
+    if (!world_) return;
+    for (int i = 0; i < steps; ++i) {
+        world_->Tick(static_cast<float>(dt));
+        articulated_physics_.Step(dt, &world_->Collision, 2, 6);
+        for (auto& [cid, cloth] : cloth_sims_) {
+            cloth.Step(dt, &world_->Collision, 2);
+        }
+        for (auto& [vid, veh] : vehicle_sims_) {
+            veh.Step(dt, 4);
+        }
+        for (auto& [sbid, sb] : softbody_sims_) {
+            sb.Step(dt, 6, 4);
+        }
+        for (auto& [chid, ch] : featherstone_chains_) {
+            ch.Step(dt, 4);
+        }
+        if (sequence_player_ && sequence_player_->IsPlaying()) {
+            sequence_player_->Tick(static_cast<float>(dt));
+        }
+        if (net_driver_ && IsValid(net_driver_)) {
+            net_driver_->TickNetwork(dt);
+            std::vector<FVioRpcMessage> incoming_rpcs;
+            net_driver_->PollIncoming(incoming_rpcs, world_);
+            if (net_driver_->IsMultiClientServer()) {
+                net_driver_->SyncWorldReplicatedActors(world_);
+            }
+        }
+        if (world_->FirstPlayerController) {
+            world_->FirstPlayerController->EndFrameInput();
+        }
+    }
 }
 
 void McpServer::SetupDefaultScene() {
@@ -1509,40 +1544,12 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
     if (tool_name == "world_tick") {
         double dt = std::clamp(GetNum(args, "dt", 1.0 / 60.0), 1e-4, 0.25);
         int steps = std::clamp(static_cast<int>(GetNum(args, "steps", 1.0)), 1, 600);
-        for (int i = 0; i < steps; ++i) {
-            world_->Tick(static_cast<float>(dt));
-            articulated_physics_.Step(dt, &world_->Collision, 2, 6);
-            for (auto& [cid, cloth] : cloth_sims_) {
-                cloth.Step(dt, &world_->Collision, 2);
-            }
-            for (auto& [vid, veh] : vehicle_sims_) {
-                veh.Step(dt, 4);
-            }
-            for (auto& [sbid, sb] : softbody_sims_) {
-                sb.Step(dt, 6, 4);
-            }
-            for (auto& [chid, ch] : featherstone_chains_) {
-                ch.Step(dt, 4);
-            }
-            if (sequence_player_ && sequence_player_->IsPlaying()) {
-                sequence_player_->Tick(static_cast<float>(dt));
-            }
-            if (net_driver_ && IsValid(net_driver_)) {
-                net_driver_->TickNetwork(dt);
-                std::vector<FVioRpcMessage> incoming_rpcs;
-                net_driver_->PollIncoming(incoming_rpcs, world_);
-                if (net_driver_->IsMultiClientServer()) {
-                    net_driver_->SyncWorldReplicatedActors(world_);
-                }
-            }
-            if (world_->FirstPlayerController) {
-                world_->FirstPlayerController->EndFrameInput();
-            }
-        }
+        StepWorldTicks(steps, dt);
         std::ostringstream ss;
         ss.imbue(std::locale::classic());
         ss << std::setprecision(std::numeric_limits<double>::max_digits10);
         ss << "{\"ok\":true,\"steps\":" << steps << ",\"dt\":" << dt
+           << ",\"tick_id\":" << world_->TickCount
            << ",\"world_time\":" << world_->GetTimeSeconds()
            << ",\"rigid_bodies\":" << articulated_physics_.BodyCount()
            << ",\"cloth_sims\":" << cloth_sims_.size() << "}";
@@ -1902,30 +1909,120 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
             }
             return fail("GPU renderer not available on this host");
         }
+        EVioCaptureFormat fmt = EVioCaptureFormat::Png;
+        std::string fmt_str = GetStr(args, "format", "png");
+        if (!ParseCaptureFormat(fmt_str, fmt)) {
+            return fail("Unsupported capture format '" + fmt_str + "' (expected png, raw_rgba8, or raw_framed)");
+        }
+        const int comp_level = std::clamp(static_cast<int>(GetNum(args, "compression_level", 1.0)), 0, 9);
+
+        const double t_total0 = FPlatformTime::Seconds();
         int w = static_cast<int>(GetNum(args, "width", config_.width));
         int h = static_cast<int>(GetNum(args, "height", config_.height));
         if (w > 0 && h > 0 && (w != renderer_->Width() || h != renderer_->Height())) {
             renderer_->Resize(w, h);
         }
         std::error_code tmp_ec;
-        std::string out_path = GetStr(args, "output_path", (fs::temp_directory_path(tmp_ec) / "ooo_mcp_frame.png").string());
+        const char* default_fname = (fmt == EVioCaptureFormat::Png)
+            ? "ooo_mcp_frame.png"
+            : ((fmt == EVioCaptureFormat::RawFramed) ? "ooo_mcp_frame.oooraw" : "ooo_mcp_frame.rgba");
+        std::string out_path = GetStr(args, "output_path", (fs::temp_directory_path(tmp_ec) / default_fname).string());
         bool ret_b64 = GetBool(args, "return_base64", false);
 
+        const double t_sub0 = FPlatformTime::Seconds();
         if (!renderer_->RenderWorld(world_, hud_, window_ ? window_->GetNativeHandle() : nullptr, last_metrics_)) {
             return fail("RenderWorld failed");
         }
-        bool saved = renderer_->SaveScreenshotPNG(out_path);
-        if (!saved) return fail("Failed to save PNG to " + out_path);
-        if (ret_b64) {
-            std::vector<uint8_t> png_bytes;
-            if (ReadFileBytes(out_path, png_bytes)) {
+        const double submit_ms = (FPlatformTime::Seconds() - t_sub0) * 1000.0;
+        const uint64_t frame_id = renderer_->CurrentFrameId();
+        const uint64_t tick_id = world_ ? world_->TickCount : 0u;
+
+        std::vector<uint8_t> rgba;
+        int rw = 0, rh = 0;
+        double wait_ms = 0.0, readback_ms = 0.0;
+        if (!renderer_->ReadbackRGBA8Timed(rgba, rw, rh, wait_ms, readback_ms) || rgba.empty() || rw <= 0 || rh <= 0) {
+            return fail("Failed to read back RGBA8 framebuffer");
+        }
+
+        double encode_ms = 0.0;
+        double write_ms = 0.0;
+        uint64_t bytes_written = 0u;
+        std::string io_err;
+        std::vector<uint8_t> png_bytes;
+
+        if (fmt == EVioCaptureFormat::Png) {
+            const double te0 = FPlatformTime::Seconds();
+            if (!EncodeRGBA8ToPngBytes(rgba.data(), rw, rh, png_bytes, comp_level)) {
+                return fail("Failed to encode PNG");
+            }
+            encode_ms = (FPlatformTime::Seconds() - te0) * 1000.0;
+
+            const double tw0 = FPlatformTime::Seconds();
+            if (!WriteBytesToFile(out_path, png_bytes.data(), png_bytes.size(), &io_err)) {
+                return fail("Failed to save PNG to " + out_path + (io_err.empty() ? "" : (": " + io_err)));
+            }
+            write_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+            bytes_written = static_cast<uint64_t>(png_bytes.size());
+            if (ret_b64) {
+                out_image_base64 = Base64Encode(png_bytes);
+            }
+        } else if (fmt == EVioCaptureFormat::RawFramed) {
+            const double te0 = FPlatformTime::Seconds();
+            FVioRawFramedHeader hdr{};
+            hdr.seq_index = 0u;
+            hdr.width = static_cast<uint32_t>(rw);
+            hdr.height = static_cast<uint32_t>(rh);
+            hdr.frame_id = frame_id;
+            hdr.tick_id = tick_id;
+            hdr.crc32 = ComputeCrc32(rgba.data(), rgba.size());
+            hdr.reserved = 0u;
+            encode_ms = (FPlatformTime::Seconds() - te0) * 1000.0;
+
+            const double tw0 = FPlatformTime::Seconds();
+            if (!WriteRawFramedSingleFile(out_path, hdr, rgba.data(), rgba.size(), &io_err)) {
+                return fail("Failed to save raw_framed to " + out_path + (io_err.empty() ? "" : (": " + io_err)));
+            }
+            write_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+            bytes_written = kRawFramedHeaderBytes + static_cast<uint64_t>(rgba.size());
+            if (ret_b64 && EncodeRGBA8ToPngBytes(rgba.data(), rw, rh, png_bytes, comp_level)) {
+                out_image_base64 = Base64Encode(png_bytes);
+            }
+        } else {
+            const double tw0 = FPlatformTime::Seconds();
+            if (!WriteBytesToFile(out_path, rgba.data(), rgba.size(), &io_err)) {
+                return fail("Failed to save raw_rgba8 to " + out_path + (io_err.empty() ? "" : (": " + io_err)));
+            }
+            write_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+            bytes_written = static_cast<uint64_t>(rgba.size());
+            if (ret_b64 && EncodeRGBA8ToPngBytes(rgba.data(), rw, rh, png_bytes, comp_level)) {
                 out_image_base64 = Base64Encode(png_bytes);
             }
         }
+
+        const double total_ms = (FPlatformTime::Seconds() - t_total0) * 1000.0;
+        const double render_stage_ms = submit_ms + wait_ms;
+        const double render_fps = (render_stage_ms > 1e-6) ? (1000.0 / render_stage_ms) : 0.0;
+        const double capture_fps = (total_ms > 1e-6) ? (1000.0 / total_ms) : 0.0;
+
         std::ostringstream ss;
+        ss.imbue(std::locale::classic());
         ss << "{\"ok\":true,\"output_path\":\"" << EscapeJsonStr(out_path)
-           << "\",\"width\":" << renderer_->Width() << ",\"height\":" << renderer_->Height()
+           << "\",\"width\":" << rw << ",\"height\":" << rh
+           << ",\"frame_id\":" << frame_id
+           << ",\"tick_id\":" << tick_id
+           << ",\"format\":\"" << CaptureFormatName(fmt) << "\""
+           << ",\"compression_level\":" << comp_level
+           << ",\"bytes_written\":" << bytes_written
            << ",\"render_ms\":" << last_metrics_.render_ms
+           << ",\"submit_ms\":" << submit_ms
+           << ",\"wait_ms\":" << wait_ms
+           << ",\"readback_ms\":" << readback_ms
+           << ",\"encode_ms\":" << encode_ms
+           << ",\"write_ms\":" << write_ms
+           << ",\"total_ms\":" << total_ms
+           << ",\"render_fps\":" << render_fps
+           << ",\"capture_fps\":" << capture_fps
+           << ",\"end_to_end_fps\":" << capture_fps
            << ",\"draw_calls\":" << last_metrics_.draw_calls
            << ",\"draws_culled\":" << last_metrics_.draws_culled
            << ",\"triangles\":" << last_metrics_.triangles
@@ -8145,6 +8242,205 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
         return ss.str();
     }
 
+    // 122. capture_sequence (Issue #155: Bounded async GPU staging ring + encode queue sequence capture)
+    if (tool_name == "capture_sequence") {
+        if (!renderer_ || !renderer_ready_ || !renderer_->Device()) {
+            if (renderer_ && !renderer_->LastInitError().empty()) {
+                return fail("GPU renderer initialization failed: " + renderer_->LastInitError());
+            }
+            return fail("GPU renderer not available on this host");
+        }
+        auto writeTimingStats = [](std::ostringstream& ss, const FVioCaptureTimingStats& st) {
+            ss << "{\"avg\":" << st.avg_ms
+               << ",\"p50\":" << st.p50_ms
+               << ",\"p95\":" << st.p95_ms
+               << ",\"max\":" << st.max_ms
+               << ",\"count\":" << st.count << "}";
+        };
+        auto formatSummaryJson = [&](const FVioCaptureSequenceSummary& s, bool include_frames, bool force_ok_true) -> std::string {
+            std::ostringstream ss;
+            ss.imbue(std::locale::classic());
+            ss << "{\"ok\":" << ((force_ok_true || s.ok) ? "true" : "false")
+               << ",\"active\":" << (s.active ? "true" : "false")
+               << ",\"finished\":" << (s.finished ? "true" : "false")
+               << ",\"cancelled\":" << (s.cancelled ? "true" : "false")
+               << ",\"sequence_id\":\"" << s.sequence_id.ToString() << "\""
+               << ",\"format\":\"" << CaptureFormatName(s.format) << "\""
+               << ",\"output_dir\":\"" << EscapeJsonStr(s.output_dir) << "\""
+               << ",\"stream_path\":\"" << EscapeJsonStr(s.stream_path) << "\""
+               << ",\"compression_level\":" << s.compression_level
+               << ",\"max_staging_buffers\":" << s.max_staging_buffers
+               << ",\"max_encode_queue\":" << s.max_encode_queue
+               << ",\"worker_threads\":" << s.worker_threads
+               << ",\"submitted_frames\":" << s.submitted_frames
+               << ",\"completed_frames\":" << s.completed_frames
+               << ",\"failed_frames\":" << s.failed_frames
+               << ",\"cancelled_frames\":" << s.cancelled_frames
+               << ",\"staging_in_flight\":" << s.staging_in_flight
+               << ",\"encode_queue_depth\":" << s.encode_queue_depth
+               << ",\"peak_staging_in_flight\":" << s.peak_staging_in_flight
+               << ",\"peak_encode_queue_depth\":" << s.peak_encode_queue_depth
+               << ",\"backpressure_waits\":" << s.backpressure_waits
+               << ",\"total_bytes_written\":" << s.total_bytes_written
+               << ",\"wall_elapsed_ms\":" << s.wall_elapsed_ms
+               << ",\"render_fps\":" << s.render_fps
+               << ",\"end_to_end_fps\":" << s.end_to_end_fps
+               << ",\"capture_fps\":" << s.end_to_end_fps
+               << ",\"submit_ms\":";
+            writeTimingStats(ss, s.submit_ms);
+            ss << ",\"wait_ms\":";
+            writeTimingStats(ss, s.wait_ms);
+            ss << ",\"readback_ms\":";
+            writeTimingStats(ss, s.readback_ms);
+            ss << ",\"encode_ms\":";
+            writeTimingStats(ss, s.encode_ms);
+            ss << ",\"write_ms\":";
+            writeTimingStats(ss, s.write_ms);
+            ss << ",\"total_ms\":";
+            writeTimingStats(ss, s.total_ms);
+            ss << ",\"missing_frame_indices\":[";
+            for (size_t i = 0; i < s.missing_frame_indices.size(); ++i) {
+                if (i > 0) ss << ",";
+                ss << s.missing_frame_indices[i];
+            }
+            ss << "],\"failures\":[";
+            for (size_t i = 0; i < s.failures.size(); ++i) {
+                if (i > 0) ss << ",";
+                const auto& fl = s.failures[i];
+                ss << "{\"seq_index\":" << fl.seq_index
+                   << ",\"frame_id\":" << fl.frame_id
+                   << ",\"tick_id\":" << fl.tick_id
+                   << ",\"output_path\":\"" << EscapeJsonStr(fl.output_path) << "\""
+                   << ",\"error\":\"" << EscapeJsonStr(fl.error) << "\"}";
+            }
+            ss << "]";
+            if (include_frames) {
+                ss << ",\"frames\":[";
+                for (size_t i = 0; i < s.frames.size(); ++i) {
+                    if (i > 0) ss << ",";
+                    const auto& fr = s.frames[i];
+                    ss << "{\"seq_index\":" << fr.seq_index
+                       << ",\"frame_id\":" << fr.frame_id
+                       << ",\"tick_id\":" << fr.tick_id
+                       << ",\"width\":" << fr.width
+                       << ",\"height\":" << fr.height
+                       << ",\"output_path\":\"" << EscapeJsonStr(fr.output_path) << "\""
+                       << ",\"bytes_written\":" << fr.bytes_written
+                       << ",\"submit_ms\":" << fr.submit_ms
+                       << ",\"wait_ms\":" << fr.wait_ms
+                       << ",\"readback_ms\":" << fr.readback_ms
+                       << ",\"encode_ms\":" << fr.encode_ms
+                       << ",\"write_ms\":" << fr.write_ms
+                       << ",\"total_ms\":" << fr.total_ms
+                       << ",\"status\":\"" << CaptureFrameStatusName(fr.status) << "\"";
+                    if (!fr.error.empty()) {
+                        ss << ",\"error\":\"" << EscapeJsonStr(fr.error) << "\"";
+                    }
+                    ss << "}";
+                }
+                ss << "]";
+            }
+            ss << "}";
+            return ss.str();
+        };
+
+        const std::string action = LowerStr(GetStr(args, "action", "status"));
+        if (action == "start") {
+            FVioCaptureSequenceConfig cfg{};
+            cfg.output_dir = GetStr(args, "output_dir", "");
+            cfg.stream_path = GetStr(args, "stream_path", "");
+            std::string fmt_str = GetStr(args, "format", "png");
+            if (!ParseCaptureFormat(fmt_str, cfg.format)) {
+                return fail("Unsupported capture format '" + fmt_str + "' (expected png, raw_rgba8, or raw_framed)");
+            }
+            cfg.compression_level = std::clamp(static_cast<int>(GetNum(args, "compression_level", 1.0)), 0, 9);
+            cfg.max_staging_buffers = static_cast<uint32_t>(std::clamp(static_cast<int>(GetNum(args, "max_staging_buffers", 4.0)), 1, 16));
+            cfg.max_encode_queue = static_cast<uint32_t>(std::clamp(static_cast<int>(GetNum(args, "max_encode_queue", 4.0)), 1, 32));
+            cfg.worker_threads = static_cast<uint32_t>(std::clamp(static_cast<int>(GetNum(args, "worker_threads", 2.0)), 1, 8));
+            cfg.default_width = static_cast<int>(GetNum(args, "width", 0.0));
+            cfg.default_height = static_cast<int>(GetNum(args, "height", 0.0));
+            cfg.write_delay_ms = std::max(0.0, GetNum(args, "write_delay_ms", 0.0));
+
+            std::string start_err;
+            if (!capture_sequence_.Start(renderer_->Device(), cfg, &start_err)) {
+                return fail(start_err.empty() ? "Failed to start capture_sequence" : start_err);
+            }
+            const auto& ac = capture_sequence_.Config();
+            std::ostringstream ss;
+            ss.imbue(std::locale::classic());
+            ss << "{\"ok\":true,\"sequence_id\":\"" << capture_sequence_.SequenceId().ToString() << "\""
+               << ",\"format\":\"" << CaptureFormatName(ac.format) << "\""
+               << ",\"output_dir\":\"" << EscapeJsonStr(ac.output_dir) << "\""
+               << ",\"stream_path\":\"" << EscapeJsonStr(ac.stream_path) << "\""
+               << ",\"compression_level\":" << ac.compression_level
+               << ",\"max_staging_buffers\":" << ac.max_staging_buffers
+               << ",\"max_encode_queue\":" << ac.max_encode_queue
+               << ",\"worker_threads\":" << ac.worker_threads
+               << ",\"write_delay_ms\":" << ac.write_delay_ms
+               << ",\"async_gpu_supported\":" << (renderer_->Device()->SupportsAsyncFrameCapture() ? "true" : "false")
+               << "}";
+            return ss.str();
+        }
+        if (action == "capture") {
+            if (!capture_sequence_.IsActive()) {
+                return fail("No active capture sequence; call capture_sequence with action=\"start\" first");
+            }
+            const int advance_ticks = std::clamp(static_cast<int>(GetNum(args, "advance_ticks", 0.0)), 0, 600);
+            const double dt = std::clamp(GetNum(args, "dt", 1.0 / 60.0), 1e-4, 0.25);
+            if (advance_ticks > 0) {
+                StepWorldTicks(advance_ticks, dt);
+            }
+            FVioCaptureFrameRequest req{};
+            req.output_path = GetStr(args, "output_path", "");
+            req.width = static_cast<int>(GetNum(args, "width", 0.0));
+            req.height = static_cast<int>(GetNum(args, "height", 0.0));
+            FVioCaptureStepResult step{};
+            if (!capture_sequence_.CaptureFrame(renderer_.get(), world_, hud_,
+                                                window_ ? window_->GetNativeHandle() : nullptr,
+                                                last_metrics_, req, step)) {
+                return fail(step.error.empty() ? "capture_sequence capture failed" : step.error);
+            }
+            std::ostringstream ss;
+            ss.imbue(std::locale::classic());
+            ss << "{\"ok\":true,\"seq_index\":" << step.seq_index
+               << ",\"frame_id\":" << step.frame_id
+               << ",\"tick_id\":" << step.tick_id
+               << ",\"width\":" << step.width
+               << ",\"height\":" << step.height
+               << ",\"output_path\":\"" << EscapeJsonStr(step.output_path) << "\""
+               << ",\"submit_ms\":" << step.submit_ms
+               << ",\"wait_ms\":" << step.wait_ms
+               << ",\"staging_in_flight\":" << step.staging_in_flight
+               << ",\"encode_queue_depth\":" << step.encode_queue_depth
+               << ",\"backpressure_waited\":" << (step.backpressure_waited ? "true" : "false")
+               << ",\"completed_frames\":" << step.completed_frames
+               << ",\"failed_frames\":" << step.failed_frames << "}";
+            return ss.str();
+        }
+        if (action == "status") {
+            FVioCaptureSequenceSummary sum{};
+            capture_sequence_.PollStatus(sum);
+            return formatSummaryJson(sum, false, true);
+        }
+        if (action == "finish") {
+            if (!capture_sequence_.IsActive()) {
+                return fail("No active capture sequence to finish");
+            }
+            FVioCaptureSequenceSummary sum{};
+            capture_sequence_.Finish(sum);
+            return formatSummaryJson(sum, true, false);
+        }
+        if (action == "cancel") {
+            if (!capture_sequence_.IsActive()) {
+                return fail("No active capture sequence to cancel");
+            }
+            FVioCaptureSequenceSummary sum{};
+            capture_sequence_.Cancel(sum);
+            return formatSummaryJson(sum, true, true);
+        }
+        return fail("Unknown capture_sequence action '" + action + "' (expected start, capture, status, finish, or cancel)");
+    }
+
     return fail("Unknown tool: " + tool_name);
 }
 
@@ -8162,7 +8458,7 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"actor_set_property","description":"Mutate actor material/light/decal/visibility properties or assign a compiled custom_shader_id by actor_id (UUIDv7).","inputSchema":{"type":"object","required":["actor_id"],"properties":{"actor_id":{"type":"string"},"hidden":{"type":"boolean"},"base_color":{"type":"array","items":{"type":"number"}},"roughness":{"type":"number"},"metallic":{"type":"number"},"light_intensity":{"type":"number"},"light_color":{"type":"array","items":{"type":"number"}},"custom_shader_id":{"type":"string"}}}},
     {"name":"actor_destroy","description":"Destroy an actor by actor_id (UUIDv7).","inputSchema":{"type":"object","required":["actor_id"],"properties":{"actor_id":{"type":"string"}}}},
     {"name":"camera_set_view","description":"Move and aim the active camera (location, rotation or look_at, fov, exposure, bloom, vignette).","inputSchema":{"type":"object","properties":{"location":{"type":"array","items":{"type":"number"}},"rotation":{"type":"array","items":{"type":"number"}},"look_at":{"type":"array","items":{"type":"number"}},"fov":{"type":"number"},"exposure":{"type":"number"},"bloom":{"type":"number"},"vignette":{"type":"number"}}}},
-    {"name":"render_frame_and_capture","description":"Render a live GPU frame (Metal 3 / DX12 / CUDA AAA pipeline) to PNG, optionally returning base64 image/png and RDG pass timings.","inputSchema":{"type":"object","properties":{"output_path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"return_base64":{"type":"boolean"}}}},
+    {"name":"render_frame_and_capture","description":"Render a live GPU frame (Metal 3 / DX12 / Vulkan / CUDA AAA pipeline) to deterministic PNG, raw_rgba8, or raw_framed with separated per-stage timings (submit/wait/readback/encode/write/total), frame_id/tick_id, render_fps vs capture_fps, and optional base64 image/png.","inputSchema":{"type":"object","properties":{"output_path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"format":{"type":"string"},"compression_level":{"type":"integer"},"return_base64":{"type":"boolean"}}}},
     {"name":"physics_raycast","description":"Cast a visibility ray against the world BVH and return hit impact point, normal, distance, and hit actor UUIDv7.","inputSchema":{"type":"object","required":["start","end"],"properties":{"start":{"type":"array","items":{"type":"number"}},"end":{"type":"array","items":{"type":"number"}}}}},
     {"name":"physics_overlap","description":"Query all colliding actors overlapping a world-space sphere.","inputSchema":{"type":"object","required":["center","radius"],"properties":{"center":{"type":"array","items":{"type":"number"}},"radius":{"type":"number"}}}},
     {"name":"physics_add_rigid_body","description":"Add a GJK/EPA + CCD rigid body (box, sphere, capsule) to the articulated physics world and return body_id (UUIDv7).","inputSchema":{"type":"object","properties":{"shape":{"type":"string"},"position":{"type":"array","items":{"type":"number"}},"half_extents":{"type":"array","items":{"type":"number"}},"radius":{"type":"number"},"mass":{"type":"number"},"dynamic":{"type":"boolean"},"ccd":{"type":"boolean"}}}},
@@ -8276,7 +8572,8 @@ std::string McpServer::BuildToolsListJson() const {
     {"name":"jit_benchmark_pcg_and_script","description":"Compile and benchmark native ARM64 NEON / x86-64 AVX2 JIT vs scalar/interpreter execution for PCG density/transform batches and Blueprint numeric loops.","inputSchema":{"type":"object","properties":{"point_count":{"type":"integer"},"script_iters":{"type":"integer"}}}},
     {"name":"net_run_rollback_determinism_test","description":"Simulate delayed remote inputs against an oracle world using FVioDeterministicRollbackManager, trigger multi-frame rollbacks and resimulations, and assert bit-exact BLAKE3 world-state hash convergence.","inputSchema":{"type":"object","properties":{"total_frames":{"type":"integer"},"rollback_delay_frames":{"type":"integer"},"seed":{"type":"integer"}}}},
     {"name":"render_configure_uber_visbuf","description":"Toggle zero-stutter Uber-Material VioVisBuf, 16x16 tile material classification, and SW+HW depth resolve on the active GPU RHI and return live VisBuf telemetry.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"tile_classification":{"type":"boolean"},"sw_depth_resolve":{"type":"boolean"}}}},
-    {"name":"project_preflight","description":"Static read-only per-module C++ compatibility preflight BEFORE dispatching a compiler. Reports unavailable headers, first consuming file and line, include chains, public header providers, guarded warnings, transitive module blockers, and the buildable dependency closure with compiled=false.","inputSchema":{"type":"object","required":["uproject_path"],"properties":{"uproject_path":{"type":"string"},"engine_root":{"type":"string"}}}}
+    {"name":"project_preflight","description":"Static read-only per-module C++ compatibility preflight BEFORE dispatching a compiler. Reports unavailable headers, first consuming file and line, include chains, public header providers, guarded warnings, transitive module blockers, and the buildable dependency closure with compiled=false.","inputSchema":{"type":"object","required":["uproject_path"],"properties":{"uproject_path":{"type":"string"},"engine_root":{"type":"string"}}}},
+    {"name":"capture_sequence","description":"Ordered async capture sequence with bounded GPU staging ring, bounded parallel encode queue, backpressure, cancellation, explicit finish drain, per-stage timings, and png / raw_rgba8 / raw_framed output.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"output_dir":{"type":"string"},"stream_path":{"type":"string"},"output_path":{"type":"string"},"format":{"type":"string"},"compression_level":{"type":"integer"},"max_staging_buffers":{"type":"integer"},"max_encode_queue":{"type":"integer"},"worker_threads":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"},"advance_ticks":{"type":"integer"},"dt":{"type":"number"},"write_delay_ms":{"type":"number"}}}}
   ]
 })"
     };

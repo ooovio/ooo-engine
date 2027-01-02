@@ -1,5 +1,6 @@
 #include "ooo/rhi_metal.h"
 #include "ooo/engine_paths.h"
+#include "ooo/vio_capture.h"
 #include "ooo/vio_font.h"
 #include "ooo/vio_meshlet.h"
 #include "ooo/vio_sdf_gi.h"
@@ -1262,6 +1263,14 @@ public:
         @autoreleasepool {
             FlushPendingUploads(true);
             DrainInFlightFrames();
+            DiscardAllAsyncFrameCaptures();
+            if (sync_readback_buf_bytes_ > 0u && allocated_gpu_bytes_ >= sync_readback_buf_bytes_) {
+                allocated_gpu_bytes_ -= sync_readback_buf_bytes_;
+            }
+            sync_readback_buf_ = nil;
+            sync_readback_buf_bytes_ = 0u;
+            readback_bgra_scratch_.clear();
+            readback_bgra_scratch_.shrink_to_fit();
             FlushShaderCache();
             mesh_cache_.clear();
             skin_asset_cache_.clear();
@@ -4194,6 +4203,12 @@ public:
                         const std::vector<GpuDecalItem>& decals,
                         const std::vector<GpuHudQuad>& hud_quads,
                         void* drawable_layer) override {
+        struct ArmedCaptureFailGuard {
+            MetalRHIDevice* dev;
+            ~ArmedCaptureFailGuard() {
+                if (dev) dev->FailArmedAsyncCaptureIfPending();
+            }
+        } armed_capture_guard{this};
         if (!initialized_) return false;
         @autoreleasepool {
             // Issue #67: Defer [layer nextDrawable] until right before Pass 6 (avoid stalling CPU on VSync).
@@ -8543,6 +8558,57 @@ public:
             }
             markPass("VioTAA_ACES_Tonemap", tp);
 
+            // Issue #155: In-command-buffer GPU blit into bounded staging ring when async capture is armed
+            if (armed_capture_slot_idx_ >= 0 &&
+                armed_capture_slot_idx_ < static_cast<int>(async_capture_slots_.size())) {
+                const int cap_idx = armed_capture_slot_idx_;
+                armed_capture_slot_idx_ = -1;
+                auto& cap_slot = async_capture_slots_[static_cast<size_t>(cap_idx)];
+                id<MTLTexture> cap_src = (colorTarget && ![colorTarget isFramebufferOnly]) ? colorTarget : nil;
+                if (cap_src) {
+                    const int cw = static_cast<int>(cap_src.width);
+                    const int ch = static_cast<int>(cap_src.height);
+                    const size_t bpr = (static_cast<size_t>(cw) * 4u + 255u) & ~static_cast<size_t>(255u);
+                    const size_t need_bytes = bpr * static_cast<size_t>(ch);
+                    if (!cap_slot.staging_buf || cap_slot.buf_bytes < need_bytes) {
+                        if (cap_slot.buf_bytes > 0u && allocated_gpu_bytes_ >= cap_slot.buf_bytes) {
+                            allocated_gpu_bytes_ -= cap_slot.buf_bytes;
+                        }
+                        cap_slot.staging_buf = [device_ newBufferWithLength:need_bytes options:MTLResourceStorageModeShared];
+                        cap_slot.buf_bytes = cap_slot.staging_buf ? need_bytes : 0u;
+                        allocated_gpu_bytes_ += cap_slot.buf_bytes;
+                    }
+                    if (cap_slot.staging_buf) {
+                        id<MTLBlitCommandEncoder> cap_blit = [cb blitCommandEncoder];
+                        [cap_blit copyFromTexture:cap_src
+                                      sourceSlice:0
+                                      sourceLevel:0
+                                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                                       sourceSize:MTLSizeMake(static_cast<NSUInteger>(cw), static_cast<NSUInteger>(ch), 1)
+                                         toBuffer:cap_slot.staging_buf
+                                destinationOffset:0
+                           destinationBytesPerRow:bpr
+                         destinationBytesPerImage:need_bytes];
+                        [cap_blit endEncoding];
+                        cap_slot.width = cw;
+                        cap_slot.height = ch;
+                        cap_slot.bytes_per_row = bpr;
+                        cap_slot.cb = cb;
+                        cap_slot.armed = false;
+                        cap_slot.submitted = true;
+                        cap_slot.failed = false;
+                    } else {
+                        cap_slot.armed = false;
+                        cap_slot.submitted = false;
+                        cap_slot.failed = true;
+                    }
+                } else {
+                    cap_slot.armed = false;
+                    cap_slot.submitted = false;
+                    cap_slot.failed = true;
+                }
+            }
+
             // Present directly without unconditional readback blit (#67, framebufferOnly = YES)
             if (drawable) {
                 [cb presentDrawable:drawable];
@@ -9941,58 +10007,256 @@ public:
         }
     }
 
-    bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
+    bool SupportsAsyncFrameCapture() const override {
+        return initialized_ && device_ != nil && queue_ != nil;
+    }
+
+    bool ArmAsyncFrameCapture(uint64_t handle, uint64_t frame_id, uint64_t tick_id, uint32_t max_ring_slots) override {
+        if (!initialized_ || !device_ || handle == 0u) return false;
+        const uint32_t cap = std::clamp<uint32_t>(max_ring_slots, 1u, 16u);
+        if (armed_capture_slot_idx_ >= 0) return false;
+
+        uint32_t active_cnt = 0u;
+        int free_idx = -1;
+        const size_t est_bpr = (static_cast<size_t>(std::max(1, width_)) * 4u + 255u) & ~static_cast<size_t>(255u);
+        const size_t est_bytes = est_bpr * static_cast<size_t>(std::max(1, height_));
+        for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+            const auto& s = async_capture_slots_[i];
+            if (s.in_use) {
+                if (s.handle == handle) return false;
+                ++active_cnt;
+            } else if (free_idx < 0 ||
+                       (s.staging_buf && s.buf_bytes >= est_bytes &&
+                        (!async_capture_slots_[static_cast<size_t>(free_idx)].staging_buf ||
+                         async_capture_slots_[static_cast<size_t>(free_idx)].buf_bytes < est_bytes))) {
+                free_idx = static_cast<int>(i);
+            }
+        }
+        if (active_cnt >= cap) return false;
+
+        if (free_idx < 0) {
+            if (async_capture_slots_.size() >= cap) return false;
+            free_idx = static_cast<int>(async_capture_slots_.size());
+            async_capture_slots_.emplace_back();
+        }
+
+        auto& s = async_capture_slots_[static_cast<size_t>(free_idx)];
+        s.in_use = true;
+        s.armed = true;
+        s.submitted = false;
+        s.failed = false;
+        s.handle = handle;
+        s.frame_id = frame_id;
+        s.tick_id = tick_id;
+        s.width = 0;
+        s.height = 0;
+        s.bytes_per_row = 0u;
+        s.cb = nil;
+        armed_capture_slot_idx_ = free_idx;
+        return true;
+    }
+
+    bool IsAsyncCaptureReady(uint64_t handle) const override {
+        if (handle == 0u) return false;
+        for (const auto& s : async_capture_slots_) {
+            if (!s.in_use || s.handle != handle) continue;
+            if (s.failed) return true;
+            if (!s.submitted || !s.cb) return false;
+            const MTLCommandBufferStatus st = s.cb.status;
+            return st == MTLCommandBufferStatusCompleted || st == MTLCommandBufferStatusError;
+        }
+        return false;
+    }
+
+    bool ResolveAsyncFrameCapture(uint64_t handle, bool wait_if_pending, GpuAsyncCaptureReadback& out) override {
+        out = GpuAsyncCaptureReadback{};
+        out.handle = handle;
+        if (handle == 0u) return false;
+        @autoreleasepool {
+            for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+                auto& s = async_capture_slots_[i];
+                if (!s.in_use || s.handle != handle) continue;
+                out.frame_id = s.frame_id;
+                out.tick_id = s.tick_id;
+
+                auto releaseSlot = [&]() {
+                    if (armed_capture_slot_idx_ == static_cast<int>(i)) armed_capture_slot_idx_ = -1;
+                    s.in_use = false;
+                    s.armed = false;
+                    s.submitted = false;
+                    s.failed = false;
+                    s.handle = 0u;
+                    s.cb = nil;
+                };
+
+                if (s.failed) {
+                    releaseSlot();
+                    return false;
+                }
+                if (!s.submitted || !s.cb) {
+                    return false;
+                }
+                MTLCommandBufferStatus st = s.cb.status;
+                if (st != MTLCommandBufferStatusCompleted && st != MTLCommandBufferStatusError) {
+                    if (!wait_if_pending) {
+                        return false;
+                    }
+                    const double tw0 = FPlatformTime::Seconds();
+                    [s.cb waitUntilCompleted];
+                    out.wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+                    st = s.cb.status;
+                }
+                if (st != MTLCommandBufferStatusCompleted || !s.staging_buf || s.width <= 0 || s.height <= 0) {
+                    releaseSlot();
+                    return false;
+                }
+
+                const double tr0 = FPlatformTime::Seconds();
+                const size_t dst_stride = static_cast<size_t>(s.width) * 4u;
+                out.rgba8.resize(dst_stride * static_cast<size_t>(s.height));
+                const auto* src = static_cast<const uint8_t*>([s.staging_buf contents]);
+                ConvertBgraToRgbaRows(src, s.bytes_per_row, out.rgba8.data(), dst_stride, s.width, s.height);
+                out.readback_ms = (FPlatformTime::Seconds() - tr0) * 1000.0;
+                out.width = s.width;
+                out.height = s.height;
+                out.ok = true;
+                releaseSlot();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    void DiscardAsyncFrameCapture(uint64_t handle) override {
+        if (handle == 0u) return;
+        @autoreleasepool {
+            for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+                auto& s = async_capture_slots_[i];
+                if (!s.in_use || s.handle != handle) continue;
+                if (s.submitted && s.cb) {
+                    const MTLCommandBufferStatus st = s.cb.status;
+                    if (st != MTLCommandBufferStatusCompleted && st != MTLCommandBufferStatusError) {
+                        [s.cb waitUntilCompleted];
+                    }
+                }
+                if (armed_capture_slot_idx_ == static_cast<int>(i)) armed_capture_slot_idx_ = -1;
+                s.in_use = false;
+                s.armed = false;
+                s.submitted = false;
+                s.failed = false;
+                s.handle = 0u;
+                s.cb = nil;
+                return;
+            }
+        }
+    }
+
+    void DiscardAllAsyncFrameCaptures() override {
+        @autoreleasepool {
+            for (auto& s : async_capture_slots_) {
+                if (s.submitted && s.cb) {
+                    const MTLCommandBufferStatus st = s.cb.status;
+                    if (st != MTLCommandBufferStatusCompleted && st != MTLCommandBufferStatusError) {
+                        [s.cb waitUntilCompleted];
+                    }
+                }
+                if (s.buf_bytes > 0u && allocated_gpu_bytes_ >= s.buf_bytes) {
+                    allocated_gpu_bytes_ -= s.buf_bytes;
+                }
+                s.staging_buf = nil;
+                s.buf_bytes = 0u;
+                s.cb = nil;
+            }
+            async_capture_slots_.clear();
+            armed_capture_slot_idx_ = -1;
+        }
+    }
+
+    bool ReadbackColorRGBA8Timed(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h,
+                                 double& out_wait_ms, double& out_readback_ms) override {
+        out_wait_ms = 0.0;
+        out_readback_ms = 0.0;
         if (!initialized_ || !offscreen_color_) return false;
         @autoreleasepool {
-            DrainInFlightFrames();
-            out_w = width_;
-            out_h = height_;
-            size_t row_bytes = static_cast<size_t>(width_) * 4u;
-            std::vector<uint8_t> bgra(row_bytes * static_cast<size_t>(height_));
-            [offscreen_color_ getBytes:bgra.data()
-                           bytesPerRow:row_bytes
-                            fromRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(width_), static_cast<NSUInteger>(height_))
-                           mipmapLevel:0];
-            out_rgba8.resize(bgra.size());
-            size_t npix = static_cast<size_t>(width_) * static_cast<size_t>(height_);
-            for (size_t i = 0; i < npix; ++i) {
-                out_rgba8[i * 4 + 0] = bgra[i * 4 + 2];
-                out_rgba8[i * 4 + 1] = bgra[i * 4 + 1];
-                out_rgba8[i * 4 + 2] = bgra[i * 4 + 0];
-                out_rgba8[i * 4 + 3] = bgra[i * 4 + 3];
+            out_w = static_cast<int>(offscreen_color_.width);
+            out_h = static_cast<int>(offscreen_color_.height);
+            const size_t dst_row_bytes = static_cast<size_t>(out_w) * 4u;
+            const size_t total_dst_bytes = dst_row_bytes * static_cast<size_t>(out_h);
+
+            // Fast GPU-detiled linear blit into persistent shared buffer (eliminates slow 1-core CPU getBytes detiling!)
+            if (device_ && queue_ && total_dst_bytes >= 65536u) {
+                const size_t bpr = (dst_row_bytes + 255u) & ~static_cast<size_t>(255u);
+                const size_t need_bytes = bpr * static_cast<size_t>(out_h);
+                if (!sync_readback_buf_ || sync_readback_buf_bytes_ < need_bytes) {
+                    if (sync_readback_buf_bytes_ > 0u && allocated_gpu_bytes_ >= sync_readback_buf_bytes_) {
+                        allocated_gpu_bytes_ -= sync_readback_buf_bytes_;
+                    }
+                    sync_readback_buf_ = [device_ newBufferWithLength:need_bytes options:MTLResourceStorageModeShared];
+                    sync_readback_buf_bytes_ = sync_readback_buf_ ? need_bytes : 0u;
+                    allocated_gpu_bytes_ += sync_readback_buf_bytes_;
+                }
+                if (sync_readback_buf_) {
+                    const double tw0 = FPlatformTime::Seconds();
+                    id<MTLCommandBuffer> rbCb = [queue_ commandBuffer];
+                    id<MTLBlitCommandEncoder> blit = [rbCb blitCommandEncoder];
+                    [blit copyFromTexture:offscreen_color_
+                              sourceSlice:0
+                              sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(static_cast<NSUInteger>(out_w), static_cast<NSUInteger>(out_h), 1)
+                                 toBuffer:sync_readback_buf_
+                        destinationOffset:0
+                   destinationBytesPerRow:bpr
+                 destinationBytesPerImage:need_bytes];
+                    [blit endEncoding];
+                    [rbCb commit];
+                    [rbCb waitUntilCompleted];
+                    last_submitted_cb_ = nil;
+                    out_wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+                    if (rbCb.status != MTLCommandBufferStatusCompleted) return false;
+
+                    const double tr0 = FPlatformTime::Seconds();
+                    out_rgba8.resize(total_dst_bytes);
+                    const auto* src = static_cast<const uint8_t*>([sync_readback_buf_ contents]);
+                    ConvertBgraToRgbaRows(src, bpr, out_rgba8.data(), dst_row_bytes, out_w, out_h);
+                    out_readback_ms = (FPlatformTime::Seconds() - tr0) * 1000.0;
+                    return true;
+                }
             }
+
+            const double tw0 = FPlatformTime::Seconds();
+            if (last_submitted_cb_) {
+                [last_submitted_cb_ waitUntilCompleted];
+                last_submitted_cb_ = nil;
+            }
+            out_wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+
+            const double tr0 = FPlatformTime::Seconds();
+            if (readback_bgra_scratch_.size() < total_dst_bytes) {
+                readback_bgra_scratch_.resize(total_dst_bytes);
+            }
+            [offscreen_color_ getBytes:readback_bgra_scratch_.data()
+                           bytesPerRow:dst_row_bytes
+                            fromRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(out_w), static_cast<NSUInteger>(out_h))
+                           mipmapLevel:0];
+            out_rgba8.resize(total_dst_bytes);
+            ConvertBgraToRgbaRows(readback_bgra_scratch_.data(), dst_row_bytes,
+                                  out_rgba8.data(), dst_row_bytes, out_w, out_h);
+            out_readback_ms = (FPlatformTime::Seconds() - tr0) * 1000.0;
             return true;
         }
+    }
+
+    bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
+        double wait_ms = 0.0, readback_ms = 0.0;
+        return ReadbackColorRGBA8Timed(out_rgba8, out_w, out_h, wait_ms, readback_ms);
     }
 
     bool SaveLastFramePNG(const std::string& file_path) override {
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
         if (!ReadbackColorRGBA8(rgba, w, h)) return false;
-        @autoreleasepool {
-            std::error_code ec;
-            fs::path p(file_path);
-            if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-
-            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-            CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
-            CGImageRef img = CGImageCreate(static_cast<size_t>(w), static_cast<size_t>(h), 8, 32,
-                                           static_cast<size_t>(w) * 4, cs,
-                                           static_cast<CGBitmapInfo>(kCGBitmapByteOrderDefault) | static_cast<CGBitmapInfo>(kCGImageAlphaLast),
-                                           prov, nullptr, false, kCGRenderingIntentDefault);
-            CFURLRef url = (__bridge CFURLRef)[NSURL fileURLWithPath:[NSString stringWithUTF8String:file_path.c_str()]];
-            CGImageDestinationRef dest = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, nullptr);
-            bool ok = false;
-            if (dest && img) {
-                CGImageDestinationAddImage(dest, img, nullptr);
-                ok = CGImageDestinationFinalize(dest);
-            }
-            if (dest) CFRelease(dest);
-            if (img) CGImageRelease(img);
-            if (prov) CGDataProviderRelease(prov);
-            if (cs) CGColorSpaceRelease(cs);
-            return ok;
-        }
+        return SaveRGBA8ToPngFile(file_path, rgba.data(), w, h, 1);
     }
 
 private:
@@ -10029,6 +10293,14 @@ private:
         if (last_submitted_cb_) {
             [last_submitted_cb_ waitUntilCompleted];
             last_submitted_cb_ = nil;
+        }
+        for (auto& s : async_capture_slots_) {
+            if (s.submitted && s.cb) {
+                const MTLCommandBufferStatus st = s.cb.status;
+                if (st != MTLCommandBufferStatusCompleted && st != MTLCommandBufferStatusError) {
+                    [s.cb waitUntilCompleted];
+                }
+            }
         }
         if (in_flight_sem_) {
             for (uint32_t i = 0u; i < kMaxFramesInFlight; ++i) {
@@ -11070,6 +11342,39 @@ private:
     double last_clock_cal_time_s_ = 0.0;
     uint64_t last_resolved_timing_seq_ = 0u;
     GpuFrameTimingSummary last_frame_timing_summary_{};
+
+    void FailArmedAsyncCaptureIfPending() {
+        if (armed_capture_slot_idx_ >= 0 &&
+            armed_capture_slot_idx_ < static_cast<int>(async_capture_slots_.size())) {
+            auto& s = async_capture_slots_[static_cast<size_t>(armed_capture_slot_idx_)];
+            s.armed = false;
+            s.submitted = false;
+            s.failed = true;
+            armed_capture_slot_idx_ = -1;
+        }
+    }
+
+    // Issue #155: Bounded Metal 3 async capture staging-buffer ring (independent MTLBuffers across Resize)
+    struct MetalAsyncCaptureSlot {
+        bool in_use = false;
+        bool armed = false;
+        bool submitted = false;
+        bool failed = false;
+        uint64_t handle = 0u;
+        uint64_t frame_id = 0u;
+        uint64_t tick_id = 0u;
+        int width = 0;
+        int height = 0;
+        size_t bytes_per_row = 0u;
+        size_t buf_bytes = 0u;
+        id<MTLBuffer> staging_buf = nil;
+        id<MTLCommandBuffer> cb = nil;
+    };
+    std::vector<MetalAsyncCaptureSlot> async_capture_slots_;
+    int armed_capture_slot_idx_ = -1;
+    id<MTLBuffer> sync_readback_buf_ = nil;
+    size_t sync_readback_buf_bytes_ = 0u;
+    std::vector<uint8_t> readback_bgra_scratch_;
 
     // Issue #68: Batched async staging upload encoder
     id<MTLCommandBuffer> pending_upload_cb_ = nil;

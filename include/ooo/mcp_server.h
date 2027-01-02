@@ -3,6 +3,7 @@
 #include "ooo/uuid7.h"
 #include "ooo/rhi.h"
 #include "ooo/renderer.h"
+#include "ooo/vio_capture.h"
 #include "ooo/window.h"
 #include "ooo/agent_api.h"
 #include "ooo/material_compiler.h"
@@ -109,6 +110,7 @@ public:
 
 private:
     void SetupDefaultScene();
+    void StepWorldTicks(int steps, double dt);
     bool LoadProjectIntoSession(const std::string& uproject_path,
                                 const std::vector<std::string>& project_args,
                                 std::string& out_info,
@@ -144,6 +146,7 @@ private:
     std::unique_ptr<PlatformWindow> window_;
     std::unique_ptr<Renderer> renderer_;
     FrameMetrics last_metrics_{};
+    FVioCaptureSequenceManager capture_sequence_;
 
     VioArticulatedWorld articulated_physics_;
     std::unordered_map<Uuid7, FVioClothSim> cloth_sims_;

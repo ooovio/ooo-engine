@@ -842,6 +842,7 @@ struct FVulkanDispatchTable {
     void        (*vkDestroyFence)(VioVkDevice, VioVkFence, const void*) = nullptr;
     VioVkResult (*vkWaitForFences)(VioVkDevice, uint32_t, const VioVkFence*, VioVkBool32, uint64_t) = nullptr;
     VioVkResult (*vkResetFences)(VioVkDevice, uint32_t, const VioVkFence*) = nullptr;
+    VioVkResult (*vkGetFenceStatus)(VioVkDevice, VioVkFence) = nullptr;
     VioVkResult (*vkCreateSemaphore)(VioVkDevice, const VioVkSemaphoreCreateInfo*, const void*, uint64_t*) = nullptr;
     void        (*vkDestroySemaphore)(VioVkDevice, uint64_t, const void*) = nullptr;
 

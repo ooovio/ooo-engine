@@ -3,6 +3,7 @@
 #include "ooo/rhi_cuda.h"
 #include "ooo/ddc.h"
 #include "ooo/texture_decode.h"
+#include "ooo/vio_capture.h"
 #include "ooo/vio_font.h"
 #include "ooo/vio_meshlet.h"
 #include "ooo/vio_sdf_gi.h"
@@ -299,6 +300,7 @@ bool LoadVulkanDispatch(LoadedVulkanLib& out) {
     VIO_LOAD_VK(vkDestroyFence);
     VIO_LOAD_VK(vkWaitForFences);
     VIO_LOAD_VK(vkResetFences);
+    VIO_LOAD_VK(vkGetFenceStatus);
     VIO_LOAD_VK(vkCreateSemaphore);
     VIO_LOAD_VK(vkDestroySemaphore);
     VIO_LOAD_VK(vkCreateBuffer);
@@ -1017,6 +1019,7 @@ public:
         pick_valid_frame_ = 0u;
         vel_valid_frame_ = 0u;
         if (stats_.hardware_active) {
+            if (queue_ && vk_.fn.vkQueueWaitIdle) vk_.fn.vkQueueWaitIdle(queue_);
             DestroyOffscreenTargets();
             CreateOffscreenTargets();
         }
@@ -1624,6 +1627,12 @@ public:
                         const std::vector<GpuDecalItem>& decals,
                         const std::vector<GpuHudQuad>& hud_quads,
                         void* drawable_layer) override {
+        struct ArmedCaptureFailGuardVk {
+            VulkanRHIDevice* dev;
+            ~ArmedCaptureFailGuardVk() {
+                if (dev) dev->FailArmedAsyncCaptureIfPending();
+            }
+        } armed_capture_guard{this};
         if (!skin_dispatches.empty()) {
             for (int i = 0; i < 3; ++i) csm_valid_[i] = false;
             for (int i = 0; i < 4; ++i) pt_shadow_valid_[i] = false;
@@ -4021,11 +4030,67 @@ public:
                     endTsPass(ts_rb);
                 }
 
+                // Issue #155: In-command-buffer vkCmdCopyImageToBuffer into bounded host-visible staging ring
+                int armed_slot_encoded = -1;
+                VioVkFence armed_submit_fence = VIO_VK_NULL_HANDLE;
+                if (armed_capture_slot_idx_ >= 0 &&
+                    armed_capture_slot_idx_ < static_cast<int>(async_capture_slots_.size())) {
+                    const int cap_idx = armed_capture_slot_idx_;
+                    armed_capture_slot_idx_ = -1;
+                    auto& cap_slot = async_capture_slots_[static_cast<size_t>(cap_idx)];
+                    const size_t need_bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u;
+                    if (live_graphics_ready_ && offscreen_color_.image != VIO_VK_NULL_HANDLE &&
+                        vk_.fn.vkCmdCopyImageToBuffer && cap_slot.fence != VIO_VK_NULL_HANDLE && need_bytes > 0u) {
+                        if (cap_slot.staging_buf.buffer == VIO_VK_NULL_HANDLE || cap_slot.staging_buf.size < need_bytes) {
+                            DestroyBuffer(cap_slot.staging_buf);
+                            CreateBuffer(need_bytes, kVkBufferUsageTransferDst,
+                                         kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit | kVkMemoryPropHostCachedBit,
+                                         cap_slot.staging_buf);
+                        }
+                        if (cap_slot.staging_buf.buffer != VIO_VK_NULL_HANDLE) {
+                            VioVkBufferImageCopy creg{};
+                            creg.bufferOffset = 0u;
+                            creg.bufferRowLength = 0u;   // tightly packed width_ texels (handles odd widths cleanly!)
+                            creg.bufferImageHeight = 0u;
+                            creg.imageSubresource.aspectMask = 1u;
+                            creg.imageSubresource.layerCount = 1u;
+                            creg.imageExtent = {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_), 1u};
+                            vk_.fn.vkCmdCopyImageToBuffer(cmd_buf_, offscreen_color_.image, 6u,
+                                                          cap_slot.staging_buf.buffer, 1u, &creg);
+                            stats_.readbacks++;
+                            cap_slot.width = width_;
+                            cap_slot.height = height_;
+                            cap_slot.armed = false;
+                            cap_slot.failed = false;
+                            armed_slot_encoded = cap_idx;
+                            armed_submit_fence = cap_slot.fence;
+                        } else {
+                            cap_slot.armed = false;
+                            cap_slot.submitted = false;
+                            cap_slot.failed = true;
+                        }
+                    } else {
+                        cap_slot.armed = false;
+                        cap_slot.submitted = false;
+                        cap_slot.failed = true;
+                    }
+                }
+
                 if (frame_ts_open) {
                     vk_.fn.vkCmdWriteTimestamp(cmd_buf_, 0x00002000u /*BOTTOM_OF_PIPE_BIT*/, ts_query_pool_, 1u);
                 }
 
-                const bool submit_ok = EndAndSubmitCommands(async_wait_sem, 0x00000002u /*DRAW_INDIRECT_BIT*/);
+                const bool submit_ok = EndAndSubmitCommands(async_wait_sem, 0x00000002u /*DRAW_INDIRECT_BIT*/, armed_submit_fence);
+                if (armed_slot_encoded >= 0) {
+                    auto& cap_slot = async_capture_slots_[static_cast<size_t>(armed_slot_encoded)];
+                    if (submit_ok) {
+                        cap_slot.submitted = true;
+                        cap_slot.failed = false;
+                    } else {
+                        cap_slot.submitted = false;
+                        cap_slot.failed = true;
+                    }
+                }
                 if (async_wait_sem != VIO_VK_NULL_HANDLE && compute_fence_ != VIO_VK_NULL_HANDLE && vk_.fn.vkWaitForFences) {
                     vk_.fn.vkWaitForFences(device_, 1u, &compute_fence_, 1u, UINT64_MAX);
                 }
@@ -4615,7 +4680,171 @@ public:
         return out;
     }
 
-    bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
+    bool SupportsAsyncFrameCapture() const override {
+        return initialized_ && stats_.hardware_active && live_graphics_ready_ && !vk_.from_custom_test &&
+               device_ != nullptr && offscreen_color_.image != VIO_VK_NULL_HANDLE &&
+               vk_.fn.vkCmdCopyImageToBuffer != nullptr &&
+               vk_.fn.vkCreateFence != nullptr && vk_.fn.vkDestroyFence != nullptr &&
+               vk_.fn.vkGetFenceStatus != nullptr && vk_.fn.vkWaitForFences != nullptr &&
+               vk_.fn.vkResetFences != nullptr && vk_.fn.vkMapMemory != nullptr && vk_.fn.vkUnmapMemory != nullptr;
+    }
+
+    bool ArmAsyncFrameCapture(uint64_t handle, uint64_t frame_id, uint64_t tick_id, uint32_t max_ring_slots) override {
+        if (!SupportsAsyncFrameCapture() || handle == 0u) return false;
+        const uint32_t cap = std::clamp<uint32_t>(max_ring_slots, 1u, 16u);
+        if (armed_capture_slot_idx_ >= 0) return false;
+
+        uint32_t active_cnt = 0u;
+        int free_idx = -1;
+        for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+            const auto& s = async_capture_slots_[i];
+            if (s.in_use) {
+                if (s.handle == handle) return false;
+                ++active_cnt;
+            } else if (free_idx < 0) {
+                free_idx = static_cast<int>(i);
+            }
+        }
+        if (active_cnt >= cap) return false;
+        if (free_idx < 0) {
+            if (async_capture_slots_.size() >= cap) return false;
+            free_idx = static_cast<int>(async_capture_slots_.size());
+            async_capture_slots_.emplace_back();
+        }
+
+        auto& s = async_capture_slots_[static_cast<size_t>(free_idx)];
+        if (s.fence == VIO_VK_NULL_HANDLE) {
+            VioVkFenceCreateInfo fci{};
+            if (vk_.fn.vkCreateFence(device_, &fci, nullptr, &s.fence) != VIO_VK_SUCCESS || s.fence == VIO_VK_NULL_HANDLE) {
+                return false;
+            }
+        }
+        s.in_use = true;
+        s.armed = true;
+        s.submitted = false;
+        s.failed = false;
+        s.handle = handle;
+        s.frame_id = frame_id;
+        s.tick_id = tick_id;
+        s.width = 0;
+        s.height = 0;
+        armed_capture_slot_idx_ = free_idx;
+        return true;
+    }
+
+    bool IsAsyncCaptureReady(uint64_t handle) const override {
+        if (handle == 0u) return false;
+        for (const auto& s : async_capture_slots_) {
+            if (!s.in_use || s.handle != handle) continue;
+            if (s.failed) return true;
+            if (!s.submitted || s.fence == VIO_VK_NULL_HANDLE || !vk_.fn.vkGetFenceStatus) return false;
+            return vk_.fn.vkGetFenceStatus(device_, s.fence) == VIO_VK_SUCCESS;
+        }
+        return false;
+    }
+
+    bool ResolveAsyncFrameCapture(uint64_t handle, bool wait_if_pending, GpuAsyncCaptureReadback& out) override {
+        out = GpuAsyncCaptureReadback{};
+        out.handle = handle;
+        if (handle == 0u) return false;
+        for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+            auto& s = async_capture_slots_[i];
+            if (!s.in_use || s.handle != handle) continue;
+            out.frame_id = s.frame_id;
+            out.tick_id = s.tick_id;
+
+            auto releaseSlot = [&]() {
+                if (armed_capture_slot_idx_ == static_cast<int>(i)) armed_capture_slot_idx_ = -1;
+                s.in_use = false;
+                s.armed = false;
+                s.submitted = false;
+                s.failed = false;
+                s.handle = 0u;
+            };
+
+            if (s.failed) {
+                releaseSlot();
+                return false;
+            }
+            if (!s.submitted || s.fence == VIO_VK_NULL_HANDLE) return false;
+
+            const bool ready = vk_.fn.vkGetFenceStatus && (vk_.fn.vkGetFenceStatus(device_, s.fence) == VIO_VK_SUCCESS);
+            if (!ready) {
+                if (!wait_if_pending) return false;
+                const double tw0 = FPlatformTime::Seconds();
+                const VioVkResult wr = vk_.fn.vkWaitForFences
+                    ? vk_.fn.vkWaitForFences(device_, 1u, &s.fence, 1u, UINT64_MAX)
+                    : -1;
+                out.wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+                if (wr != VIO_VK_SUCCESS) {
+                    releaseSlot();
+                    return false;
+                }
+            }
+
+            if (s.staging_buf.memory == VIO_VK_NULL_HANDLE || s.width <= 0 || s.height <= 0) {
+                releaseSlot();
+                return false;
+            }
+
+            const double tr0 = FPlatformTime::Seconds();
+            const size_t fb_bytes = static_cast<size_t>(s.width) * static_cast<size_t>(s.height) * 4u;
+            void* mapped = nullptr;
+            if (!vk_.fn.vkMapMemory || !vk_.fn.vkUnmapMemory ||
+                vk_.fn.vkMapMemory(device_, s.staging_buf.memory, 0u, fb_bytes, 0u, &mapped) != VIO_VK_SUCCESS || !mapped) {
+                releaseSlot();
+                return false;
+            }
+            out.rgba8.resize(fb_bytes);
+            std::memcpy(out.rgba8.data(), mapped, fb_bytes);
+            vk_.fn.vkUnmapMemory(device_, s.staging_buf.memory);
+            out.readback_ms = (FPlatformTime::Seconds() - tr0) * 1000.0;
+            out.width = s.width;
+            out.height = s.height;
+            out.ok = true;
+            releaseSlot();
+            return true;
+        }
+        return false;
+    }
+
+    void DiscardAsyncFrameCapture(uint64_t handle) override {
+        if (handle == 0u) return;
+        for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+            auto& s = async_capture_slots_[i];
+            if (!s.in_use || s.handle != handle) continue;
+            if (s.submitted && s.fence != VIO_VK_NULL_HANDLE && vk_.fn.vkWaitForFences) {
+                vk_.fn.vkWaitForFences(device_, 1u, &s.fence, 1u, UINT64_MAX);
+            }
+            if (armed_capture_slot_idx_ == static_cast<int>(i)) armed_capture_slot_idx_ = -1;
+            s.in_use = false;
+            s.armed = false;
+            s.submitted = false;
+            s.failed = false;
+            s.handle = 0u;
+            return;
+        }
+    }
+
+    void DiscardAllAsyncFrameCaptures() override {
+        for (auto& s : async_capture_slots_) {
+            if (s.submitted && s.fence != VIO_VK_NULL_HANDLE && device_ && vk_.fn.vkWaitForFences) {
+                vk_.fn.vkWaitForFences(device_, 1u, &s.fence, 1u, UINT64_MAX);
+            }
+            DestroyBuffer(s.staging_buf);
+            if (s.fence != VIO_VK_NULL_HANDLE && device_ && vk_.fn.vkDestroyFence) {
+                vk_.fn.vkDestroyFence(device_, s.fence, nullptr);
+            }
+            s.fence = VIO_VK_NULL_HANDLE;
+        }
+        async_capture_slots_.clear();
+        armed_capture_slot_idx_ = -1;
+    }
+
+    bool ReadbackColorRGBA8Timed(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h,
+                                 double& out_wait_ms, double& out_readback_ms) override {
+        out_wait_ms = 0.0;
+        out_readback_ms = 0.0;
         if (!initialized_) return false;
         if (stats_.hardware_active && live_graphics_ready_ && !vk_.from_custom_test &&
             color_readback_frame_ != frame_counter_ &&
@@ -4624,28 +4853,45 @@ public:
             readback_buf_.memory != VIO_VK_NULL_HANDLE &&
             vk_.fn.vkCmdCopyImageToBuffer && vk_.fn.vkMapMemory && vk_.fn.vkUnmapMemory) {
             capture_readback_active_ = true;
+            const double tw0 = FPlatformTime::Seconds();
+            bool submitted = false;
             if (BeginSingleTimeCommands()) {
                 VioVkBufferImageCopy region{};
                 region.imageSubresource.aspectMask = 1u;
                 region.imageSubresource.layerCount = 1u;
                 region.imageExtent = {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_), 1u};
                 vk_.fn.vkCmdCopyImageToBuffer(cmd_buf_, offscreen_color_.image, 6u, readback_buf_.buffer, 1u, &region);
-                if (EndAndSubmitCommands()) {
-                    void* mapped = nullptr;
-                    const size_t fb_bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u;
-                    if (vk_.fn.vkMapMemory(device_, readback_buf_.memory, 0, fb_bytes, 0, &mapped) == VIO_VK_SUCCESS && mapped) {
-                        std::memcpy(framebuffer_.data(), mapped, fb_bytes);
-                        vk_.fn.vkUnmapMemory(device_, readback_buf_.memory);
-                        color_readback_frame_ = frame_counter_;
-                        stats_.readbacks++;
-                    }
+                submitted = EndAndSubmitCommands();
+            }
+            out_wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+            if (submitted) {
+                const double tr0 = FPlatformTime::Seconds();
+                void* mapped = nullptr;
+                const size_t fb_bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u;
+                if (vk_.fn.vkMapMemory(device_, readback_buf_.memory, 0, fb_bytes, 0, &mapped) == VIO_VK_SUCCESS && mapped) {
+                    std::memcpy(framebuffer_.data(), mapped, fb_bytes);
+                    vk_.fn.vkUnmapMemory(device_, readback_buf_.memory);
+                    color_readback_frame_ = frame_counter_;
+                    stats_.readbacks++;
                 }
+                out_rgba8 = framebuffer_;
+                out_w = width_;
+                out_h = height_;
+                out_readback_ms = (FPlatformTime::Seconds() - tr0) * 1000.0;
+                return true;
             }
         }
+        const double tr0 = FPlatformTime::Seconds();
         out_rgba8 = framebuffer_;
         out_w = width_;
         out_h = height_;
+        out_readback_ms = (FPlatformTime::Seconds() - tr0) * 1000.0;
         return true;
+    }
+
+    bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
+        double wait_ms = 0.0, readback_ms = 0.0;
+        return ReadbackColorRGBA8Timed(out_rgba8, out_w, out_h, wait_ms, readback_ms);
     }
 
     bool RunOnDemandPickVelPass(bool want_pick, bool want_vel) {
@@ -5768,46 +6014,10 @@ public:
     }
 
     bool SaveLastFramePNG(const std::string& file_path) override {
-        if (!initialized_ || framebuffer_.empty() || width_ <= 0 || height_ <= 0) return false;
-        std::vector<uint8_t> raw;
-        raw.reserve(static_cast<size_t>(height_) * (1u + static_cast<size_t>(width_) * 4u));
-        for (int y = 0; y < height_; ++y) {
-            raw.push_back(0u);
-            const uint8_t* row = framebuffer_.data() + static_cast<size_t>(y) * static_cast<size_t>(width_) * 4u;
-            raw.insert(raw.end(), row, row + static_cast<size_t>(width_) * 4u);
-        }
-        uLongf zlen = compressBound(static_cast<uLong>(raw.size()));
-        std::vector<uint8_t> zbuf(static_cast<size_t>(zlen));
-        if (compress2(zbuf.data(), &zlen, raw.data(), static_cast<uLong>(raw.size()), Z_DEFAULT_COMPRESSION) != Z_OK) {
-            return false;
-        }
-        zbuf.resize(static_cast<size_t>(zlen));
-
-        std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        static const uint8_t kSig[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
-        out.write(reinterpret_cast<const char*>(kSig), 8);
-        auto writeBE32 = [&](uint32_t v) {
-            uint8_t b[4] = {uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)};
-            out.write(reinterpret_cast<const char*>(b), 4);
-        };
-        auto writeChunk = [&](const char type[4], const uint8_t* data, uint32_t len) {
-            writeBE32(len);
-            out.write(type, 4);
-            if (len > 0 && data) out.write(reinterpret_cast<const char*>(data), len);
-            uLong c = crc32(0L, Z_NULL, 0);
-            c = crc32(c, reinterpret_cast<const Bytef*>(type), 4);
-            if (len > 0 && data) c = crc32(c, data, len);
-            writeBE32(static_cast<uint32_t>(c));
-        };
-        uint8_t ihdr[13]{};
-        ihdr[0] = uint8_t(width_ >> 24); ihdr[1] = uint8_t(width_ >> 16); ihdr[2] = uint8_t(width_ >> 8); ihdr[3] = uint8_t(width_);
-        ihdr[4] = uint8_t(height_ >> 24); ihdr[5] = uint8_t(height_ >> 16); ihdr[6] = uint8_t(height_ >> 8); ihdr[7] = uint8_t(height_);
-        ihdr[8] = 8u; ihdr[9] = 6u;
-        writeChunk("IHDR", ihdr, 13u);
-        writeChunk("IDAT", zbuf.data(), static_cast<uint32_t>(zbuf.size()));
-        writeChunk("IEND", nullptr, 0u);
-        return out.good();
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (!ReadbackColorRGBA8(rgba, w, h) || rgba.empty() || w <= 0 || h <= 0) return false;
+        return SaveRGBA8ToPngFile(file_path, rgba.data(), w, h, 1);
     }
 
     float GetMaxSamplerAnisotropy() const override {
@@ -8163,13 +8373,16 @@ private:
         return vk_.fn.vkBeginCommandBuffer(cmd_buf_, &bi) == VIO_VK_SUCCESS;
     }
 
-    bool EndAndSubmitCommands(uint64_t wait_sem = VIO_VK_NULL_HANDLE, VioVkFlags wait_stage = 0x00000002u) {
+    bool EndAndSubmitCommands(uint64_t wait_sem = VIO_VK_NULL_HANDLE,
+                              VioVkFlags wait_stage = 0x00000002u,
+                              VioVkFence override_fence = VIO_VK_NULL_HANDLE) {
         if (!cmd_buf_ || !queue_) return false;
         if (vk_.fn.vkEndCommandBuffer && vk_.fn.vkEndCommandBuffer(cmd_buf_) != VIO_VK_SUCCESS) {
             return false;
         }
-        if (vk_.fn.vkResetFences && fence_ != VIO_VK_NULL_HANDLE) {
-            vk_.fn.vkResetFences(device_, 1u, &fence_);
+        VioVkFence use_fence = (override_fence != VIO_VK_NULL_HANDLE) ? override_fence : fence_;
+        if (vk_.fn.vkResetFences && use_fence != VIO_VK_NULL_HANDLE) {
+            vk_.fn.vkResetFences(device_, 1u, &use_fence);
         }
         if (vk_.fn.vkQueueSubmit) {
             VioVkSubmitInfo si{};
@@ -8180,13 +8393,13 @@ private:
             }
             si.commandBufferCount = 1u;
             si.pCommandBuffers = &cmd_buf_;
-            if (vk_.fn.vkQueueSubmit(queue_, 1u, &si, fence_) != VIO_VK_SUCCESS) {
+            if (vk_.fn.vkQueueSubmit(queue_, 1u, &si, use_fence) != VIO_VK_SUCCESS) {
                 return false;
             }
             stats_.cmd_submissions++;
         }
-        if (vk_.fn.vkWaitForFences && fence_ != VIO_VK_NULL_HANDLE) {
-            if (vk_.fn.vkWaitForFences(device_, 1u, &fence_, 1u, UINT64_MAX) != VIO_VK_SUCCESS) {
+        if (vk_.fn.vkWaitForFences && use_fence != VIO_VK_NULL_HANDLE) {
+            if (vk_.fn.vkWaitForFences(device_, 1u, &use_fence, 1u, UINT64_MAX) != VIO_VK_SUCCESS) {
                 return false;
             }
         } else if (vk_.fn.vkQueueWaitIdle) {
@@ -8384,6 +8597,7 @@ private:
         const auto& fn = vk_.fn;
         if (device_) {
             if (queue_ && fn.vkQueueWaitIdle) fn.vkQueueWaitIdle(queue_);
+            DiscardAllAsyncFrameCaptures();
             if (rt_tlas_.as != VIO_VK_NULL_HANDLE && fn.vkDestroyAccelerationStructureKHR) {
                 fn.vkDestroyAccelerationStructureKHR(device_, rt_tlas_.as, nullptr);
             }
@@ -8863,6 +9077,33 @@ private:
     uint64_t color_readback_frame_ = 0u;
     uint64_t pick_valid_frame_ = 0u;
     uint64_t vel_valid_frame_ = 0u;
+    void FailArmedAsyncCaptureIfPending() {
+        if (armed_capture_slot_idx_ >= 0 &&
+            armed_capture_slot_idx_ < static_cast<int>(async_capture_slots_.size())) {
+            auto& s = async_capture_slots_[static_cast<size_t>(armed_capture_slot_idx_)];
+            s.armed = false;
+            s.submitted = false;
+            s.failed = true;
+            armed_capture_slot_idx_ = -1;
+        }
+    }
+
+    struct VkAsyncCaptureSlot {
+        bool in_use = false;
+        bool armed = false;
+        bool submitted = false;
+        bool failed = false;
+        uint64_t handle = 0u;
+        uint64_t frame_id = 0u;
+        uint64_t tick_id = 0u;
+        int width = 0;
+        int height = 0;
+        VkGpuBuf staging_buf{};
+        VioVkFence fence = VIO_VK_NULL_HANDLE;
+    };
+    std::vector<VkAsyncCaptureSlot> async_capture_slots_;
+    int armed_capture_slot_idx_ = -1;
+
     bool capture_readback_active_ = false;
     bool pick_readback_requested_ = false;
     bool vel_readback_requested_ = false;

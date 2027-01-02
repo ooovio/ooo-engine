@@ -615,6 +615,7 @@ public:
     uint64 RaycastCountThisFrame = 0;
     uint64 OverlapCountThisFrame = 0;
     double TimeSeconds = 0.0;
+    uint64_t TickCount = 0;
 
     UWorld();
     virtual ~UWorld() override;

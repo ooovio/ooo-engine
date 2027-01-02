@@ -466,7 +466,7 @@ OOO_TEST(All6Parity_TrackE_McpAuthoringBlueprintVfxMetaSoundAndAVAssert) {
     const TSharedPtr<FJsonObject>* tres = nullptr;
     const TArray<TSharedPtr<FJsonValue>>* tarr = nullptr;
     CHECK(tl->TryGetObjectField(TEXT("result"), tres) && (*tres)->TryGetArrayField(TEXT("tools"), tarr));
-    CHECK_EQ(tarr->Num(), 121);
+    CHECK_EQ(tarr->Num(), 122);
 
     // 1. blueprint_create (.viobp.json)
     auto bp_res = CallMcp6(srv, 2, "blueprint_create",

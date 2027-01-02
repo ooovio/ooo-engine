@@ -1254,6 +1254,19 @@ struct GpuDeviceCapabilitySummary {
     bool                        supports_async_compute                 = false;
 };
 
+// Issue #155: Async GPU staging-ring frame capture readback result
+struct GpuAsyncCaptureReadback {
+    uint64_t handle = 0u;
+    uint64_t frame_id = 0u;
+    uint64_t tick_id = 0u;
+    int width = 0;
+    int height = 0;
+    double wait_ms = 0.0;
+    double readback_ms = 0.0;
+    bool ok = false;
+    std::vector<uint8_t> rgba8;
+};
+
 class IRHIDevice {
 public:
     virtual ~IRHIDevice() = default;
@@ -1644,6 +1657,33 @@ public:
     // Wave 7 Track 8: 2x2 Diagnostic G-Buffer Contact Sheet (Color / Normals / Depth / Velocity)
     virtual bool ReadbackGBufferContactSheetRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) {
         out_rgba8.clear(); out_w = 0; out_h = 0; return false;
+    }
+
+    // Issue #155: Bounded GPU staging-ring async capture hooks + timed readback
+    virtual bool SupportsAsyncFrameCapture() const { return false; }
+    virtual bool ArmAsyncFrameCapture(uint64_t handle, uint64_t frame_id, uint64_t tick_id, uint32_t max_ring_slots) {
+        (void)handle; (void)frame_id; (void)tick_id; (void)max_ring_slots;
+        return false;
+    }
+    virtual bool IsAsyncCaptureReady(uint64_t handle) const {
+        (void)handle;
+        return false;
+    }
+    virtual bool ResolveAsyncFrameCapture(uint64_t handle, bool wait_if_pending, GpuAsyncCaptureReadback& out) {
+        (void)handle; (void)wait_if_pending;
+        out = GpuAsyncCaptureReadback{};
+        return false;
+    }
+    virtual void DiscardAsyncFrameCapture(uint64_t handle) { (void)handle; }
+    virtual void DiscardAllAsyncFrameCaptures() {}
+
+    virtual bool ReadbackColorRGBA8Timed(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h,
+                                         double& out_wait_ms, double& out_readback_ms) {
+        out_wait_ms = 0.0;
+        const double t0 = FPlatformTime::Seconds();
+        const bool ok = ReadbackColorRGBA8(out_rgba8, out_w, out_h);
+        out_readback_ms = (FPlatformTime::Seconds() - t0) * 1000.0;
+        return ok;
     }
 
     // Readback last rendered frame to RGBA8 and/or write PNG file

@@ -155,6 +155,9 @@ public:
     bool RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, FrameMetrics& out_metrics);
     bool SaveScreenshotPNG(const std::string& path);
     bool ReadbackRGBA8(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h);
+    bool ReadbackRGBA8Timed(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h,
+                            double& out_wait_ms, double& out_readback_ms);
+    uint64_t CurrentFrameId() const { return frame_id_; }
 
     // Issue #87: Native per-view hooks, hardware scene depth readback, and custom skinned geometry submission.
     void RegisterViewExtension(const std::shared_ptr<IVioViewExtension>& extension);
@@ -225,6 +228,7 @@ private:
     float last_far_clip_cm_ = 250000.0f;
     int width_ = 1280;
     int height_ = 720;
+    uint64_t frame_id_ = 0u;
     std::vector<std::shared_ptr<IVioViewExtension>> view_extensions_;
     std::vector<FVioCustomSkinnedGeometryInput> pending_custom_skinned_inputs_;
     std::unordered_map<Uuid7, uint64_t> custom_skinned_asset_revs_;

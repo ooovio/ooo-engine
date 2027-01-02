@@ -841,7 +841,7 @@ OOO_TEST(Wave6_Track8_NewMcpTools110VideoIouAndPhysics) {
         const TSharedPtr<FJsonObject>* res = nullptr;
         const TArray<TSharedPtr<FJsonValue>>* tools = nullptr;
         CHECK(tl->TryGetObjectField(TEXT("result"), res) && (*res)->TryGetArrayField(TEXT("tools"), tools));
-        CHECK_EQ(tools->Num(), 121);
+        CHECK_EQ(tools->Num(), 122);
     }
 
     // Spawn a prominent target actor in front of camera

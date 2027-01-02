@@ -102,7 +102,7 @@ OOO_TEST(mcp_server_stdio_framing_and_live_engine_control) {
         CHECK(tl->TryGetObjectField(TEXT("result"), res_obj) && res_obj && res_obj->IsValid());
         const TArray<TSharedPtr<FJsonValue>>* tools = nullptr;
         CHECK((*res_obj)->TryGetArrayField(TEXT("tools"), tools));
-        CHECK_EQ(tools->Num(), 121);
+        CHECK_EQ(tools->Num(), 122);
         bool has_mat_edit = false, has_anim_bp = false, has_bt = false, has_input = false, has_montage = false, has_level = false;
         for (int32 ti = 0; ti < tools->Num(); ++ti) {
             if ((*tools)[ti] && (*tools)[ti]->Type == EJson::Object) {

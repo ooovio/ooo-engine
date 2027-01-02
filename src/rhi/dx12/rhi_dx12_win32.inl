@@ -1169,6 +1169,7 @@ public:
     void Shutdown() override {
         if (!initialized_) return;
         WaitForGpu();
+        DiscardAllAsyncFrameCaptures();
         FlushShaderCache();
         HarvestValidationErrors();
         mesh_cache_.clear();
@@ -2215,6 +2216,12 @@ public:
                            const std::vector<GpuDecalItem>& decals,
                            const std::vector<GpuHudQuad>& hud_quads,
                            void*) {
+        struct ArmedCaptureFailGuardDX12 {
+            DX12RHIDevice* dev;
+            ~ArmedCaptureFailGuardDX12() {
+                if (dev) dev->FailArmedAsyncCaptureIfPending();
+            }
+        } armed_capture_guard{this};
         if (!initialized_) return false;
         last_frame_gpu_ms_ = 0.0;
         const uint64_t cur_frame = frame_count_++;
@@ -5642,6 +5649,65 @@ public:
             cmd_list_->ResolveQueryData(ts_query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, next_ts_slot, ts_readback_buf_.Get(), 0);
         }
 
+        // Issue #155: In-command-list CopyTextureRegion into bounded D3D12_HEAP_TYPE_READBACK staging ring
+        // (offscreen_color_ is already in D3D12_RESOURCE_STATE_COPY_SOURCE after post_barriers above).
+        int armed_slot_encoded = -1;
+        if (armed_capture_slot_idx_ >= 0 &&
+            armed_capture_slot_idx_ < static_cast<int>(async_capture_slots_.size())) {
+            const int cap_idx = armed_capture_slot_idx_;
+            armed_capture_slot_idx_ = -1;
+            auto& cap_slot = async_capture_slots_[static_cast<size_t>(cap_idx)];
+            if (offscreen_color_ && device_) {
+                auto desc = offscreen_color_->GetDesc();
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+                UINT num_rows = 0u;
+                UINT64 row_bytes = 0u, total_bytes = 0u;
+                device_->GetCopyableFootprints(&desc, 0u, 1u, 0u, &fp, &num_rows, &row_bytes, &total_bytes);
+                if (total_bytes > 0u) {
+                    if (!cap_slot.staging_buf || cap_slot.buf_bytes < total_bytes) {
+                        if (cap_slot.buf_bytes > 0u && allocated_gpu_bytes_ >= cap_slot.buf_bytes) {
+                            allocated_gpu_bytes_ -= cap_slot.buf_bytes;
+                        }
+                        cap_slot.staging_buf.Reset();
+                        cap_slot.buf_bytes = 0u;
+                        auto rb_hp = MakeHeapProps(D3D12_HEAP_TYPE_READBACK);
+                        auto rb_rd = MakeBufferDesc(total_bytes);
+                        if (SUCCEEDED(device_->CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &rb_rd,
+                                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                       IID_PPV_ARGS(&cap_slot.staging_buf))) &&
+                            cap_slot.staging_buf) {
+                            cap_slot.buf_bytes = total_bytes;
+                            allocated_gpu_bytes_ += total_bytes;
+                        }
+                    }
+                    if (cap_slot.staging_buf) {
+                        D3D12_TEXTURE_COPY_LOCATION src_loc{offscreen_color_.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                        D3D12_TEXTURE_COPY_LOCATION dst_loc{cap_slot.staging_buf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                        dst_loc.PlacedFootprint = fp;
+                        cmd_list_->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
+                        cap_slot.width = width_;
+                        cap_slot.height = height_;
+                        cap_slot.footprint = fp;
+                        cap_slot.armed = false;
+                        cap_slot.failed = false;
+                        armed_slot_encoded = cap_idx;
+                    } else {
+                        cap_slot.armed = false;
+                        cap_slot.submitted = false;
+                        cap_slot.failed = true;
+                    }
+                } else {
+                    cap_slot.armed = false;
+                    cap_slot.submitted = false;
+                    cap_slot.failed = true;
+                }
+            } else {
+                cap_slot.armed = false;
+                cap_slot.submitted = false;
+                cap_slot.failed = true;
+            }
+        }
+
         cmd_list_->Close();
         if (dx12_async_submitted && async_compute_fence_) {
             queue_->Wait(async_compute_fence_.Get(), async_compute_fence_val_);
@@ -5650,6 +5716,11 @@ public:
         queue_->ExecuteCommandLists(1, lists);
         if (swapchain_) swapchain_->Present(0, 0);
         WaitForGpu();
+        if (armed_slot_encoded >= 0) {
+            auto& cap_slot = async_capture_slots_[static_cast<size_t>(armed_slot_encoded)];
+            cap_slot.fence_val = fence_val_;
+            cap_slot.submitted = true;
+        }
 
         // Read back REAL hardware GPU frame & per-pass timestamps (zero synthetic shares!)
         last_frame_timing_summary_ = GpuFrameTimingSummary{};
@@ -7900,14 +7971,177 @@ public:
         return true;
     }
 
+    // ---- Issue #155: Bounded DX12 Readback Staging Ring + Timed Readback + Fast Zlib PNG ----
+    bool SupportsAsyncFrameCapture() const override {
+        return initialized_ && device_ && queue_ && fence_ && offscreen_color_;
+    }
+
+    bool ArmAsyncFrameCapture(uint64_t handle, uint64_t frame_id, uint64_t tick_id, uint32_t max_ring_slots) override {
+        if (!initialized_ || !device_ || handle == 0u) return false;
+        const uint32_t cap = std::clamp<uint32_t>(max_ring_slots, 1u, 16u);
+        if (armed_capture_slot_idx_ >= 0) return false;
+
+        uint32_t active_cnt = 0u;
+        int free_idx = -1;
+        for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+            const auto& s = async_capture_slots_[i];
+            if (s.in_use) {
+                if (s.handle == handle) return false;
+                ++active_cnt;
+            } else if (free_idx < 0) {
+                free_idx = static_cast<int>(i);
+            }
+        }
+        if (active_cnt >= cap) return false;
+        if (free_idx < 0) {
+            if (async_capture_slots_.size() >= cap) return false;
+            free_idx = static_cast<int>(async_capture_slots_.size());
+            async_capture_slots_.emplace_back();
+        }
+        auto& s = async_capture_slots_[static_cast<size_t>(free_idx)];
+        s.in_use = true;
+        s.armed = true;
+        s.submitted = false;
+        s.failed = false;
+        s.handle = handle;
+        s.frame_id = frame_id;
+        s.tick_id = tick_id;
+        s.width = 0;
+        s.height = 0;
+        s.fence_val = 0u;
+        armed_capture_slot_idx_ = free_idx;
+        return true;
+    }
+
+    bool IsAsyncCaptureReady(uint64_t handle) const override {
+        if (handle == 0u) return false;
+        for (const auto& s : async_capture_slots_) {
+            if (!s.in_use || s.handle != handle) continue;
+            if (s.failed) return true;
+            if (!s.submitted || !fence_) return false;
+            return fence_->GetCompletedValue() >= s.fence_val;
+        }
+        return false;
+    }
+
+    bool ResolveAsyncFrameCapture(uint64_t handle, bool wait_if_pending, GpuAsyncCaptureReadback& out) override {
+        out = GpuAsyncCaptureReadback{};
+        out.handle = handle;
+        if (handle == 0u) return false;
+        for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+            auto& s = async_capture_slots_[i];
+            if (!s.in_use || s.handle != handle) continue;
+            out.frame_id = s.frame_id;
+            out.tick_id = s.tick_id;
+
+            auto releaseSlot = [&]() {
+                if (armed_capture_slot_idx_ == static_cast<int>(i)) armed_capture_slot_idx_ = -1;
+                s.in_use = false;
+                s.armed = false;
+                s.submitted = false;
+                s.failed = false;
+                s.handle = 0u;
+                s.fence_val = 0u;
+            };
+
+            if (s.failed) {
+                releaseSlot();
+                return false;
+            }
+            if (!s.submitted || !fence_) return false;
+
+            if (fence_->GetCompletedValue() < s.fence_val) {
+                if (!wait_if_pending) return false;
+                const double tw0 = FPlatformTime::Seconds();
+                if (fence_event_) {
+                    fence_->SetEventOnCompletion(s.fence_val, fence_event_);
+                    WaitForSingleObject(fence_event_, INFINITE);
+                } else {
+                    WaitForGpu();
+                }
+                out.wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+            }
+
+            if (!s.staging_buf || s.width <= 0 || s.height <= 0) {
+                releaseSlot();
+                return false;
+            }
+
+            const double tr0 = FPlatformTime::Seconds();
+            D3D12_RANGE read_range{0u, static_cast<SIZE_T>(s.buf_bytes)};
+            uint8_t* mapped = nullptr;
+            if (FAILED(s.staging_buf->Map(0u, &read_range, reinterpret_cast<void**>(&mapped))) || !mapped) {
+                releaseSlot();
+                return false;
+            }
+            const size_t dst_stride = static_cast<size_t>(s.width) * 4u;
+            out.rgba8.resize(dst_stride * static_cast<size_t>(s.height));
+            ConvertBgraToRgbaRows(mapped, static_cast<size_t>(s.footprint.Footprint.RowPitch),
+                                  out.rgba8.data(), dst_stride, s.width, s.height);
+            D3D12_RANGE written_range{0u, 0u};
+            s.staging_buf->Unmap(0u, &written_range);
+            out.readback_ms = (FPlatformTime::Seconds() - tr0) * 1000.0;
+            out.width = s.width;
+            out.height = s.height;
+            out.ok = true;
+            releaseSlot();
+            return true;
+        }
+        return false;
+    }
+
+    void DiscardAsyncFrameCapture(uint64_t handle) override {
+        if (handle == 0u) return;
+        for (size_t i = 0; i < async_capture_slots_.size(); ++i) {
+            auto& s = async_capture_slots_[i];
+            if (!s.in_use || s.handle != handle) continue;
+            if (s.submitted && fence_ && fence_->GetCompletedValue() < s.fence_val) {
+                if (fence_event_) {
+                    fence_->SetEventOnCompletion(s.fence_val, fence_event_);
+                    WaitForSingleObject(fence_event_, INFINITE);
+                } else {
+                    WaitForGpu();
+                }
+            }
+            if (armed_capture_slot_idx_ == static_cast<int>(i)) armed_capture_slot_idx_ = -1;
+            s.in_use = false;
+            s.armed = false;
+            s.submitted = false;
+            s.failed = false;
+            s.handle = 0u;
+            s.fence_val = 0u;
+            return;
+        }
+    }
+
+    void DiscardAllAsyncFrameCaptures() override {
+        for (auto& s : async_capture_slots_) {
+            if (s.submitted && fence_ && fence_->GetCompletedValue() < s.fence_val) {
+                WaitForGpu();
+            }
+            if (s.buf_bytes > 0u && allocated_gpu_bytes_ >= s.buf_bytes) {
+                allocated_gpu_bytes_ -= s.buf_bytes;
+            }
+            s.staging_buf.Reset();
+            s.buf_bytes = 0u;
+        }
+        async_capture_slots_.clear();
+        armed_capture_slot_idx_ = -1;
+    }
+
     // ---- Readbacks: Color, Velocity RG16F, Semantic Actor Pick R32U, 2x2 G-Buffer Contact Sheet ----
-    bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
+    bool ReadbackColorRGBA8Timed(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h,
+                                 double& out_wait_ms, double& out_readback_ms) override {
+        out_wait_ms = 0.0;
+        out_readback_ms = 0.0;
         if (!initialized_ || !offscreen_color_ || !readback_buf_) return false;
         out_w = width_; out_h = height_;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         UINT num_rows = 0; UINT64 row_bytes = 0, total_bytes = 0;
         auto desc = offscreen_color_->GetDesc();
         device_->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &num_rows, &row_bytes, &total_bytes);
+
+        const double tw0 = FPlatformTime::Seconds();
         cmd_alloc_->Reset(); cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
         D3D12_TEXTURE_COPY_LOCATION src{offscreen_color_.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
         D3D12_TEXTURE_COPY_LOCATION dst{readback_buf_.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
@@ -7917,21 +8151,25 @@ public:
         ID3D12CommandList* lists[] = {cmd_list_.Get()};
         queue_->ExecuteCommandLists(1, lists);
         WaitForGpu();
+        out_wait_ms = (FPlatformTime::Seconds() - tw0) * 1000.0;
+
+        const double tr0 = FPlatformTime::Seconds();
+        D3D12_RANGE read_range{0u, static_cast<SIZE_T>(total_bytes)};
         uint8_t* mapped = nullptr;
-        if (FAILED(readback_buf_->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) return false;
-        out_rgba8.resize(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u);
-        for (int y = 0; y < height_; ++y) {
-            const uint8_t* row = mapped + static_cast<size_t>(y) * footprint.Footprint.RowPitch;
-            uint8_t* dst_row = out_rgba8.data() + static_cast<size_t>(y) * static_cast<size_t>(width_) * 4u;
-            for (int x = 0; x < width_; ++x) {
-                dst_row[x * 4 + 0] = row[x * 4 + 2];
-                dst_row[x * 4 + 1] = row[x * 4 + 1];
-                dst_row[x * 4 + 2] = row[x * 4 + 0];
-                dst_row[x * 4 + 3] = row[x * 4 + 3];
-            }
-        }
-        readback_buf_->Unmap(0, nullptr);
+        if (FAILED(readback_buf_->Map(0, &read_range, reinterpret_cast<void**>(&mapped))) || !mapped) return false;
+        const size_t dst_stride = static_cast<size_t>(width_) * 4u;
+        out_rgba8.resize(dst_stride * static_cast<size_t>(height_));
+        ConvertBgraToRgbaRows(mapped, static_cast<size_t>(footprint.Footprint.RowPitch),
+                              out_rgba8.data(), dst_stride, width_, height_);
+        D3D12_RANGE written_range{0u, 0u};
+        readback_buf_->Unmap(0, &written_range);
+        out_readback_ms = (FPlatformTime::Seconds() - tr0) * 1000.0;
         return true;
+    }
+
+    bool ReadbackColorRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
+        double wait_ms = 0.0, readback_ms = 0.0;
+        return ReadbackColorRGBA8Timed(out_rgba8, out_w, out_h, wait_ms, readback_ms);
     }
 
     bool ReadbackVelocityBufferRG16F(std::vector<float>& out_rg, int& out_w, int& out_h) override {
@@ -8142,44 +8380,7 @@ public:
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
         if (!ReadbackColorRGBA8(rgba, w, h)) return false;
-
-        HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        const bool com_uninit = (com_hr == S_OK || com_hr == S_FALSE);
-        bool ok = false;
-        {
-            ComPtr<IWICImagingFactory> wic;
-            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
-                ComPtr<IWICStream> stream;
-                std::wstring wpath = Utf8ToWide(file_path);
-                ComPtr<IWICBitmapEncoder> encoder;
-                ComPtr<IWICBitmapFrameEncode> frame;
-                // WIC PNG encoder expects BGRA byte order (passing RGBA causes SetPixelFormat to silently negotiate BGRA)
-                std::vector<uint8_t> bgra(rgba.size());
-                for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
-                    bgra[i + 0] = rgba[i + 2];
-                    bgra[i + 1] = rgba[i + 1];
-                    bgra[i + 2] = rgba[i + 0];
-                    bgra[i + 3] = rgba[i + 3];
-                }
-                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
-                if (SUCCEEDED(wic->CreateStream(&stream)) &&
-                    SUCCEEDED(stream->InitializeFromFilename(wpath.c_str(), GENERIC_WRITE)) &&
-                    SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
-                    SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
-                    SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
-                    SUCCEEDED(frame->Initialize(nullptr)) &&
-                    SUCCEEDED(frame->SetSize(static_cast<UINT>(w), static_cast<UINT>(h))) &&
-                    SUCCEEDED(frame->SetPixelFormat(&fmt)) &&
-                    SUCCEEDED(frame->WritePixels(static_cast<UINT>(h), static_cast<UINT>(w * 4),
-                                                 static_cast<UINT>(bgra.size()), bgra.data())) &&
-                    SUCCEEDED(frame->Commit()) &&
-                    SUCCEEDED(encoder->Commit())) {
-                    ok = true;
-                }
-            }
-        }
-        if (com_uninit) CoUninitialize();
-        return ok;
+        return SaveRGBA8ToPngFile(file_path, rgba.data(), w, h, 1);
     }
 
 private:
@@ -11452,6 +11653,35 @@ PSOut aux_skin_ps(VSOut i) {
     GpuIndirectStats last_indirect_stats_{};
     std::vector<PassTimingEntry> last_pass_timings_;
     GpuFrameTimingSummary last_frame_timing_summary_{};
+
+    void FailArmedAsyncCaptureIfPending() {
+        if (armed_capture_slot_idx_ >= 0 &&
+            armed_capture_slot_idx_ < static_cast<int>(async_capture_slots_.size())) {
+            auto& s = async_capture_slots_[static_cast<size_t>(armed_capture_slot_idx_)];
+            s.armed = false;
+            s.submitted = false;
+            s.failed = true;
+            armed_capture_slot_idx_ = -1;
+        }
+    }
+
+    struct DX12AsyncCaptureSlot {
+        bool in_use = false;
+        bool armed = false;
+        bool submitted = false;
+        bool failed = false;
+        uint64_t handle = 0u;
+        uint64_t frame_id = 0u;
+        uint64_t tick_id = 0u;
+        int width = 0;
+        int height = 0;
+        UINT64 fence_val = 0u;
+        UINT64 buf_bytes = 0u;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        ComPtr<ID3D12Resource> staging_buf;
+    };
+    std::vector<DX12AsyncCaptureSlot> async_capture_slots_;
+    int armed_capture_slot_idx_ = -1;
 
     HWND hwnd_ = nullptr;
     std::string device_name_ = "DirectX 12";

@@ -2,6 +2,7 @@
 #include "ooo/engine_paths.h"
 #include "ooo/rhi_cuda.h"
 #include "ooo/rhi_metal.h"
+#include "ooo/vio_capture.h"
 #include "ooo/vio_font.h"
 #include "ooo/vio_meshlet.h"
 #include "ooo/vio_sdf_gi.h"

@@ -6891,6 +6891,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             start_cursor += dur;
         }
     }
+    if (ok) {
+        ++frame_id_;
+    }
     if (ok && !view_extensions_.empty()) {
         auto active_exts = view_extensions_;
         for (const auto& ext : active_exts) {
@@ -6906,6 +6909,13 @@ bool Renderer::SaveScreenshotPNG(const std::string& path) {
 
 bool Renderer::ReadbackRGBA8(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h) {
     return device_ && device_->ReadbackColorRGBA8(out_rgba, out_w, out_h);
+}
+
+bool Renderer::ReadbackRGBA8Timed(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h,
+                                  double& out_wait_ms, double& out_readback_ms) {
+    out_wait_ms = 0.0;
+    out_readback_ms = 0.0;
+    return device_ && device_->ReadbackColorRGBA8Timed(out_rgba, out_w, out_h, out_wait_ms, out_readback_ms);
 }
 
 bool FVioViewHookContext::ReadSceneDepthBuffer(FVioSceneDepthSnapshot& out_depth) const {

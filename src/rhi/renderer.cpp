@@ -558,6 +558,19 @@ struct RendererCacheState {
     std::atomic<bool> shutting_down{false};
     std::unordered_set<Uuid7> rt_blas_built;
     std::unordered_map<Uuid7, std::array<float, 3>> tex_mean_albedo;
+    struct TexStreamAssetMeta {
+        Uuid7 obj_id;
+        std::string ddc_tex_key;
+        std::string ddc_bc_v2_key;
+        std::string source_disk_path;
+        ECompressedTexFormat compressed_fmt = ECompressedTexFormat::BC1_DXT1;
+        bool is_srgb = false;
+        bool is_compressed = false;
+        int full_w = 0;
+        int full_h = 0;
+        int full_mips = 1;
+    };
+    std::unordered_map<Uuid7, TexStreamAssetMeta> tex_stream_assets;
     uint64_t last_rt_hash = 0;
     uint32_t last_rt_tlas_instances = 0;
     bool pt_shadow_slot_used[4] = {false, false, false, false};
@@ -1274,6 +1287,7 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.failed_custom_shaders.clear();
     cs.rt_blas_built.clear();
     cs.tex_mean_albedo.clear();
+    cs.tex_stream_assets.clear();
     cs.last_rt_hash = 0;
     cs.rt_stats = {};
     cs.rt_quality_ctrl = {};
@@ -1356,6 +1370,7 @@ void Renderer::Shutdown() {
     cs.failed_custom_shaders.clear();
     cs.rt_blas_built.clear();
     cs.tex_mean_albedo.clear();
+    cs.tex_stream_assets.clear();
     cs.last_rt_hash = 0;
     cs.rt_stats = {};
     cs.rt_quality_ctrl = {};
@@ -2744,7 +2759,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         device_->SetRenderScale(desired_scale);
         device_->SetNativeTemporalAAEnabled(mfx_native_aa);
 
-        int pool_mb = std::max(64, cvarInt(TEXT("r.Streaming.PoolSizeMB"), 1024));
+        int pool_mb = std::max(8, cvarInt(TEXT("r.Streaming.PoolSizeMB"), 1024));
         cs.streaming_pool.SetBudgetMB(static_cast<uint64_t>(pool_mb));
 
         const int ts_cvar = cvarInt(TEXT("r.GpuTimestampCounters"), 1);
@@ -3636,6 +3651,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                                               static_cast<int>(hdr[2]),
                                                               static_cast<int>(mips.size()),
                                                               cs.frame_counter, true);
+                            cs.tex_stream_assets[tex->GpuTextureId] = {
+                                tex->ObjectId, tex->DdcTexKey, std::string{}, tex->SourceDiskPath,
+                                fmt, is_srgb, true, static_cast<int>(hdr[1]), static_cast<int>(hdr[2]),
+                                static_cast<int>(mips.size())
+                            };
                             pf_tex_hits++;
                             ok_ddc = true;
                         } else {
@@ -3664,6 +3684,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             uint64_t gpu_bytes = static_cast<uint64_t>(tex->SizeX) * static_cast<uint64_t>(tex->SizeY) * 4ULL;
             int mip_count = 1;
             bool is_compressed = false;
+            ECompressedTexFormat chosen_fmt = ECompressedTexFormat::BC1_DXT1;
+            std::string chosen_ddc_v2_key;
 
             if (gpu_tex_compress && tex->SizeX >= 256 && tex->SizeY >= 256 &&
                 (tex->SizeX % 4) == 0 && (tex->SizeY % 4) == 0) {
@@ -3761,6 +3783,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     device_->UploadTextureCompressedEx(tex->GpuTextureId, fmt, tex->SizeX, tex->SizeY, mips, is_srgb)) {
                     uploaded = true;
                     is_compressed = true;
+                    chosen_fmt = fmt;
+                    chosen_ddc_v2_key = ddc_key;
                     mip_count = static_cast<int>(mips.size());
                     gpu_bytes = 0;
                     for (const auto& ml : mips) gpu_bytes += ml.data.size();
@@ -3769,6 +3793,13 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             if (!uploaded) {
                 uploaded = device_->UploadTextureRGBA8Ex(tex->GpuTextureId, tex->SizeX, tex->SizeY,
                                                          tex->RGBA8Pixels.data(), is_srgb);
+                if (uploaded) {
+                    const uint32_t res_mips = device_->GetTextureResidentMipCount(tex->GpuTextureId);
+                    if (res_mips > 1u) {
+                        mip_count = static_cast<int>(res_mips);
+                        gpu_bytes = gpu_bytes * 4ULL / 3ULL;
+                    }
+                }
             }
             if (uploaded) {
                 if (tex->SizeX > 0 && tex->SizeY > 0 &&
@@ -3799,6 +3830,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cs.streaming_pool.RegisterTexture(tex->GpuTextureId, gpu_bytes,
                                                   tex->SizeX, tex->SizeY, mip_count,
                                                   cs.frame_counter, is_compressed);
+                cs.tex_stream_assets[tex->GpuTextureId] = {
+                    tex->ObjectId, tex->DdcTexKey, chosen_ddc_v2_key, tex->SourceDiskPath,
+                    chosen_fmt, is_srgb, is_compressed, tex->SizeX, tex->SizeY, mip_count
+                };
                 tex->RGBA8Pixels.clear();
                 tex->RGBA8Pixels.shrink_to_fit();
             } else {
@@ -6498,9 +6533,191 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     cs.prev_cam_quat = cam_q_norm;
     cs.has_prev_vp = true;
 
-    // 5b. Periodically evict private skinned output GPU buffers & enforce texture streaming VRAM budget
-    if ((cs.frame_counter % 30u) == 0u) {
-        cs.streaming_pool.EnforceBudget(device_.get(), cs.frame_counter);
+    // 5b. Phase 4B: Demand-driven GPU mip-residency streaming (record projected pixel demand, trim under budget, promote close textures)
+    {
+        const bool mip_streaming_on = cvarInt(TEXT("r.Streaming.MipStreaming"), 1) != 0;
+        const int mip_bias = std::clamp(cvarInt(TEXT("r.Streaming.MipBias"), 0), -4, 6);
+        const uint32_t max_uploads = static_cast<uint32_t>(std::clamp(cvarInt(TEXT("r.Streaming.MaxUploadsPerFrame"), 8), 0, 64));
+        const float proj_y_scale = std::max(std::fabs(proj.m[5]) * 0.5f * static_cast<float>(height_), 1.0f);
+
+        if (mip_streaming_on) {
+            auto recordDrawTexDemand = [&](const Uuid7& tid, float projected_px, float prio) {
+                if (!tid.IsValid()) return;
+                auto mit = cs.tex_stream_assets.find(tid);
+                if (mit == cs.tex_stream_assets.end()) return;
+                const auto& m = mit->second;
+                const int desired_mip = FVioTextureStreamingPool::ComputeDesiredTopMipFromScreenSize(
+                    projected_px, m.full_w, m.full_h, m.full_mips, mip_bias);
+                cs.streaming_pool.RecordTextureDemand(tid, desired_mip, prio, cs.frame_counter);
+            };
+            for (const auto& item : draws) {
+                if (item.shadow_only) continue;
+                const float r = std::max(item.bound_radius, 50.0f);
+                const float dx = item.bound_origin[0] - static_cast<float>(cam_pos.X);
+                const float dy = item.bound_origin[1] - static_cast<float>(cam_pos.Y);
+                const float dz = item.bound_origin[2] - static_cast<float>(cam_pos.Z);
+                const float center_dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float dist = std::max(center_dist - r, 1.0f);
+                const float inv_cd = 1.0f / std::max(center_dist, 1e-4f);
+                const float cos_ang = (dx * static_cast<float>(cam_fwd.X) +
+                                       dy * static_cast<float>(cam_fwd.Y) +
+                                       dz * static_cast<float>(cam_fwd.Z)) * inv_cd;
+                const float projected_px = (2.0f * r * proj_y_scale) / dist;
+                const float prio = FVioTextureStreamingPool::ComputeViewConePriority(dist, cos_ang, r);
+                recordDrawTexDemand(item.texture_id, projected_px, prio);
+                recordDrawTexDemand(item.normal_texture_id, projected_px, prio);
+                recordDrawTexDemand(item.roughness_texture_id, projected_px, prio);
+                for (uint32_t ci = 0u; ci < RenderDrawItem::kMaxCustomMaterialTextures; ++ci) {
+                    recordDrawTexDemand(item.custom_texture_ids[ci], projected_px, prio);
+                }
+            }
+        }
+
+        std::vector<Uuid7> evicted_ids;
+        std::vector<Uuid7> trimmed_ids;
+        cs.streaming_pool.EnforceBudgetWithMipTrimming(
+            device_.get(), cs.frame_counter, mip_streaming_on, 8u, &evicted_ids, &trimmed_ids);
+        for (const Uuid7& eid : evicted_ids) {
+            auto mit = cs.tex_stream_assets.find(eid);
+            if (mit != cs.tex_stream_assets.end()) {
+                if (auto* t = Cast<UTexture2D>(ObjectRegistry::Get().FindObjectById(mit->second.obj_id))) {
+                    if (t->GpuTextureId == eid) t->GpuTextureId = Uuid7::Nil();
+                }
+                cs.tex_stream_assets.erase(mit);
+            }
+        }
+
+        // Smooth bounded mip promotions when trimmed textures move closer to camera and fit inside budget
+        if (mip_streaming_on && max_uploads > 0u) {
+            const auto st_now = cs.streaming_pool.GetStats();
+            if (st_now.trimmed_texture_count > 0u) {
+                std::vector<FVioMipPromotionRequest> promos;
+                cs.streaming_pool.PlanMipPromotions(cs.frame_counter, max_uploads, promos);
+                for (const auto& req : promos) {
+                    auto mit = cs.tex_stream_assets.find(req.texture_id);
+                    if (mit == cs.tex_stream_assets.end()) continue;
+                    const auto& meta = mit->second;
+                    bool promoted = false;
+                    uint64_t new_gpu_bytes = 0u;
+                    int new_w = std::max(1, meta.full_w >> req.target_top_mip);
+                    int new_h = std::max(1, meta.full_h >> req.target_top_mip);
+                    int new_mips = std::max(1, meta.full_mips - req.target_top_mip);
+
+                    // 1. Fast path: promote sliced compressed mip tail directly from DDC ("TBC1")
+                    if (!meta.ddc_tex_key.empty() && DerivedDataCache::Get().IsEnabled()) {
+                        std::vector<uint8_t> blob;
+                        if (DerivedDataCache::Get().Get(meta.ddc_tex_key, blob) && blob.size() >= 20u) {
+                            uint32_t hdr[5]{};
+                            std::memcpy(hdr, blob.data(), sizeof(hdr));
+                            if (hdr[0] == 0x54424331u && hdr[4] > 0u && hdr[4] <= 16u) {
+                                const ECompressedTexFormat fmt = static_cast<ECompressedTexFormat>(hdr[3]);
+                                std::vector<CompressedMipLevel> sliced;
+                                size_t off = 20u;
+                                bool ok_p = true;
+                                for (uint32_t mi = 0u; ok_p && mi < hdr[4]; ++mi) {
+                                    if (off + 12u > blob.size()) { ok_p = false; break; }
+                                    uint32_t mhdr[3]{};
+                                    std::memcpy(mhdr, blob.data() + off, sizeof(mhdr));
+                                    off += 12u;
+                                    if (off + mhdr[2] > blob.size()) { ok_p = false; break; }
+                                    if (static_cast<int>(mi) >= req.target_top_mip) {
+                                        CompressedMipLevel ml;
+                                        ml.width = static_cast<int>(mhdr[0]);
+                                        ml.height = static_cast<int>(mhdr[1]);
+                                        ml.data.assign(blob.begin() + static_cast<std::ptrdiff_t>(off),
+                                                       blob.begin() + static_cast<std::ptrdiff_t>(off + mhdr[2]));
+                                        new_gpu_bytes += mhdr[2];
+                                        sliced.push_back(std::move(ml));
+                                    }
+                                    off += mhdr[2];
+                                }
+                                if (ok_p && !sliced.empty()) {
+                                    new_w = sliced[0].width;
+                                    new_h = sliced[0].height;
+                                    new_mips = static_cast<int>(sliced.size());
+                                    promoted = device_->UploadTextureCompressedEx(
+                                        req.texture_id, fmt, new_w, new_h, sliced, meta.is_srgb);
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Fast path: promote sliced compressed mip tail from DDC ("tex_bc_v2")
+                    if (!promoted && !meta.ddc_bc_v2_key.empty() && DerivedDataCache::Get().IsEnabled()) {
+                        std::vector<uint8_t> blob;
+                        if (DerivedDataCache::Get().Get(meta.ddc_bc_v2_key, blob) && blob.size() >= 4u) {
+                            uint32_t nmips = 0u;
+                            std::memcpy(&nmips, blob.data(), 4u);
+                            size_t off = 4u;
+                            bool ok_p = (nmips > 0u && nmips <= 16u);
+                            std::vector<CompressedMipLevel> sliced;
+                            new_gpu_bytes = 0u;
+                            for (uint32_t mi = 0u; ok_p && mi < nmips; ++mi) {
+                                if (off + 12u > blob.size()) { ok_p = false; break; }
+                                uint32_t mw = 0u, mh = 0u, msz = 0u;
+                                std::memcpy(&mw, blob.data() + off, 4u); off += 4u;
+                                std::memcpy(&mh, blob.data() + off, 4u); off += 4u;
+                                std::memcpy(&msz, blob.data() + off, 4u); off += 4u;
+                                if (off + msz > blob.size()) { ok_p = false; break; }
+                                if (static_cast<int>(mi) >= req.target_top_mip) {
+                                    CompressedMipLevel ml;
+                                    ml.width = static_cast<int>(mw);
+                                    ml.height = static_cast<int>(mh);
+                                    ml.data.assign(blob.begin() + static_cast<std::ptrdiff_t>(off),
+                                                   blob.begin() + static_cast<std::ptrdiff_t>(off + msz));
+                                    new_gpu_bytes += msz;
+                                    sliced.push_back(std::move(ml));
+                                }
+                                off += msz;
+                            }
+                            if (ok_p && !sliced.empty()) {
+                                new_w = sliced[0].width;
+                                new_h = sliced[0].height;
+                                new_mips = static_cast<int>(sliced.size());
+                                promoted = device_->UploadTextureCompressedEx(
+                                    req.texture_id, meta.compressed_fmt, new_w, new_h, sliced, meta.is_srgb);
+                            }
+                        }
+                    }
+
+                    // 3. Fallback: reload uncompressed source from disk if available
+                    if (!promoted && !meta.source_disk_path.empty()) {
+                        ParsedUAsset reload_p;
+                        if (LoadUAssetFile(meta.source_disk_path, reload_p, true, nullptr) &&
+                            reload_p.has_texture && !reload_p.texture.rgba8_pixels.empty()) {
+                            if (device_->UploadTextureRGBA8Ex(req.texture_id, reload_p.texture.width,
+                                                              reload_p.texture.height,
+                                                              reload_p.texture.rgba8_pixels.data(),
+                                                              meta.is_srgb)) {
+                                new_gpu_bytes = static_cast<uint64_t>(reload_p.texture.width) *
+                                                static_cast<uint64_t>(reload_p.texture.height) * 4ULL * 4ULL / 3ULL;
+                                new_w = reload_p.texture.width;
+                                new_h = reload_p.texture.height;
+                                new_mips = static_cast<int>(std::max(1u, device_->GetTextureResidentMipCount(req.texture_id)));
+                                if (req.target_top_mip > 0) {
+                                    uint64_t trimmed_bytes = 0u;
+                                    if (device_->TrimTextureTopMips(req.texture_id,
+                                                                    static_cast<uint32_t>(req.target_top_mip),
+                                                                    &trimmed_bytes)) {
+                                        new_gpu_bytes = trimmed_bytes;
+                                        new_w = std::max(1, reload_p.texture.width >> req.target_top_mip);
+                                        new_h = std::max(1, reload_p.texture.height >> req.target_top_mip);
+                                        new_mips = static_cast<int>(std::max(1u, device_->GetTextureResidentMipCount(req.texture_id)));
+                                    }
+                                }
+                                promoted = true;
+                            }
+                        }
+                    }
+
+                    if (promoted) {
+                        cs.streaming_pool.NotifyTexturePromoted(
+                            req.texture_id, req.target_top_mip, new_gpu_bytes,
+                            new_w, new_h, new_mips, cs.frame_counter);
+                    }
+                }
+            }
+        }
     }
     if ((cs.frame_counter % 60u) == 0u && !cs.skinned_inst_ready.empty()) {
         std::vector<Uuid7> to_evict;

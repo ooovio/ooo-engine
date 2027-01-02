@@ -122,6 +122,9 @@ struct ConsoleManagerState {
         regInt("r.Texture.GpuCompression", 1);
         regInt("r.DDC.Enable", 1);
         regInt("r.Streaming.PoolSizeMB", 1024);
+        regInt("r.Streaming.MipStreaming", 1);
+        regInt("r.Streaming.MipBias", 0);
+        regInt("r.Streaming.MaxUploadsPerFrame", 8);
         regInt("r.ClusteredLights", 1);
         regInt("r.RayTracing", 1);
         regInt("r.RayTracing.Quality", -1);
@@ -140,6 +143,7 @@ struct ConsoleManagerState {
         regInt("r.Shadow.Virtual", 1);
         regInt("r.Shadow.Virtual.MaxPagesPerFrame", 12);
         regInt("r.GpuDriven.IndirectDraw", 1);
+        regInt("r.AsyncCompute", 1);
         regInt("r.VolumetricFog.Froxels", 0);
         regInt("r.VolumetricClouds", 1);
         regInt("r.ScreenPercentage", 100);
@@ -150,6 +154,7 @@ struct ConsoleManagerState {
         regInt("r.GpuPassProfiling", 0);
         regInt("r.ShaderPrewarmAsync", 1);
         regInt("r.VioVisBuf", 0);
+        regFloat("r.VioVisBuf.ClusterErrorPx", 1.0f);
         regInt("r.VioGI.SparseBricks", 1);
         regInt("r.Physics.GpuClothHair", 1);
     }

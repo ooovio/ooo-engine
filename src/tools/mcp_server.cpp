@@ -4088,7 +4088,11 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"resident_mb\":" << (static_cast<double>(ts.resident_bytes) / (1024.0 * 1024.0))
                << ",\"resident_count\":" << ts.resident_count
                << ",\"compressed_count\":" << ts.compressed_count
-               << ",\"eviction_count\":" << ts.eviction_count << "}";
+               << ",\"eviction_count\":" << ts.eviction_count
+               << ",\"trimmed_texture_count\":" << ts.trimmed_texture_count
+               << ",\"mip_trim_count\":" << ts.mip_trim_count
+               << ",\"mip_promote_count\":" << ts.mip_promote_count
+               << ",\"saved_vram_mb\":" << (static_cast<double>(ts.saved_vram_bytes) / (1024.0 * 1024.0)) << "}";
             // Include top 32 largest per-UUIDv7 entries
             std::sort(entries.begin(), entries.end(), [](const GpuMemoryEntry& a, const GpuMemoryEntry& b) {
                 return a.bytes > b.bytes;
@@ -4295,6 +4299,7 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"tlas_instances\":" << rt_st.tlas_instances << "}"
                << ",\"mesh_shaders\":" << (dev->SupportsMeshShaders() ? "true" : "false")
                << ",\"indirect_draw\":" << (dev->SupportsIndirectDraw() ? "true" : "false")
+               << ",\"async_compute\":" << (dev->SupportsAsyncCompute() ? "true" : "false")
                << ",\"temporal_upscaler\":" << (dev->SupportsTemporalUpscaler() ? "true" : "false")
                << ",\"scene_depth_readback\":" << ((renderer_ && renderer_->SupportsSceneDepthReadback()) ? "true" : "false")
                << ",\"custom_skinned_geometry\":" << ((renderer_ && renderer_->SupportsCustomSkinnedGeometry()) ? "true" : "false")
@@ -4304,6 +4309,24 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
                << ",\"shader_cache_hit\":" << (dev->WasLastShaderCacheHit() ? "true" : "false")
                << ",\"last_gpu_ms\":" << dev->LastFrameGpuMs()
                << ",\"gpu_mb\":" << (static_cast<double>(dev->AllocatedGpuBytes()) / (1024.0 * 1024.0));
+            const auto ts = renderer_->TextureStreamingPool().GetStats();
+            const auto ind = dev->LastGpuDrivenStats();
+            const auto vb = dev->LastVisBufStats();
+            ss << ",\"texture_streaming\":{\"budget_mb\":" << (static_cast<double>(ts.budget_bytes) / (1024.0 * 1024.0))
+               << ",\"resident_mb\":" << (static_cast<double>(ts.resident_bytes) / (1024.0 * 1024.0))
+               << ",\"resident_count\":" << ts.resident_count
+               << ",\"trimmed_texture_count\":" << ts.trimmed_texture_count
+               << ",\"mip_trim_count\":" << ts.mip_trim_count
+               << ",\"mip_promote_count\":" << ts.mip_promote_count
+               << ",\"saved_vram_mb\":" << (static_cast<double>(ts.saved_vram_bytes) / (1024.0 * 1024.0)) << "}"
+               << ",\"async_compute_active\":" << (ind.async_compute_active ? "true" : "false")
+               << ",\"async_compute_dispatches\":" << ind.async_compute_dispatches
+               << ",\"visbuf\":{\"binned_tile_count\":" << vb.binned_tile_count
+               << ",\"empty_tile_count\":" << vb.empty_tile_count
+               << ",\"bindless_texture_count\":" << vb.bindless_texture_count
+               << ",\"culled_cluster_count\":" << vb.culled_cluster_count
+               << ",\"lod_selected_cluster_count\":" << vb.lod_selected_cluster_count
+               << ",\"pool_compactions\":" << vb.pool_compactions << "}";
         } else {
             ss << "\"device_name\":\"None\"";
             if (renderer_ && !renderer_->LastInitError().empty()) {
@@ -4502,7 +4525,9 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"meshlet_draws_submitted\":" << gpu_ind.meshlet_draws_submitted
            << ",\"meshlet_custom_pso_draws\":" << gpu_ind.meshlet_custom_pso_draws
            << ",\"meshlet_groups_tested\":" << gpu_ind.meshlet_groups_tested
-           << ",\"meshlet_indirect_dispatches\":" << gpu_ind.meshlet_indirect_dispatches << "}"
+           << ",\"meshlet_indirect_dispatches\":" << gpu_ind.meshlet_indirect_dispatches
+           << ",\"async_compute_active\":" << (gpu_ind.async_compute_active ? "true" : "false")
+           << ",\"async_compute_dispatches\":" << gpu_ind.async_compute_dispatches << "}"
            << ",\"ray_tracing\":{\"api_supported\":" << (rt_st.capabilities.api_supported ? "true" : "false")
            << ",\"dedicated_hardware\":" << (rt_st.capabilities.HasDedicatedAcceleration() ? "true" : "false")
            << ",\"acceleration_tier\":\"" << RayTracingAccelerationTierName(rt_st.capabilities.acceleration_tier) << "\""
@@ -7897,7 +7922,15 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
            << ",\"indirect_submitted\":" << ind.indirect_submitted
            << ",\"indirect_visible\":" << ind.indirect_visible
            << ",\"visbuf_tiles_classified\":" << vb.tiles_classified
+           << ",\"visbuf_binned_tile_count\":" << vb.binned_tile_count
+           << ",\"visbuf_empty_tile_count\":" << vb.empty_tile_count
+           << ",\"visbuf_bindless_texture_count\":" << vb.bindless_texture_count
+           << ",\"visbuf_culled_cluster_count\":" << vb.culled_cluster_count
+           << ",\"visbuf_lod_selected_cluster_count\":" << vb.lod_selected_cluster_count
+           << ",\"visbuf_pool_compactions\":" << vb.pool_compactions
            << ",\"visbuf_material_buckets_active\":" << vb.material_buckets_active
+           << ",\"async_compute_active\":" << (ind.async_compute_active ? "true" : "false")
+           << ",\"async_compute_dispatches\":" << ind.async_compute_dispatches
            << ",\"gpu_cloth_steps\":" << renderer_->GetGpuClothStepCount()
            << ",\"gpu_groom_steps\":" << renderer_->GetGpuGroomStepCount()
            << ",\"gpu_sim_batched_dispatches\":" << simd.batched_dispatches

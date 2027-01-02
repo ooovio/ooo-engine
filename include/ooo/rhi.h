@@ -816,6 +816,12 @@ struct GpuVisBufStats {
     uint32_t meshlets_rerouted_overflow  = 0;
     uint32_t persistent_pool_meshes      = 0;
     uint32_t transient_allocs_last_frame = 0;
+    uint32_t binned_tile_count           = 0;
+    uint32_t empty_tile_count            = 0;
+    uint32_t bindless_texture_count      = 0;
+    uint32_t culled_cluster_count        = 0;
+    uint32_t lod_selected_cluster_count  = 0;
+    uint32_t pool_compactions            = 0;
     bool     sm66_bindless_active        = false;
     bool     gpu_indirect_tasks          = false;
 };
@@ -887,6 +893,8 @@ struct GpuIndirectStats {
     uint32_t meshlet_indirect_dispatches = 0;
     uint32_t meshlet_direct_draws = 0;
     uint32_t meshlet_budget_fallback_draws = 0;
+    uint32_t async_compute_dispatches = 0;
+    bool     async_compute_active = false;
 };
 
 enum class ERayTracingAccelerationTier : uint8_t {
@@ -1243,6 +1251,7 @@ struct GpuDeviceCapabilitySummary {
     bool                        supports_visibility_buffer             = false;
     bool                        supports_temporal_upscaler             = false;
     bool                        supports_binary_archive                = false;
+    bool                        supports_async_compute                 = false;
 };
 
 class IRHIDevice {
@@ -1272,6 +1281,7 @@ public:
         cap.supports_mesh_shaders = SupportsMeshShaders();
         cap.supports_visibility_buffer = SupportsVisibilityBuffer();
         cap.supports_temporal_upscaler = SupportsTemporalUpscaler();
+        cap.supports_async_compute = SupportsAsyncCompute();
         return cap;
     }
 
@@ -1297,6 +1307,14 @@ public:
         return UploadTextureCompressed(texture_id, fmt, width, height, mips);
     }
     virtual void ReleaseTexture(const Uuid7& texture_id) { (void)texture_id; }
+    virtual bool TrimTextureTopMips(const Uuid7& texture_id, uint32_t drop_mip_levels,
+                                    uint64_t* out_new_gpu_bytes = nullptr) {
+        (void)texture_id; (void)drop_mip_levels; (void)out_new_gpu_bytes; return false;
+    }
+    virtual uint32_t GetTextureResidentMipCount(const Uuid7& texture_id) const {
+        (void)texture_id; return 0u;
+    }
+    virtual bool SupportsAsyncCompute() const { return false; }
 
     // Persistent GPU-resident mesh & skinned asset upload (zero duplicate CPU buffers!)
     virtual bool HasStaticMesh(const Uuid7& mesh_id, uint64_t revision) const {

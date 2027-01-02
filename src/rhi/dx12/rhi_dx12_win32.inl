@@ -113,8 +113,9 @@ struct alignas(16) VisBufCBData {
     uint32_t bindless_indices2[4];
     float proj_depth_params[4]; // x=curr_sz, y=curr_near_eq, z=jitter_x, w=jitter_y
     float eye_clip[4];          // curr_eye_clip for arbitrary projections
+    float lod_params[4];        // x=proj_y_scale, y=cluster_error_px, zw=pad
 };
-static_assert(sizeof(VisBufCBData) == 320, "VisBufCBData must match HLSL VisBufCB");
+static_assert(sizeof(VisBufCBData) == 336, "VisBufCBData must match HLSL VisBufCB");
 
 struct alignas(16) SparseSdfCBData {
     float grid_min_voxel[4];
@@ -616,6 +617,8 @@ struct CachedDX12Texture {
     uint64_t gpu_bytes = 0;
     int w = 0;
     int h = 0;
+    uint32_t mip_levels = 1;
+    DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
     bool is_hw_srgb = false;
 };
 
@@ -876,6 +879,30 @@ public:
         fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!fence_event_) return false;
 
+        // Phase 4C: Dedicated DirectX 12 Async Compute Queue + Fence (graceful fallback to direct queue if unavailable)
+        {
+            D3D12_COMMAND_QUEUE_DESC cqdesc{};
+            cqdesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            if (SUCCEEDED(device_->CreateCommandQueue(&cqdesc, IID_PPV_ARGS(&async_compute_queue_))) &&
+                SUCCEEDED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&async_compute_alloc_))) &&
+                SUCCEEDED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, async_compute_alloc_.Get(), nullptr, IID_PPV_ARGS(&async_compute_cmd_list_))) &&
+                SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&async_compute_fence_)))) {
+                async_compute_cmd_list_->Close();
+                async_compute_fence_val_ = 0u;
+                auto ac_up = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+                auto ac_rd = MakeBufferDesc(256u);
+                device_->CreateCommittedResource(&ac_up, D3D12_HEAP_FLAG_NONE, &ac_rd,
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                 IID_PPV_ARGS(&async_cluster_cb_));
+            } else {
+                async_compute_queue_.Reset();
+                async_compute_alloc_.Reset();
+                async_compute_cmd_list_.Reset();
+                async_compute_fence_.Reset();
+                async_cluster_cb_.Reset();
+            }
+        }
+
         // GPU timestamp query heap (pair 0..1 = whole frame, 2..63 = per-pass hardware GPU timestamps)
         queue_->GetTimestampFrequency(&timestamp_freq_);
         D3D12_QUERY_HEAP_DESC qhd{};
@@ -1037,9 +1064,11 @@ public:
             auto cl_rd = MakeBufferDesc(1024u * sizeof(GpuClusteredLight));
             auto cg_rd = MakeBufferDesc(3456u * 8u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             auto ci_rd = MakeBufferDesc(3456u * 64u * 4u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &cl_rd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&clustered_lights_buf_));
-            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &cg_rd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&cluster_grid_buf_));
-            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &ci_rd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&cluster_indices_buf_));
+            // Create in COMMON state so both D3D12_COMMAND_LIST_TYPE_COMPUTE (async queue) and DIRECT queue
+            // share buffers cleanly via D3D12 buffer state promotion/decay with zero debug-layer state hazards.
+            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &cl_rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&clustered_lights_buf_));
+            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &cg_rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&cluster_grid_buf_));
+            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &ci_rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&cluster_indices_buf_));
         }
         // Allocate persistent 16K VSM page table (128x512 R32_UINT), 4096x4096 physical depth atlas, & request buffers
         {
@@ -1238,8 +1267,23 @@ public:
         vb_pool_meshlets_.Reset(); vb_pool_meshlets_cap_ = 0; vb_pool_meshlets_count_ = 0;
         vb_pool_mverts_.Reset(); vb_pool_mverts_cap_ = 0; vb_pool_mverts_count_ = 0;
         vb_pool_mtris_.Reset(); vb_pool_mtris_cap_ = 0; vb_pool_mtris_count_ = 0;
+        vb_pool_compactions_ = 0u;
         vb_mesh_pool_allocs_.clear();
         vb_draw_list_scratch_.clear();
+        if (async_compute_queue_ && async_compute_fence_) {
+            const uint64_t done_v = ++async_compute_fence_val_;
+            if (SUCCEEDED(async_compute_queue_->Signal(async_compute_fence_.Get(), done_v)) &&
+                async_compute_fence_->GetCompletedValue() < done_v && fence_event_) {
+                async_compute_fence_->SetEventOnCompletion(done_v, fence_event_);
+                WaitForSingleObject(fence_event_, 5000);
+            }
+        }
+        async_cluster_cb_.Reset();
+        async_compute_fence_.Reset();
+        async_compute_cmd_list_.Reset();
+        async_compute_alloc_.Reset();
+        async_compute_queue_.Reset();
+        async_compute_fence_val_ = 0u;
         if (gpu_scene_upload_ring_ && gpu_scene_ring_mapped_) gpu_scene_upload_ring_->Unmap(0, nullptr);
         gpu_scene_upload_ring_.Reset(); gpu_scene_ring_mapped_ = nullptr;
         gpu_scene_ring_size_ = 0; gpu_scene_ring_head_ = 0;
@@ -1443,17 +1487,118 @@ public:
     void SetRenderScale(float scale) override { render_scale_ = std::clamp(scale, 0.5f, 1.0f); }
     float GetRenderScale() const override { return render_scale_; }
 
-    // ---- Textures (RGBA8 + BC1/BC3/BC4/BC5/BC7 Compressed Mip Chains) ----
+    // ---- Textures (RGBA8 Mipmapped + BC1/BC3/BC4/BC5/BC7 Compressed Mip Chains + Phase 4B GPU TrimTextureTopMips) ----
     bool UploadTextureRGBA8(const Uuid7& texture_id, int width, int height, const uint8_t* rgba8) override {
         if (!initialized_ || !rgba8 || width <= 0 || height <= 0) return false;
+        const DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        uint32_t existing_srv = UINT_MAX;
+        auto existing_it = texture_cache_.find(texture_id);
+        if (existing_it != texture_cache_.end()) existing_srv = existing_it->second.srv_index;
+        if (existing_srv == UINT_MAX && next_srv_index_ >= kSrvHeapCapacity) return false;
+
+        // Generate full box-filtered mip chain for multi-texel RGBA8 textures so TrimTextureTopMips works identically to Metal/Vulkan
+        std::vector<std::pair<int, int>> dims;
+        int mw = width, mh = height;
+        while (true) {
+            dims.push_back({mw, mh});
+            if (mw == 1 && mh == 1) break;
+            mw = std::max(1, mw >> 1);
+            mh = std::max(1, mh >> 1);
+        }
+        const uint32_t mip_cnt = static_cast<uint32_t>(dims.size());
+        std::vector<std::vector<uint8_t>> mip_data(mip_cnt);
+        mip_data[0].assign(rgba8, rgba8 + static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+        for (uint32_t m = 1u; m < mip_cnt; ++m) {
+            const int pw = dims[m - 1u].first, ph = dims[m - 1u].second;
+            const int cw = dims[m].first, ch = dims[m].second;
+            mip_data[m].resize(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4u);
+            const uint8_t* prev = mip_data[m - 1u].data();
+            uint8_t* dst = mip_data[m].data();
+            for (int y = 0; y < ch; ++y) {
+                const int sy0 = std::min(y * 2, ph - 1), sy1 = std::min(y * 2 + 1, ph - 1);
+                for (int x = 0; x < cw; ++x) {
+                    const int sx0 = std::min(x * 2, pw - 1), sx1 = std::min(x * 2 + 1, pw - 1);
+                    const uint8_t* p00 = prev + (static_cast<size_t>(sy0) * pw + sx0) * 4u;
+                    const uint8_t* p10 = prev + (static_cast<size_t>(sy0) * pw + sx1) * 4u;
+                    const uint8_t* p01 = prev + (static_cast<size_t>(sy1) * pw + sx0) * 4u;
+                    const uint8_t* p11 = prev + (static_cast<size_t>(sy1) * pw + sx1) * 4u;
+                    uint8_t* outp = dst + (static_cast<size_t>(y) * cw + x) * 4u;
+                    for (int c = 0; c < 4; ++c) {
+                        outp[c] = static_cast<uint8_t>((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2u);
+                    }
+                }
+            }
+        }
+
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        D3D12_RESOURCE_DESC tdesc{};
+        tdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tdesc.Width = static_cast<UINT64>(width);
+        tdesc.Height = static_cast<UINT>(height);
+        tdesc.DepthOrArraySize = 1;
+        tdesc.MipLevels = static_cast<UINT16>(mip_cnt);
+        tdesc.Format = fmt;
+        tdesc.SampleDesc.Count = 1;
+
         ComPtr<ID3D12Resource> tex;
-        uint32_t srv_slot = 0;
-        if (!UploadTexture2D(DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 4, rgba8, tex, srv_slot)) return false;
-        uint64_t bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
-        auto it = texture_cache_.find(texture_id);
-        if (it != texture_cache_.end()) allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, it->second.gpu_bytes);
-        texture_cache_[texture_id] = CachedDX12Texture{std::move(tex), srv_slot, bytes, width, height, false};
-        allocated_gpu_bytes_ += bytes;
+        if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &tdesc,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex)))) return false;
+
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fps(mip_cnt);
+        std::vector<UINT> num_rows(mip_cnt);
+        std::vector<UINT64> row_bytes(mip_cnt);
+        UINT64 total_staging = 0;
+        device_->GetCopyableFootprints(&tdesc, 0, mip_cnt, 0, fps.data(), num_rows.data(), row_bytes.data(), &total_staging);
+
+        auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        auto up_rd = MakeBufferDesc(total_staging);
+        ComPtr<ID3D12Resource> staging;
+        if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &up_rd,
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging)))) return false;
+        uint8_t* mapped = nullptr;
+        staging->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+        uint64_t payload_bytes = 0u;
+        for (uint32_t m = 0u; m < mip_cnt; ++m) {
+            const size_t src_row = static_cast<size_t>(dims[m].first) * 4u;
+            const size_t copy_row = std::min(src_row, static_cast<size_t>(row_bytes[m]));
+            for (UINT r = 0; r < num_rows[m]; ++r) {
+                std::memcpy(mapped + fps[m].Offset + static_cast<size_t>(r) * fps[m].Footprint.RowPitch,
+                            mip_data[m].data() + static_cast<size_t>(r) * src_row, copy_row);
+            }
+            payload_bytes += mip_data[m].size();
+        }
+        staging->Unmap(0, nullptr);
+
+        cmd_alloc_->Reset();
+        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+        for (uint32_t m = 0u; m < mip_cnt; ++m) {
+            D3D12_TEXTURE_COPY_LOCATION src{staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            src.PlacedFootprint = fps[m];
+            D3D12_TEXTURE_COPY_LOCATION dst{tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            dst.SubresourceIndex = m;
+            cmd_list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
+        auto toSRV = MakeTransition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmd_list_->ResourceBarrier(1, &toSRV);
+        cmd_list_->Close();
+        ID3D12CommandList* lists[] = {cmd_list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+
+        const uint32_t srv_slot = (existing_srv != UINT_MAX) ? existing_srv : next_srv_index_++;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvd.Format = fmt;
+        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MipLevels = mip_cnt;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu_h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+        cpu_h.ptr += static_cast<SIZE_T>(srv_slot) * srv_step_;
+        device_->CreateShaderResourceView(tex.Get(), &srvd, cpu_h);
+
+        if (existing_it != texture_cache_.end()) allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, existing_it->second.gpu_bytes);
+        texture_cache_[texture_id] = CachedDX12Texture{std::move(tex), srv_slot, payload_bytes, width, height, mip_cnt, fmt, false};
+        allocated_gpu_bytes_ += payload_bytes;
         return true;
     }
 
@@ -1531,7 +1676,10 @@ public:
         queue_->ExecuteCommandLists(1, lists);
         WaitForGpu();
 
-        uint32_t srv_slot = next_srv_index_++;
+        uint32_t srv_slot = UINT_MAX;
+        auto existing_it = texture_cache_.find(texture_id);
+        if (existing_it != texture_cache_.end()) srv_slot = existing_it->second.srv_index;
+        else srv_slot = next_srv_index_++;
         D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
         srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvd.Format = dxgi_fmt;
@@ -1543,12 +1691,12 @@ public:
 
         uint64_t payload_bytes = 0;
         for (const auto& ml : mips) payload_bytes += static_cast<uint64_t>(ml.data.size());
-        auto it = texture_cache_.find(texture_id);
-        if (it != texture_cache_.end()) allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, it->second.gpu_bytes);
+        if (existing_it != texture_cache_.end()) allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, existing_it->second.gpu_bytes);
         const bool is_srgb = (dxgi_fmt == DXGI_FORMAT_BC1_UNORM_SRGB || dxgi_fmt == DXGI_FORMAT_BC2_UNORM_SRGB ||
                               dxgi_fmt == DXGI_FORMAT_BC3_UNORM_SRGB || dxgi_fmt == DXGI_FORMAT_BC7_UNORM_SRGB ||
                               dxgi_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-        texture_cache_[texture_id] = CachedDX12Texture{std::move(tex), srv_slot, payload_bytes, width, height, is_srgb};
+        texture_cache_[texture_id] = CachedDX12Texture{std::move(tex), srv_slot, payload_bytes, width, height,
+                                                       static_cast<uint32_t>(mips.size()), dxgi_fmt, is_srgb};
         allocated_gpu_bytes_ += payload_bytes;
         return true;
     }
@@ -1559,6 +1707,113 @@ public:
             allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, it->second.gpu_bytes);
             texture_cache_.erase(it);
         }
+    }
+
+    uint32_t GetTextureResidentMipCount(const Uuid7& texture_id) const override {
+        auto it = texture_cache_.find(texture_id);
+        return (it != texture_cache_.end()) ? it->second.mip_levels : 0u;
+    }
+
+    bool TrimTextureTopMips(const Uuid7& texture_id, uint32_t drop_mip_levels,
+                            uint64_t* out_new_gpu_bytes = nullptr) override {
+        if (!initialized_ || !device_ || !cmd_alloc_ || !cmd_list_ || !queue_ || !srv_heap_ ||
+            !texture_id.IsValid() || drop_mip_levels == 0u) return false;
+        auto it = texture_cache_.find(texture_id);
+        if (it == texture_cache_.end() || !it->second.tex || it->second.mip_levels <= 1u) return false;
+        auto& entry = it->second;
+
+        const bool is_bc = (entry.format == DXGI_FORMAT_BC1_UNORM || entry.format == DXGI_FORMAT_BC1_UNORM_SRGB ||
+                            entry.format == DXGI_FORMAT_BC3_UNORM || entry.format == DXGI_FORMAT_BC3_UNORM_SRGB ||
+                            entry.format == DXGI_FORMAT_BC4_UNORM || entry.format == DXGI_FORMAT_BC5_UNORM ||
+                            entry.format == DXGI_FORMAT_BC7_UNORM || entry.format == DXGI_FORMAT_BC7_UNORM_SRGB);
+        const size_t block_bytes = (entry.format == DXGI_FORMAT_BC1_UNORM || entry.format == DXGI_FORMAT_BC1_UNORM_SRGB ||
+                                    entry.format == DXGI_FORMAT_BC4_UNORM) ? 8u : 16u;
+
+        uint32_t clamped_drop = 0u;
+        const uint32_t max_cand = std::min<uint32_t>(drop_mip_levels, entry.mip_levels - 1u);
+        for (uint32_t d = 1u; d <= max_cand; ++d) {
+            const int nw = std::max(1, entry.w >> static_cast<int>(d));
+            const int nh = std::max(1, entry.h >> static_cast<int>(d));
+            if (nw < 16 && nh < 16) break;
+            if (is_bc && ((nw % 4) != 0 || (nh % 4) != 0)) continue;
+            clamped_drop = d;
+        }
+        if (clamped_drop == 0u) return false;
+
+        const int new_w = std::max(1, entry.w >> static_cast<int>(clamped_drop));
+        const int new_h = std::max(1, entry.h >> static_cast<int>(clamped_drop));
+        const uint32_t new_mips = entry.mip_levels - clamped_drop;
+
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        D3D12_RESOURCE_DESC tdesc{};
+        tdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tdesc.Width = static_cast<UINT64>(new_w);
+        tdesc.Height = static_cast<UINT>(new_h);
+        tdesc.DepthOrArraySize = 1;
+        tdesc.MipLevels = static_cast<UINT16>(new_mips);
+        tdesc.Format = entry.format;
+        tdesc.SampleDesc.Count = 1;
+
+        ComPtr<ID3D12Resource> new_tex;
+        if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &tdesc,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&new_tex)))) {
+            return false;
+        }
+
+        cmd_alloc_->Reset();
+        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+        auto oldToSrc = MakeTransition(entry.tex.Get(),
+                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                       D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd_list_->ResourceBarrier(1, &oldToSrc);
+        for (uint32_t m = 0u; m < new_mips; ++m) {
+            D3D12_TEXTURE_COPY_LOCATION src{entry.tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            src.SubresourceIndex = clamped_drop + m;
+            D3D12_TEXTURE_COPY_LOCATION dst{new_tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            dst.SubresourceIndex = m;
+            cmd_list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
+        auto newToSrv = MakeTransition(new_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmd_list_->ResourceBarrier(1, &newToSrv);
+        cmd_list_->Close();
+        ID3D12CommandList* lists[] = {cmd_list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+
+        // Recreate bindless SRV at the EXACT SAME srv_index so existing draws/tables require zero rebuild
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvd.Format = entry.format;
+        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MipLevels = new_mips;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu_h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+        cpu_h.ptr += static_cast<SIZE_T>(entry.srv_index) * srv_step_;
+        device_->CreateShaderResourceView(new_tex.Get(), &srvd, cpu_h);
+
+        uint64_t new_bytes = 0u;
+        for (uint32_t m = 0u; m < new_mips; ++m) {
+            const uint64_t mw = static_cast<uint64_t>(std::max(1, new_w >> static_cast<int>(m)));
+            const uint64_t mh = static_cast<uint64_t>(std::max(1, new_h >> static_cast<int>(m)));
+            if (is_bc) {
+                new_bytes += ((mw + 3u) / 4u) * ((mh + 3u) / 4u) * block_bytes;
+            } else {
+                new_bytes += mw * mh * 4u;
+            }
+        }
+        allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, entry.gpu_bytes);
+        entry.tex = std::move(new_tex);
+        entry.w = new_w;
+        entry.h = new_h;
+        entry.mip_levels = new_mips;
+        entry.gpu_bytes = new_bytes;
+        allocated_gpu_bytes_ += new_bytes;
+        if (out_new_gpu_bytes) *out_new_gpu_bytes = new_bytes;
+        return true;
+    }
+
+    bool SupportsAsyncCompute() const override {
+        return initialized_ && async_compute_queue_ != nullptr && async_compute_fence_ != nullptr;
     }
 
     // ---- Meshes & Skinned Assets ----
@@ -2327,12 +2582,27 @@ public:
             }
         }
 
-        // Update persistent Wave 7/8 VisBuf buffers (Issue #23 & #21) — ZERO per-frame allocations on steady state
+        // Update persistent Wave 7/8 + Phase 4A VisBuf buffers (zero per-frame allocs steady-state, 1024+ SM6.6 bindless, LRU compaction)
         uint32_t vb_cand_meshlets = 0, vb_draw_count = 0, vb_transient_allocs = 0;
+        uint32_t vb_bindless_tex_count = 0;
         const bool use_visbuf_indirect = (visbuf_build_tasks_pso_ && visbuf_dispatch_cmd_sig_);
         const bool use_visbuf_sm66 = (visbuf_sm66_supported_ && visbuf_sm66_enabled_ &&
                                       visbuf_sw_raster_sm66_pso_ && visbuf_shade_sm66_pso_);
         if (run_visbuf) {
+            // Safe LRU pool reset-compaction when persistent pool nears capacity (after WaitForGpu -> zero in-flight hazards)
+            constexpr uint32_t kDx12VbMaxVerts    = 4u * 1024u * 1024u;
+            constexpr uint32_t kDx12VbMaxMeshlets = 512u * 1024u;
+            if (vb_pool_verts_count_ > kDx12VbMaxVerts || vb_pool_meshlets_count_ > kDx12VbMaxMeshlets) {
+                WaitForGpu();
+                vb_mesh_pool_allocs_.clear();
+                vb_pool_verts_.Reset(); vb_pool_verts_cap_ = 0; vb_pool_verts_count_ = 0;
+                vb_pool_meshlets_.Reset(); vb_pool_meshlets_cap_ = 0; vb_pool_meshlets_count_ = 0;
+                vb_pool_mverts_.Reset(); vb_pool_mverts_cap_ = 0; vb_pool_mverts_count_ = 0;
+                vb_pool_mtris_.Reset(); vb_pool_mtris_cap_ = 0; vb_pool_mtris_count_ = 0;
+                vb_pool_compactions_++;
+            }
+
+            std::unordered_set<uint32_t> vb_unique_srvs;
             vb_draw_list_scratch_.clear();
             for (const auto& d : draws) {
                 auto mit = meshlet_cache_.find(d.mesh_id);
@@ -2341,26 +2611,70 @@ public:
                 VisBufPoolAlloc alloc{};
                 if (!EnsureVisBufMeshInPool(d.mesh_id, cm, alloc, vb_transient_allocs)) continue;
 
+                uint32_t alb_srv = 0u, norm_srv = 0u, mra_srv = 0u;
+                uint32_t packed_meta = (std::max(1u, std::min(cm.cpu.lod_count, 255u)) << 8u);
+                if (use_visbuf_sm66) {
+                    if (d.texture_id.IsValid()) {
+                        auto tit = texture_cache_.find(d.texture_id);
+                        if (tit != texture_cache_.end()) {
+                            alb_srv = tit->second.srv_index;
+                            if (alb_srv > 0u) vb_unique_srvs.insert(alb_srv);
+                            if (tit->second.is_hw_srgb) packed_meta |= 1u;
+                        }
+                    }
+                    if (d.normal_texture_id.IsValid()) {
+                        auto nit = texture_cache_.find(d.normal_texture_id);
+                        if (nit != texture_cache_.end()) {
+                            norm_srv = nit->second.srv_index;
+                            if (norm_srv > 0u) vb_unique_srvs.insert(norm_srv);
+                        }
+                    }
+                    if (d.roughness_texture_id.IsValid()) {
+                        auto rit = texture_cache_.find(d.roughness_texture_id);
+                        if (rit != texture_cache_.end()) {
+                            mra_srv = rit->second.srv_index;
+                            if (mra_srv > 0u) {
+                                vb_unique_srvs.insert(mra_srv);
+                                const float mf = d.uniforms.material_flags[1];
+                                uint32_t rmode = 1u;
+                                if (mf > 4.5f) rmode = 5u;
+                                else if (mf > 3.5f) rmode = 4u;
+                                else if (mf > 2.5f) rmode = 3u;
+                                else if (mf > 1.5f) rmode = 2u;
+                                packed_meta |= (rmode << 1u);
+                            }
+                        }
+                    }
+                }
+                uint32_t feat_mask = 1u;
+                if (alb_srv > 0u) feat_mask |= (1u << 1u);
+                if (norm_srv > 0u) feat_mask |= (1u << 2u);
+                if (d.uniforms.extra_params[2] > 0.001f) feat_mask |= (1u << 3u);
+                if (d.uniforms.material_params[1] > 0.05f || mra_srv > 0u || d.uniforms.material_params[2] > 0.05f) feat_mask |= (1u << 4u);
+
                 VisBufDrawDescData dd{};
                 dd.model = d.uniforms.model;
                 std::memcpy(dd.base_color, d.uniforms.base_color, sizeof(dd.base_color));
                 dd.mat_params[0] = d.uniforms.material_params[1]; // metallic
                 dd.mat_params[1] = d.uniforms.material_params[0]; // roughness
-                dd.mat_params[2] = d.uniforms.material_params[2]; // wet
+                dd.mat_params[2] = d.uniforms.extra_params[2];    // emissive strength
                 dd.mat_params[3] = d.uniforms.material_flags[2];
                 dd.mesh_offsets[0] = alloc.vert_off;
                 dd.mesh_offsets[1] = alloc.meshlet_off;
                 dd.mesh_offsets[2] = alloc.mvert_off;
                 dd.mesh_offsets[3] = alloc.mtri_off;
-                dd.tex_indices[0] = 0u; // keeps SM 6.6 bindless path visually identical to SM 6.5 unless explicitly bound
-                dd.tex_indices[3] = static_cast<uint32_t>(vb_draw_list_scratch_.size() & 31u);
+                dd.tex_indices[0] = alb_srv;
+                dd.tex_indices[1] = norm_srv;
+                dd.tex_indices[2] = mra_srv;
+                dd.tex_indices[3] = feat_mask;
                 dd.meshlet_range[0] = alloc.meshlet_count;
                 dd.meshlet_range[1] = vb_cand_meshlets;
                 dd.meshlet_range[2] = static_cast<uint32_t>(vb_draw_list_scratch_.size());
-                dd.meshlet_range[3] = 0u;
+                dd.meshlet_range[3] = packed_meta;
                 vb_cand_meshlets += alloc.meshlet_count;
                 vb_draw_list_scratch_.push_back(dd);
             }
+            vb_bindless_tex_count = static_cast<uint32_t>(vb_unique_srvs.size());
             if (vb_cand_meshlets > 0u && use_visbuf_indirect) {
                 vb_draw_count = static_cast<uint32_t>(vb_draw_list_scratch_.size());
                 if (!EnsureVisBufFrameBuffers(vb_draw_count, vb_cand_meshlets, vb_transient_allocs)) {
@@ -2368,6 +2682,15 @@ public:
                 } else {
                     std::memcpy(vb_draws_mapped_, vb_draw_list_scratch_.data(),
                                 static_cast<size_t>(vb_draw_count) * sizeof(VisBufDrawDescData));
+                    float vb_cluster_err_px = 1.0f;
+                    if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioVisBuf.ClusterErrorPx"))) {
+                        vb_cluster_err_px = std::clamp(cv->GetFloat(), 0.0f, 32.0f);
+                    }
+                    const float vp_col1_len = std::sqrt(frame.view_proj.m[1] * frame.view_proj.m[1] +
+                                                        frame.view_proj.m[5] * frame.view_proj.m[5] +
+                                                        frame.view_proj.m[9] * frame.view_proj.m[9]);
+                    const float vb_proj_y_scale = std::max(vp_col1_len * 0.5f * static_cast<float>(height_), 1.0f);
+
                     VisBufCBData vcb{};
                     vcb.dims_counts[0] = static_cast<uint32_t>(width_);
                     vcb.dims_counts[1] = static_cast<uint32_t>(height_);
@@ -2377,7 +2700,10 @@ public:
                     vcb.tile_flags[1] = (static_cast<uint32_t>(height_) + 15u) / 16u;
                     const uint32_t vb_aaa_flags = static_cast<uint32_t>(frame.jitter_params[3]);
                     vcb.tile_flags[3] = (visbuf_depth_resolve_ ? 1u : 0u) |
-                                        (((vb_aaa_flags & kRhiAaaFlagSpecularAA) != 0u) ? 2u : 0u);
+                                        (((vb_aaa_flags & kRhiAaaFlagSpecularAA) != 0u) ? 2u : 0u) |
+                                        (visbuf_tile_classify_ ? 4u : 0u) |
+                                        (sky_aerial_lut_valid_ ? 8u : 0u) |
+                                        (surface_cache_enabled_ ? 16u : 0u);
                     std::memcpy(vcb.cam_pos, frame.camera_pos, 12); vcb.cam_pos[3] = frame.sun_dir[3];
                     std::memcpy(vcb.sun_dir, frame.sun_dir, 12); vcb.sun_dir[3] = frame.sun_color[3];
                     std::memcpy(vcb.sun_col, frame.sun_color, 16);
@@ -2410,6 +2736,10 @@ public:
                     vcb.proj_depth_params[2] = frame.jitter_params[0];
                     vcb.proj_depth_params[3] = frame.jitter_params[1];
                     std::memcpy(vcb.eye_clip, frame.curr_eye_clip, 16);
+                    vcb.lod_params[0] = vb_proj_y_scale;
+                    vcb.lod_params[1] = vb_cluster_err_px;
+                    vcb.lod_params[2] = 0.0f;
+                    vcb.lod_params[3] = 0.0f;
                     std::memcpy(vb_cb_mapped_, &vcb, sizeof(vcb));
                 }
             }
@@ -3466,34 +3796,72 @@ public:
             void* p = nullptr;
             if (SUCCEEDED(cluster_info_cb_->Map(0, nullptr, &p)) && p) { std::memcpy(p, &ci, sizeof(ci)); cluster_info_cb_->Unmap(0, nullptr); }
         }
-        if (run_clustered) {
-            const int ts_cl = tsBegin("ClusteredLightCull");
-            MeshletCullCBData mcb{};
-            mcb.counts[1] = static_cast<uint32_t>(clustered_lights_.size());
-            void* p = nullptr;
-            if (SUCCEEDED(meshlet_cull_cb_->Map(0, nullptr, &p)) && p) { std::memcpy(p, &mcb, sizeof(mcb)); meshlet_cull_cb_->Unmap(0, nullptr); }
-            D3D12_RESOURCE_BARRIER cToU[2] = {
-                MakeTransition(cluster_grid_buf_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                MakeTransition(cluster_indices_buf_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            };
-            cmd_list_->ResourceBarrier(2, cToU);
-            cmd_list_->SetComputeRootSignature(clustered_cull_rs_.Get());
-            cmd_list_->SetPipelineState(clustered_cull_pso_.Get());
-            cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootConstantBufferView(1, meshlet_cull_cb_->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootShaderResourceView(2, clustered_lights_buf_->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootUnorderedAccessView(3, cluster_grid_buf_->GetGPUVirtualAddress());
-            cmd_list_->SetComputeRootUnorderedAccessView(4, cluster_indices_buf_->GetGPUVirtualAddress());
-            cmd_list_->Dispatch(4u, 3u, 6u);
-            D3D12_RESOURCE_BARRIER cToS[2] = {
-                MakeTransition(cluster_grid_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-                MakeTransition(cluster_indices_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            };
-            cmd_list_->ResourceBarrier(2, cToS);
-            tsEnd(ts_cl);
-            cmd_list_->SetGraphicsRootSignature(gfx_root_sig_.Get());
-            cmd_list_->SetGraphicsRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+        bool enable_dx12_async = true;
+        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.AsyncCompute"))) {
+            enable_dx12_async = (cv->GetInt() != 0);
         }
+        bool dx12_async_submitted = false;
+        bool dx12_direct_clustered_ran = false;
+        uint32_t dx12_async_dispatches = 0u;
+        if (run_clustered) {
+            const bool use_async_cluster = enable_dx12_async && async_compute_queue_ && async_compute_alloc_ &&
+                                           async_compute_cmd_list_ && async_compute_fence_ && async_cluster_cb_;
+            if (use_async_cluster) {
+                MeshletCullCBData mcb{};
+                mcb.counts[1] = static_cast<uint32_t>(clustered_lights_.size());
+                void* p = nullptr;
+                if (SUCCEEDED(async_cluster_cb_->Map(0, nullptr, &p)) && p) {
+                    std::memcpy(p, &mcb, sizeof(mcb));
+                    async_cluster_cb_->Unmap(0, nullptr);
+                }
+                if (SUCCEEDED(async_compute_alloc_->Reset()) &&
+                    SUCCEEDED(async_compute_cmd_list_->Reset(async_compute_alloc_.Get(), nullptr))) {
+                    // Buffers start in COMMON, implicitly promote on COMPUTE queue, and decay back to COMMON at ExecuteCommandLists end.
+                    async_compute_cmd_list_->SetComputeRootSignature(clustered_cull_rs_.Get());
+                    async_compute_cmd_list_->SetPipelineState(clustered_cull_pso_.Get());
+                    async_compute_cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+                    async_compute_cmd_list_->SetComputeRootConstantBufferView(1, async_cluster_cb_->GetGPUVirtualAddress());
+                    async_compute_cmd_list_->SetComputeRootShaderResourceView(2, clustered_lights_buf_->GetGPUVirtualAddress());
+                    async_compute_cmd_list_->SetComputeRootUnorderedAccessView(3, cluster_grid_buf_->GetGPUVirtualAddress());
+                    async_compute_cmd_list_->SetComputeRootUnorderedAccessView(4, cluster_indices_buf_->GetGPUVirtualAddress());
+                    async_compute_cmd_list_->Dispatch(4u, 3u, 6u);
+                    if (SUCCEEDED(async_compute_cmd_list_->Close())) {
+                        ID3D12CommandList* ac_lists[] = {async_compute_cmd_list_.Get()};
+                        async_compute_queue_->ExecuteCommandLists(1, ac_lists);
+                        async_compute_queue_->Signal(async_compute_fence_.Get(), ++async_compute_fence_val_);
+                        dx12_async_submitted = true;
+                        dx12_async_dispatches++;
+                    }
+                }
+            }
+            if (!dx12_async_submitted) {
+                const int ts_cl = tsBegin("ClusteredLightCull");
+                MeshletCullCBData mcb{};
+                mcb.counts[1] = static_cast<uint32_t>(clustered_lights_.size());
+                void* p = nullptr;
+                if (SUCCEEDED(meshlet_cull_cb_->Map(0, nullptr, &p)) && p) { std::memcpy(p, &mcb, sizeof(mcb)); meshlet_cull_cb_->Unmap(0, nullptr); }
+                // Buffers start in COMMON; implicitly promote COMMON -> UNORDERED_ACCESS on first UAV dispatch
+                cmd_list_->SetComputeRootSignature(clustered_cull_rs_.Get());
+                cmd_list_->SetPipelineState(clustered_cull_pso_.Get());
+                cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootConstantBufferView(1, meshlet_cull_cb_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootShaderResourceView(2, clustered_lights_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(3, cluster_grid_buf_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootUnorderedAccessView(4, cluster_indices_buf_->GetGPUVirtualAddress());
+                cmd_list_->Dispatch(4u, 3u, 6u);
+                D3D12_RESOURCE_BARRIER cToS[2] = {
+                    MakeTransition(cluster_grid_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    MakeTransition(cluster_indices_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                };
+                cmd_list_->ResourceBarrier(2, cToS);
+                dx12_direct_clustered_ran = true;
+                tsEnd(ts_cl);
+                cmd_list_->SetGraphicsRootSignature(gfx_root_sig_.Get());
+                cmd_list_->SetGraphicsRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+            }
+        }
+        last_indirect_stats_.async_compute_active = dx12_async_submitted;
+        last_indirect_stats_.async_compute_dispatches = dx12_async_dispatches;
 
         // Update SubstrateWpoCB wind amplitude (0.0 for static parity unless r.Foliage.Wind=1)
         if (substrate_wpo_cb_) {
@@ -5053,7 +5421,7 @@ public:
                 MakeTransition(vb_indirect_args_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)
             };
             cmd_list_->ResourceBarrier(2, reset_pre);
-            cmd_list_->CopyBufferRegion(visbuf_stats_buf_.Get(), 0, vb_zero_stats_buf_.Get(), 0, 16u);
+            cmd_list_->CopyBufferRegion(visbuf_stats_buf_.Get(), 0, vb_zero_stats_buf_.Get(), 0, 32u);
             cmd_list_->CopyBufferRegion(vb_indirect_args_buf_.Get(), 0, vb_init_indirect_buf_.Get(), 0, 16u);
             D3D12_RESOURCE_BARRIER reset_post[2] = {
                 MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -5069,7 +5437,7 @@ public:
             cmd_list_->SetComputeRootUnorderedAccessView(2, visbuf_sw_vis_->GetGPUVirtualAddress());
             cmd_list_->Dispatch((static_cast<UINT>(width_) + 15u) / 16u, (static_cast<UINT>(height_) + 15u) / 16u, 1);
 
-            // GPU Meshlet Task Generation & Frustum Culling
+            // GPU Meshlet Task Generation, Cluster LOD Error Selection & Frustum Culling
             cmd_list_->SetComputeRootSignature(visbuf_build_tasks_rs_.Get());
             cmd_list_->SetPipelineState(visbuf_build_tasks_pso_.Get());
             cmd_list_->SetComputeRootConstantBufferView(0, vb_cb_buf_->GetGPUVirtualAddress());
@@ -5077,6 +5445,7 @@ public:
             cmd_list_->SetComputeRootShaderResourceView(2, vb_pool_meshlets_->GetGPUVirtualAddress());
             cmd_list_->SetComputeRootUnorderedAccessView(3, vb_tasks_buf_->GetGPUVirtualAddress());
             cmd_list_->SetComputeRootUnorderedAccessView(4, vb_indirect_args_buf_->GetGPUVirtualAddress());
+            cmd_list_->SetComputeRootUnorderedAccessView(5, visbuf_stats_buf_->GetGPUVirtualAddress());
             cmd_list_->Dispatch((vb_cand_meshlets + 63u) / 64u, 1, 1);
 
             D3D12_RESOURCE_BARRIER pre_raster[4] = {
@@ -5128,7 +5497,7 @@ public:
                 cmd_list_->ResourceBarrier(1, &ub3);
             }
 
-            // Deferred Uber Shade (SM 6.6 ResourceDescriptorHeap or SM 6.5 fallback)
+            // Deferred Uber Shade (SM 6.6 ResourceDescriptorHeap 1024+ bindless or SM 6.5 fallback)
             if (use_visbuf_sm66) {
                 cmd_list_->SetComputeRootSignature(visbuf_shade_sm66_rs_.Get());
                 cmd_list_->SetPipelineState(visbuf_shade_sm66_pso_.Get());
@@ -5136,6 +5505,7 @@ public:
                 cmd_list_->SetComputeRootUnorderedAccessView(1, visbuf_sw_vis_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootUnorderedAccessView(2, visbuf_stats_buf_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootDescriptorTable(3, srvGpuHandle(hdr_uav_index_));
+                cmd_list_->SetComputeRootUnorderedAccessView(4, visbuf_tiles_->GetGPUVirtualAddress());
             } else {
                 cmd_list_->SetComputeRootSignature(visbuf_shade_rs_.Get());
                 cmd_list_->SetPipelineState(visbuf_shade_pso_.Get());
@@ -5148,10 +5518,11 @@ public:
                 cmd_list_->SetComputeRootUnorderedAccessView(6, visbuf_sw_vis_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootUnorderedAccessView(7, visbuf_stats_buf_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootDescriptorTable(8, srvGpuHandle(hdr_uav_index_));
+                cmd_list_->SetComputeRootUnorderedAccessView(9, visbuf_tiles_->GetGPUVirtualAddress());
             }
             cmd_list_->Dispatch((static_cast<UINT>(width_) + 15u) / 16u, (static_cast<UINT>(height_) + 15u) / 16u, 1);
 
-            // Double-buffered async readback of stats (16B) + indirect counts (16B)
+            // Double-buffered async readback of stats (32B) + indirect counts (16B)
             const uint32_t rb_slot = visbuf_stats_ring_idx_ & 1u;
             D3D12_RESOURCE_BARRIER copy_pre[2] = {
                 MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -5159,8 +5530,8 @@ public:
             };
             cmd_list_->ResourceBarrier(2, copy_pre);
             if (visbuf_stats_rb_[rb_slot]) {
-                cmd_list_->CopyBufferRegion(visbuf_stats_rb_[rb_slot].Get(), 0u, visbuf_stats_buf_.Get(), 0u, 16u);
-                cmd_list_->CopyBufferRegion(visbuf_stats_rb_[rb_slot].Get(), 16u, vb_indirect_args_buf_.Get(), 0u, 16u);
+                cmd_list_->CopyBufferRegion(visbuf_stats_rb_[rb_slot].Get(), 0u, visbuf_stats_buf_.Get(), 0u, 32u);
+                cmd_list_->CopyBufferRegion(visbuf_stats_rb_[rb_slot].Get(), 32u, vb_indirect_args_buf_.Get(), 0u, 16u);
             }
             D3D12_RESOURCE_BARRIER copy_post[4] = {
                 MakeTransition(visbuf_stats_buf_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -5218,12 +5589,24 @@ public:
             }
         }
 
+        if (dx12_direct_clustered_ran && cluster_grid_buf_ && cluster_indices_buf_) {
+            // Return explicitly-transitioned clustered buffers to COMMON so async compute queue sees COMMON on subsequent frames
+            D3D12_RESOURCE_BARRIER cToCommon[2] = {
+                MakeTransition(cluster_grid_buf_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                MakeTransition(cluster_indices_buf_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+            };
+            cmd_list_->ResourceBarrier(2, cToCommon);
+        }
+
         if (ts_query_heap_ && ts_readback_buf_) {
             cmd_list_->EndQuery(ts_query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
             cmd_list_->ResolveQueryData(ts_query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, next_ts_slot, ts_readback_buf_.Get(), 0);
         }
 
         cmd_list_->Close();
+        if (dx12_async_submitted && async_compute_fence_) {
+            queue_->Wait(async_compute_fence_.Get(), async_compute_fence_val_);
+        }
         ID3D12CommandList* lists[] = {cmd_list_.Get()};
         queue_->ExecuteCommandLists(1, lists);
         if (swapchain_) swapchain_->Present(0, 0);
@@ -5319,10 +5702,16 @@ public:
                 last_visbuf_stats_.sw_tris_rasterized = sp[0];
                 last_visbuf_stats_.visbuf_pixels_shaded = sp[1];
                 last_visbuf_stats_.tiles_classified = sp[2];
+                last_visbuf_stats_.binned_tile_count = sp[2];
                 last_visbuf_stats_.material_buckets_active = static_cast<uint32_t>(std::popcount(sp[3]));
-                last_visbuf_stats_.meshlets_sw = sp[4]; // visible indirect task count
-                last_visbuf_stats_.meshlets_hw = sp[4];
-                last_visbuf_stats_.tasks_culled = sp[7];
+                last_visbuf_stats_.empty_tile_count = sp[4];
+                last_visbuf_stats_.lod_selected_cluster_count = sp[5];
+                last_visbuf_stats_.meshlets_sw = sp[8]; // visible indirect task count
+                last_visbuf_stats_.meshlets_hw = sp[8];
+                last_visbuf_stats_.tasks_culled = sp[11];
+                last_visbuf_stats_.culled_cluster_count = sp[11];
+                last_visbuf_stats_.bindless_texture_count = vb_bindless_tex_count;
+                last_visbuf_stats_.pool_compactions = vb_pool_compactions_;
                 last_visbuf_stats_.sw_depth_resolved = visbuf_depth_resolve_ ? 1u : 0u;
                 last_visbuf_stats_.persistent_pool_meshes = static_cast<uint32_t>(vb_mesh_pool_allocs_.size());
                 last_visbuf_stats_.transient_allocs_last_frame = vb_transient_allocs;
@@ -5933,10 +6322,10 @@ public:
                 void* p = nullptr;
                 if (SUCCEEDED(stg->Map(0, nullptr, &p)) && p) { std::memcpy(p, clustered_lights_.data(), static_cast<size_t>(bytes)); stg->Unmap(0, nullptr); }
                 cmd_alloc_->Reset(); cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
-                auto toCd = MakeTransition(clustered_lights_buf_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                auto toCd = MakeTransition(clustered_lights_buf_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
                 cmd_list_->ResourceBarrier(1, &toCd);
                 cmd_list_->CopyBufferRegion(clustered_lights_buf_.Get(), 0, stg.Get(), 0, bytes);
-                auto toSr = MakeTransition(clustered_lights_buf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                auto toSr = MakeTransition(clustered_lights_buf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
                 cmd_list_->ResourceBarrier(1, &toSr);
                 cmd_list_->Close();
                 ID3D12CommandList* lists[] = {cmd_list_.Get()};
@@ -8289,22 +8678,24 @@ private:
         if (visbuf_classify_rs_ || SerializeRootSig(rscl, visbuf_classify_rs_)) CreateComputePSO("visbuf_classify_cs", visbuf_classify_rs_.Get(), visbuf_classify_pso_);
 
         D3D12_DESCRIPTOR_RANGE uavRng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 31, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-        D3D12_ROOT_PARAMETER psh[9]{};
+        D3D12_ROOT_PARAMETER psh[10]{};
         psh[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; psh[0].Descriptor = {23, 0};
         for (UINT i = 0; i < 5; ++i) { psh[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; psh[1 + i].Descriptor = {51u + (i == 0 ? 0u : i + 1u), 0}; }
         psh[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh[6].Descriptor = {28, 0};
         psh[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh[7].Descriptor = {30, 0};
         psh[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; psh[8].DescriptorTable = {1, &uavRng};
-        D3D12_ROOT_SIGNATURE_DESC rssh{9, psh, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        psh[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh[9].Descriptor = {29, 0};
+        D3D12_ROOT_SIGNATURE_DESC rssh{10, psh, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
         if (visbuf_shade_rs_ || SerializeRootSig(rssh, visbuf_shade_rs_)) CreateComputePSO("visbuf_shade_cs", visbuf_shade_rs_.Get(), visbuf_shade_pso_);
 
-        D3D12_ROOT_PARAMETER pbt[5]{};
+        D3D12_ROOT_PARAMETER pbt[6]{};
         pbt[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pbt[0].Descriptor = {23, 0};
         pbt[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pbt[1].Descriptor = {51, 0};
         pbt[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pbt[2].Descriptor = {53, 0};
         pbt[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[3].Descriptor = {39, 0};
         pbt[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[4].Descriptor = {40, 0};
-        D3D12_ROOT_SIGNATURE_DESC rsbt{5, pbt, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        pbt[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[5].Descriptor = {30, 0};
+        D3D12_ROOT_SIGNATURE_DESC rsbt{6, pbt, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
         if (visbuf_build_tasks_rs_ || SerializeRootSig(rsbt, visbuf_build_tasks_rs_)) {
             CreateComputePSO("visbuf_build_tasks_cs", visbuf_build_tasks_rs_.Get(), visbuf_build_tasks_pso_);
         }
@@ -8330,17 +8721,19 @@ private:
                               CreateComputePSO("visbuf_sw_raster_sm66_cs", visbuf_raster_sm66_rs_.Get(), visbuf_sw_raster_sm66_pso_, "cs_6_6");
 
             D3D12_STATIC_SAMPLER_DESC ss{};
-            ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            ss.Filter = D3D12_FILTER_ANISOTROPIC;
+            ss.MaxAnisotropy = 16;
             ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
             ss.MaxLOD = D3D12_FLOAT32_MAX;
             ss.ShaderRegister = 0;
             ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            D3D12_ROOT_PARAMETER psh66[4]{};
+            D3D12_ROOT_PARAMETER psh66[5]{};
             psh66[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; psh66[0].Descriptor = {23, 0};
             psh66[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[1].Descriptor = {28, 0};
             psh66[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[2].Descriptor = {30, 0};
             psh66[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; psh66[3].DescriptorTable = {1, &uavRng};
-            D3D12_ROOT_SIGNATURE_DESC rssh66{4, psh66, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+            psh66[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[4].Descriptor = {29, 0};
+            D3D12_ROOT_SIGNATURE_DESC rssh66{5, psh66, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
             const bool ok_s = (visbuf_shade_sm66_rs_ || SerializeRootSig(rssh66, visbuf_shade_sm66_rs_)) &&
                               CreateComputePSO("visbuf_shade_sm66_cs", visbuf_shade_sm66_rs_.Get(), visbuf_shade_sm66_pso_, "cs_6_6");
 
@@ -9872,21 +10265,22 @@ PSOut aux_skin_ps(VSOut i) {
         const uint32_t tiles = ((static_cast<uint32_t>(w) + 15u) / 16u) * ((static_cast<uint32_t>(h) + 15u) / 16u);
         auto sw_rd = MakeBufferDesc(sizeof(uint32_t) * pixels, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         auto tl_rd = MakeBufferDesc(sizeof(uint32_t) * std::max(1u, tiles), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        auto st_rd = MakeBufferDesc(16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        auto strb_rd = MakeBufferDesc(32u); // [0..3]=stats, [4..7]=indirect args+culled
+        auto st_rd = MakeBufferDesc(32u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto ind_rd = MakeBufferDesc(16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto strb_rd = MakeBufferDesc(48u); // [0..7]=stats(32B), [8..11]=indirect args+culled(16B)
         auto up_hp_vb = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
         device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &sw_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&visbuf_sw_depth_));
         device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &sw_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&visbuf_sw_vis_));
         device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &tl_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&visbuf_tiles_));
         device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &st_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&visbuf_stats_buf_));
         if (!vb_indirect_args_buf_) {
-            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &st_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&vb_indirect_args_buf_));
+            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &ind_rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&vb_indirect_args_buf_));
         }
         if (!vb_zero_stats_buf_) {
-            auto zrd = MakeBufferDesc(16u);
+            auto zrd = MakeBufferDesc(32u);
             if (SUCCEEDED(device_->CreateCommittedResource(&up_hp_vb, D3D12_HEAP_FLAG_NONE, &zrd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vb_zero_stats_buf_)))) {
                 void* zp = nullptr;
-                if (SUCCEEDED(vb_zero_stats_buf_->Map(0, nullptr, &zp)) && zp) { std::memset(zp, 0, 16u); vb_zero_stats_buf_->Unmap(0, nullptr); }
+                if (SUCCEEDED(vb_zero_stats_buf_->Map(0, nullptr, &zp)) && zp) { std::memset(zp, 0, 32u); vb_zero_stats_buf_->Unmap(0, nullptr); }
             }
         }
         if (!vb_init_indirect_buf_) {
@@ -9906,7 +10300,7 @@ PSOut aux_skin_ps(VSOut i) {
                     void* mp = nullptr;
                     if (SUCCEEDED(visbuf_stats_rb_[i]->Map(0, nullptr, &mp)) && mp) {
                         visbuf_stats_mapped_[i] = static_cast<uint32_t*>(mp);
-                        std::memset(mp, 0, 32u);
+                        std::memset(mp, 0, 48u);
                     }
                 }
             }
@@ -10873,6 +11267,13 @@ PSOut aux_skin_ps(VSOut i) {
     uint32_t vb_pool_meshlets_cap_ = 0, vb_pool_meshlets_count_ = 0;
     uint32_t vb_pool_mverts_cap_ = 0, vb_pool_mverts_count_ = 0;
     uint32_t vb_pool_mtris_cap_ = 0, vb_pool_mtris_count_ = 0;
+    uint32_t vb_pool_compactions_ = 0u;
+    ComPtr<ID3D12CommandQueue> async_compute_queue_;
+    ComPtr<ID3D12CommandAllocator> async_compute_alloc_;
+    ComPtr<ID3D12GraphicsCommandList> async_compute_cmd_list_;
+    ComPtr<ID3D12Fence> async_compute_fence_;
+    ComPtr<ID3D12Resource> async_cluster_cb_;
+    uint64_t async_compute_fence_val_ = 0u;
     UINT vb_srv_draws_ = UINT_MAX, vb_srv_tasks_ = UINT_MAX, vb_srv_meshlets_ = UINT_MAX;
     UINT vb_srv_mverts_ = UINT_MAX, vb_srv_mtris_ = UINT_MAX, vb_srv_verts_ = UINT_MAX;
     std::unordered_map<Uuid7, VisBufPoolAlloc> vb_mesh_pool_allocs_;

@@ -4354,7 +4354,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, set = 0, binding = 0) readonly buffer VkVbDraws    { VkVisBufDrawDesc draws[]; };
 layout(std430, set = 0, binding = 1) readonly buffer VkVbVisBuf   { uint sw_vis[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer VkVbTiles   { uint tile_masks[]; };
-layout(std430, set = 0, binding = 3) buffer          VkVbStatsBuf { uint vis_stats[]; };
+layout(std430, set = 0, binding = 3) buffer          VkVbStatsBuf { uint vis_stats[]; }; // [0]=sw_tris,[1]=shaded_px,[2]=binned_tiles,[3]=feat_mask,[4]=empty_tiles
 shared uint s_tile_mask;
 
 void main() {
@@ -4367,8 +4367,10 @@ void main() {
         if (vis_id != 0u) {
             uint draw_idx = (vis_id >> 18u) - 1u;
             if (draw_idx < u_vb.dims_counts.w) {
-                uint mclass = draws[draw_idx].tex_indices.w & 31u;
-                atomicOr(s_tile_mask, (1u << mclass));
+                uint feat = draws[draw_idx].tex_indices.w | 1u;
+                if ((u_vb.tile_flags.w & 8u) != 0u)  feat |= (1u << 5u);
+                if ((u_vb.tile_flags.w & 16u) != 0u) feat |= (1u << 6u);
+                atomicOr(s_tile_mask, feat);
             }
         }
     }
@@ -4379,12 +4381,18 @@ void main() {
         if (s_tile_mask != 0u) {
             atomicAdd(vis_stats[2], 1u);
             atomicOr(vis_stats[3], s_tile_mask);
+        } else {
+            atomicAdd(vis_stats[4], 1u);
         }
     }
 }
 #endif
 
 #ifdef OOO_STAGE_LIVE_VISBUF_SHADE_CS
+#extension GL_EXT_nonuniform_qualifier : require
+#ifndef OOO_VK_VISBUF_MAX_TEX
+#define OOO_VK_VISBUF_MAX_TEX 1024
+#endif
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std140, set = 0, binding = 0) uniform VkVbFrameMat { mat4 view_proj; } u_vbf;
 layout(std430, set = 0, binding = 1) readonly buffer VkVbDraws    { VkVisBufDrawDesc draws[]; };
@@ -4395,10 +4403,18 @@ layout(std430, set = 0, binding = 5) readonly buffer VkVbVerts    { VkVisBufVert
 layout(std430, set = 0, binding = 6) readonly buffer VkVbVisBuf   { uint sw_vis[]; };
 layout(std430, set = 0, binding = 7) buffer          VkVbStatsBuf { uint vis_stats[]; };
 layout(rgba16f, set = 0, binding = 8) uniform writeonly image2D u_hdr_out;
+layout(std430, set = 0, binding = 9) readonly buffer VkVbTiles    { uint tile_masks[]; };
+layout(set = 0, binding = 10) uniform sampler u_vb_samp;
+layout(set = 0, binding = 11) uniform texture2D u_vb_textures[OOO_VK_VISBUF_MAX_TEX];
 
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= u_vb.dims_counts.x || gid.y >= u_vb.dims_counts.y) return;
+    if ((u_vb.tile_flags.w & 1u) != 0u) {
+        uint tx = min(gid.x >> 4u, max(u_vb.tile_flags.x, 1u) - 1u);
+        uint ty = min(gid.y >> 4u, max(u_vb.tile_flags.y, 1u) - 1u);
+        if (tile_masks[ty * u_vb.tile_flags.x + tx] == 0u) return;
+    }
     uint pix = gid.y * u_vb.dims_counts.x + gid.x;
     uint vis_id = sw_vis[pix];
     if (vis_id == 0u) return;
@@ -4437,46 +4453,88 @@ void main() {
     vec2 p = vec2(float(gid.x) + 0.5, float(gid.y) + 0.5);
     float area = VkVisEdgeFn(s0, s1, s2);
     vec3 bary = vec3(0.3333);
+    vec3 dbary_dx = vec3(0.0);
+    vec3 dbary_dy = vec3(0.0);
     if (abs(area) > 1e-5) {
         float inv_a = 1.0 / area;
-        float b0 = clamp(VkVisEdgeFn(s1, s2, p) * inv_a, 0.0, 1.0);
-        float b1 = clamp(VkVisEdgeFn(s2, s0, p) * inv_a, 0.0, 1.0);
-        float b2 = clamp(VkVisEdgeFn(s0, s1, p) * inv_a, 0.0, 1.0);
-        float iw0 = b0 / max(c0.w, 1e-4);
-        float iw1 = b1 / max(c1.w, 1e-4);
-        float iw2 = b2 / max(c2.w, 1e-4);
-        bary = vec3(iw0, iw1, iw2) / max(iw0 + iw1 + iw2, 1e-6);
+        float rw0 = 1.0 / max(c0.w, 1e-4);
+        float rw1 = 1.0 / max(c1.w, 1e-4);
+        float rw2 = 1.0 / max(c2.w, 1e-4);
+        float iw0 = clamp(VkVisEdgeFn(s1, s2, p) * inv_a, 0.0, 1.0) * rw0;
+        float iw1 = clamp(VkVisEdgeFn(s2, s0, p) * inv_a, 0.0, 1.0) * rw1;
+        float iw2 = clamp(VkVisEdgeFn(s0, s1, p) * inv_a, 0.0, 1.0) * rw2;
+        float inv_ws = 1.0 / max(iw0 + iw1 + iw2, 1e-6);
+        bary = vec3(iw0, iw1, iw2) * inv_ws;
+        vec3 db_dx_s = vec3(s2.y - s1.y, s0.y - s2.y, s1.y - s0.y) * inv_a;
+        vec3 db_dy_s = vec3(s1.x - s2.x, s2.x - s0.x, s0.x - s1.x) * inv_a;
+        vec3 diw_dx = vec3(db_dx_s.x * rw0, db_dx_s.y * rw1, db_dx_s.z * rw2);
+        vec3 diw_dy = vec3(db_dy_s.x * rw0, db_dy_s.y * rw1, db_dy_s.z * rw2);
+        dbary_dx = (diw_dx - bary * (diw_dx.x + diw_dx.y + diw_dx.z)) * inv_ws;
+        dbary_dy = (diw_dy - bary * (diw_dy.x + diw_dy.y + diw_dy.z)) * inv_ws;
     }
 
     vec3 wp = wp0 * bary.x + wp1 * bary.y + wp2 * bary.z;
+    vec3 dwp_dx = wp0 * dbary_dx.x + wp1 * dbary_dx.y + wp2 * dbary_dx.z;
+    vec3 dwp_dy = wp0 * dbary_dy.x + wp1 * dbary_dy.y + wp2 * dbary_dy.z;
+    vec2 uv0 = vec2(gv0.pos_u.w, gv0.norm_v.w);
+    vec2 uv1 = vec2(gv1.pos_u.w, gv1.norm_v.w);
+    vec2 uv2 = vec2(gv2.pos_u.w, gv2.norm_v.w);
+    vec2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+    vec2 duv_dx = uv0 * dbary_dx.x + uv1 * dbary_dx.y + uv2 * dbary_dx.z;
+    vec2 duv_dy = uv0 * dbary_dy.x + uv1 * dbary_dy.y + uv2 * dbary_dy.z;
+
     vec3 ln = normalize(gv0.norm_v.xyz * bary.x + gv1.norm_v.xyz * bary.y + gv2.norm_v.xyz * bary.z + vec3(0.0, 0.0, 1e-5));
-    vec3 wn = normalize((d.model * vec4(ln, 0.0)).xyz + vec3(0.0, 0.0, 1e-5));
-    vec3 dwn_dx = vec3(0.0);
-    vec3 dwn_dy = vec3(0.0);
-    if (abs(area) > 1e-5 && ((u_vb.tile_flags.w & 2u) != 0u)) {
-        float inv_a = 1.0 / area;
-        vec2 px = p + vec2(1.0, 0.0);
-        vec2 py = p + vec2(0.0, 1.0);
-        float ix0 = (VkVisEdgeFn(s1, s2, px) * inv_a) / max(c0.w, 1e-4);
-        float ix1 = (VkVisEdgeFn(s2, s0, px) * inv_a) / max(c1.w, 1e-4);
-        float ix2 = (VkVisEdgeFn(s0, s1, px) * inv_a) / max(c2.w, 1e-4);
-        float sx = ix0 + ix1 + ix2;
-        vec3 bx = (abs(sx) > 1e-6) ? (vec3(ix0, ix1, ix2) / sx) : bary;
-        float iy0 = (VkVisEdgeFn(s1, s2, py) * inv_a) / max(c0.w, 1e-4);
-        float iy1 = (VkVisEdgeFn(s2, s0, py) * inv_a) / max(c1.w, 1e-4);
-        float iy2 = (VkVisEdgeFn(s0, s1, py) * inv_a) / max(c2.w, 1e-4);
-        float sy = iy0 + iy1 + iy2;
-        vec3 by = (abs(sy) > 1e-6) ? (vec3(iy0, iy1, iy2) / sy) : bary;
-        vec3 wnx = normalize((d.model * vec4(normalize(gv0.norm_v.xyz * bx.x + gv1.norm_v.xyz * bx.y + gv2.norm_v.xyz * bx.z + vec3(0.0, 0.0, 1e-5)), 0.0)).xyz + vec3(0.0, 0.0, 1e-5));
-        vec3 wny = normalize((d.model * vec4(normalize(gv0.norm_v.xyz * by.x + gv1.norm_v.xyz * by.y + gv2.norm_v.xyz * by.z + vec3(0.0, 0.0, 1e-5)), 0.0)).xyz + vec3(0.0, 0.0, 1e-5));
-        dwn_dx = wnx - wn;
-        dwn_dy = wny - wn;
+    vec3 wn_raw = (d.model * vec4(ln, 0.0)).xyz + vec3(0.0, 0.0, 1e-5);
+    float wn_len = max(length(wn_raw), 1e-5);
+    vec3 wn = wn_raw / wn_len;
+    vec3 dwn_dx = (d.model * vec4(gv0.norm_v.xyz * dbary_dx.x + gv1.norm_v.xyz * dbary_dx.y + gv2.norm_v.xyz * dbary_dx.z, 0.0)).xyz / wn_len;
+    vec3 dwn_dy = (d.model * vec4(gv0.norm_v.xyz * dbary_dy.x + gv1.norm_v.xyz * dbary_dy.y + gv2.norm_v.xyz * dbary_dy.z, 0.0)).xyz / wn_len;
+    dwn_dx -= wn * dot(dwn_dx, wn);
+    dwn_dy -= wn * dot(dwn_dy, wn);
+
+    uint norm_slot = d.tex_indices.y & 0xFFFFu;
+    if (norm_slot > 0u && norm_slot < uint(OOO_VK_VISBUF_MAX_TEX)) {
+        vec3 raw_n = textureGrad(sampler2D(u_vb_textures[nonuniformEXT(norm_slot)], u_vb_samp), uv, duv_dx, duv_dy).xyz;
+        vec3 map_n = raw_n * 2.0 - 1.0;
+        if (raw_n.z < 0.05) map_n.z = sqrt(clamp(1.0 - dot(map_n.xy, map_n.xy), 0.0, 1.0));
+        map_n.z = max(map_n.z, 0.15);
+        vec3 dp2perp = cross(dwp_dy, wn);
+        vec3 dp1perp = cross(wn, dwp_dx);
+        vec3 T = dp2perp * duv_dx.x + dp1perp * duv_dy.x;
+        vec3 B = dp2perp * duv_dx.y + dp1perp * duv_dy.y;
+        float max_tb = max(dot(T, T), dot(B, B));
+        if (max_tb > 1e-10) {
+            float invmax = inversesqrt(max_tb);
+            wn = normalize(T * (invmax * map_n.x) + B * (invmax * map_n.y) + wn * map_n.z);
+        }
     }
+
+    vec3 tex_albedo = vec3(1.0);
+    uint alb_slot = d.tex_indices.x & 0xFFFFu;
+    bool alb_is_srgb = ((d.tex_indices.x & 0x10000u) != 0u);
+    if (alb_slot > 0u && alb_slot < uint(OOO_VK_VISBUF_MAX_TEX)) {
+        vec3 ts = textureGrad(sampler2D(u_vb_textures[nonuniformEXT(alb_slot)], u_vb_samp), uv, duv_dx, duv_dy).rgb;
+        tex_albedo = alb_is_srgb ? ts : pow(clamp(ts, 0.0, 1.0), vec3(2.2));
+    }
+
     vec3 vc = pow(clamp(gv0.color.rgb * bary.x + gv1.color.rgb * bary.y + gv2.color.rgb * bary.z, 0.0, 1.0), vec3(2.2));
-    vec3 albedo = d.base_color.rgb * vc;
+    vec3 albedo = d.base_color.rgb * tex_albedo * vc;
 
     float metallic = clamp(d.mat_params.x, 0.0, 1.0);
     float rough = clamp(d.mat_params.y, 0.05, 1.0);
+    uint mra_slot = d.tex_indices.z & 0xFFFFu;
+    uint rmode = (d.tex_indices.z >> 16u) & 7u;
+    float mat_ao = 1.0;
+    if (mra_slot > 0u && mra_slot < uint(OOO_VK_VISBUF_MAX_TEX) && rmode > 0u) {
+        vec4 ms = textureGrad(sampler2D(u_vb_textures[nonuniformEXT(mra_slot)], u_vb_samp), uv, duv_dx, duv_dy);
+        if (rmode == 1u) { rough = clamp(ms.g, 0.04, 1.0); }
+        else if (rmode == 2u) { metallic = clamp(ms.r, 0.0, 1.0); rough = clamp(ms.g, 0.04, 1.0); mat_ao = clamp(ms.b, 0.0, 1.0); }
+        else if (rmode == 3u) { mat_ao = clamp(ms.r, 0.0, 1.0); rough = clamp(ms.g, 0.04, 1.0); metallic = clamp(ms.b, 0.0, 1.0); }
+        else if (rmode == 4u) { rough = clamp(ms.r, 0.04, 1.0); metallic = clamp(ms.g, 0.0, 1.0); }
+        else { rough = clamp(ms.g * rough, 0.04, 1.0); metallic = clamp(ms.b * metallic, 0.0, 1.0); }
+    }
+    albedo *= mix(1.0, mat_ao, 0.55);
+
     if ((u_vb.tile_flags.w & 2u) != 0u) {
         float vb_kappa = max(dot(dwn_dx, dwn_dx), dot(dwn_dy, dwn_dy));
         float vb_var = min(0.18, vb_kappa * 0.25);

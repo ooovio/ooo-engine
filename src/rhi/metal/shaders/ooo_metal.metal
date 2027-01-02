@@ -8577,16 +8577,19 @@ kernel void sparse_gi_bilateral_compose_kernel(
 // ============================================================================
 struct GpuVisBufDrawDescMsl {
     float4x4 model;
-    float4   base_color;      // rgb=albedo tint, a=opacity
-    float4   mat_params;      // x=roughness, y=metallic, z=wet, w=actor_pick_id
-    float4   emissive_params; // x=emissive_strength, y=packed_emissive_rgb_bits, z=vcol_mode, w=hw_srgb_flag
-    uint4    mesh_offsets;    // x=vert_offset, y=meshlet_offset, z=meshlet_vert_offset, w=meshlet_tri_offset
-    uint4    tex_indices;     // x=albedo_tex_slot (0=none), y=normal_slot, z=mra_slot, w=material_class_id
-    uint4    meshlet_range;   // x=meshlet_count, y=first_task_base, z=rough_pack_mode (0=none,1=standalone,2=MRA,3=ORM,4=RM,5=glTF), w=pad
+    float4   base_color;          // rgb=albedo tint, a=opacity
+    float4   mat_params;          // x=roughness, y=metallic, z=wet, w=actor_pick_id
+    float4   emissive_params;     // x=emissive_strength, y=packed_emissive_rgb_bits, z=vcol_mode, w=hw_srgb_flag
+    float4   bound_center_radius; // xyz=world bound center, w=world bound radius (<=0 falls back to meshlet sphere)
+    uint4    mesh_offsets;        // x=vert_offset, y=meshlet_offset, z=meshlet_vert_offset, w=meshlet_tri_offset
+    uint4    tex_indices;         // x=albedo_tex_slot (0=none), y=normal_slot, z=mra_slot, w=material_feature_bitmask
+    uint4    meshlet_range;       // x=meshlet_count, y=first_task_base, z=rough_pack_mode (0=none,1=standalone,2=MRA,3=ORM,4=RM,5=glTF), w=lod_count
 };
 
+constant constexpr uint kVisBufMaxBindlessTextures = 1024u;
+
 struct VisBufBindlessTextures {
-    array<texture2d<float>, 32> textures [[id(0)]];
+    array<texture2d<float>, 1024> textures [[id(0)]];
 };
 
 struct GpuVisBufTaskMsl {
@@ -8605,11 +8608,15 @@ struct GpuVisBufParamsMsl {
     uint   cluster_light_count;
     uint   tiles_x;
     uint   tiles_y;
-    uint   flags; // bit0=tile_classify, bit1=resolve_depth, bit2=use_hw_icb
+    uint   flags; // bit0=tile_classify, bit1=resolve_depth, bit2=use_hw_icb, bit3=sky_aerial_active, bit4=surface_cache_active
     uint   max_tasks;
     float  proj_scale;
     float  sw_px_threshold;
     uint   rt_flags;
+    float  cluster_error_px;
+    uint   pad0;
+    uint   pad1;
+    uint   pad2;
 };
 
 struct VisBufHwOut {
@@ -8617,7 +8624,7 @@ struct VisBufHwOut {
     uint   task_id_hi [[flat]];
 };
 
-// Issue #71: GPU-driven VisBuf task builder (frustum cull + SW/HW split + HW ICB encode + SW indirect dispatch)
+// Issue #71 + Phase 4A: GPU-driven VisBuf task builder (watertight cluster LOD error cut + frustum cull + SW/HW split + HW ICB encode + SW indirect dispatch)
 kernel void visbuf_build_tasks_kernel(
     device const GpuFrameConstants*     frame              [[buffer(0)]],
     constant GpuVisBufParamsMsl&        vp                 [[buffer(1)]],
@@ -8628,13 +8635,15 @@ kernel void visbuf_build_tasks_kernel(
     device const GpuVertex*             all_verts          [[buffer(6)]],
     device GpuVisBufTaskMsl*            hw_tasks_out       [[buffer(7)]],
     device GpuVisBufTaskMsl*            sw_tasks_out       [[buffer(8)]],
-    device atomic_uint*                 task_counters      [[buffer(9)]],  // [0]=hw_req, [1]=sw_req, [2]=hw_emitted, [3]=sw_emitted
+    device atomic_uint*                 task_counters      [[buffer(9)]],  // [0]=hw_req, [1]=sw_req, [2]=hw_emit, [3]=sw_emit, [4]=culled_clusters, [5]=lod_selected_clusters
     device atomic_uint*                 sw_dispatch_args   [[buffer(10)]], // MTLDispatchThreadgroupsIndirectArguments
     constant IndirectArgBuf&            hw_icb_arg         [[buffer(11)]],
     uint gid [[thread_position_in_grid]])
 {
     bool is_hw = false;
     bool is_sw = false;
+    bool is_culled = false;
+    bool is_lod_sel = false;
     uint draw_idx = 0u;
     uint local_mid = 0u;
     uint global_mid = 0u;
@@ -8655,8 +8664,7 @@ kernel void visbuf_build_tasks_kernel(
         if (local_mid < d.meshlet_range.x) {
             global_mid = d.mesh_offsets.y + local_mid;
             GpuMeshlet m = all_meshlets[global_mid];
-            if (m.lod_level == 0u && m.triangle_count > 0u) {
-                tri_count = m.triangle_count;
+            if (m.triangle_count > 0u) {
                 float3 wc = (d.model * float4(float3(m.bound_center), 1.0f)).xyz;
                 float sx = length(d.model[0].xyz);
                 float sy = length(d.model[1].xyz);
@@ -8664,31 +8672,53 @@ kernel void visbuf_build_tasks_kernel(
                 float max_s = max(0.001f, max(sx, max(sy, sz)));
                 float wr = max(m.bound_radius * max_s, 1.0f);
 
-                bool in_frustum = true;
-                for (int p = 0; p < 6; ++p) {
-                    if (dot(vp.frustum_planes[p].xyz, wc) + vp.frustum_planes[p].w < -wr) {
-                        in_frustum = false;
-                        break;
-                    }
+                bool lod_selected = true;
+                if (d.meshlet_range.w > 1u) {
+                    float lod_dist = (d.bound_center_radius.w > 0.0f)
+                        ? max(length(d.bound_center_radius.xyz - frame->camera_pos.xyz) - d.bound_center_radius.w, 1.0f)
+                        : max(length(wc - frame->camera_pos.xyz) - wr, 1.0f);
+                    float err_px = (m.lod_error * max_s * vp.proj_scale) / lod_dist;
+                    float parent_px = (m.parent_error >= 1e20f) ? 1e30f : ((m.parent_error * max_s * vp.proj_scale) / lod_dist);
+                    lod_selected = (err_px <= vp.cluster_error_px && parent_px > vp.cluster_error_px);
+                } else {
+                    lod_selected = (m.lod_level == 0u);
                 }
-                if (in_frustum) {
-                    float dist = max(length(wc - frame->camera_pos.xyz), 1.0f);
-                    float screen_diam_px = (wr * 2.0f * vp.proj_scale) / dist;
-                    float avg_tri_px = screen_diam_px / max(1.0f, sqrt(float(tri_count)));
-                    bool small_sw = (avg_tri_px < 10.0f || screen_diam_px < vp.sw_px_threshold) &&
-                                    (dist > wr * 1.4f) && (tri_count <= 128u);
-                    if (small_sw) is_sw = true;
-                    else is_hw = true;
+
+                if (lod_selected) {
+                    is_lod_sel = true;
+                    bool in_frustum = true;
+                    for (int p = 0; p < 6; ++p) {
+                        if (dot(vp.frustum_planes[p].xyz, wc) + vp.frustum_planes[p].w < -wr) {
+                            in_frustum = false;
+                            break;
+                        }
+                    }
+                    if (in_frustum) {
+                        tri_count = m.triangle_count;
+                        float dist = max(length(wc - frame->camera_pos.xyz), 1.0f);
+                        float screen_diam_px = (wr * 2.0f * vp.proj_scale) / dist;
+                        float avg_tri_px = screen_diam_px / max(1.0f, sqrt(float(tri_count)));
+                        bool small_sw = (avg_tri_px < 10.0f || screen_diam_px < vp.sw_px_threshold) &&
+                                        (dist > wr * 1.4f) && (tri_count <= 128u);
+                        if (small_sw) is_sw = true;
+                        else is_hw = true;
+                    } else {
+                        is_culled = true;
+                    }
+                } else {
+                    is_culled = true;
                 }
             }
         }
     }
 
-    // SIMD-ballot compaction for HW and SW task queues (Issue #69)
+    // SIMD-ballot compaction for HW and SW task queues (Issue #69) + Phase 4A cluster LOD/cull stats
     uint hw_lane = simd_prefix_exclusive_sum(is_hw ? 1u : 0u);
     uint hw_simd = simd_sum(is_hw ? 1u : 0u);
     uint sw_lane = simd_prefix_exclusive_sum(is_sw ? 1u : 0u);
     uint sw_simd = simd_sum(is_sw ? 1u : 0u);
+    uint cull_simd = simd_sum(is_culled ? 1u : 0u);
+    uint lod_simd = simd_sum(is_lod_sel ? 1u : 0u);
     uint hw_base = 0u;
     uint sw_base = 0u;
     if (simd_is_first()) {
@@ -8709,6 +8739,12 @@ kernel void visbuf_build_tasks_kernel(
             atomic_fetch_max_explicit(&sw_dispatch_args[0], sw_end, memory_order_relaxed);
             atomic_store_explicit(&sw_dispatch_args[1], 1u, memory_order_relaxed);
             atomic_store_explicit(&sw_dispatch_args[2], 1u, memory_order_relaxed);
+        }
+        if (cull_simd > 0u) {
+            atomic_fetch_add_explicit(&task_counters[4], cull_simd, memory_order_relaxed);
+        }
+        if (lod_simd > 0u) {
+            atomic_fetch_add_explicit(&task_counters[5], lod_simd, memory_order_relaxed);
         }
     }
     hw_base = simd_broadcast_first(hw_base);
@@ -8769,14 +8805,17 @@ fragment uint visbuf_hw_fs(
     return in.task_id_hi | (prim_id & 0x7Fu);
 }
 
-// Issue #59: Single 64-bit packed depth|vis_id buffer (depth_u << 32 | vis_id) eliminates data races
+// Issue #59 + Phase 4A: Single 64-bit packed depth|vis_id buffer + clear resolved_depth_out to 1.0
+// so compacted active-tile shade dispatch skips 100% of empty sky tiles with zero stale depth!
 kernel void visbuf_clear_kernel(
-    constant GpuVisBufParamsMsl& vp [[buffer(0)]],
-    device ulong* sw_vis64_buf      [[buffer(1)]],
+    constant GpuVisBufParamsMsl& vp                   [[buffer(0)]],
+    device ulong* sw_vis64_buf                        [[buffer(1)]],
+    texture2d<float, access::write> resolved_depth_out [[texture(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= vp.width || gid.y >= vp.height) return;
     sw_vis64_buf[gid.y * vp.width + gid.x] = 0xFFFFFFFF00000000UL;
+    resolved_depth_out.write(float4(1.0f, 0.0f, 0.0f, 1.0f), gid);
 }
 
 static inline float VisEdgeFn(float2 a, float2 b, float2 c) {
@@ -8906,7 +8945,9 @@ static inline VisBufDepthWinner ResolveVisBufPixelWinner(uint hw_vis, float hw_d
     return w;
 }
 
-// Issues #60, #69 & #125: depth2d<float, access::read> + exact float32 SW unpack + shared depth-winner + SIMD tile mask
+// Issues #60, #69, #125 + Phase 4A: Per-tile material feature bitmask binning & compact non-empty tile worklist
+// Feature bitmask: bit0=standard_opaque, bit1=albedo_tex, bit2=normal_map, bit3=emissive,
+//                  bit4=metallic/clearcoat, bit5=sky_aerial_lut, bit6=surface_cache_gi
 kernel void visbuf_classify_tiles_kernel(
     constant GpuVisBufParamsMsl& vp             [[buffer(0)]],
     device const GpuVisBufDrawDescMsl* draws    [[buffer(1)]],
@@ -8914,7 +8955,9 @@ kernel void visbuf_classify_tiles_kernel(
     device const GpuVisBufTaskMsl* hw_tasks     [[buffer(3)]],
     device const GpuVisBufTaskMsl* sw_tasks     [[buffer(4)]],
     device uint* tile_class_masks               [[buffer(5)]],
-    device atomic_uint* vis_stats_buf           [[buffer(6)]],
+    device atomic_uint* vis_stats_buf           [[buffer(6)]], // [0]=sw_tris,[1]=shaded_px,[2]=binned_tiles,[3]=global_feat_mask,[4]=empty_tiles
+    device uint* active_tile_list               [[buffer(7)]], // compacted (tx | (ty << 16)) worklist for shade indirect dispatch
+    device atomic_uint* shade_dispatch_args     [[buffer(8)]], // MTLDispatchThreadgroupsIndirectArguments
     texture2d<uint, access::read> hw_vis_tex    [[texture(0)]],
     depth2d<float, access::read> hw_depth_tex   [[texture(1)]],
     uint2 gid  [[thread_position_in_grid]],
@@ -8941,8 +8984,10 @@ kernel void visbuf_classify_tiles_kernel(
             if (task_idx < vp.max_tasks) {
                 uint draw_idx = is_sw ? sw_tasks[task_idx].draw_idx : hw_tasks[task_idx].draw_idx;
                 if (draw_idx < vp.draw_count) {
-                    uint mclass = draws[draw_idx].tex_indices.w & 31u;
-                    lane_mask = (1u << mclass);
+                    uint feat = draws[draw_idx].tex_indices.w | 1u;
+                    if ((vp.flags & 8u) != 0u)  feat |= (1u << 5u); // Sky Aerial Perspective LUT active
+                    if ((vp.flags & 16u) != 0u) feat |= (1u << 6u); // SurfaceCache GI active
+                    lane_mask = feat;
                 }
             }
         }
@@ -8957,14 +9002,20 @@ kernel void visbuf_classify_tiles_kernel(
         uint m = atomic_load_explicit(&tg_mask, memory_order_relaxed);
         tile_class_masks[tgid.y * vp.tiles_x + tgid.x] = m;
         if (m != 0u) {
+            uint slot = atomic_fetch_add_explicit(&shade_dispatch_args[0], 1u, memory_order_relaxed);
+            active_tile_list[slot] = (tgid.x & 0xFFFFu) | ((tgid.y & 0xFFFFu) << 16u);
+            atomic_store_explicit(&shade_dispatch_args[1], 1u, memory_order_relaxed);
+            atomic_store_explicit(&shade_dispatch_args[2], 1u, memory_order_relaxed);
             atomic_fetch_add_explicit(&vis_stats_buf[2], 1u, memory_order_relaxed);
             atomic_fetch_or_explicit(&vis_stats_buf[3], m, memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&vis_stats_buf[4], 1u, memory_order_relaxed);
         }
     }
 }
 
-// Issues #59/#60/#65/#66/#69/#70/#118/#121: Uber-Material VisBuf Shade sharing EvaluateOpaquePbrLighting
-// with Metal graphics PBR (identical GGX multi-scattering, Split-Sum IBL, probes, shadows, and fog; no double scene_tint)
+// Issues #59/#60/#65/#66/#69/#70/#118/#121 + Phase 4A: 1024-slot Bindless Compact-Tile Uber-Material VisBuf Shade
+// sharing EvaluateOpaquePbrLighting with Metal graphics PBR (identical GGX, Specular AA, normal maps, IBL, probes, shadows, aerial LUT)
 kernel void visbuf_shade_kernel(
     constant GpuFrameConstants& frame                 [[buffer(0)]],
     constant GpuVisBufParamsMsl& vp                   [[buffer(1)]],
@@ -8986,6 +9037,7 @@ kernel void visbuf_shade_kernel(
     constant VsmGpuUniforms& vsm_u                    [[buffer(17)]],
     constant PointShadowGpuUniforms& point_shadow_u   [[buffer(18)]],
     constant SurfaceCacheGpuUniforms& surface_cache_u [[buffer(19)]],
+    device const uint* active_tile_list               [[buffer(20)]],
     texture2d<uint, access::read> hw_vis_tex          [[texture(0)]],
     depth2d<float, access::read> hw_depth_tex         [[texture(1)]],
     texture2d<float, access::write> hdr_out           [[texture(2)]],
@@ -9004,18 +9056,28 @@ kernel void visbuf_shade_kernel(
     texture2d<float, access::write> rt_recv_out       [[texture(15)]],
     texture2d<float, access::write> sun_direct_out    [[texture(16)]],
     texture3d<float> sky_aerial_lut                   [[texture(17)]],
-    uint2 gid [[thread_position_in_grid]])
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]])
 {
+    uint2 gid;
+    if ((vp.flags & 1u) != 0u) {
+        uint packed_tile = active_tile_list[tgid.x];
+        uint tx = packed_tile & 0xFFFFu;
+        uint ty = packed_tile >> 16u;
+        gid = uint2(tx * 16u + lid.x, ty * 16u + lid.y);
+    } else {
+        gid = tgid * 16u + lid;
+    }
+
     bool shaded = false;
     bool in_bounds = (gid.x < vp.width && gid.y < vp.height);
 
-    // Issue #66: Wire visbuf_tile_masks_buf_ for empty-tile early-out!
+    // Defensive check in case full-screen dispatch was forced with tile classification masks present
     bool tile_active = true;
     if (in_bounds && ((vp.flags & 1u) != 0u)) {
         uint tx = min(gid.x >> 4u, max(vp.tiles_x, 1u) - 1u);
         uint ty = min(gid.y >> 4u, max(vp.tiles_y, 1u) - 1u);
         if (tile_class_masks[ty * vp.tiles_x + tx] == 0u) {
-            resolved_depth_out.write(float4(1.0f, 0.0f, 0.0f, 1.0f), gid);
             tile_active = false;
         }
     }
@@ -9153,28 +9215,63 @@ kernel void visbuf_shade_kernel(
                         float3 V = to_cam / max(dist_cm, 1e-4f);
                         if (dot(wn, V) < -0.05f) { wn = -wn; dwn_dx = -dwn_dx; dwn_dy = -dwn_dy; }
 
-                        constexpr sampler vb_samp(coord::normalized, address::repeat, filter::linear, mip_filter::linear, max_anisotropy(4));
+                        constexpr sampler vb_samp(coord::normalized, address::repeat, filter::linear, mip_filter::linear, max_anisotropy(16));
+                        const float taa_mip_scale = (((uint(frame.jitter_params.w) & 8u) != 0u) && frame.jitter_params.z > 0.01f) ? 0.70710678f : 1.0f;
+                        const float2 duv_dx_m = duv_dx * taa_mip_scale;
+                        const float2 duv_dy_m = duv_dy * taa_mip_scale;
 
-                        // Analytic tangent-space normal map perturbation (Issue #59) + finite-diff SpecularAA gradient
-                        if (d.tex_indices.y > 0u && d.tex_indices.y < 32u) {
-                            float3 map_n = tex_table.textures[d.tex_indices.y].sample(vb_samp, uv, gradient2d(duv_dx, duv_dy)).xyz * 2.0f - 1.0f;
+                        // Analytic tangent-space normal map perturbation (exact parity with pbr_mrt_fs: BC5 Z reconstruct,
+                        // explicit vertex tangent when packed in normal.w, cotangent TBN fallback, SpecularAA finite-diff)
+                        if (d.tex_indices.y > 0u && d.tex_indices.y < kVisBufMaxBindlessTextures) {
+                            float3 raw_n = tex_table.textures[d.tex_indices.y].sample(vb_samp, uv, gradient2d(duv_dx_m, duv_dy_m)).xyz;
+                            float3 map_n = raw_n * 2.0f - 1.0f;
+                            if (raw_n.z < 0.05f) map_n.z = sqrt(clamp(1.0f - dot(map_n.xy, map_n.xy), 0.0f, 1.0f));
+                            map_n.z = max(map_n.z, 0.15f);
                             if (dot(map_n, map_n) > 1e-4f) {
-                                float3 dp2perp = cross(dwp_dy, wn);
-                                float3 dp1perp = cross(wn, dwp_dx);
-                                float3 T = dp2perp * duv_dx.x + dp1perp * duv_dy.x;
-                                float3 B = dp2perp * duv_dx.y + dp1perp * duv_dy.y;
-                                float max_tb = max(dot(T, T), dot(B, B));
-                                if (max_tb > 1e-10f) {
-                                    float invmax = rsqrt(max_tb);
-                                    float3 Tn = T * invmax;
-                                    float3 Bn = B * invmax;
+                                float3 Tn = float3(0.0f), Bn = float3(0.0f);
+                                bool have_tb = false;
+                                if (gv0.normal.w != 0 && gv1.normal.w != 0 && gv2.normal.w != 0) {
+                                    float4 t0 = UnpackTangentFromNormal(normalize(n0 + float3(0.0f, 0.0f, 1e-5f)), gv0.normal.w);
+                                    float4 t1 = UnpackTangentFromNormal(normalize(n1 + float3(0.0f, 0.0f, 1e-5f)), gv1.normal.w);
+                                    float4 t2 = UnpackTangentFromNormal(normalize(n2 + float3(0.0f, 0.0f, 1e-5f)), gv2.normal.w);
+                                    if (abs(t0.w) > 0.5f) {
+                                        float3 wt = nmat * (t0.xyz * bary.x + t1.xyz * bary.y + t2.xyz * bary.z);
+                                        wt -= wn * dot(wt, wn);
+                                        float tlen = dot(wt, wt);
+                                        if (tlen > 1e-8f) {
+                                            Tn = wt * rsqrt(tlen);
+                                            Bn = cross(wn, Tn) * t0.w;
+                                            have_tb = true;
+                                        }
+                                    }
+                                }
+                                if (!have_tb) {
+                                    float3 dp2perp = cross(dwp_dy, wn);
+                                    float3 dp1perp = cross(wn, dwp_dx);
+                                    float3 T = dp2perp * duv_dx.x + dp1perp * duv_dy.x;
+                                    float3 B = dp2perp * duv_dx.y + dp1perp * duv_dy.y;
+                                    float max_tb = max(dot(T, T), dot(B, B));
+                                    if (max_tb > 1e-10f) {
+                                        float invmax = rsqrt(max_tb);
+                                        Tn = T * invmax;
+                                        Bn = B * invmax;
+                                        have_tb = true;
+                                    }
+                                }
+                                if (have_tb) {
                                     float3 res = Tn * map_n.x + Bn * map_n.y + wn * map_n.z;
                                     float rlen = dot(res, res);
                                     if (rlen > 1e-8f) {
                                         float3 wn_p = res * rsqrt(rlen);
                                         if ((uint(frame.jitter_params.w) & 524288u) != 0u) {
-                                            float3 map_nx = tex_table.textures[d.tex_indices.y].sample(vb_samp, uv + duv_dx, gradient2d(duv_dx, duv_dy)).xyz * 2.0f - 1.0f;
-                                            float3 map_ny = tex_table.textures[d.tex_indices.y].sample(vb_samp, uv + duv_dy, gradient2d(duv_dx, duv_dy)).xyz * 2.0f - 1.0f;
+                                            float3 raw_nx = tex_table.textures[d.tex_indices.y].sample(vb_samp, uv + duv_dx, gradient2d(duv_dx_m, duv_dy_m)).xyz;
+                                            float3 map_nx = raw_nx * 2.0f - 1.0f;
+                                            if (raw_nx.z < 0.05f) map_nx.z = sqrt(clamp(1.0f - dot(map_nx.xy, map_nx.xy), 0.0f, 1.0f));
+                                            map_nx.z = max(map_nx.z, 0.15f);
+                                            float3 raw_ny = tex_table.textures[d.tex_indices.y].sample(vb_samp, uv + duv_dy, gradient2d(duv_dx_m, duv_dy_m)).xyz;
+                                            float3 map_ny = raw_ny * 2.0f - 1.0f;
+                                            if (raw_ny.z < 0.05f) map_ny.z = sqrt(clamp(1.0f - dot(map_ny.xy, map_ny.xy), 0.0f, 1.0f));
+                                            map_ny.z = max(map_ny.z, 0.15f);
                                             float3 wnx = normalize(Tn * map_nx.x + Bn * map_nx.y + wn * map_nx.z);
                                             float3 wny = normalize(Tn * map_ny.x + Bn * map_ny.y + wn * map_ny.z);
                                             dwn_dx += (wnx - wn_p);
@@ -9187,18 +9284,18 @@ kernel void visbuf_shade_kernel(
                         }
 
                         float3 tex_albedo = float3(1.0f);
-                        if (d.tex_indices.x > 0u && d.tex_indices.x < 32u) {
-                            float4 ts = tex_table.textures[d.tex_indices.x].sample(vb_samp, uv, gradient2d(duv_dx, duv_dy));
+                        if (d.tex_indices.x > 0u && d.tex_indices.x < kVisBufMaxBindlessTextures) {
+                            float4 ts = tex_table.textures[d.tex_indices.x].sample(vb_samp, uv, gradient2d(duv_dx_m, duv_dy_m));
                             tex_albedo = (d.emissive_params.w > 0.5f) ? ts.rgb : SRGBToLinear(ts.rgb);
                         }
 
                         // Shared roughness/metallic/AO packing decoder (Issue #118); keeps single explicit-gradient sample
                         float wet = clamp(d.mat_params.z, 0.0f, 1.0f);
-                        bool has_mra_tex = (d.tex_indices.z > 0u && d.tex_indices.z < 32u && d.meshlet_range.z > 0u);
+                        bool has_mra_tex = (d.tex_indices.z > 0u && d.tex_indices.z < kVisBufMaxBindlessTextures && d.meshlet_range.z > 0u);
                         float pack_flag = has_mra_tex ? float(d.meshlet_range.z) : 0.0f;
                         float4 packed_sample = float4(1.0f);
                         if (has_mra_tex) {
-                            packed_sample = tex_table.textures[d.tex_indices.z].sample(vb_samp, uv, gradient2d(duv_dx, duv_dy));
+                            packed_sample = tex_table.textures[d.tex_indices.z].sample(vb_samp, uv, gradient2d(duv_dx_m, duv_dy_m));
                         }
                         DecodedRoughMetal decoded_rm = DecodePackedRoughMetal(
                             packed_sample, pack_flag, d.mat_params.x, d.mat_params.y, wet, false);

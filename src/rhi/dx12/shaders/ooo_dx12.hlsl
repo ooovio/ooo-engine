@@ -5104,14 +5104,14 @@ void sparse_gi_atrous_cs(uint3 gid : SV_DispatchThreadID) {
     g_ss_gi_out_uav[gid.xy] = (wsum > 1e-5) ? float4(sum / wsum, c_gi.a) : c_gi;
 }
 
-// --- 7. Wave 7/8 Uber-Material VioVisBuf (Clear, SW Raster, 16x16 Classify, Shade) ---
+// --- 7. Wave 7/8 + Phase 4A Uber-Material VioVisBuf (Cluster LOD, Clear, SW Raster, 16x16 Feature Binning, 1024+ SM6.6 Bindless Shade) ---
 struct VisBufDrawDescHlsl {
     float4x4 model;
     float4   base_color;
-    float4   mat_params;    // x=metallic, y=roughness, z=wet, w=flags
+    float4   mat_params;    // x=metallic, y=roughness, z=wet/emissive, w=flags
     uint4    mesh_offsets;  // x=vert_off, y=meshlet_off, z=mvert_off, w=mtri_off
-    uint4    tex_indices;   // x=albedo_slot, y=normal_slot, z=mra_slot, w=material_class_id
-    uint4    meshlet_range; // x=local_meshlet_count, y=prefix_meshlet_start, z=draw_idx, w=pad
+    uint4    tex_indices;   // x=albedo_srv, y=normal_srv, z=mra_srv, w=material_feature_bitmask
+    uint4    meshlet_range; // x=local_meshlet_count, y=prefix_meshlet_start, z=draw_idx, w=packed(bit0=srgb, bits1..3=rough_pack, bits8..15=lod_count)
 };
 
 struct VisBufSwTaskHlsl {
@@ -5129,7 +5129,7 @@ struct VisBufVertexHlsl {
 
 cbuffer VisBufCB : register(b23) {
     uint4    g_vb_dims_counts;     // x=w, y=h, z=sw_task_count, w=draw_count
-    uint4    g_vb_tile_flags;      // x=tiles_x, y=tiles_y, z=cluster_light_cnt, w=flags
+    uint4    g_vb_tile_flags;      // x=tiles_x, y=tiles_y, z=cluster_light_cnt, w=flags (bit0=depth_res, bit1=spec_aa, bit2=tile_classify, bit3=sky_aerial, bit4=sc_gi)
     float4   g_vb_cam_pos;         // xyz=cam_pos, w=sun_intensity
     float4   g_vb_sun_dir;         // xyz=sun_dir, w=sky_intensity
     float4   g_vb_sun_col;
@@ -5140,6 +5140,7 @@ cbuffer VisBufCB : register(b23) {
     uint4    g_vb_bindless_indices2; // x=mtris_srv, y=verts_srv, z=max_tasks, w=total_candidate_meshlets
     float4   g_vb_proj_depth_params; // x=curr_sz, y=curr_near_eq, z=jitter_x, w=jitter_y
     float4   g_vb_eye_clip;          // exact curr_eye_clip for arbitrary projections
+    float4   g_vb_lod_params;        // x=proj_y_scale, y=cluster_error_px, z=pad, w=pad
 };
 
 StructuredBuffer<VisBufDrawDescHlsl> g_vb_draws    : register(t51);
@@ -5151,7 +5152,7 @@ StructuredBuffer<VisBufVertexHlsl>   g_vb_verts    : register(t56);
 RWStructuredBuffer<uint>             g_vb_sw_depth : register(u27);
 RWStructuredBuffer<uint>             g_vb_sw_vis   : register(u28);
 RWStructuredBuffer<uint>             g_vb_tiles    : register(u29);
-RWStructuredBuffer<uint>             g_vb_stats    : register(u30); // [0]=sw_tris, [1]=shaded_px, [2]=tiles, [3]=mat_mask
+RWStructuredBuffer<uint>             g_vb_stats    : register(u30); // [0]=sw_tris, [1]=shaded_px, [2]=binned_tiles, [3]=feat_mask, [4]=empty_tiles, [5]=lod_selected
 RWTexture2D<float4>                  g_vb_hdr_out  : register(u31);
 RWStructuredBuffer<VisBufSwTaskHlsl> g_vb_tasks_out     : register(u39);
 RWStructuredBuffer<uint>             g_vb_indirect_args : register(u40); // [0]=groups_x, [1]=1, [2]=1, [3]=culled_count
@@ -5183,12 +5184,31 @@ void visbuf_build_tasks_cs(uint3 gid : SV_DispatchThreadID) {
     uint global_mid = d.mesh_offsets.y + local_mid;
     GpuMeshlet m = g_vb_meshlets[global_mid];
 
-    // Transform bounding sphere into world space and test 6 frustum planes
+    // Transform bounding sphere into world space
     float3 wc = mul(d.model, float4(m.bound_center, 1.0)).xyz;
     float sx = length(float3(d.model[0][0], d.model[1][0], d.model[2][0]));
     float sy = length(float3(d.model[0][1], d.model[1][1], d.model[2][1]));
     float sz = length(float3(d.model[0][2], d.model[1][2], d.model[2][2]));
-    float wr = m.bound_radius * max(sx, max(sy, sz));
+    float max_s = max(0.001, max(sx, max(sy, sz)));
+    float wr = max(m.bound_radius * max_s, 1.0);
+
+    // Phase 4A: Screen-space cluster LOD error selection (r.VioVisBuf.ClusterErrorPx)
+    uint lod_count = (d.meshlet_range.w >> 8u) & 0xFFu;
+    uint ml_lod = m.lod_mat_packed & 0xFFFFu;
+    bool lod_selected = true;
+    if (lod_count > 1u && g_vb_lod_params.x > 0.0) {
+        float lod_dist = max(length(wc - g_vb_cam_pos.xyz) - wr, 1.0);
+        float err_px = (m.lod_error * max_s * g_vb_lod_params.x) / lod_dist;
+        float parent_px = (m.parent_error >= 1e20) ? 1e30 : ((m.parent_error * max_s * g_vb_lod_params.x) / lod_dist);
+        lod_selected = (err_px <= g_vb_lod_params.y && parent_px > g_vb_lod_params.y);
+    } else {
+        lod_selected = (ml_lod == 0u);
+    }
+    if (!lod_selected) {
+        InterlockedAdd(g_vb_indirect_args[3], 1u);
+        return;
+    }
+    InterlockedAdd(g_vb_stats[5], 1u);
 
     [unroll]
     for (int pi = 0; pi < 6; ++pi) {
@@ -5419,8 +5439,10 @@ void visbuf_classify_cs(uint3 gid : SV_DispatchThreadID, uint3 wg : SV_GroupID, 
         if (vis_id != 0u) {
             uint draw_idx = (vis_id >> 18u) - 1u;
             if (draw_idx < g_vb_dims_counts.w) {
-                uint mclass = g_vb_draws[draw_idx].tex_indices.w & 31u;
-                InterlockedOr(s_vb_tile_mask, (1u << mclass));
+                uint feat = g_vb_draws[draw_idx].tex_indices.w | 1u;
+                if ((g_vb_tile_flags.w & 8u) != 0u)  feat |= (1u << 5u);
+                if ((g_vb_tile_flags.w & 16u) != 0u) feat |= (1u << 6u);
+                InterlockedOr(s_vb_tile_mask, feat);
             }
         }
     }
@@ -5430,6 +5452,8 @@ void visbuf_classify_cs(uint3 gid : SV_DispatchThreadID, uint3 wg : SV_GroupID, 
         if (s_vb_tile_mask != 0u) {
             InterlockedAdd(g_vb_stats[2], 1u);
             InterlockedOr(g_vb_stats[3], s_vb_tile_mask);
+        } else {
+            InterlockedAdd(g_vb_stats[4], 1u);
         }
     }
 }
@@ -5442,6 +5466,11 @@ static void VisBufShadeImpl(uint3 gid,
                             StructuredBuffer<VisBufVertexHlsl>   verts_buf,
                             bool use_bindless_albedo) {
     if (gid.x >= g_vb_dims_counts.x || gid.y >= g_vb_dims_counts.y) return;
+    if ((g_vb_tile_flags.w & 4u) != 0u) {
+        uint tx = min(gid.x >> 4u, max(g_vb_tile_flags.x, 1u) - 1u);
+        uint ty = min(gid.y >> 4u, max(g_vb_tile_flags.y, 1u) - 1u);
+        if (g_vb_tiles[ty * g_vb_tile_flags.x + tx] == 0u) return;
+    }
     uint pix = gid.y * g_vb_dims_counts.x + gid.x;
     uint vis_id = g_vb_sw_vis[pix];
     if (vis_id == 0u) return;
@@ -5476,56 +5505,95 @@ static void VisBufShadeImpl(uint3 gid,
     float2 p = float2(gid.xy) + 0.5;
     float area = VisEdgeFn(s0, s1, s2);
     float3 bary = float3(0.3333, 0.3333, 0.3333);
+    float3 dbary_dx = float3(0.0, 0.0, 0.0);
+    float3 dbary_dy = float3(0.0, 0.0, 0.0);
     if (abs(area) > 1e-5) {
         float inv_a = 1.0 / area;
-        float iw0 = saturate(VisEdgeFn(s1, s2, p) * inv_a) / max(c0.w, 1e-4);
-        float iw1 = saturate(VisEdgeFn(s2, s0, p) * inv_a) / max(c1.w, 1e-4);
-        float iw2 = saturate(VisEdgeFn(s0, s1, p) * inv_a) / max(c2.w, 1e-4);
-        bary = float3(iw0, iw1, iw2) / max(iw0 + iw1 + iw2, 1e-6);
+        float rw0 = 1.0 / max(c0.w, 1e-4);
+        float rw1 = 1.0 / max(c1.w, 1e-4);
+        float rw2 = 1.0 / max(c2.w, 1e-4);
+        float iw0 = saturate(VisEdgeFn(s1, s2, p) * inv_a) * rw0;
+        float iw1 = saturate(VisEdgeFn(s2, s0, p) * inv_a) * rw1;
+        float iw2 = saturate(VisEdgeFn(s0, s1, p) * inv_a) * rw2;
+        float inv_ws = 1.0 / max(iw0 + iw1 + iw2, 1e-6);
+        bary = float3(iw0, iw1, iw2) * inv_ws;
+        float3 db_dx_s = float3(s2.y - s1.y, s0.y - s2.y, s1.y - s0.y) * inv_a;
+        float3 db_dy_s = float3(s1.x - s2.x, s2.x - s0.x, s0.x - s1.x) * inv_a;
+        float3 diw_dx = float3(db_dx_s.x * rw0, db_dx_s.y * rw1, db_dx_s.z * rw2);
+        float3 diw_dy = float3(db_dy_s.x * rw0, db_dy_s.y * rw1, db_dy_s.z * rw2);
+        dbary_dx = (diw_dx - bary * (diw_dx.x + diw_dx.y + diw_dx.z)) * inv_ws;
+        dbary_dy = (diw_dy - bary * (diw_dy.x + diw_dy.y + diw_dy.z)) * inv_ws;
     }
 
     float3 rel_p = rel0 * bary.x + rel1 * bary.y + rel2 * bary.z;
+    float3 dwp_dx = rel0 * dbary_dx.x + rel1 * dbary_dx.y + rel2 * dbary_dx.z;
+    float3 dwp_dy = rel0 * dbary_dy.x + rel1 * dbary_dy.y + rel2 * dbary_dy.z;
+    float2 uv0 = float2(gv0.pos_u.w, gv0.norm_v.w);
+    float2 uv1 = float2(gv1.pos_u.w, gv1.norm_v.w);
+    float2 uv2 = float2(gv2.pos_u.w, gv2.norm_v.w);
+    float2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+    float2 duv_dx = uv0 * dbary_dx.x + uv1 * dbary_dx.y + uv2 * dbary_dx.z;
+    float2 duv_dy = uv0 * dbary_dy.x + uv1 * dbary_dy.y + uv2 * dbary_dy.z;
+
     float3 ln = normalize(gv0.norm_v.xyz * bary.x + gv1.norm_v.xyz * bary.y + gv2.norm_v.xyz * bary.z + float3(0, 0, 1e-5));
     float3 wn_raw = mul((float3x3)d.model, ln) + float3(0, 0, 1e-5);
     float wn_len = max(length(wn_raw), 1e-5);
     float3 wn = wn_raw / wn_len;
-    float3 dwn_dx = float3(0.0, 0.0, 0.0);
-    float3 dwn_dy = float3(0.0, 0.0, 0.0);
+    float3 dwn_dx = mul((float3x3)d.model, gv0.norm_v.xyz * dbary_dx.x + gv1.norm_v.xyz * dbary_dx.y + gv2.norm_v.xyz * dbary_dx.z) / wn_len;
+    float3 dwn_dy = mul((float3x3)d.model, gv0.norm_v.xyz * dbary_dy.x + gv1.norm_v.xyz * dbary_dy.y + gv2.norm_v.xyz * dbary_dy.z) / wn_len;
+    dwn_dx -= wn * dot(dwn_dx, wn);
+    dwn_dy -= wn * dot(dwn_dy, wn);
+
     const bool vb_spec_aa = ((g_vb_tile_flags.w & 2u) != 0u);
-    if (abs(area) > 1e-5 && vb_spec_aa) {
-        float inv_a = 1.0 / area;
-        float2 px = p + float2(1.0, 0.0);
-        float2 py = p + float2(0.0, 1.0);
-        float ix0 = (VisEdgeFn(s1, s2, px) * inv_a) / max(c0.w, 1e-4);
-        float ix1 = (VisEdgeFn(s2, s0, px) * inv_a) / max(c1.w, 1e-4);
-        float ix2 = (VisEdgeFn(s0, s1, px) * inv_a) / max(c2.w, 1e-4);
-        float sx = ix0 + ix1 + ix2;
-        float3 bx = (abs(sx) > 1e-6) ? (float3(ix0, ix1, ix2) / sx) : bary;
-        float iy0 = (VisEdgeFn(s1, s2, py) * inv_a) / max(c0.w, 1e-4);
-        float iy1 = (VisEdgeFn(s2, s0, py) * inv_a) / max(c1.w, 1e-4);
-        float iy2 = (VisEdgeFn(s0, s1, py) * inv_a) / max(c2.w, 1e-4);
-        float sy = iy0 + iy1 + iy2;
-        float3 by = (abs(sy) > 1e-6) ? (float3(iy0, iy1, iy2) / sy) : bary;
-        float3 wnx = normalize(mul((float3x3)d.model, normalize(gv0.norm_v.xyz * bx.x + gv1.norm_v.xyz * bx.y + gv2.norm_v.xyz * bx.z + float3(0, 0, 1e-5))) + float3(0, 0, 1e-5));
-        float3 wny = normalize(mul((float3x3)d.model, normalize(gv0.norm_v.xyz * by.x + gv1.norm_v.xyz * by.y + gv2.norm_v.xyz * by.z + float3(0, 0, 1e-5))) + float3(0, 0, 1e-5));
-        dwn_dx = wnx - wn;
-        dwn_dy = wny - wn;
-    }
     float3 vc = pow(saturate(gv0.color.rgb * bary.x + gv1.color.rgb * bary.y + gv2.color.rgb * bary.z), 2.2);
     float3 albedo = d.base_color.rgb * vc;
+    float metallic = saturate(d.mat_params.x);
+    float rough = clamp(d.mat_params.y, 0.05, 1.0);
+    float mat_ao = 1.0;
+
 #if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 6))
-    if (use_bindless_albedo && d.tex_indices.x > 0u) {
-        float2 uv = float2(gv0.pos_u.w, gv0.norm_v.w) * bary.x +
-                    float2(gv1.pos_u.w, gv1.norm_v.w) * bary.y +
-                    float2(gv2.pos_u.w, gv2.norm_v.w) * bary.z;
-        Texture2D<float4> albedoTex = ResourceDescriptorHeap[NonUniformResourceIndex(d.tex_indices.x)];
-        albedo *= albedoTex.SampleLevel(g_linear_samp, uv, 0.0).rgb;
+    if (use_bindless_albedo) {
+        if (d.tex_indices.y > 0u) {
+            Texture2D<float4> normTex = ResourceDescriptorHeap[NonUniformResourceIndex(d.tex_indices.y)];
+            float3 raw_n = normTex.SampleGrad(g_linear_samp, uv, duv_dx, duv_dy).xyz;
+            float3 map_n = raw_n * 2.0 - 1.0;
+            if (raw_n.z < 0.05) map_n.z = sqrt(saturate(1.0 - dot(map_n.xy, map_n.xy)));
+            map_n.z = max(map_n.z, 0.15);
+            float3 dp2perp = cross(dwp_dy, wn);
+            float3 dp1perp = cross(wn, dwp_dx);
+            float3 T = dp2perp * duv_dx.x + dp1perp * duv_dy.x;
+            float3 B = dp2perp * duv_dx.y + dp1perp * duv_dy.y;
+            float max_tb = max(dot(T, T), dot(B, B));
+            if (max_tb > 1e-10) {
+                float invmax = rsqrt(max_tb);
+                float3 Tn = T * invmax;
+                float3 Bn = B * invmax;
+                wn = normalize(Tn * map_n.x + Bn * map_n.y + wn * map_n.z);
+            }
+        }
+        if (d.tex_indices.x > 0u) {
+            Texture2D<float4> albedoTex = ResourceDescriptorHeap[NonUniformResourceIndex(d.tex_indices.x)];
+            float3 ts = albedoTex.SampleGrad(g_linear_samp, uv, duv_dx, duv_dy).rgb;
+            bool is_hw_srgb = ((d.meshlet_range.w & 1u) != 0u);
+            albedo *= is_hw_srgb ? ts : pow(saturate(ts), 2.2);
+        }
+        uint rmode = (d.meshlet_range.w >> 1u) & 7u;
+        if (d.tex_indices.z > 0u && rmode > 0u) {
+            Texture2D<float4> mraTex = ResourceDescriptorHeap[NonUniformResourceIndex(d.tex_indices.z)];
+            float4 ms = mraTex.SampleGrad(g_linear_samp, uv, duv_dx, duv_dy);
+            if (rmode == 1u) { rough = clamp(ms.g, 0.04, 1.0); }
+            else if (rmode == 2u) { metallic = saturate(ms.r); rough = clamp(ms.g, 0.04, 1.0); mat_ao = saturate(ms.b); }
+            else if (rmode == 3u) { mat_ao = saturate(ms.r); rough = clamp(ms.g, 0.04, 1.0); metallic = saturate(ms.b); }
+            else if (rmode == 4u) { rough = clamp(ms.r, 0.04, 1.0); metallic = saturate(ms.g); }
+            else { rough = clamp(ms.g * rough, 0.04, 1.0); metallic = saturate(ms.b * metallic); }
+        }
     }
 #else
     (void)use_bindless_albedo;
+    (void)dwp_dx; (void)dwp_dy; (void)uv; (void)duv_dx; (void)duv_dy;
 #endif
-    float metallic = saturate(d.mat_params.x);
-    float rough = ApplyGeometricSpecularAAAnalytic(dwn_dx, dwn_dy, clamp(d.mat_params.y, 0.05, 1.0), vb_spec_aa);
+    albedo *= lerp(1.0, mat_ao, 0.55);
+    rough = ApplyGeometricSpecularAAAnalytic(dwn_dx, dwn_dy, rough, vb_spec_aa);
     float3 V = normalize(-rel_p);
     float3 L = normalize(g_vb_sun_dir.xyz);
     float3 H = normalize(V + L);
@@ -5541,7 +5609,8 @@ static void VisBufShadeImpl(uint3 gid,
     float3 kD = (1.0 - F) * (1.0 - metallic);
     float3 direct = (kD * albedo / 3.14159265 + spec) * g_vb_sun_col.rgb * g_vb_cam_pos.w * ndl;
     float3 ambient = albedo * g_vb_sky_col.rgb * (g_vb_sun_dir.w * 0.25);
-    g_vb_hdr_out[gid.xy] = float4(direct + ambient, 1.0);
+    float3 emissive = albedo * max(d.mat_params.z, 0.0);
+    g_vb_hdr_out[gid.xy] = float4(direct + ambient + emissive, 1.0);
     InterlockedAdd(g_vb_stats[1], 1u);
 }
 

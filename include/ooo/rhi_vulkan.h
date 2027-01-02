@@ -69,7 +69,9 @@ struct VioVkInstanceCreateInfo {
 };
 
 struct alignas(8) VioVkPhysicalDeviceLimits {
-    uint8_t raw_before_aniso[272]{};
+    uint8_t raw_before_sampled[80]{};
+    uint32_t maxPerStageDescriptorSampledImages = 16u;
+    uint8_t raw_between_sampled_and_aniso[188]{};
     float maxSamplerAnisotropy = 1.0f;
     uint8_t raw_between_aniso_and_ts[144]{};
     VioVkBool32 timestampComputeAndGraphics = 0;
@@ -77,12 +79,24 @@ struct alignas(8) VioVkPhysicalDeviceLimits {
     uint8_t raw_after_timestamps[76]{};
 };
 static_assert(sizeof(VioVkPhysicalDeviceLimits) == 504, "VkPhysicalDeviceLimits must be 504 bytes");
+static_assert(offsetof(VioVkPhysicalDeviceLimits, maxPerStageDescriptorSampledImages) == 80,
+              "VkPhysicalDeviceLimits::maxPerStageDescriptorSampledImages offset must be 80");
 static_assert(offsetof(VioVkPhysicalDeviceLimits, maxSamplerAnisotropy) == 272,
               "VkPhysicalDeviceLimits::maxSamplerAnisotropy offset must be 272");
 static_assert(offsetof(VioVkPhysicalDeviceLimits, timestampComputeAndGraphics) == 420,
               "VkPhysicalDeviceLimits::timestampComputeAndGraphics offset must be 420");
 static_assert(offsetof(VioVkPhysicalDeviceLimits, timestampPeriod) == 424,
               "VkPhysicalDeviceLimits::timestampPeriod offset must be 424");
+
+struct VioVkPhysicalDeviceDescriptorIndexingFeatures {
+    VioVkStructureType sType = 1000161001u; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES
+    void* pNext = nullptr;
+    VioVkBool32 fields[20]{}; // fields[4] == shaderSampledImageArrayNonUniformIndexing (byte offset 32)
+};
+static_assert(sizeof(VioVkPhysicalDeviceDescriptorIndexingFeatures) == 96,
+              "VkPhysicalDeviceDescriptorIndexingFeatures must be 96 bytes");
+static_assert(offsetof(VioVkPhysicalDeviceDescriptorIndexingFeatures, fields) + 4u * sizeof(VioVkBool32) == 32,
+              "shaderSampledImageArrayNonUniformIndexing offset must be 32");
 
 struct VioVkPhysicalDeviceSparseProperties {
     VioVkBool32 residencyStandard2DBlockShape = 0;

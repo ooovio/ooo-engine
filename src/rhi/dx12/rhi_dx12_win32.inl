@@ -6633,6 +6633,10 @@ public:
         return built_total;
     }
 
+    GpuBlasRefitStats LastBlasRefitStats() const override {
+        return last_blas_refit_stats_;
+    }
+
     bool RefitRayTracingBLAS(const Uuid7& mesh_id) override {
         if (!SupportsRayTracingApi()) return false;
         FlushPendingDefaultUploads();
@@ -6658,12 +6662,14 @@ public:
         inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         inputs.NumDescs = 1;
         inputs.pGeometryDescs = &gdesc;
-        inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
-                       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
+                       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
         dev5->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
+        inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
         auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
-        auto scr_rd = MakeBufferDesc(std::max<UINT64>(prebuild.UpdateScratchDataSizeInBytes, 256), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        const UINT64 parent_scr_bytes = std::max<UINT64>(prebuild.UpdateScratchDataSizeInBytes, 256ull);
+        auto scr_rd = MakeBufferDesc(parent_scr_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ComPtr<ID3D12Resource> scratch;
         if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &scr_rd,
                                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&scratch)))) return false;
@@ -6673,7 +6679,7 @@ public:
         bdesc.Inputs = inputs;
         bdesc.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
 
-        // Also refit any cached multi-section submesh BLASes for this mesh_id so deformable/skinned submeshes stay in sync
+        // Also refit any cached multi-section submesh BLASes for this mesh_id with strictly disjoint per-op scratch buffers
         struct SubRefitOp {
             ID3D12Resource* blas = nullptr;
             D3D12_RAYTRACING_GEOMETRY_DESC gdesc{};
@@ -6681,6 +6687,7 @@ public:
             ComPtr<ID3D12Resource> scratch;
         };
         std::vector<SubRefitOp> sub_ops;
+        uint64_t total_scratch_bytes = parent_scr_bytes;
         for (const auto& [skey, sblas] : rt_submesh_blas_cache_) {
             if (skey.mesh_id != mesh_id || !sblas || skey.index_count < 3u ||
                 skey.first_index + skey.index_count > it->second.index_count) continue;
@@ -6690,14 +6697,20 @@ public:
             op.gdesc.Triangles.IndexBuffer = it->second.ib->GetGPUVirtualAddress() + static_cast<UINT64>(skey.first_index) * it->second.index_stride;
             op.gdesc.Triangles.IndexCount = skey.index_count;
             op.inputs = inputs;
+            op.inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
+                              D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO spb{};
             op.inputs.pGeometryDescs = &op.gdesc;
             dev5->GetRaytracingAccelerationStructurePrebuildInfo(&op.inputs, &spb);
-            auto sscr_rd = MakeBufferDesc(std::max<UINT64>(spb.UpdateScratchDataSizeInBytes, 256), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            if (SUCCEEDED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &sscr_rd,
-                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&op.scratch)))) {
-                sub_ops.push_back(std::move(op));
+            op.inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            const UINT64 sub_scr_bytes = std::max<UINT64>(spb.UpdateScratchDataSizeInBytes, 256ull);
+            auto sscr_rd = MakeBufferDesc(sub_scr_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &sscr_rd,
+                                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&op.scratch)))) {
+                return false;
             }
+            total_scratch_bytes += sub_scr_bytes;
+            sub_ops.push_back(std::move(op));
         }
 
         cmd_alloc_->Reset();
@@ -6720,6 +6733,11 @@ public:
         ID3D12CommandList* lists[] = {cmd_list_.Get()};
         queue_->ExecuteCommandLists(1, lists);
         WaitForGpu();
+        last_blas_refit_stats_.op_count = static_cast<uint32_t>(1u + sub_ops.size());
+        last_blas_refit_stats_.batch_count = 1u;
+        last_blas_refit_stats_.overlap_count = 0u;
+        last_blas_refit_stats_.scratch_bytes = total_scratch_bytes;
+        last_blas_refit_stats_.completed_cb_count++;
         return true;
     }
 
@@ -10550,6 +10568,7 @@ PSOut aux_skin_ps(VSOut i) {
     uint32_t rt_restir_di_hist_idx_ = 0u;
     std::unordered_map<Uuid7, ComPtr<ID3D12Resource>> rt_blas_cache_;
     std::unordered_map<RtSubmeshKeyDX12, ComPtr<ID3D12Resource>, RtSubmeshKeyDX12Hash> rt_submesh_blas_cache_;
+    GpuBlasRefitStats last_blas_refit_stats_{};
     ComPtr<ID3D12Resource> rt_raw_tex_, rt_restir_hist_[2], rt_restir_spatial_tex_, rt_svgf_hist_[2], rt_svgf_moments_[2], rt_svgf_ping_tex_, rt_refl_ao_raw_, rt_refl_ao_hist_[2];
     ComPtr<ID3D12Resource> rt_sun_raw_, rt_sun_denoise_[2], rt_restir_di_res_[2], rt_restir_di_raw_, rt_restir_di_denoise_[2], hdr_resolve_tmp_;
     ComPtr<ID3D12Resource> hdr_color_, hdr_post_, sun_direct_rt_, gtao_raw_, gtao_blur_, bloom_m0_, bloom_m1_, bloom_m2_, taa_hist_[2];

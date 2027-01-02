@@ -1355,6 +1355,15 @@ public:
                 [last_sim_cb_ waitUntilCompleted];
                 last_sim_cb_ = nil;
             }
+            if (last_rt_refit_cb_) {
+                [last_rt_refit_cb_ waitUntilCompleted];
+                last_rt_refit_cb_ = nil;
+            }
+            last_blas_refit_op_count_ = 0u;
+            last_blas_refit_batch_count_ = 0u;
+            last_blas_refit_overlap_count_ = 0u;
+            last_blas_refit_scratch_bytes_ = 0u;
+            rt_refit_cb_counters_ = std::make_shared<RtRefitCbCounters>();
             for (const auto& [rid, rc] : resident_cloths_) {
                 allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, rc.gpu_bytes);
             }
@@ -2214,7 +2223,10 @@ public:
     }
 
     id<MTLBuffer> EnsureRtScratchBuffer(NSUInteger min_bytes) {
-        const NSUInteger need = std::max<NSUInteger>(min_bytes, 65536u);
+        const NSUInteger max_len = static_cast<NSUInteger>(device_.maxBufferLength);
+        if (min_bytes > max_len) return nil;
+        const NSUInteger floor_bytes = std::min<NSUInteger>(65536u, max_len);
+        const NSUInteger need = std::max<NSUInteger>(min_bytes, floor_bytes);
         if (need > 4u * 1024u * 1024u) {
             // One-shot large BLAS/TLAS build scratch: let Metal release it as soon as the build CB completes!
             return [device_ newBufferWithLength:need options:MTLResourceStorageModePrivate];
@@ -2367,6 +2379,19 @@ public:
         return 0u;
     }
 
+    GpuBlasRefitStats LastBlasRefitStats() const override {
+        GpuBlasRefitStats s{};
+        s.op_count      = last_blas_refit_op_count_;
+        s.batch_count   = last_blas_refit_batch_count_;
+        s.overlap_count = last_blas_refit_overlap_count_;
+        s.scratch_bytes = last_blas_refit_scratch_bytes_;
+        if (rt_refit_cb_counters_) {
+            s.completed_cb_count = rt_refit_cb_counters_->completed.load(std::memory_order_acquire);
+            s.error_cb_count     = rt_refit_cb_counters_->errors.load(std::memory_order_acquire);
+        }
+        return s;
+    }
+
     bool RefitRayTracingBLAS(const Uuid7& mesh_id) override {
         if (!SupportsRayTracingApi()) return false;
         auto mit = mesh_cache_.find(mesh_id);
@@ -2374,79 +2399,156 @@ public:
         auto bit = rt_blas_cache_.find(mesh_id);
         const uint32_t tri_cnt = mit->second.icount / 3u;
         auto tit = rt_blas_tri_counts_.find(mesh_id);
-        if (bit == rt_blas_cache_.end() || !bit->second || tit == rt_blas_tri_counts_.end() || tit->second != tri_cnt) {
+        if (tit != rt_blas_tri_counts_.end() && tit->second != tri_cnt) {
+            // Topology changed: evict stale cached submesh BLASes for this mesh before rebuilding parent BLAS.
+            for (auto sit = rt_submesh_blas_cache_.begin(); sit != rt_submesh_blas_cache_.end(); ) {
+                if (sit->first.mesh_id == mesh_id) {
+                    auto gb = rt_submesh_blas_gpu_bytes_.find(sit->first);
+                    if (gb != rt_submesh_blas_gpu_bytes_.end()) {
+                        allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, gb->second);
+                        rt_submesh_blas_gpu_bytes_.erase(gb);
+                    }
+                    sit = rt_submesh_blas_cache_.erase(sit);
+                } else {
+                    ++sit;
+                }
+            }
             return BuildRayTracingBLAS(mesh_id);
+        }
+        bool parent_just_built = false;
+        if (bit == rt_blas_cache_.end() || !bit->second || tit == rt_blas_tri_counts_.end()) {
+            if (!BuildRayTracingBLAS(mesh_id)) return false;
+            bool has_submeshes = false;
+            for (const auto& [skey, sblas] : rt_submesh_blas_cache_) {
+                if (skey.mesh_id == mesh_id && sblas && skey.index_count >= 3u &&
+                    skey.first_index + skey.index_count <= mit->second.icount) {
+                    has_submeshes = true;
+                    break;
+                }
+            }
+            if (!has_submeshes) return true;
+            parent_just_built = true;
+            bit = rt_blas_cache_.find(mesh_id);
         }
         if (@available(macOS 12.0, *)) {
             @autoreleasepool {
                 FlushPendingUploads(false);
-                MTLAccelerationStructureTriangleGeometryDescriptor* geo =
-                    [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-                geo.vertexBuffer = mit->second.vbuf;
-                geo.vertexStride = sizeof(GpuVertex);
-                geo.vertexFormat = MTLAttributeFormatFloat3;
-                geo.indexBuffer = mit->second.ibuf;
-                geo.indexType = mit->second.use_16bit_indices ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
-                geo.triangleCount = tri_cnt;
-
-                MTLPrimitiveAccelerationStructureDescriptor* desc =
-                    [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-                desc.geometryDescriptors = @[geo];
-                desc.usage = MTLAccelerationStructureUsageRefit;
-
-                MTLAccelerationStructureSizes sizes = [device_ accelerationStructureSizesWithDescriptor:desc];
-                id<MTLBuffer> scratch = EnsureRtScratchBuffer(sizes.refitScratchBufferSize);
-                if (!scratch) return false;
-
-                // Issue #68: Async refit using persistent scratch buffer (zero CPU stall!)
-                // Also refit any cached multi-section submesh BLASes for this mesh_id so skinned/deformable submeshes stay in sync!
-                struct PendingSubRefit {
+                // Issue #153: Collect parent + all cached multi-section submesh BLAS refits and pack into
+                // strictly disjoint 256-byte-aligned scratch offsets per encoder (splitting into sequential
+                // encoders if total aligned scratch ever exceeds device_.maxBufferLength).
+                struct PendingRefitOp {
                     id<MTLAccelerationStructure> as;
                     MTLPrimitiveAccelerationStructureDescriptor* desc;
+                    size_t scratch_bytes;
                 };
-                std::vector<PendingSubRefit> sub_refits;
-                NSUInteger max_refit_scratch = sizes.refitScratchBufferSize;
+                std::vector<PendingRefitOp> refit_ops;
+                refit_ops.reserve(1u + rt_submesh_blas_cache_.size());
+
+                if (!parent_just_built && bit != rt_blas_cache_.end() && bit->second) {
+                    MTLAccelerationStructureTriangleGeometryDescriptor* geo =
+                        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                    geo.vertexBuffer = mit->second.vbuf;
+                    geo.vertexStride = sizeof(GpuVertex);
+                    geo.vertexFormat = MTLAttributeFormatFloat3;
+                    geo.indexBuffer = mit->second.ibuf;
+                    geo.indexType = mit->second.use_16bit_indices ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+                    geo.triangleCount = tri_cnt;
+
+                    MTLPrimitiveAccelerationStructureDescriptor* desc =
+                        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                    desc.geometryDescriptors = @[geo];
+                    desc.usage = MTLAccelerationStructureUsageRefit;
+
+                    MTLAccelerationStructureSizes sizes = [device_ accelerationStructureSizesWithDescriptor:desc];
+                    refit_ops.push_back({bit->second, desc, static_cast<size_t>(sizes.refitScratchBufferSize)});
+                }
+
+                struct SubmeshRefitEntry {
+                    RtSubmeshKey key;
+                    id<MTLAccelerationStructure> as;
+                };
+                std::vector<SubmeshRefitEntry> matching_submeshes;
                 for (const auto& [skey, sblas] : rt_submesh_blas_cache_) {
                     if (skey.mesh_id != mesh_id || !sblas || skey.index_count < 3u ||
                         skey.first_index + skey.index_count > mit->second.icount) continue;
+                    matching_submeshes.push_back({skey, sblas});
+                }
+                std::sort(matching_submeshes.begin(), matching_submeshes.end(),
+                          [](const SubmeshRefitEntry& a, const SubmeshRefitEntry& b) {
+                              if (a.key.first_index != b.key.first_index) return a.key.first_index < b.key.first_index;
+                              return a.key.index_count < b.key.index_count;
+                          });
+
+                for (const auto& sm : matching_submeshes) {
                     MTLAccelerationStructureTriangleGeometryDescriptor* sgeo =
                         [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
                     sgeo.vertexBuffer = mit->second.vbuf;
                     sgeo.vertexStride = sizeof(GpuVertex);
                     sgeo.vertexFormat = MTLAttributeFormatFloat3;
                     sgeo.indexBuffer = mit->second.ibuf;
-                    sgeo.indexBufferOffset = static_cast<NSUInteger>(skey.first_index) *
+                    sgeo.indexBufferOffset = static_cast<NSUInteger>(sm.key.first_index) *
                                              (mit->second.use_16bit_indices ? sizeof(uint16_t) : sizeof(uint32_t));
                     sgeo.indexType = mit->second.use_16bit_indices ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
-                    sgeo.triangleCount = skey.index_count / 3u;
+                    sgeo.triangleCount = sm.key.index_count / 3u;
                     MTLPrimitiveAccelerationStructureDescriptor* sdesc =
                         [MTLPrimitiveAccelerationStructureDescriptor descriptor];
                     sdesc.geometryDescriptors = @[sgeo];
                     sdesc.usage = MTLAccelerationStructureUsageRefit;
                     MTLAccelerationStructureSizes ssizes = [device_ accelerationStructureSizesWithDescriptor:sdesc];
-                    max_refit_scratch = std::max(max_refit_scratch, ssizes.refitScratchBufferSize);
-                    sub_refits.push_back({sblas, sdesc});
-                }
-                if (max_refit_scratch > sizes.refitScratchBufferSize) {
-                    scratch = EnsureRtScratchBuffer(max_refit_scratch);
-                    if (!scratch) return false;
+                    refit_ops.push_back({sm.as, sdesc, static_cast<size_t>(ssizes.refitScratchBufferSize)});
                 }
 
-                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-                id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
-                [enc refitAccelerationStructure:bit->second
-                                     descriptor:desc
-                                    destination:bit->second
-                                  scratchBuffer:scratch
-                            scratchBufferOffset:0];
-                for (const auto& sr : sub_refits) {
-                    [enc refitAccelerationStructure:sr.as
-                                         descriptor:sr.desc
-                                        destination:sr.as
-                                      scratchBuffer:scratch
-                                scratchBufferOffset:0];
+                if (refit_ops.empty()) return true;
+
+                std::vector<size_t> scratch_sizes;
+                scratch_sizes.reserve(refit_ops.size());
+                for (const auto& op : refit_ops) scratch_sizes.push_back(op.scratch_bytes);
+
+                GpuBlasRefitScratchPlan plan{};
+                const size_t max_buf_len = static_cast<size_t>(device_.maxBufferLength);
+                if (!PlanBlasRefitScratchBatches(scratch_sizes, max_buf_len, plan, 256u)) {
+                    return false;
                 }
-                [enc endEncoding];
+
+                id<MTLBuffer> scratch = EnsureRtScratchBuffer(static_cast<NSUInteger>(plan.max_batch_bytes));
+                if (!scratch) return false;
+
+                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                if (!cb) return false;
+
+                const size_t num_batches = plan.batch_totals.size();
+                for (size_t b = 0u; b < num_batches; ++b) {
+                    id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+                    if (!enc) return false;
+                    for (const auto& a : plan.assignments) {
+                        if (a.batch_index != b) continue;
+                        const auto& op = refit_ops[a.op_index];
+                        [enc refitAccelerationStructure:op.as
+                                             descriptor:op.desc
+                                            destination:op.as
+                                          scratchBuffer:scratch
+                                    scratchBufferOffset:static_cast<NSUInteger>(a.offset)];
+                    }
+                    [enc endEncoding];
+                }
+
+                if (!rt_refit_cb_counters_) {
+                    rt_refit_cb_counters_ = std::make_shared<RtRefitCbCounters>();
+                }
+                auto counters = rt_refit_cb_counters_;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> done_cb) {
+                    if (!counters) return;
+                    if (done_cb.status == MTLCommandBufferStatusCompleted) {
+                        counters->completed.fetch_add(1u, std::memory_order_release);
+                    } else {
+                        counters->errors.fetch_add(1u, std::memory_order_release);
+                    }
+                }];
+                last_rt_refit_cb_ = cb;
+                last_blas_refit_op_count_ = static_cast<uint32_t>(refit_ops.size());
+                last_blas_refit_batch_count_ = static_cast<uint32_t>(num_batches);
+                last_blas_refit_overlap_count_ = static_cast<uint32_t>(plan.overlap_count);
+                last_blas_refit_scratch_bytes_ = static_cast<uint64_t>(plan.max_batch_bytes);
                 [cb commit];
                 return true;
             }
@@ -4076,6 +4178,18 @@ public:
                         }
                         rt_blas_cache_.erase(sd.instance_mesh_id);
                         rt_blas_tri_counts_.erase(sd.instance_mesh_id);
+                        for (auto sit2 = rt_submesh_blas_cache_.begin(); sit2 != rt_submesh_blas_cache_.end(); ) {
+                            if (sit2->first.mesh_id == sd.instance_mesh_id) {
+                                auto gb = rt_submesh_blas_gpu_bytes_.find(sit2->first);
+                                if (gb != rt_submesh_blas_gpu_bytes_.end()) {
+                                    allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, gb->second);
+                                    rt_submesh_blas_gpu_bytes_.erase(gb);
+                                }
+                                sit2 = rt_submesh_blas_cache_.erase(sit2);
+                            } else {
+                                ++sit2;
+                            }
+                        }
                     }
 
                     uint32_t boff = static_cast<uint32_t>(bone_scratch_.size());
@@ -9403,6 +9517,10 @@ public:
 private:
     void DrainInFlightFrames() {
         FlushPendingUploads(true);
+        if (last_rt_refit_cb_) {
+            [last_rt_refit_cb_ waitUntilCompleted];
+            last_rt_refit_cb_ = nil;
+        }
         if (last_submitted_cb_) {
             [last_submitted_cb_ waitUntilCompleted];
             last_submitted_cb_ = nil;
@@ -10807,6 +10925,16 @@ private:
     uint64_t rt_tlas_gpu_bytes_ = 0;
     std::unordered_map<Uuid7, uint64_t> rt_blas_gpu_bytes_;
     std::unordered_map<Uuid7, uint32_t> rt_blas_tri_counts_;
+    struct RtRefitCbCounters {
+        std::atomic<uint64_t> completed{0u};
+        std::atomic<uint64_t> errors{0u};
+    };
+    std::shared_ptr<RtRefitCbCounters> rt_refit_cb_counters_ = std::make_shared<RtRefitCbCounters>();
+    id<MTLCommandBuffer> last_rt_refit_cb_ = nil;
+    uint32_t last_blas_refit_op_count_ = 0u;
+    uint32_t last_blas_refit_batch_count_ = 0u;
+    uint32_t last_blas_refit_overlap_count_ = 0u;
+    uint64_t last_blas_refit_scratch_bytes_ = 0u;
     std::unordered_map<RtSubmeshKey, id<MTLAccelerationStructure>, RtSubmeshKeyHash> rt_submesh_blas_cache_;
     std::unordered_map<RtSubmeshKey, uint64_t, RtSubmeshKeyHash> rt_submesh_blas_gpu_bytes_;
     std::unordered_map<Uuid7, uint64_t> texture_gpu_bytes_;

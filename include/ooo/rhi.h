@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1141,6 +1142,90 @@ GpuRtBudget SelectRayTracingBudgetAdaptive(const GpuRtBudgetInput& in,
                                            double now_s,
                                            GpuRtQualityControllerState& state);
 
+// Issue #153: Disjoint 256-byte-aligned scratch layout planner for batched BLAS refits
+struct GpuBlasRefitScratchAssignment {
+    size_t op_index     = 0u;
+    size_t batch_index  = 0u;
+    size_t offset       = 0u;
+    size_t aligned_size = 0u;
+};
+
+struct GpuBlasRefitScratchPlan {
+    std::vector<GpuBlasRefitScratchAssignment> assignments;
+    std::vector<size_t>                        batch_totals;
+    size_t                                     max_batch_bytes = 0u;
+    size_t                                     overlap_count   = 0u;
+};
+
+inline bool PlanBlasRefitScratchBatches(const std::vector<size_t>& scratch_sizes,
+                                        size_t max_buffer_length,
+                                        GpuBlasRefitScratchPlan& out_plan,
+                                        size_t alignment = 256u) {
+    out_plan = {};
+    if (scratch_sizes.empty()) return true;
+    const size_t align = std::max<size_t>(alignment, 1u);
+    if ((align & (align - 1u)) != 0u) return false;
+    if (max_buffer_length < align) return false;
+
+    auto align_up = [align](size_t raw, size_t& out) -> bool {
+        const size_t clamped = std::max<size_t>(raw, align);
+        if (clamped > (std::numeric_limits<size_t>::max() - (align - 1u))) return false;
+        out = (clamped + (align - 1u)) & ~(align - 1u);
+        return true;
+    };
+
+    out_plan.assignments.reserve(scratch_sizes.size());
+    size_t cur_batch = 0u;
+    size_t cur_total = 0u;
+    for (size_t i = 0u; i < scratch_sizes.size(); ++i) {
+        size_t amount = 0u;
+        if (!align_up(scratch_sizes[i], amount) || amount > max_buffer_length) {
+            out_plan = {};
+            return false;
+        }
+        if (cur_total > 0u && amount > (max_buffer_length - cur_total)) {
+            out_plan.batch_totals.push_back(cur_total);
+            out_plan.max_batch_bytes = std::max(out_plan.max_batch_bytes, cur_total);
+            ++cur_batch;
+            cur_total = 0u;
+        }
+        GpuBlasRefitScratchAssignment a{};
+        a.op_index     = i;
+        a.batch_index  = cur_batch;
+        a.offset       = cur_total;
+        a.aligned_size = amount;
+        out_plan.assignments.push_back(a);
+        cur_total += amount;
+    }
+    if (cur_total > 0u) {
+        out_plan.batch_totals.push_back(cur_total);
+        out_plan.max_batch_bytes = std::max(out_plan.max_batch_bytes, cur_total);
+    }
+
+    size_t overlaps = 0u;
+    for (size_t i = 0u; i < out_plan.assignments.size(); ++i) {
+        const auto& a = out_plan.assignments[i];
+        const size_t a_end = a.offset + a.aligned_size;
+        for (size_t j = i + 1u; j < out_plan.assignments.size(); ++j) {
+            const auto& b = out_plan.assignments[j];
+            if (a.batch_index != b.batch_index) continue;
+            const size_t b_end = b.offset + b.aligned_size;
+            if (a.offset < b_end && b.offset < a_end) ++overlaps;
+        }
+    }
+    out_plan.overlap_count = overlaps;
+    return overlaps == 0u;
+}
+
+struct GpuBlasRefitStats {
+    uint32_t op_count           = 0u;
+    uint32_t batch_count        = 0u;
+    uint32_t overlap_count      = 0u;
+    uint64_t scratch_bytes      = 0u;
+    uint64_t completed_cb_count = 0u;
+    uint64_t error_cb_count     = 0u;
+};
+
 struct GpuDeviceCapabilitySummary {
     std::string                 device_name;
     std::string                 backend_name;
@@ -1317,6 +1402,7 @@ public:
         return built;
     }
     virtual bool RefitRayTracingBLAS(const Uuid7& mesh_id) { (void)mesh_id; return false; }
+    virtual GpuBlasRefitStats LastBlasRefitStats() const { return {}; }
     virtual bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) { (void)instances; return false; }
     virtual bool HasRayTracingTLAS() const { return false; }
     virtual void SetRayTracingSunAngularRadius(float tan_half_angle) { (void)tan_half_angle; }

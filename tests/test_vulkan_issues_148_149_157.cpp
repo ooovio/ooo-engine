@@ -3,6 +3,7 @@
 #include "ooo/rhi.h"
 #include "ooo/rhi_vulkan.h"
 #include "ooo/vio_sdf_gi.h"
+#include "ooo/material_compiler.h"
 
 #include <algorithm>
 #include <cmath>
@@ -661,6 +662,222 @@ OOO_TEST(Issue149_Issue157_Vulkan13MultiFramePipeliningAndDescriptorCache) {
                 FVector(-240.0, 40.0, 90.0), FVector(0.0, 0.0, 0.0), 480, 270,
                 FVector(-0.4, 0.3, 0.85), 4.0f, 1.2f);
             CHECK(vk->RenderFrameAAA(frame, {}, {}, {}, {}, nullptr));
+        }
+    }
+
+    vk->Shutdown();
+}
+
+// ============================================================================
+// Issues #148/#149/#157 Stress & Edge-Case Audit:
+// 1) ReadbackColorRGBA8 -> ReadbackActorPickIds camera-matrix consistency after
+//    pipelined frames (guards against stale slot-0 frame_ubo_ in on-demand pass).
+// 2) Standalone compute dispatches (Particles, Ocean, Fluid3D reset, Skin) right
+//    after pipelined bursts under Khronos Validation (guards against resetting
+//    in-flight compute_desc_pool_ or destroying in-flight fluid_vol_3d_).
+// 3) Custom compiled GLSL material (sampler2DArray u_shadow_csm) + Decals +
+//    standard PBR (sampler2DArrayShadow) coexisting cleanly with shadows.
+// 4) Dynamic moving clustered lights across pipelined frames + >512 GPU timing
+//    history retention in CollectCompletedGpuFrameTimes.
+// ============================================================================
+OOO_TEST(Issue149_Vulkan13PipelinedEdgeCaseHazardsAndPickConsistency) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Issue149_Vulkan13PipelinedEdgeCaseHazardsAndPickConsistency");
+    auto vk = CreateVulkanRHIDevice();
+    CHECK(vk != nullptr);
+    const int W = 320, H = 180;
+    CHECK(vk->Initialize(W, H, true, nullptr));
+
+    const Uuid7 box_id = Uuid7::New();
+    const Uuid7 floor_id = Uuid7::New();
+    std::vector<GpuVertex> bverts, fverts;
+    std::vector<uint32_t> bidxs, fidxs;
+    BuildBoxMesh(65.0f, bverts, bidxs);
+    BuildFloorQuad(400.0f, -70.0f, false, fverts, fidxs);
+    CHECK(vk->UploadStaticMesh(box_id, bverts.data(), static_cast<uint32_t>(bverts.size()),
+                               bidxs.data(), static_cast<uint32_t>(bidxs.size()), 1u));
+    CHECK(vk->UploadStaticMesh(floor_id, fverts.data(), static_cast<uint32_t>(fverts.size()),
+                               fidxs.data(), static_cast<uint32_t>(fidxs.size()), 1u));
+
+    RenderDrawItem box_item{};
+    box_item.mesh_id = box_id;
+    box_item.vertex_count = static_cast<uint32_t>(bverts.size());
+    box_item.index_count = static_cast<uint32_t>(bidxs.size());
+    box_item.cast_shadow = true;
+    box_item.in_shadow_range = true;
+    box_item.actor_pick_id = 42u;
+    box_item.uniforms.model = MakeIdentityMat();
+    box_item.uniforms.base_color[0] = 0.7f; box_item.uniforms.base_color[1] = 0.3f;
+    box_item.uniforms.base_color[2] = 0.2f; box_item.uniforms.base_color[3] = 1.0f;
+    box_item.uniforms.material_params[0] = 0.6f;
+
+    // 1) Standalone compute dispatches & Fluid3D reset IMMEDIATELY after pipelined bursts
+    //    (must drain in-flight slots BEFORE resetting compute_desc_pool_ or destroying fluid_vol_3d_!)
+    {
+        GpuClusteredLight cl{};
+        cl.pos_radius[0] = -80.0f; cl.pos_radius[1] = 0.0f; cl.pos_radius[2] = 90.0f; cl.pos_radius[3] = 500.0f;
+        cl.color_inten[0] = 1.0f; cl.color_inten[1] = 0.85f; cl.color_inten[2] = 0.6f; cl.color_inten[3] = 2000.0f;
+        CHECK(vk->UploadClusteredLights({cl}));
+
+        auto burst = [&](int n) {
+            for (int f = 0; f < n; ++f) {
+                GpuFrameConstants frame = MakeTestFrame(
+                    FVector(-260.0 + f * 2.0, 20.0, 60.0), FVector(0.0, 0.0, 0.0), W, H,
+                    FVector(-0.3, 0.3, 0.9), 4.0f, 1.0f);
+                CHECK(vk->RenderFrameAAA(frame, {}, {box_item}, {}, {}, nullptr));
+            }
+        };
+
+        burst(5);
+        GpuParticleSimParams pp{};
+        pp.count = 64u; pp.gravity_dt[2] = -980.0f; pp.gravity_dt[3] = 1.0f / 60.0f;
+        std::vector<GpuParticleState> parts(64u);
+        for (uint32_t i = 0; i < 64u; ++i) {
+            parts[i].pos_age[0] = static_cast<float>(i);
+            parts[i].pos_age[3] = 0.1f;
+            parts[i].vel_life[3] = 2.0f;
+        }
+        CHECK(vk->SimulateGpuParticles(pp, parts));
+
+        burst(4);
+        GpuOceanComputeParams op{};
+        op.grid_size = 16u; op.patch_size_cm = 1000.0f; op.time_s = 0.5f; op.wind_speed_mps = 8.0f;
+        std::vector<float> ocean_out;
+        CHECK(vk->StepOceanWaveComputeGpu(op, ocean_out));
+        CHECK_EQ(ocean_out.size(), static_cast<size_t>(16u * 16u * 4u));
+
+        // Fluid 3D active during pipelined frames, then reset=true mid-flight (destroys & recreates fluid_vol_3d_)!
+        GpuFluidStepParams fs{};
+        fs.dims[0] = 16u; fs.dims[1] = 16u; fs.dims[2] = 16u; fs.dims[3] = 4u;
+        GpuFluidVolumeUniforms fu{};
+        fu.bounds_min[0] = -150.f; fu.bounds_min[1] = -150.f; fu.bounds_min[2] = -70.f; fu.bounds_min[3] = 1.0f;
+        fu.bounds_max[0] =  150.f; fu.bounds_max[1] =  150.f; fu.bounds_max[2] = 150.f; fu.bounds_max[3] = 2.0f;
+        CHECK(vk->StepFluidSim3DGpu(fs, fu, true));
+        burst(4);
+        CHECK(vk->StepFluidSim3DGpu(fs, fu, true));
+        burst(4);
+        // Disable fluid volume afterward
+        fu.bounds_min[3] = 0.0f;
+        CHECK(vk->UploadFluidVolume3D(0, 0, 0, nullptr, fu));
+    }
+
+    // 2) Stale frame_ubo_ check on large-scene on-demand Pick pass (>64 draws so inline pick is skipped):
+    //    render 6 and 7 pipelined frames where prior frames look AWAY from box at origin and the final
+    //    frame (guaranteed non-slot-0 in at least one run) looks DIRECTLY at box (actor_pick_id=42),
+    //    then ReadbackColorRGBA8() (which switches active slot to 0) followed by ReadbackActorPickIds()!
+    std::vector<RenderDrawItem> many_draws;
+    many_draws.reserve(66u);
+    many_draws.push_back(box_item);
+    for (int k = 0; k < 65; ++k) {
+        RenderDrawItem bg_item = box_item;
+        bg_item.actor_pick_id = 100u + static_cast<uint32_t>(k);
+        FTransform xf;
+        xf.Translation = FVector(600.0 + k * 20.0, 2000.0, 0.0);
+        bg_item.uniforms.model = MakeModelMatrix(xf);
+        many_draws.push_back(bg_item);
+    }
+    for (int n_frames : {6, 7}) {
+        for (int f = 0; f < n_frames; ++f) {
+            const FVector target = (f + 1 < n_frames) ? FVector(0.0, 2000.0, 0.0) : FVector(0.0, 0.0, 0.0);
+            GpuFrameConstants frame = MakeTestFrame(
+                FVector(-260.0, 0.0, 40.0), target, W, H,
+                FVector(-0.3, 0.3, 0.9), 4.0f, 1.0f);
+            CHECK(vk->RenderFrameAAA(frame, {}, many_draws, {}, {}, nullptr));
+        }
+        std::vector<uint8_t> rgba_pick;
+        int cw = 0, ch = 0;
+        CHECK(vk->ReadbackColorRGBA8(rgba_pick, cw, ch));
+        std::vector<uint32_t> picks;
+        int pw = 0, ph = 0;
+        CHECK(vk->ReadbackActorPickIds(picks, pw, ph));
+        CHECK_EQ(pw, W);
+        CHECK_EQ(ph, H);
+        const uint32_t center_pick = picks[static_cast<size_t>(H / 2) * static_cast<size_t>(W) + static_cast<size_t>(W / 2)];
+        std::printf("  [Issue149 OnDemandPickAfterReadback n=%d] center_pick=%u (expected 42)\n", n_frames, center_pick);
+        CHECK_EQ(center_pick, 42u);
+    }
+    // Also verify ReadbackGBufferContactSheetRGBA8 refreshes color cleanly directly after a pipelined frame (no prior ReadbackColorRGBA8!)
+    {
+        GpuFrameConstants frame = MakeTestFrame(
+            FVector(-260.0, 0.0, 40.0), FVector(0.0, 0.0, 0.0), W, H,
+            FVector(-0.3, 0.3, 0.9), 4.0f, 1.0f);
+        CHECK(vk->RenderFrameAAA(frame, {}, {box_item}, {}, {}, nullptr));
+        std::vector<uint8_t> sheet;
+        int sw = 0, sh = 0;
+        CHECK(vk->ReadbackGBufferContactSheetRGBA8(sheet, sw, sh));
+        CHECK_EQ(sw, W);
+        CHECK_EQ(sh, H);
+        CHECK(MeanPatchLuma(sheet, sw, sh, 0, 0, W / 2, H / 2) > 5.0);
+    }
+
+    // 3) Custom compiled GLSL material (uses sampler2DArray u_shadow_csm) + Decals + standard PBR
+    {
+        UMaterialGraph mg;
+        mg.graph_id = Uuid7::New();
+        FMaterialExprNode c1; c1.kind = EMaterialExprKind::Constant3;
+        c1.vec3_value[0] = 0.72f; c1.vec3_value[1] = 0.62f; c1.vec3_value[2] = 0.25f;
+        FMaterialExprNode r1; r1.kind = EMaterialExprKind::Constant; r1.scalar_value = 0.45f;
+        mg.BaseColor = mg.AddNode(c1);
+        mg.Roughness = mg.AddNode(r1);
+        FCompiledMaterialShader glsl_mat = CompileMaterialGraphFullPbrGlsl(mg);
+        CHECK(glsl_mat.ok);
+        const Uuid7 custom_id = Uuid7::New();
+        CHECK(vk->CompileCustomMaterialShader(custom_id, glsl_mat.source, false));
+
+        RenderDrawItem custom_floor{};
+        custom_floor.mesh_id = floor_id;
+        custom_floor.custom_shader_id = custom_id;
+        custom_floor.vertex_count = static_cast<uint32_t>(fverts.size());
+        custom_floor.index_count = static_cast<uint32_t>(fidxs.size());
+        custom_floor.cast_shadow = false;
+        custom_floor.in_shadow_range = true;
+        custom_floor.uniforms.model = MakeIdentityMat();
+        custom_floor.uniforms.base_color[0] = 1.f; custom_floor.uniforms.base_color[1] = 1.f;
+        custom_floor.uniforms.base_color[2] = 1.f; custom_floor.uniforms.base_color[3] = 1.f;
+        custom_floor.uniforms.material_params[0] = 0.5f;
+
+        GpuDecalItem dec{};
+        dec.model = MakeIdentityMat();
+        dec.uniforms.inv_model = MakeIdentityMat();
+        dec.uniforms.color_tint[0] = 0.2f; dec.uniforms.color_tint[1] = 0.8f;
+        dec.uniforms.color_tint[2] = 0.3f; dec.uniforms.color_tint[3] = 0.7f;
+
+        GpuFrameConstants frame = MakeTestFrame(
+            FVector(-300.0, 0.0, 220.0), FVector(0.0, 0.0, -40.0), W, H,
+            FVector(0.1, 0.2, 0.97), 4.5f, 0.8f);
+        CHECK(vk->RenderFrameAAA(frame, {}, {custom_floor, box_item}, {dec}, {}, nullptr));
+        CHECK(vk->RenderFrameAAA(frame, {}, {custom_floor, box_item}, {dec}, {}, nullptr));
+        std::vector<uint8_t> rgba_c;
+        int rw = 0, rh = 0;
+        CHECK(vk->ReadbackColorRGBA8(rgba_c, rw, rh));
+        CHECK(MeanPatchLuma(rgba_c, rw, rh, 20, H / 2, 40, 40) > 25.0);
+    }
+
+    // 4) Dynamic moving clustered lights stay pipelined (0 stalls) + >512 GPU timing retention
+    {
+        constexpr int kManyFrames = 560;
+        const uint64_t seq0 = vk->SubmittedFrameSequence();
+        const auto st_before = GetVulkanRuntimeStats(vk.get());
+        for (int f = 0; f < kManyFrames; ++f) {
+            GpuClusteredLight cl{};
+            cl.pos_radius[0] = -60.0f + std::sin(static_cast<float>(f) * 0.1f) * 30.0f;
+            cl.pos_radius[1] = std::cos(static_cast<float>(f) * 0.1f) * 30.0f;
+            cl.pos_radius[2] = 95.0f;
+            cl.pos_radius[3] = 450.0f;
+            cl.color_inten[0] = 1.0f; cl.color_inten[1] = 0.8f; cl.color_inten[2] = 0.5f; cl.color_inten[3] = 1800.0f;
+            CHECK(vk->UploadClusteredLights({cl}));
+            GpuFrameConstants frame = MakeTestFrame(
+                FVector(-260.0, 0.0, 60.0), FVector(0.0, 0.0, 0.0), W, H,
+                FVector(-0.3, 0.3, 0.9), 4.0f, 1.0f);
+            CHECK(vk->RenderFrameAAA(frame, {}, {box_item}, {}, {}, nullptr));
+        }
+        const uint64_t seq1 = vk->SubmittedFrameSequence();
+        const auto st_after = GetVulkanRuntimeStats(vk.get());
+        CHECK(st_after.pipelined_submissions >= st_before.pipelined_submissions + static_cast<uint32_t>(kManyFrames));
+        if (vk->AreGpuTimestampCountersEnabled()) {
+            std::vector<double> gts;
+            CHECK(vk->CollectCompletedGpuFrameTimes(seq0 + 1u, seq1, gts));
+            std::printf("  [Issue149/157 >512GpuHist] collected=%zu / %d\n", gts.size(), kManyFrames);
+            CHECK_EQ(gts.size(), static_cast<size_t>(kManyFrames));
         }
     }
 

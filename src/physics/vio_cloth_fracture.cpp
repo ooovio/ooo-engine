@@ -24,6 +24,12 @@ void FVioClothSim::CreateGrid(int nx, int ny, double spacing_cm, const FVector& 
     velocities_.assign(count, FVector::ZeroVector);
     inv_masses_.assign(count, 1.0 / std::max(ParticleMass, 1e-6));
     pinned_.assign(count, 0);
+    forces_scratch_.assign(count, FVector::ZeroVector);
+    external_forces_.assign(count, FVector::ZeroVector);
+    size_t self_table = 64u;
+    while (self_table < count * 2u) self_table <<= 1u;
+    self_col_head_.assign(self_table, -1);
+    self_col_next_.assign(count, -1);
     constraints_.clear();
     tri_indices_.clear();
 
@@ -117,6 +123,24 @@ void FVioClothSim::ApplyRadialImpulse(const FVector& origin, double radius, doub
     }
 }
 
+void FVioClothSim::ApplyVertexImpulse(size_t idx, const FVector& impulse) {
+    if (idx >= positions_.size() || inv_masses_[idx] <= 0.0) return;
+    FlushPendingGpuRead();
+    velocities_[idx] += impulse * inv_masses_[idx];
+}
+
+void FVioClothSim::AddExternalVertexForce(size_t idx, const FVector& force) {
+    if (idx >= positions_.size() || inv_masses_[idx] <= 0.0) return;
+    if (external_forces_.size() != positions_.size()) {
+        external_forces_.assign(positions_.size(), FVector::ZeroVector);
+    }
+    external_forces_[idx] += force;
+}
+
+void FVioClothSim::ClearExternalVertexForces() {
+    std::fill(external_forces_.begin(), external_forces_.end(), FVector::ZeroVector);
+}
+
 Uuid7 FVioClothSim::AddSphereCollider(const FVector& center, double radius) {
     FVioClothSphereCollider sc;
     sc.center = center;
@@ -165,11 +189,15 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
         sim_time_ += h;
         std::fill(forces_scratch_.begin(), forces_scratch_.end(), FVector::ZeroVector);
 
-        // 1. Gravity
+        // 1. Gravity + coupled external fluid/blast forces
         const FVector grav_f = Gravity * ParticleMass;
+        const bool has_ext = (external_forces_.size() == n);
         for (size_t i = 0; i < n; ++i) {
             if (inv_masses_[i] > 0.0) {
                 forces_scratch_[i] += grav_f;
+                if (has_ext) {
+                    forces_scratch_[i] += external_forces_[i];
+                }
             }
         }
 
@@ -371,6 +399,11 @@ void FVioClothSim::Step(double dt, const CollisionWorld* world, int substeps) {
                 velocities_[i] = (positions_[i] - prev_positions_[i]) / h;
             }
         }
+    }
+
+    // Clear per-step external force accumulators (matching VioPhysicsWorld semantics)
+    if (!external_forces_.empty()) {
+        std::fill(external_forces_.begin(), external_forces_.end(), FVector::ZeroVector);
     }
 }
 

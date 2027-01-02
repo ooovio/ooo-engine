@@ -814,7 +814,7 @@ void hud_fs() {
 // Full AAA parity: 3-Cascade CSM shadows, textured PBR (albedo/normal/MRA),
 // HDR RGBA16F + 9-tap Bloom + TAA + ACES tonemap, GPU compute skinning & culling
 // ============================================================================
-#if defined(OOO_STAGE_LIVE_SKY_VS) || defined(OOO_STAGE_LIVE_SKY_FS) || defined(OOO_STAGE_LIVE_PBR_VS) || defined(OOO_STAGE_LIVE_PBR_FS) || defined(OOO_STAGE_LIVE_PBR_OPAQUE_FS) || defined(OOO_STAGE_LIVE_SHADOW_VS) || defined(OOO_STAGE_LIVE_SHADOW_FS) || defined(OOO_STAGE_LIVE_POST_VS) || defined(OOO_STAGE_LIVE_POST_FS) || defined(OOO_STAGE_LIVE_DECAL_VS) || defined(OOO_STAGE_LIVE_DECAL_FS) || defined(OOO_STAGE_LIVE_GTAO_GI_FS) || defined(OOO_STAGE_LIVE_PICK_VS) || defined(OOO_STAGE_LIVE_VEL_VS) || defined(OOO_STAGE_LIVE_CLOUDS_3D_FS) || defined(OOO_STAGE_LIVE_FLUID3D_FS) || defined(OOO_STAGE_LIVE_TAAU_FS) || defined(OOO_STAGE_LIVE_RT_HIT_SHADE_CS) || defined(OOO_STAGE_LIVE_RT_SOFT_SHADOW_CS) || defined(OOO_STAGE_LIVE_RT_RESTIR_DI_CS)
+#if defined(OOO_STAGE_LIVE_SKY_VS) || defined(OOO_STAGE_LIVE_SKY_FS) || defined(OOO_STAGE_LIVE_PBR_VS) || defined(OOO_STAGE_LIVE_PBR_FS) || defined(OOO_STAGE_LIVE_PBR_OPAQUE_FS) || defined(OOO_STAGE_LIVE_SHADOW_VS) || defined(OOO_STAGE_LIVE_SHADOW_FS) || defined(OOO_STAGE_LIVE_SHADOW_MASKED_VS) || defined(OOO_STAGE_LIVE_SHADOW_MASKED_FS) || defined(OOO_STAGE_LIVE_POST_VS) || defined(OOO_STAGE_LIVE_POST_FS) || defined(OOO_STAGE_LIVE_DECAL_VS) || defined(OOO_STAGE_LIVE_DECAL_FS) || defined(OOO_STAGE_LIVE_GTAO_GI_FS) || defined(OOO_STAGE_LIVE_PICK_VS) || defined(OOO_STAGE_LIVE_VEL_VS) || defined(OOO_STAGE_LIVE_CLOUDS_3D_FS) || defined(OOO_STAGE_LIVE_FLUID3D_FS) || defined(OOO_STAGE_LIVE_TAAU_FS) || defined(OOO_STAGE_LIVE_RT_HIT_SHADE_CS) || defined(OOO_STAGE_LIVE_RT_SOFT_SHADOW_CS) || defined(OOO_STAGE_LIVE_RT_RESTIR_DI_CS)
 struct VkLivePointLight {
     vec4 pos_radius;
     vec4 color_inten;
@@ -1042,6 +1042,45 @@ void main() {
 }
 #endif
 
+#ifdef OOO_STAGE_LIVE_SHADOW_MASKED_VS
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in float a_u;
+layout(location = 3) in float a_v;
+layout(push_constant) uniform ShadowMaskedPush {
+    mat4 model;
+    uint cidx;
+    float alpha_clip;
+    float base_alpha;
+    uint has_tex;
+} u_shadow;
+layout(location = 0) out vec2 v_uv;
+void main() {
+    uint cidx = min(u_shadow.cidx, 2u);
+    vec4 wp = u_shadow.model * vec4(a_pos, 1.0);
+    gl_Position = u_frame.cascade_view_proj[cidx] * wp;
+    v_uv = vec2(a_u, a_v);
+}
+#endif
+
+#ifdef OOO_STAGE_LIVE_SHADOW_MASKED_FS
+layout(location = 0) in vec2 v_uv;
+layout(set = 0, binding = 2) uniform sampler2D u_albedo_tex;
+layout(push_constant) uniform ShadowMaskedPush {
+    mat4 model;
+    uint cidx;
+    float alpha_clip;
+    float base_alpha;
+    uint has_tex;
+} u_shadow;
+void main() {
+    float a = u_shadow.base_alpha;
+    if (u_shadow.has_tex != 0u) {
+        a *= texture(u_albedo_tex, v_uv).a;
+    }
+    if (a < u_shadow.alpha_clip) discard;
+}
+#endif
+
 #ifdef OOO_STAGE_LIVE_SKY_VS
 layout(location = 0) out vec2 v_ndc;
 void main() {
@@ -1085,6 +1124,9 @@ void main() {
     mat3 nmat = mat3(u_push.g_draw.model[0].xyz, u_push.g_draw.model[1].xyz, u_push.g_draw.model[2].xyz);
     vec3 wn = normalize(nmat * normalize(a_normal.xyz));
     vec4 clip = u_frame.view_proj * wp;
+    if (((uint(u_frame.jitter_params.w) & 8u) != 0u) && u_frame.jitter_params.z > 0.01) {
+        clip.xy += u_frame.jitter_params.xy * clip.w;
+    }
     gl_Position = clip;
     v_world_pos = wp.xyz;
     v_world_normal = wn;
@@ -1130,6 +1172,31 @@ struct VkPbrClusteredLight {
 layout(std430, set = 0, binding = 11) readonly buffer LiveClusteredLights { VkPbrClusteredLight items[]; } b_cl_lights;
 layout(std430, set = 0, binding = 12) readonly buffer LiveClusterGrid     { uvec2 cells[]; } b_cl_grid;
 layout(std430, set = 0, binding = 13) readonly buffer LiveClusterIndices  { uint indices[]; } b_cl_indices;
+layout(std140, set = 0, binding = 14) uniform LiveSurfaceCacheUBO {
+    vec4 bmin_en;
+    vec4 bmax_occ;
+    vec4 dims_pad;
+} u_surface_cache;
+layout(set = 0, binding = 15) uniform sampler3D u_probe_sh0;
+layout(set = 0, binding = 16) uniform sampler3D u_probe_sh1;
+layout(set = 0, binding = 17) uniform sampler3D u_probe_sh2;
+layout(set = 0, binding = 18) uniform sampler3D u_probe_sh3;
+
+vec3 VkSampleSurfaceCacheGI(vec3 world_pos, vec3 N, out float out_sky_vis) {
+    out_sky_vis = 1.0;
+    if (u_surface_cache.bmin_en.w < 0.5) return vec3(0.0);
+    vec3 sc_ext = max(u_surface_cache.bmax_occ.xyz - u_surface_cache.bmin_en.xyz, vec3(1.0));
+    vec3 sample_wp = world_pos + N * clamp(length(sc_ext) * 0.015, 35.0, 180.0);
+    vec3 uvw = (sample_wp - u_surface_cache.bmin_en.xyz) / sc_ext;
+    if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) return vec3(0.0);
+    vec3 cuv = clamp(uvw, vec3(0.01), vec3(0.99));
+    vec4 sh0 = texture(u_probe_sh0, cuv);
+    vec3 sh1 = texture(u_probe_sh1, cuv).rgb;
+    vec3 sh2 = texture(u_probe_sh2, cuv).rgb;
+    vec3 sh3 = texture(u_probe_sh3, cuv).rgb;
+    out_sky_vis = clamp(sh0.a, 0.0, 1.0);
+    return max(sh0.rgb + sh1 * N.x + sh2 * N.y + sh3 * N.z, vec3(0.0));
+}
 
 float VkSamplePointCubemapShadow(int li, vec3 wp, vec3 wn) {
     int pcnt = int(u_pt_shadow.near_far_cnt.z + 0.5);
@@ -1309,7 +1376,7 @@ void main() {
         N = -N;
     }
 
-    float taa_mip_bias = (((uint(u_frame.jitter_params.w) & 8u) != 0u) && u_frame.jitter_params.z > 0.01) ? -0.5 : 0.0;
+    float taa_mip_bias = (((uint(u_frame.jitter_params.w) & 8u) != 0u) && u_frame.jitter_params.z > 0.01) ? -0.35 : 0.0;
     if (!is_hair && u_push.g_draw.material_flags.x > 0.5) {
         vec3 nm_raw = texture(u_normal_tex, v_uv, taa_mip_bias).xyz;
         vec2 nm_xy = nm_raw.xy * 2.0 - 1.0;
@@ -1326,7 +1393,8 @@ void main() {
 #ifndef OOO_STAGE_LIVE_PBR_OPAQUE_FS
     if (u_push.g_draw.extra_params.x > 0.001 && (tex_c.a * u_push.g_draw.base_color.a) < u_push.g_draw.extra_params.x) discard;
 #endif
-    vec3 tex_lin = VkSrgbToLinear(tex_c.rgb);
+    // material_params.w > 1.5 indicates hardware _SRGB decode already linearized tex_c.rgb (matches Metal 3!)
+    vec3 tex_lin = (u_push.g_draw.material_params.w > 1.5) ? tex_c.rgb : VkSrgbToLinear(tex_c.rgb);
     vec3 tint_col = clamp(u_push.g_draw.base_color.rgb, 0.0, 3.5);
     vec3 albedo;
     if (u_push.g_draw.material_flags.w < 0.5) {
@@ -1334,9 +1402,10 @@ void main() {
     } else {
         vec3 vcol_lin = VkSrgbToLinear(v_color.rgb);
         if (u_push.g_draw.material_flags.w > 1.5 && u_push.g_draw.material_params.w > 0.5) {
-            float tlum = dot(tex_c.rgb, vec3(0.2126, 0.7152, 0.0722));
+            vec3 tex_srgb_approx = (u_push.g_draw.material_params.w > 1.5) ? pow(clamp(tex_c.rgb, 0.0, 1.0), vec3(1.0 / 2.2)) : tex_c.rgb;
+            float tlum = dot(tex_srgb_approx, vec3(0.2126, 0.7152, 0.0722));
             float mod_f = clamp(1.0 + (tlum - 0.45) * 0.65, 0.68, 1.32);
-            vec3 chroma = clamp(tex_c.rgb / max(tlum, 0.08), vec3(0.75), vec3(1.25));
+            vec3 chroma = clamp(tex_srgb_approx / max(tlum, 0.08), vec3(0.75), vec3(1.25));
             albedo = vcol_lin * mix(vec3(1.0), chroma, 0.25) * mod_f * tint_col;
         } else if (u_push.g_draw.material_flags.w > 1.5) {
             albedo = pow(vcol_lin, vec3(2.0)) * tint_col;
@@ -1399,7 +1468,6 @@ void main() {
     } else if (u_push.g_draw.material_flags.y > 0.5) {
         base_rough = clamp(texture(u_mra_tex, v_uv).g, 0.16, 0.98);
     }
-    albedo *= mix(1.0, ao, 0.55);
     float rough = clamp(mix(base_rough, 0.14, is_water ? 0.92 : wet), 0.03, 0.98);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
@@ -1597,38 +1665,53 @@ void main() {
         }
     }
 
-    // Photometric Sky IBL hemisphere + calibrated warm non-RT bounce shadow fill (linear sky_norm)
+    // Photometric Sky IBL hemisphere + HW 3D SurfaceCache GI + calibrated warm non-RT bounce (linear sky_norm)
+    float sc_sky_vis = 1.0;
+    vec3 sc_bounce = VkSampleSurfaceCacheGI(v_world_pos, N, sc_sky_vis);
+    float sc_enabled = step(0.5, u_surface_cache.bmin_en.w);
+    float sc_occ_str = clamp(u_surface_cache.bmax_occ.w, 0.0, 1.0);
+    // Keep 0.80 floor (matches Metal 3's 0.78) so interior probes never darken exterior facades
+    float sky_occ = mix(1.0, mix(0.80, 1.0, sc_sky_vis), sc_occ_str * sc_enabled);
     float sky_i = max(u_frame.sun_color.w, 0.0);
     float sky_norm = sky_i * (1.0 / 1.8);
-    float sky_diff_scale = 0.312 * sky_norm;
-    float sky_spec_scale = 0.24 * sky_norm;
-    float sun_bounce_i = (u_frame.sun_dir.w > 1e-4) ? clamp(u_frame.sun_dir.w * 0.16, 0.25, 2.8) : 0.0;
+    float sky_diff_scale = 0.315 * sky_norm;
+    float sky_spec_scale = 0.420 * sky_norm;
+    float sun_bounce_i = (u_frame.sun_dir.w > 1e-4) ? clamp(u_frame.sun_dir.w * 0.15, 0.22, 2.5) : 0.0;
     float hemi = N.z * 0.5 + 0.5;
-    vec3 sky_zenith = mix(u_frame.sky_color.rgb, sun_trans, mix(0.56, 0.42, sun_elev)) * mix(0.38, 0.85, sun_elev);
-    vec3 env_ground = (sun_trans * (0.68 * sun_elev) + u_frame.sky_color.rgb * 0.10) * vec3(1.18, 0.99, 0.62);
-    vec3 ground_bounce = (sun_trans * (0.68 * sun_elev * sun_bounce_i) + u_frame.sky_color.rgb * 0.08) * vec3(1.22, 0.99, 0.54);
+    vec3 sky_zenith = mix(u_frame.sky_color.rgb, sun_trans, mix(0.58, 0.45, sun_elev)) * mix(0.38, 0.85, sun_elev);
+    vec3 env_ground = (sun_trans * (0.68 * sun_elev) + u_frame.sky_color.rgb * 0.08) * vec3(1.22, 0.99, 0.58);
+    vec3 ground_bounce = (sun_trans * (0.68 * sun_elev * sun_bounce_i) + u_frame.sky_color.rgb * 0.06) * vec3(1.24, 0.99, 0.52);
     vec3 sky_irrad = mix(ground_bounce, sky_zenith, hemi);
     float bounce_w = clamp(dot(N, normalize(vec3(-L.x, -L.y, 0.30))), 0.0, 1.0) * sun_elev;
-    sky_irrad += sun_trans * vec3(1.12, 1.00, 0.68) * (bounce_w * 0.28 * sun_bounce_i);
+    sky_irrad += sun_trans * vec3(1.15, 1.00, 0.64) * (bounce_w * 0.30 * sun_bounce_i);
     vec3 R_env = reflect(-V, N);
-    vec3 r_raw = min(VkEvalSkyRadiance(R_env), vec3(2.2));
-    vec3 spec_env = mix(env_ground * 0.60, r_raw, smoothstep(-0.15, 0.25, R_env.z));
-    spec_env = mix(spec_env, env_ground * 0.48, rough * rough * 0.72);
+    vec3 r_raw = min(VkEvalSkyRadiance(R_env), vec3(1.25));
+    vec3 env_ground_neutral = mix(env_ground * 0.52, sky_irrad * 0.64, 0.55);
+    vec3 spec_env = mix(env_ground_neutral, r_raw, smoothstep(-0.20, 0.25, R_env.z));
+    spec_env = mix(spec_env, sky_irrad * 0.62, rough * rough * 0.68);
     vec3 F_ibl = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
     vec3 kD_ibl = (1.0 - F_ibl) * (1.0 - metallic);
-    vec3 F90_ibl = mix(vec3(clamp(50.0 * F0.g, 0.0, 1.0)), F0, metallic);
+    float graze_occ = mix(0.22, 1.0, ndv);
+    vec3 F90_ibl = mix(vec3(clamp(50.0 * F0.g, 0.0, 1.0) * graze_occ), F0, metallic);
     vec3 env_brdf = F0 * brdf_x + F90_ibl * brdf_y;
-    float rough_spec_occ = mix(1.0, 0.22, rough * rough);
     vec3 mb_a =  2.0404 * albedo - 0.3324;
     vec3 mb_b = -4.7951 * albedo + 0.6417;
     vec3 mb_c =  2.7552 * albedo + 0.6903;
     vec3 mb_ao = clamp(((ao * mb_a + mb_b) * ao + mb_c) * ao, vec3(0.0), vec3(1.0));
-    vec3 amb_col = kD_ibl * albedo * sky_irrad * mb_ao * sky_diff_scale
-                 + spec_env * env_brdf * (rough_spec_occ * sky_spec_scale * mix(1.0, ao, 0.75));
-    if (u_frame.pp_fade_sss.z > 0.001) {
+    vec3 amb_col = kD_ibl * albedo * sky_irrad * mb_ao * (sky_diff_scale * sky_occ)
+                 + spec_env * env_brdf * (sky_spec_scale * sky_occ * mix(1.0, ao, 0.75));
+    // Achromatic rough-dielectric bounce sheen (matches Metal 3 viogi_composite_fs; lifts oblique dark wood & desaturates cloth)
+    float diel_sheen = (1.0 - metallic) * (0.045 + 0.17 * pow(1.0 - ndv, 3.0)) * rough;
+    vec3 sheen_rad = sky_irrad * (0.45 * sky_diff_scale);
+    if (sc_enabled > 0.5) {
+        vec3 warm_sc = sc_bounce * vec3(1.14, 1.00, 0.72);
+        amb_col += kD_ibl * albedo * warm_sc * 0.28;
+        sheen_rad = mix(sheen_rad, warm_sc * 0.48, 0.55);
+    } else if (u_frame.pp_fade_sss.z > 0.001) {
         vec3 sh_irrad = max(u_frame.gi_sh[0].rgb + u_frame.gi_sh[1].rgb * N.x + u_frame.gi_sh[2].rgb * N.y + u_frame.gi_sh[3].rgb * N.z, vec3(0.0));
         amb_col += kD_ibl * albedo * sh_irrad * mb_ao * (u_frame.pp_fade_sss.z * 0.60);
     }
+    amb_col += sheen_rad * (diel_sheen * sky_occ);
     vec3 direct_col = color;
     color = direct_col + amb_col;
     if (is_water) {
@@ -1712,7 +1795,7 @@ vec3 VkPostKarisCompress(vec3 c) {
 vec3 VkPostKarisDecompress(vec3 k) {
     k = max(k, vec3(0.0));
     float luma = dot(k, vec3(0.2126, 0.7152, 0.0722));
-    return k / max(1.0 - luma, 1e-3);
+    return k / max(1.0 - luma, 0.02);
 }
 
 vec3 VkPostSampleCatmullRom(sampler2D tex, vec2 uv, vec2 tex_size) {
@@ -1814,7 +1897,7 @@ void main() {
         float d = texture(u_scene_depth_tex, v_uv).r;
         vec2 prev_uv = v_uv;
         if (d < 0.9998) {
-            vec2 ndc_pbr = vec2(v_uv.x * 2.0 - 1.0, 1.0 - v_uv.y * 2.0);
+            vec2 ndc_pbr = vec2(v_uv.x * 2.0 - 1.0, 1.0 - v_uv.y * 2.0) - u_frame.jitter_params.xy;
             vec4 wp = u_frame.inv_view_proj * vec4(ndc_pbr, d, 1.0);
             vec4 pclip = u_frame.prev_view_proj * vec4(wp.xyz / max(abs(wp.w), 1e-5), 1.0);
             vec2 pndc = pclip.xy / max(abs(pclip.w), 1e-5);
@@ -2032,11 +2115,12 @@ void main() {
         return;
     }
 
-    // Precompute linear screen-UV basis of inv_view_proj (replaces 27 full mat4*vec4 multiplies with FMA!)
+    // Precompute linear screen-UV basis of unjittered inv_view_proj (replaces 27 full mat4*vec4 multiplies with FMA!)
+    vec2 jit_ndc = (((aaa_flags & 8u) != 0u) && u_frame.jitter_params.z > 0.01) ? u_frame.jitter_params.xy : vec2(0.0);
     vec4 ivp_x = u_frame.inv_view_proj[0] * 2.0;
     vec4 ivp_y = u_frame.inv_view_proj[1] * (-2.0);
     vec4 ivp_z = u_frame.inv_view_proj[2];
-    vec4 ivp_b = u_frame.inv_view_proj[3] - u_frame.inv_view_proj[0] + u_frame.inv_view_proj[1];
+    vec4 ivp_b = u_frame.inv_view_proj[3] - u_frame.inv_view_proj[0] * (1.0 + jit_ndc.x) + u_frame.inv_view_proj[1] * (1.0 - jit_ndc.y);
 
     vec2 inv_sz = 1.0 / max(vec2(textureSize(u_hdr_in_tex, 0)), vec2(1.0));
     vec4 wp4 = ivp_b + ivp_x * v_uv.x + ivp_y * v_uv.y + ivp_z * depth;
@@ -2107,9 +2191,9 @@ void main() {
             }
         }
     }
-    float near_ao = do_ao ? clamp(1.0 - (occ_near / 8.0) * 0.54, 0.46, 1.0) : 1.0;
-    float sky_occ = do_ao ? clamp(1.0 - (occ_far / 8.0) * 0.62, 0.38, 1.0) : 1.0;
-    float ao_comb = max(near_ao * sky_occ, 0.24);
+    float near_ao = do_ao ? clamp(1.0 - (occ_near / 8.0) * 0.42, 0.62, 1.0) : 1.0;
+    float sky_occ = do_ao ? clamp(1.0 - (occ_far / 8.0) * 0.44, 0.60, 1.0) : 1.0;
+    float ao_comb = max(near_ao * sky_occ, 0.42);
     direct_part *= mix(0.92, 1.0, sky_occ);
 
     // 8-Step Screen-Space Contact Micro-Shadows (skip pixels already in shadow!)
@@ -2140,8 +2224,8 @@ void main() {
     }
 
     float amb_luma = dot(amb_part, vec3(0.2126, 0.7152, 0.0722));
-    float surf_proxy = clamp(sqrt(amb_luma * 2.2), 0.05, 0.65);
-    vec3 gi = (do_gi && gi_w > 0.0) ? (gi_accum / max(gi_w, 1.0)) * (0.045 * surf_proxy * sky_occ) : vec3(0.0);
+    float surf_proxy = clamp(sqrt(amb_luma * 2.2), 0.05, 0.60);
+    vec3 gi = (do_gi && gi_w > 0.0) ? (gi_accum / max(gi_w, 1.0)) * (0.095 * surf_proxy * mix(0.70, 1.0, sky_occ)) : vec3(0.0);
     o_color = vec4(direct_part + amb_part * ao_comb + gi, base_hdr.a);
 }
 #endif
@@ -2998,7 +3082,7 @@ vec3 VkTaauKarisCompress(vec3 c) {
 vec3 VkTaauKarisDecompress(vec3 k) {
     k = max(k, vec3(0.0));
     float luma = dot(k, vec3(0.2126, 0.7152, 0.0722));
-    return k / max(1.0 - luma, 1e-3);
+    return k / max(1.0 - luma, 0.02);
 }
 
 vec3 VkTaauRgbToYCoCg(vec3 c) {
@@ -4519,3 +4603,4 @@ void main() {
     imageStore(u_restir_di_out, gid, vec4(clamp(out_di, vec3(0.0), vec3(18.0)), cur_dist_m));
 }
 #endif
+

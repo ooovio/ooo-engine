@@ -1735,9 +1735,11 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
         float fog_k = (g_frame.fog_params.x > 1e-6) ? (g_frame.fog_params.x * 16.0) : 0.00015;
         float fog = 1.0 - exp(-dist_m * (fog_k + fog_k * 0.5 * height_falloff));
         float mie_phase = pow(max(dot(-V, L), 0.0), 8.0);
+        float fog_sky_w = clamp(sky_norm, 0.0, 1.0);
+        float fog_sun_w = (g_frame.sun_dir.w > 1e-4) ? 1.0 : 0.0;
         float3 base_fog = (dot(g_frame.fog_color.rgb, g_frame.fog_color.rgb) > 1e-4)
-            ? g_frame.fog_color.rgb : (g_frame.sky_color.rgb * 0.85);
-        float3 fog_col = lerp(base_fog, g_frame.sun_color.rgb * 0.95, mie_phase * 0.30);
+            ? (g_frame.fog_color.rgb * fog_sky_w) : (g_frame.sky_color.rgb * (0.85 * fog_sky_w));
+        float3 fog_col = lerp(base_fog, g_frame.sun_color.rgb * (0.95 * fog_sun_w), mie_phase * 0.30);
         fog_w = clamp(fog, 0.0, 0.26);
         color = lerp(color, fog_col, fog_w);
     }
@@ -2743,7 +2745,9 @@ void volumetric_fog_inject_cs(uint3 gid : SV_DispatchThreadID) {
         }
     }
     float3 base_fog = (dot(g_frame.fog_color.rgb, g_frame.fog_color.rgb) > 1e-4) ? g_frame.fog_color.rgb : g_frame.sky_color.rgb;
-    float3 in_scatter = (sun_trans * phase * 0.42 * lerp(0.25, 1.0, shadow) + base_fog * 0.22) * sigma_t;
+    float fog_sun_w = (g_frame.sun_dir.w > 1e-4) ? 1.0 : 0.0;
+    float fog_sky_w = clamp(max(g_frame.sun_color.w, 0.0) * (1.0 / 1.8), 0.0, 1.0);
+    float3 in_scatter = (sun_trans * (phase * 0.42 * lerp(0.25, 1.0, shadow) * fog_sun_w) + base_fog * (0.22 * fog_sky_w)) * sigma_t;
     if (wp.z < 1600.0 && dist_m < 90.0) {
         uint pl_cnt = min((uint)g_frame.post_params.w, 16u);
         for (uint pi = 0u; pi < pl_cnt; ++pi) {
@@ -3377,7 +3381,7 @@ void rt_multi_bounce_gi_cs(uint3 gid : SV_DispatchThreadID) {
         } else {
             gi_col = open_sky_rad;
         }
-        gi_col = FireflySoftClampGiHlsl(gi_col, 1.75, 3.45);
+        gi_col = FireflySoftClampGiHlsl(gi_col, 1.85, 3.80);
         float p_hat = max(dot(gi_col, float3(0.2126, 0.7152, 0.0722)), 0.01);
         wsum += p_hat;
         res_M += 1.0;
@@ -3386,8 +3390,8 @@ void rt_multi_bounce_gi_cs(uint3 gid : SV_DispatchThreadID) {
             selected_p = p_hat;
         }
     }
-    float res_W = (wsum > 1e-5 && res_M > 0.0) ? clamp((wsum / res_M) / max(selected_p, 1e-4), 0.0, 2.5) : 0.0;
-    combined = FireflySoftClampGiHlsl(res_rad * res_W, 1.75, 3.45);
+    float res_W = (wsum > 1e-5 && res_M > 0.0) ? clamp((wsum / res_M) / max(selected_p, 1e-4), 0.0, 3.5) : 0.0;
+    combined = FireflySoftClampGiHlsl(res_rad * res_W, 1.85, 3.80);
 #else
     shadow_vis = SampleVirtualShadowMap(P, N, length(g_frame.camera_pos.xyz - P), max(dot(N, L), 0.0));
 #endif
@@ -3421,8 +3425,6 @@ void rt_refl_ao_cs(uint3 gid : SV_DispatchThreadID) {
     float sun_elev = saturate(L.z);
     float3 rayleigh_sun = exp(-float3(0.022, 0.115, 0.340) / max(sun_elev, 0.22));
     float3 sun_trans = g_frame.sun_color.rgb * rayleigh_sun;
-    float3 warm_sky_lin = lerp(g_frame.sky_color.rgb * clamp(g_frame.sun_color.w * 0.35, 0.0, 2.0),
-                               sun_trans * clamp(g_frame.sun_dir.w * 0.25, 0.0, 2.0) * float3(1.10, 0.96, 0.72), 0.45);
 
     float sky_vis = 1.0;
     float3 refl_rgb = float3(0.0, 0.0, 0.0);

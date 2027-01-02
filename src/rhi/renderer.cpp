@@ -601,6 +601,7 @@ struct RendererCacheState {
     FVector gi_bmax = FVector::ZeroVector;
     int gi_nx = 8, gi_ny = 8, gi_nz = 3;
     uint64_t last_gi_frame = 0;
+    uint64_t last_gi_global_hash = 0;
     uint64_t last_gi_light_hash = 0;
     uint64_t frame_counter = 0;
     uint32_t prev_frame_tris = 0;
@@ -1086,6 +1087,9 @@ static void DrainReadyAsyncMeshlets(RendererCacheState& cs, UWorld* world, IRHID
         }
         cs.multi_mat_meshlet_keys.clear();
         cs.meshlet_publish_state.clear();
+        cs.dynamic_gi_probes.clear();
+        cs.last_gi_global_hash = 0;
+        cs.last_gi_light_hash = 0;
     }
     cs.last_world_id = world->ObjectId;
 
@@ -1283,6 +1287,7 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.default_slot_tex_cache.clear();
     cs.dynamic_gi_probes.clear();
     cs.last_gi_frame = 0;
+    cs.last_gi_global_hash = 0;
     cs.last_gi_light_hash = 0;
     cs.frame_counter = 0;
     cs.prev_frame_tris = 0;
@@ -1362,6 +1367,7 @@ void Renderer::Shutdown() {
     cs.default_slot_tex_cache.clear();
     cs.dynamic_gi_probes.clear();
     cs.last_gi_frame = 0;
+    cs.last_gi_global_hash = 0;
     cs.last_gi_light_hash = 0;
     cs.frame_counter = 0;
     cs.prev_frame_tris = 0;
@@ -3249,27 +3255,36 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             }
         }
         if (cvarEnabled(TEXT("r.VioGI.DynamicSDF"))) {
-            uint64_t gi_hash = 14695981039346656037ULL;
-            auto mixBytes = [&](const void* ptr, size_t n) {
+            auto mixHash = [](uint64_t& h, const void* ptr, size_t n) {
                 const auto* b = static_cast<const uint8_t*>(ptr);
                 for (size_t i = 0; i < n; ++i) {
-                    gi_hash ^= static_cast<uint64_t>(b[i]);
-                    gi_hash *= 1099511628211ULL;
+                    h ^= static_cast<uint64_t>(b[i]);
+                    h *= 1099511628211ULL;
                 }
             };
-            mixBytes(&cs.uploaded_sdf_id, sizeof(cs.uploaded_sdf_id));
-            mixBytes(frame.sun_dir, sizeof(frame.sun_dir));
-            mixBytes(frame.sun_color, sizeof(frame.sun_color));
-            mixBytes(frame.sky_color, sizeof(frame.sky_color));
-            mixBytes(&pl_cnt, sizeof(pl_cnt));
+            // Split global sun/sky/SDF hash (immediate update for #147 sky/sun changes; excludes
+            // frame.sky_color[3] post-process ExposureBias) from local point-light hash (throttled
+            // so camera flythroughs do not synchronously stall the GPU every frame).
+            uint64_t global_gi_hash = 14695981039346656037ULL;
+            mixHash(global_gi_hash, &cs.uploaded_sdf_id, sizeof(cs.uploaded_sdf_id));
+            mixHash(global_gi_hash, frame.sun_dir, sizeof(frame.sun_dir));
+            mixHash(global_gi_hash, frame.sun_color, sizeof(frame.sun_color));
+            mixHash(global_gi_hash, frame.sky_color, 3u * sizeof(float));
+
+            uint64_t point_gi_hash = 14695981039346656037ULL;
+            mixHash(point_gi_hash, &pl_cnt, sizeof(pl_cnt));
             for (uint32_t pi = 0u; pi < pl_cnt; ++pi) {
-                mixBytes(&frame.point_lights[pi], sizeof(frame.point_lights[pi]));
+                mixHash(point_gi_hash, &frame.point_lights[pi], sizeof(frame.point_lights[pi]));
             }
-            if (cs.dynamic_gi_probes.empty() || gi_hash != cs.last_gi_light_hash) {
+            const bool global_changed = (global_gi_hash != cs.last_gi_global_hash);
+            const bool point_changed = (point_gi_hash != cs.last_gi_light_hash) &&
+                                       ((cs.frame_counter - cs.last_gi_frame) >= 16u);
+            if (cs.dynamic_gi_probes.empty() || global_changed || point_changed) {
                 if (device_->UpdateDynamicGIProbes(frame, cs.gi_bmin, cs.gi_bmax,
                                                    cs.gi_nx, cs.gi_ny, cs.gi_nz, &cs.dynamic_gi_probes)) {
                     cs.last_gi_frame = cs.frame_counter;
-                    cs.last_gi_light_hash = gi_hash;
+                    cs.last_gi_global_hash = global_gi_hash;
+                    cs.last_gi_light_hash = point_gi_hash;
                 }
             }
         }

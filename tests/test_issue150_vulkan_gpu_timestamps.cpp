@@ -16,6 +16,7 @@ struct MockVkTsState {
     float period_ns = 10.0f;
     bool fail_readback = false;
     bool wraparound_36bit = false;
+    bool negative_skew_1tick = false;
 
     int live_query_pools = 0;
     int create_query_pool_calls = 0;
@@ -168,7 +169,20 @@ VioVkResult tsGetQueryPoolResults(VioVkDevice, VioVkQueryPool, uint32_t first, u
     if (!p_data || stride < sizeof(uint64_t) || data_size < static_cast<size_t>(count) * sizeof(uint64_t)) return -1;
     auto* out = static_cast<uint64_t*>(p_data);
     const uint64_t mask = (g_ts_vk.valid_bits >= 64u) ? ~0ULL : ((1ULL << g_ts_vk.valid_bits) - 1ULL);
-    if (g_ts_vk.wraparound_36bit) {
+    if (g_ts_vk.negative_skew_1tick) {
+        // Simulate 1-tick negative clock jitter on pass0 (end = start - 1) while frame & pass1 remain normal.
+        const uint64_t vals[16] = {
+            1000ULL, 101000ULL, // frame: 1.0 ms
+            5000ULL, 4999ULL,   // pass0: -1 tick jitter -> must clamp to 0.0 ms, NOT 584 years!
+            25000ULL, 85000ULL, // pass1: 0.6 ms
+            86000ULL, 96000ULL, // pass2: 0.1 ms
+            96000ULL, 97000ULL, 97000ULL, 98000ULL, 98000ULL, 99000ULL, 99000ULL, 100000ULL
+        };
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t s = first + i;
+            out[i] = vals[s < 16u ? s : 15u] & mask;
+        }
+    } else if (g_ts_vk.wraparound_36bit) {
         // Frame start near 2^36 boundary: 0xFFFFFFFF0 -> wraps cleanly across 36-bit counter!
         // Total frame delta = 40,000 ticks @ 25ns/tick = 1.000 ms!
         const uint64_t base = 0xFFFFFFFF0ULL;
@@ -381,7 +395,29 @@ OOO_TEST(Issue150_VulkanGpuTimestampsMockContract) {
     }
     CHECK_EQ(g_ts_vk.live_query_pools, 0);
 
-    // --- Case 3: timestampValidBits == 0 (unsupported queue) ---
+    // --- Case 3: 1-tick negative clock-skew jitter must clamp to 0.0 ms (not unsigned underflow!) ---
+    g_ts_vk = {};
+    g_ts_vk.valid_bits = 64u;
+    g_ts_vk.period_ns = 10.0f;
+    g_ts_vk.negative_skew_1tick = true;
+    {
+        auto dev = CreateVulkanRHIDevice();
+        CHECK(dev->Initialize(128, 72, true, nullptr));
+        GpuFrameConstants frame{};
+        frame.view_proj.m[0] = frame.view_proj.m[5] = frame.view_proj.m[10] = frame.view_proj.m[15] = 1.0f;
+        frame.cascade_view_proj[0] = frame.view_proj;
+        CHECK(dev->RenderFrame(frame, {}, {}, nullptr));
+        CHECK(std::fabs(dev->LastFrameGpuMs() - 1.0) < 1e-4);
+        const auto passes = dev->LastPassTimings();
+        CHECK_EQ(passes.size(), 3u);
+        CHECK_EQ(passes[0].gpu_ms, 0.0);
+        CHECK(std::fabs(passes[1].gpu_ms - 0.60) < 1e-4);
+        CHECK(std::fabs(passes[2].gpu_ms - 0.10) < 1e-4);
+        dev->Shutdown();
+    }
+    CHECK_EQ(g_ts_vk.live_query_pools, 0);
+
+    // --- Case 4: timestampValidBits == 0 (unsupported queue) ---
     g_ts_vk = {};
     g_ts_vk.valid_bits = 0u;
     g_ts_vk.period_ns = 10.0f;

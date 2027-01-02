@@ -851,20 +851,30 @@ UMapLoadResult LoadLevelIntoWorld(UWorld* world, const std::string& level_path) 
         }
     }
 
-    // Bake lightweight 8x8x3 world-space L1 SH VioGI irradiance probe grid for off-screen sky/sun bounce
+    // Bake world-space L1 SH VioGI irradiance probe grid (exact triangle BVH sun-shadowed bounce)
     if (res.lights_spawned > 0 && res.world_bounds.IsValid) {
         FVector sun_dir = FRotator(-49.0, -49.0, 0.0).Vector() * -1.0;
         FLinearColor sun_col(1.0f, 0.96f, 0.88f, 1.0f);
+        float sun_inten = 3.45f;
         FLinearColor sky_col(0.72f, 0.85f, 1.0f, 1.0f);
         for (USceneComponent* sc : world->SceneComponents) {
             if (!sc) continue;
             if (auto* dl = Cast<UDirectionalLightComponent>(sc)) {
                 sun_dir = -dl->GetComponentRotation().Vector().GetSafeNormal();
                 sun_col = dl->LightColor;
+                sun_inten = dl->Intensity;
             } else if (auto* sl = Cast<USkyLightComponent>(sc)) {
                 sky_col = sl->LightColor;
             }
         }
+        const float sun_el = static_cast<float>(std::clamp(sun_dir.Z, 0.0, 1.0));
+        const float inv_el = 1.0f / std::max(sun_el, 0.22f);
+        const float sun_scale = std::clamp(sun_inten * 0.45f, 0.5f, 3.0f);
+        const FLinearColor sun_bounce_col(
+            sun_col.R * std::exp(-0.022f * inv_el) * sun_scale,
+            sun_col.G * std::exp(-0.125f * inv_el) * sun_scale,
+            sun_col.B * std::exp(-0.380f * inv_el) * sun_scale,
+            1.0f);
         FVector center = res.has_player_start ? res.player_start_location : res.world_bounds.GetCenter();
         FVector bmin = res.world_bounds.Min - FVector(200.0, 200.0, 100.0);
         FVector bmax = res.world_bounds.Max + FVector(200.0, 200.0, 400.0);
@@ -879,7 +889,7 @@ UMapLoadResult LoadLevelIntoWorld(UWorld* world, const std::string& level_path) 
             world->GetGlobalSDF().BuildFromCollisionWorld(world->Collision, bmin, bmax, 32, 32, 16);
             world->GetIrradianceGrid().BakeFromWorld(
                 world->Collision, bmin, bmax, 8, 8, 3,
-                sun_dir, sun_col, sky_col, FLinearColor(0.32f, 0.34f, 0.36f, 1.0f));
+                sun_dir, sun_bounce_col, sky_col, FLinearColor(0.42f, 0.37f, 0.30f, 1.0f));
         }
     }
 

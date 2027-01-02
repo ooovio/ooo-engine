@@ -1507,9 +1507,11 @@ static inline OpaquePbrLitOut EvaluateOpaquePbrLighting(
         float fog_k = (frame.fog_params.x > 1e-6f) ? (frame.fog_params.x * 16.0f) : 0.00015f;
         float fog = 1.0f - exp(-dist_m * (fog_k + fog_k * 0.5f * height_falloff));
         float mie_phase = pow(max(dot(-V, L), 0.0f), 8.0f);
+        float fog_sky_w = clamp(sky_norm, 0.0f, 1.0f);
+        float fog_sun_w = (frame.sun_dir.w > 1e-4f) ? 1.0f : 0.0f;
         float3 base_fog = (dot(frame.fog_color.rgb, frame.fog_color.rgb) > 1e-4f)
-            ? frame.fog_color.rgb : (frame.sky_color.rgb * 0.85f);
-        float3 fog_col = mix(base_fog, frame.sun_color.rgb * 0.95f, mie_phase * 0.30f);
+            ? (frame.fog_color.rgb * fog_sky_w) : (frame.sky_color.rgb * (0.85f * fog_sky_w));
+        float3 fog_col = mix(base_fog, frame.sun_color.rgb * (0.95f * fog_sun_w), mie_phase * 0.30f);
         color = mix(color, fog_col, clamp(fog, 0.0f, 0.26f));
     }
 
@@ -4076,7 +4078,9 @@ kernel void volumetric_fog_inject_kernel(
     float shadow = SampleCascadeShadow1Tap(shadow_arr, frame, wp, dist_m * 100.0f);
 
     float3 base_fog = (dot(frame.fog_color.rgb, frame.fog_color.rgb) > 1e-4f) ? frame.fog_color.rgb : frame.sky_color.rgb;
-    float3 in_scatter = (sun_trans * mix(0.25f, 1.0f, shadow) * clamp(phase, 0.0f, 2.5f) * 0.42f + base_fog * 0.22f) * sigma_t;
+    float fog_sun_w = (frame.sun_dir.w > 1e-4f) ? 1.0f : 0.0f;
+    float fog_sky_w = clamp(max(frame.sun_color.w, 0.0f) * (1.0f / 1.8f), 0.0f, 1.0f);
+    float3 in_scatter = (sun_trans * (mix(0.25f, 1.0f, shadow) * clamp(phase, 0.0f, 2.5f) * 0.42f * fog_sun_w) + base_fog * (0.22f * fog_sky_w)) * sigma_t;
     if (wp.z < 1600.0f && dist_m < 90.0f) {
         uint pl_cnt = min(uint(frame.post_params.w), 16u);
         for (uint pi = 0u; pi < pl_cnt; ++pi) {

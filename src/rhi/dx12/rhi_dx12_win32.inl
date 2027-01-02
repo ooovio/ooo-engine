@@ -1202,6 +1202,11 @@ public:
         vsm_phys_rendered_.fill(0u);
         vsm_has_unrendered_ = false;
         vsm_caster_cache_.clear();
+        pending_default_uploads_.clear();
+        pending_upload_bytes_.clear();
+        upload_staging_buf_.Reset();
+        upload_staging_cap_ = 0;
+        prev_cam_stationary_ = false;
         vsm_caster_baseline_valid_ = false;
         rt_raw_tex_.Reset(); rt_restir_hist_[0].Reset(); rt_restir_hist_[1].Reset(); rt_restir_spatial_tex_.Reset();
         rt_svgf_hist_[0].Reset(); rt_svgf_hist_[1].Reset();
@@ -1604,7 +1609,7 @@ public:
             {vertices, vbytes, &cm.vb, kGeomDefaultState},
             {idx_src,  ibytes, &cm.ib, kGeomDefaultState},
         };
-        if (!UploadBuffersToDefaultHeap(uploads, 2u)) return false;
+        if (!QueueDefaultBufferUpload(uploads, 2u)) return false;
         cm.vertex_count = vertex_count;
         cm.index_count = index_count;
         cm.revision = revision;
@@ -2021,13 +2026,15 @@ public:
         for (const auto& d : draws) {
             if (d.vertices && d.vertex_count > 0 && d.indices && d.index_count > 0) {
                 UploadStaticMesh(d.mesh_id, d.vertices, d.vertex_count, d.indices, d.index_count, d.geometry_revision);
-            } else if (!d.use_meshlet_shader && mesh_cache_.find(d.mesh_id) == mesh_cache_.end()) {
-                auto mit = meshlet_cache_.find(d.mesh_id);
+            } else if (mesh_cache_.find(d.mesh_id) == mesh_cache_.end()) {
+                const Uuid7 ml_key = d.meshlet_id.IsValid() ? d.meshlet_id : d.mesh_id;
+                auto mit = meshlet_cache_.find(ml_key);
                 if (mit != meshlet_cache_.end()) {
                     EnsureStaticMeshFromMeshlet(d.mesh_id, mit->second.cpu);
                 }
             }
         }
+        FlushPendingDefaultUploads();
 
         // Batched GPU skinning setup (Issues #131 & #132: retained previous deformed positions + full index/history/BLAS invalidation)
         const uint64_t frame_seq = cur_frame + 1u;
@@ -3004,7 +3011,8 @@ public:
             }
             if (vsm_caster_baseline_valid_) {
                 const uint64_t inv_before = vsm_.GetStats().total_invalidations;
-                if (cam_stationary) {
+                const bool inv_membership = cam_stationary && prev_cam_stationary_;
+                if (inv_membership) {
                     for (const auto& [k, prev] : vsm_caster_cache_) {
                         if (cur_casters.find(k) == cur_casters.end()) {
                             if (!prev.instance_bounds.empty()) {
@@ -3018,7 +3026,7 @@ public:
                 for (const auto& [k, cur] : cur_casters) {
                     auto pit = vsm_caster_cache_.find(k);
                     if (pit == vsm_caster_cache_.end()) {
-                        if (cam_stationary) {
+                        if (inv_membership) {
                             if (!cur.instance_bounds.empty()) {
                                 for (const auto& ibb : cur.instance_bounds) vsm_.InvalidateRegion(ibb);
                             } else {
@@ -3059,6 +3067,7 @@ public:
             vsm_caster_cache_ = std::move(cur_casters);
             vsm_caster_baseline_valid_ = true;
         }
+        prev_cam_stationary_ = cam_stationary;
         const bool vsm_mark_tick = run_vsm && ((cur_frame == 0u) || ((cur_frame & 3u) == 0u) || camera_cut || vsm_invalidated_this_frame);
         const bool vsm_work_tick = vsm_mark_tick || (run_vsm && vsm_has_unrendered_);
         uint32_t vsm_sub_cnt = 0u, vsm_cul_cnt = 0u;
@@ -3660,12 +3669,16 @@ public:
                         if (mit == meshlet_cache_.end() || !mit->second.meshlets_buf) continue;
                         const uint32_t mcnt = static_cast<uint32_t>(mit->second.cpu.meshlets.size());
                         if (mcnt == 0u || next_slot >= meshlet_cull_cb_cap_) continue;
+                        const float* mm = draws[i].uniforms.model.m;
+                        const float sx = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+                        const float sy = std::sqrt(mm[4] * mm[4] + mm[5] * mm[5] + mm[6] * mm[6]);
+                        const float sz = std::sqrt(mm[8] * mm[8] + mm[9] * mm[9] + mm[10] * mm[10]);
                         MeshletCullCBData mcb{};
                         std::memcpy(mcb.frustum, fplanes, sizeof(fplanes));
                         mcb.lod[0] = 2.0f;
                         mcb.lod[1] = static_cast<float>(height_) * 0.5f * proj_scale;
                         mcb.lod[2] = static_cast<float>(height_);
-                        mcb.lod[3] = 1.0f;
+                        mcb.lod[3] = std::max(1e-3f, std::max(sx, std::max(sy, sz)));
                         mcb.counts[0] = mcnt;
                         mcb.counts[1] = static_cast<uint32_t>(clustered_lights_.size());
                         std::memcpy(cb_base + static_cast<size_t>(next_slot) * 256u, &mcb, sizeof(mcb));
@@ -6226,6 +6239,7 @@ public:
 
     bool BuildRayTracingBLAS(const Uuid7& mesh_id) override {
         if (!SupportsRayTracingApi()) return false;
+        FlushPendingDefaultUploads();
         auto it = mesh_cache_.find(mesh_id);
         if (it == mesh_cache_.end() || !it->second.vb || !it->second.ib) return false;
         ComPtr<ID3D12Device5> dev5;
@@ -6278,6 +6292,7 @@ public:
                                       double max_ms,
                                       std::vector<Uuid7>* out_built = nullptr) override {
         if (!SupportsRayTracingApi() || mesh_ids.empty()) return 0u;
+        FlushPendingDefaultUploads();
         ComPtr<ID3D12Device5> dev5;
         ComPtr<ID3D12GraphicsCommandList4> cl4;
         if (FAILED(device_.As(&dev5)) || FAILED(cmd_list_.As(&cl4))) return 0u;
@@ -6380,6 +6395,7 @@ public:
 
     bool RefitRayTracingBLAS(const Uuid7& mesh_id) override {
         if (!SupportsRayTracingApi()) return false;
+        FlushPendingDefaultUploads();
         auto it = mesh_cache_.find(mesh_id);
         auto bit = rt_blas_cache_.find(mesh_id);
         if (it == mesh_cache_.end() || !it->second.vb || !it->second.ib) return false;
@@ -6604,6 +6620,7 @@ public:
 
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
         if (!SupportsRayTracingApi() || instances.empty()) return false;
+        FlushPendingDefaultUploads();
         ComPtr<ID3D12Device5> dev5;
         ComPtr<ID3D12GraphicsCommandList4> cl4;
         if (FAILED(device_.As(&dev5)) || FAILED(cmd_list_.As(&cl4))) return false;
@@ -6927,16 +6944,19 @@ public:
                     probes.resize(total);
                     std::memcpy(probes.data(), p, static_cast<size_t>(bytes));
                     rb_buf->Unmap(0, nullptr);
+                    UploadSurfaceCacheProbes(bounds_min, bounds_max, nx, ny, nz, probes, 0.85f);
                     if (out_probes) *out_probes = std::move(probes);
                     return true;
                 }
             }
         }
         if (has_global_sdf_ && CudaTraceSdfGIProbes(cached_sdf_, frame, bounds_min, bounds_max, nx, ny, nz, probes)) {
+            UploadSurfaceCacheProbes(bounds_min, bounds_max, nx, ny, nz, probes, 0.85f);
             if (out_probes) *out_probes = std::move(probes);
             return true;
         }
         CpuReferenceTraceSdfGIProbes(cached_sdf_, frame, bounds_min, bounds_max, nx, ny, nz, probes);
+        UploadSurfaceCacheProbes(bounds_min, bounds_max, nx, ny, nz, probes, 0.85f);
         if (out_probes) *out_probes = std::move(probes);
         return true;
     }
@@ -7011,7 +7031,7 @@ public:
                 {mm.meshlet_vertices.data(), mm.meshlet_vertices.size() * sizeof(uint32_t), &cm.vidx_buf, kMlSrvState},
                 {tidx_pad.data(), tidx_pad.size(), &cm.tidx_buf, kMlSrvState},
             };
-            UploadBuffersToDefaultHeap(uploads, 4u);
+            QueueDefaultBufferUpload(uploads, 4u);
             auto vrd = MakeBufferDesc(std::max<UINT64>(mm.meshlets.size() * sizeof(uint32_t), 16u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &vrd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&cm.vis_buf));
         }
@@ -7450,15 +7470,21 @@ private:
         D3D12_RESOURCE_STATES final_state = D3D12_RESOURCE_STATE_COMMON;
     };
 
-    bool UploadBuffersToDefaultHeap(const BufferUploadItemDX12* items, size_t count) {
-        if (!device_ || !cmd_alloc_ || !cmd_list_ || !queue_ || !items || count == 0u) return false;
-        std::vector<UINT64> offsets(count, 0u);
-        UINT64 total_bytes = 0u;
-        for (size_t i = 0; i < count; ++i) {
-            total_bytes = (total_bytes + 15ull) & ~15ull;
-            offsets[i] = total_bytes;
-            total_bytes += std::max<UINT64>(items[i].bytes, 16ull);
+    struct PendingDefaultUploadDX12 {
+        ComPtr<ID3D12Resource> dst;
+        UINT64 src_offset = 0;
+        UINT64 bytes = 0;
+        D3D12_RESOURCE_STATES final_state = D3D12_RESOURCE_STATE_COMMON;
+    };
+
+    bool FlushPendingDefaultUploads() {
+        if (pending_default_uploads_.empty()) return true;
+        if (!device_ || !cmd_alloc_ || !cmd_list_ || !queue_) {
+            pending_default_uploads_.clear();
+            pending_upload_bytes_.clear();
+            return false;
         }
+        const UINT64 total_bytes = std::max<UINT64>(static_cast<UINT64>(pending_upload_bytes_.size()), 16ull);
         if (!upload_staging_buf_ || total_bytes > upload_staging_cap_) {
             const UINT64 new_cap = std::max<UINT64>(total_bytes, std::max<UINT64>(upload_staging_cap_ * 2ull, 256ull * 1024ull));
             auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
@@ -7466,10 +7492,58 @@ private:
             ComPtr<ID3D12Resource> stg;
             if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &srd,
                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&stg)))) {
+                pending_default_uploads_.clear();
+                pending_upload_bytes_.clear();
                 return false;
             }
             upload_staging_buf_ = std::move(stg);
             upload_staging_cap_ = new_cap;
+        }
+        uint8_t* sp = nullptr;
+        if (FAILED(upload_staging_buf_->Map(0, nullptr, reinterpret_cast<void**>(&sp))) || !sp) {
+            pending_default_uploads_.clear();
+            pending_upload_bytes_.clear();
+            return false;
+        }
+        if (!pending_upload_bytes_.empty()) {
+            std::memcpy(sp, pending_upload_bytes_.data(), pending_upload_bytes_.size());
+        } else {
+            std::memset(sp, 0, 16u);
+        }
+        upload_staging_buf_->Unmap(0, nullptr);
+
+        cmd_alloc_->Reset();
+        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+        std::vector<D3D12_RESOURCE_BARRIER> bars;
+        bars.reserve(pending_default_uploads_.size());
+        for (const auto& u : pending_default_uploads_) {
+            cmd_list_->CopyBufferRegion(u.dst.Get(), 0u, upload_staging_buf_.Get(), u.src_offset, u.bytes);
+            if (u.final_state != D3D12_RESOURCE_STATE_COPY_DEST) {
+                bars.push_back(MakeTransition(u.dst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, u.final_state));
+            }
+        }
+        if (!bars.empty()) {
+            cmd_list_->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+        }
+        cmd_list_->Close();
+        ID3D12CommandList* lists[] = {cmd_list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+        pending_default_uploads_.clear();
+        pending_upload_bytes_.clear();
+        return true;
+    }
+
+    bool QueueDefaultBufferUpload(const BufferUploadItemDX12* items, size_t count) {
+        if (!device_ || !items || count == 0u) return false;
+        constexpr size_t kMaxBatchBytes = 32u * 1024u * 1024u;
+        size_t req_bytes = 0u;
+        for (size_t i = 0; i < count; ++i) {
+            req_bytes = (req_bytes + 15u) & ~15u;
+            req_bytes += static_cast<size_t>(std::max<UINT64>(items[i].bytes, 16ull));
+        }
+        if (!pending_default_uploads_.empty() && pending_upload_bytes_.size() + req_bytes > kMaxBatchBytes) {
+            if (!FlushPendingDefaultUploads()) return false;
         }
         auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         std::vector<ComPtr<ID3D12Resource>> dsts(count);
@@ -7480,37 +7554,18 @@ private:
                 return false;
             }
         }
-        uint8_t* sp = nullptr;
-        if (FAILED(upload_staging_buf_->Map(0, nullptr, reinterpret_cast<void**>(&sp))) || !sp) return false;
         for (size_t i = 0; i < count; ++i) {
-            if (items[i].src && items[i].bytes > 0u) {
-                std::memcpy(sp + offsets[i], items[i].src, static_cast<size_t>(items[i].bytes));
-            } else {
-                std::memset(sp + offsets[i], 0, 16u);
-            }
-        }
-        upload_staging_buf_->Unmap(0, nullptr);
-
-        cmd_alloc_->Reset();
-        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
-        std::vector<D3D12_RESOURCE_BARRIER> bars;
-        bars.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
+            const size_t aligned_off = (pending_upload_bytes_.size() + 15u) & ~15u;
             const UINT64 copy_bytes = std::max<UINT64>(items[i].bytes, 16ull);
-            cmd_list_->CopyBufferRegion(dsts[i].Get(), 0u, upload_staging_buf_.Get(), offsets[i], copy_bytes);
-            if (items[i].final_state != D3D12_RESOURCE_STATE_COPY_DEST) {
-                bars.push_back(MakeTransition(dsts[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, items[i].final_state));
+            pending_upload_bytes_.resize(aligned_off + static_cast<size_t>(copy_bytes), 0u);
+            if (items[i].src && items[i].bytes > 0u) {
+                std::memcpy(pending_upload_bytes_.data() + aligned_off, items[i].src, static_cast<size_t>(items[i].bytes));
             }
+            if (items[i].out_res) *items[i].out_res = dsts[i];
+            pending_default_uploads_.push_back({std::move(dsts[i]), static_cast<UINT64>(aligned_off), copy_bytes, items[i].final_state});
         }
-        if (!bars.empty()) {
-            cmd_list_->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
-        }
-        cmd_list_->Close();
-        ID3D12CommandList* lists[] = {cmd_list_.Get()};
-        queue_->ExecuteCommandLists(1, lists);
-        WaitForGpu();
-        for (size_t i = 0; i < count; ++i) {
-            if (items[i].out_res) *items[i].out_res = std::move(dsts[i]);
+        if (pending_upload_bytes_.size() >= kMaxBatchBytes) {
+            if (!FlushPendingDefaultUploads()) return false;
         }
         return true;
     }
@@ -8876,6 +8931,9 @@ PSOut aux_skin_ps(VSOut i) {
             D3D12_STATIC_SAMPLER_DESC fsamp{};
             fsamp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
             fsamp.AddressU = fsamp.AddressV = fsamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            fsamp.MaxAnisotropy = 1;
+            fsamp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            fsamp.MaxLOD = D3D12_FLOAT32_MAX;
             fsamp.ShaderRegister = 1; fsamp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             D3D12_ROOT_SIGNATURE_DESC rs{5, p, 1, &fsamp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
             if (SerializeRootSig(rs, froxel_rs_)) {
@@ -10115,6 +10173,8 @@ PSOut aux_skin_ps(VSOut i) {
     UINT64 rt_tlas_cap_ = 0, rt_tlas_scratch_cap_ = 0, rt_tlas_inst_cap_ = 0, rt_inst_meta_cap_ = 0, rt_inst_geom_cap_ = 0, rt_blas_scratch_cap_ = 0;
     ComPtr<ID3D12Resource> upload_staging_buf_;
     UINT64 upload_staging_cap_ = 0;
+    std::vector<PendingDefaultUploadDX12> pending_default_uploads_;
+    std::vector<uint8_t> pending_upload_bytes_;
     uint32_t restir_lights_cap_ = 0u, restir_light_count_ = 0u;
     bool restir_lights_explicit_ = false;
     bool rt_tlas_has_masked_ = false;
@@ -10375,6 +10435,7 @@ PSOut aux_skin_ps(VSOut i) {
     FVioVirtualShadowMap vsm_;
     std::unordered_map<VsmCasterKeyDX12, VsmCasterRecordDX12, VsmCasterKeyDX12Hash> vsm_caster_cache_;
     bool vsm_caster_baseline_valid_ = false;
+    bool prev_cam_stationary_ = false;
     std::array<uint8_t, FVioVirtualShadowMap::kMaxPhysicalPages> vsm_phys_rendered_{};
     bool vsm_has_unrendered_ = false;
     struct VsmShadowDrawDX12 {

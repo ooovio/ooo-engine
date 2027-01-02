@@ -1,8 +1,10 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 #include "ooo/mcp_server.h"
 #include "ooo/renderer.h"
 #include "ooo/rhi.h"
 #include "ooo/rhi_metal.h"
+#include "ooo/rhi_vulkan.h"
 #include "ue/Components/DirectionalLightComponent.h"
 #include "ue/Components/PointLightComponent.h"
 #include "ue/Components/SkyLightComponent.h"
@@ -73,7 +75,6 @@ TSharedPtr<FJsonObject> CallMcp143(McpServer& srv, int id, const std::string& na
     return parsed;
 }
 
-#if defined(__APPLE__)
 double MeanCenterLuma143(const std::vector<uint8_t>& rgba, int w, int h) {
     const int x0 = w / 4, x1 = (w * 3) / 4;
     const int y0 = h / 4, y1 = (h * 3) / 4;
@@ -88,7 +89,136 @@ double MeanCenterLuma143(const std::vector<uint8_t>& rgba, int w, int h) {
     }
     return (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
 }
-#endif
+
+void RunIssue143GpuSuite(RHIBackendPreference backend, const char* label) {
+    ScopedCvarInt143 cv_ae("r.AutoExposure", 1);
+    ScopedCvarInt143 cv_taa("r.VioTAA", 1);
+    ScopedCvarInt143 cv_rt("r.RayTracing", 0);
+    ScopedCvarInt143 cv_bl("r.Bloom", 0);
+    ScopedCvarInt143 cv_gi("r.VioGI", 0);
+    ScopedCvarInt143 cv_sh("r.Shadow.Enable", 0);
+
+    McpServerConfig cfg;
+    cfg.headless = true;
+    cfg.width = 320;
+    cfg.height = 180;
+    cfg.rhi_backend = backend;
+
+    McpServer srv;
+    CHECK(srv.Initialize(cfg));
+    CHECK(InitMcp143(srv));
+    int req_id = 10;
+
+    // Disable McpServer default directional sun & sky light so ONLY our controlled point lights drive exposure!
+    UWorld* w = srv.World();
+    CHECK(w != nullptr);
+    for (USceneComponent* sc : w->SceneComponents) {
+        if (auto* dl = Cast<UDirectionalLightComponent>(sc)) {
+            dl->SetIntensity(0.0f);
+            dl->SetVisibility(false);
+        } else if (auto* sl = Cast<USkyLightComponent>(sc)) {
+            sl->SetIntensity(0.0f);
+            sl->SetVisibility(false);
+        }
+    }
+
+    // Wall cube at -X (facing yaw = ±180°, front face at x = -180) and bright cube at +X (facing yaw = 0°)
+    CHECK(CallMcp143(srv, ++req_id, "actor_spawn",
+        R"({"kind":"static_mesh","shape":"cube","location":[-380,0,120],"size_cm":400,"roughness":0.85,"color":[0.65,0.65,0.65,1]})") != nullptr);
+    CHECK(CallMcp143(srv, ++req_id, "actor_spawn",
+        R"({"kind":"static_mesh","shape":"cube","location":[380,0,120],"size_cm":400,"roughness":0.85,"color":[0.85,0.85,0.85,1]})") != nullptr);
+
+    AActor* west_light_actor = w->SpawnActor<AActor>();
+    auto* west_light = NewObject<UPointLightComponent>(west_light_actor, TEXT("WestLight143"));
+    west_light->SetRelativeLocation(FVector(-60, 0, 120));
+    west_light->AttenuationRadius = 240.0f;
+    west_light->IntensityUnits = 1u; // candela
+    west_light->Intensity = 12.0f;
+    west_light->LightColor = FLinearColor(1.0f, 1.0f, 1.0f, 1.0f);
+    west_light->RegisterComponent();
+    west_light_actor->RootComponent = west_light;
+
+    AActor* east_light_actor = w->SpawnActor<AActor>();
+    auto* east_light = NewObject<UPointLightComponent>(east_light_actor, TEXT("EastLight143"));
+    east_light->SetRelativeLocation(FVector(60, 0, 120));
+    east_light->AttenuationRadius = 220.0f;
+    east_light->IntensityUnits = 1u; // candela
+    east_light->Intensity = 20.0f;
+    east_light->LightColor = FLinearColor(1.0f, 1.0f, 1.0f, 1.0f);
+    east_light->RegisterComponent();
+    east_light_actor->RootComponent = east_light;
+
+    auto renderFrameAndLuma = [&](double yaw_deg, float dt) -> double {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      R"({"location":[0,0,120],"rotation":[0,%.4f,0],"fov":45,"exposure":0,"bloom":0,"vignette":0})",
+                      yaw_deg);
+        CHECK(CallMcp143(srv, ++req_id, "camera_set_view", buf) != nullptr);
+        w->Tick(dt);
+        FrameMetrics fm{};
+        CHECK(srv.GetRenderer() && srv.GetRenderer()->RenderWorld(w, nullptr, nullptr, fm));
+        std::vector<uint8_t> rgba;
+        int rw = 0, rh = 0;
+        CHECK(srv.GetRenderer()->ReadbackRGBA8(rgba, rw, rh));
+        return MeanCenterLuma143(rgba, rw, rh);
+    };
+
+    // --- Part A: Exact ±180° yaw seam parity (+179.625 -> +179.875 vs -179.875 -> +179.875) ---
+    auto runSeamProbe = [&](double start_yaw, double end_yaw) -> double {
+        for (int i = 0; i < 4; ++i) renderFrameAndLuma(0.0, 1.0f / 60.0f);
+        west_light->SetIntensity(12.0f);
+        for (int i = 0; i < 12; ++i) renderFrameAndLuma(start_yaw, 1.0f / 60.0f);
+        west_light->SetIntensity(0.20f);
+        return renderFrameAndLuma(end_yaw, 1.0f / 60.0f);
+    };
+
+    const double luma_no_seam = runSeamProbe(179.625, 179.875);
+    const double luma_cross_seam = runSeamProbe(-179.875, 179.875);
+    std::printf("  [Issue143 %s Seam] +179.625->+179.875=%.2f  -179.875->+179.875=%.2f  diff=%.2f\n",
+                label, luma_no_seam, luma_cross_seam, std::fabs(luma_no_seam - luma_cross_seam));
+    CHECK(std::fabs(luma_no_seam - luma_cross_seam) <= 1.0);
+
+    // --- Part B: Stationary adaptation works smoothly with r.VioTAA=0 ---
+    IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioTAA"))->Set(0);
+    west_light->SetIntensity(12.0f);
+    for (int i = 0; i < 12; ++i) renderFrameAndLuma(180.0, 1.0f / 60.0f);
+    west_light->SetIntensity(0.20f);
+    const double taa0_f1 = renderFrameAndLuma(180.0, 1.0f / 60.0f);
+    const double taa0_f2 = renderFrameAndLuma(180.0, 1.0f / 60.0f);
+    double taa0_f12 = taa0_f2;
+    for (int i = 0; i < 10; ++i) taa0_f12 = renderFrameAndLuma(180.0, 1.0f / 60.0f);
+    std::printf("  [Issue143 %s TAA=0] f1=%.2f f2=%.2f f12=%.2f\n", label, taa0_f1, taa0_f2, taa0_f12);
+    CHECK(taa0_f2 > taa0_f1 + 3.0);
+    CHECK(taa0_f12 > taa0_f2 + 3.0);
+
+    // --- Part C: Genuine hard cut snaps immediately even with r.VioTAA=0 ---
+    for (int i = 0; i < 6; ++i) renderFrameAndLuma(0.0, 1.0f / 60.0f);
+    west_light->SetIntensity(0.20f);
+    const double cut_f1 = renderFrameAndLuma(180.0, 1.0f / 60.0f);
+    double cut_steady = cut_f1;
+    for (int i = 0; i < 8; ++i) cut_steady = renderFrameAndLuma(180.0, 1.0f / 60.0f);
+    std::printf("  [Issue143 %s HardCut] f1=%.2f steady=%.2f diff=%.2f\n",
+                label, cut_f1, cut_steady, std::fabs(cut_f1 - cut_steady));
+    CHECK(std::fabs(cut_f1 - cut_steady) <= 2.5);
+
+    // --- Part D: 30 / 60 / 120 Hz dt response alignment over equal wall-clock time (1/15 s) ---
+    auto runRateProbe = [&](int frames, float dt) -> double {
+        west_light->SetIntensity(12.0f);
+        for (int i = 0; i < 12; ++i) renderFrameAndLuma(180.0, 1.0f / 60.0f);
+        west_light->SetIntensity(0.20f);
+        double out = 0.0;
+        for (int i = 0; i < frames; ++i) out = renderFrameAndLuma(180.0, dt);
+        return out;
+    };
+    const double hz30  = runRateProbe(2, 1.0f / 30.0f);
+    const double hz60  = runRateProbe(4, 1.0f / 60.0f);
+    const double hz120 = runRateProbe(8, 1.0f / 120.0f);
+    std::printf("  [Issue143 %s dt-align 66.7ms] 30Hz=%.2f 60Hz=%.2f 120Hz=%.2f\n", label, hz30, hz60, hz120);
+    CHECK(std::fabs(hz30 - hz60) <= 3.0);
+    CHECK(std::fabs(hz120 - hz60) <= 3.0);
+
+    srv.Shutdown();
+}
 
 } // namespace
 
@@ -163,137 +293,11 @@ OOO_TEST(Issue143_Metal3_YawSeamExposure_TaaOffAdapt_AndFrameRateAlignment) {
     if (!cap.available || cap.is_paravirtual) {
         return;
     }
-
-    ScopedCvarInt143 cv_ae("r.AutoExposure", 1);
-    ScopedCvarInt143 cv_taa("r.VioTAA", 1);
-    ScopedCvarInt143 cv_rt("r.RayTracing", 0);
-    ScopedCvarInt143 cv_bl("r.Bloom", 0);
-    ScopedCvarInt143 cv_gi("r.VioGI", 0);
-    ScopedCvarInt143 cv_sh("r.Shadow.Enable", 0);
-
-    McpServerConfig cfg;
-    cfg.headless = true;
-    cfg.width = 320;
-    cfg.height = 180;
-    cfg.rhi_backend = RHIBackendPreference::Metal3;
-
-    McpServer srv;
-    CHECK(srv.Initialize(cfg));
-    CHECK(InitMcp143(srv));
-    int req_id = 10;
-
-    // Disable McpServer default directional sun & sky light so ONLY our controlled point lights drive exposure!
-    UWorld* w = srv.World();
-    CHECK(w != nullptr);
-    for (USceneComponent* sc : w->SceneComponents) {
-        if (auto* dl = Cast<UDirectionalLightComponent>(sc)) {
-            dl->SetIntensity(0.0f);
-            dl->SetVisibility(false);
-        } else if (auto* sl = Cast<USkyLightComponent>(sc)) {
-            sl->SetIntensity(0.0f);
-            sl->SetVisibility(false);
-        }
-    }
-
-    // Wall cube at -X (facing yaw = ±180°, front face at x = -280 + 200 = -80) and bright cube at +X (facing yaw = 0°)
-    CHECK(CallMcp143(srv, ++req_id, "actor_spawn",
-        R"({"kind":"static_mesh","shape":"cube","location":[-380,0,120],"size_cm":400,"roughness":0.85,"color":[0.65,0.65,0.65,1]})") != nullptr);
-    CHECK(CallMcp143(srv, ++req_id, "actor_spawn",
-        R"({"kind":"static_mesh","shape":"cube","location":[380,0,120],"size_cm":400,"roughness":0.85,"color":[0.85,0.85,0.85,1]})") != nullptr);
-
-    AActor* west_light_actor = w->SpawnActor<AActor>();
-    auto* west_light = NewObject<UPointLightComponent>(west_light_actor, TEXT("WestLight143"));
-    west_light->SetRelativeLocation(FVector(-60, 0, 120));
-    west_light->AttenuationRadius = 240.0f; // Isolated to west wall at x = -180 (distance 120 cm; east wall at +180 is 240+ cm away)
-    west_light->IntensityUnits = 1u; // candela
-    west_light->Intensity = 12.0f;
-    west_light->LightColor = FLinearColor(1.0f, 1.0f, 1.0f, 1.0f);
-    west_light->RegisterComponent();
-    west_light_actor->RootComponent = west_light;
-
-    AActor* east_light_actor = w->SpawnActor<AActor>();
-    auto* east_light = NewObject<UPointLightComponent>(east_light_actor, TEXT("EastLight143"));
-    east_light->SetRelativeLocation(FVector(60, 0, 120));
-    east_light->AttenuationRadius = 220.0f; // Strictly isolated from west wall at x = -180 (distance 240 cm > 220 cm!)
-    east_light->IntensityUnits = 1u; // candela
-    east_light->Intensity = 20.0f;
-    east_light->LightColor = FLinearColor(1.0f, 1.0f, 1.0f, 1.0f);
-    east_light->RegisterComponent();
-    east_light_actor->RootComponent = east_light;
-
-    auto renderFrameAndLuma = [&](double yaw_deg, float dt) -> double {
-        char buf[256];
-        std::snprintf(buf, sizeof(buf),
-                      R"({"location":[0,0,120],"rotation":[0,%.4f,0],"fov":45,"exposure":0,"bloom":0,"vignette":0})",
-                      yaw_deg);
-        CHECK(CallMcp143(srv, ++req_id, "camera_set_view", buf) != nullptr);
-        w->Tick(dt);
-        FrameMetrics fm{};
-        CHECK(srv.GetRenderer() && srv.GetRenderer()->RenderWorld(w, nullptr, nullptr, fm));
-        std::vector<uint8_t> rgba;
-        int rw = 0, rh = 0;
-        CHECK(srv.GetRenderer()->ReadbackRGBA8(rgba, rw, rh));
-        return MeanCenterLuma143(rgba, rw, rh);
-    };
-
-    // --- Part A: Exact ±180° yaw seam parity (+179.625 -> +179.875 vs -179.875 -> +179.875) ---
-    auto runSeamProbe = [&](double start_yaw, double end_yaw) -> double {
-        // Hard cut to east bright wall so we always start from identical clean state
-        for (int i = 0; i < 4; ++i) renderFrameAndLuma(0.0, 1.0f / 60.0f);
-        // Set west wall bright so exposure adapts low (~0.45) at start_yaw
-        west_light->SetIntensity(12.0f);
-        for (int i = 0; i < 12; ++i) renderFrameAndLuma(start_yaw, 1.0f / 60.0f);
-        // Drop west wall brightness sharply (target exposure ~2.5+), then take 1 small 0.25° yaw step to end_yaw:
-        // If ±180° seam falsely triggers camera_cut, exposure snaps immediately much brighter!
-        west_light->SetIntensity(0.20f);
-        return renderFrameAndLuma(end_yaw, 1.0f / 60.0f);
-    };
-
-    const double luma_no_seam = runSeamProbe(179.625, 179.875);
-    const double luma_cross_seam = runSeamProbe(-179.875, 179.875);
-    std::printf("  [Issue143 Metal3 Seam] +179.625->+179.875=%.2f  -179.875->+179.875=%.2f  diff=%.2f\n",
-                luma_no_seam, luma_cross_seam, std::fabs(luma_no_seam - luma_cross_seam));
-    CHECK(std::fabs(luma_no_seam - luma_cross_seam) <= 1.0);
-
-    // --- Part B: Stationary adaptation works smoothly with r.VioTAA=0 ---
-    IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioTAA"))->Set(0);
-    west_light->SetIntensity(12.0f);
-    for (int i = 0; i < 12; ++i) renderFrameAndLuma(180.0, 1.0f / 60.0f);
-    west_light->SetIntensity(0.20f);
-    const double taa0_f1 = renderFrameAndLuma(180.0, 1.0f / 60.0f);
-    const double taa0_f2 = renderFrameAndLuma(180.0, 1.0f / 60.0f);
-    double taa0_f12 = taa0_f2;
-    for (int i = 0; i < 10; ++i) taa0_f12 = renderFrameAndLuma(180.0, 1.0f / 60.0f);
-    std::printf("  [Issue143 Metal3 TAA=0] f1=%.2f f2=%.2f f12=%.2f\n", taa0_f1, taa0_f2, taa0_f12);
-    CHECK(taa0_f2 > taa0_f1 + 3.0);
-    CHECK(taa0_f12 > taa0_f2 + 3.0);
-
-    // --- Part C: Genuine hard cut snaps immediately even with r.VioTAA=0 ---
-    for (int i = 0; i < 6; ++i) renderFrameAndLuma(0.0, 1.0f / 60.0f);
-    west_light->SetIntensity(0.20f);
-    const double cut_f1 = renderFrameAndLuma(180.0, 1.0f / 60.0f);
-    double cut_steady = cut_f1;
-    for (int i = 0; i < 8; ++i) cut_steady = renderFrameAndLuma(180.0, 1.0f / 60.0f);
-    std::printf("  [Issue143 Metal3 HardCut] f1=%.2f steady=%.2f diff=%.2f\n",
-                cut_f1, cut_steady, std::fabs(cut_f1 - cut_steady));
-    CHECK(std::fabs(cut_f1 - cut_steady) <= 2.5);
-
-    // --- Part D: 30 / 60 / 120 Hz dt response alignment over equal wall-clock time (1/15 s) ---
-    auto runRateProbe = [&](int frames, float dt) -> double {
-        west_light->SetIntensity(12.0f);
-        for (int i = 0; i < 12; ++i) renderFrameAndLuma(180.0, 1.0f / 60.0f);
-        west_light->SetIntensity(0.20f);
-        double out = 0.0;
-        for (int i = 0; i < frames; ++i) out = renderFrameAndLuma(180.0, dt);
-        return out;
-    };
-    const double hz30  = runRateProbe(2, 1.0f / 30.0f);
-    const double hz60  = runRateProbe(4, 1.0f / 60.0f);
-    const double hz120 = runRateProbe(8, 1.0f / 120.0f);
-    std::printf("  [Issue143 Metal3 dt-align 66.7ms] 30Hz=%.2f 60Hz=%.2f 120Hz=%.2f\n", hz30, hz60, hz120);
-    CHECK(std::fabs(hz30 - hz60) <= 3.0);
-    CHECK(std::fabs(hz120 - hz60) <= 3.0);
-
-    srv.Shutdown();
+    RunIssue143GpuSuite(RHIBackendPreference::Metal3, "Metal3");
 #endif
+}
+
+OOO_TEST(Issue143_Vulkan13_YawSeamExposure_TaaOffAdapt_AndFrameRateAlignment) {
+    OOO_SKIP_IF_NO_VULKAN_GPU("Issue143_Vulkan13_YawSeamExposure_TaaOffAdapt_AndFrameRateAlignment");
+    RunIssue143GpuSuite(RHIBackendPreference::Vulkan, "Vulkan13");
 }

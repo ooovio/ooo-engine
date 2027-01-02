@@ -938,6 +938,41 @@ public:
                 sky_ibl_valid_ = false;
                 sky_ibl_frame_ = 0;
 
+                // Phase 2: Precomputed Hillaire 2020 Sky Atmosphere LUT stack (256x64 Transmittance, 32x32 MultiScatter, 32x32x32 Aerial)
+                {
+                    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                                  width:256
+                                                                                                 height:64
+                                                                                              mipmapped:NO];
+                    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                    td.storageMode = MTLStorageModePrivate;
+                    sky_trans_lut_tex_ = [device_ newTextureWithDescriptor:td];
+                    allocated_gpu_bytes_ += 256ULL * 64ULL * 8ULL;
+
+                    MTLTextureDescriptor* md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                                  width:32
+                                                                                                 height:32
+                                                                                              mipmapped:NO];
+                    md.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                    md.storageMode = MTLStorageModePrivate;
+                    sky_ms_lut_tex_ = [device_ newTextureWithDescriptor:md];
+                    allocated_gpu_bytes_ += 32ULL * 32ULL * 8ULL;
+
+                    MTLTextureDescriptor* ad = [[MTLTextureDescriptor alloc] init];
+                    ad.textureType = MTLTextureType3D;
+                    ad.pixelFormat = MTLPixelFormatRGBA16Float;
+                    ad.width = 32;
+                    ad.height = 32;
+                    ad.depth = 32;
+                    ad.mipmapLevelCount = 1;
+                    ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                    ad.storageMode = MTLStorageModePrivate;
+                    sky_aerial_lut_tex_ = [device_ newTextureWithDescriptor:ad];
+                    allocated_gpu_bytes_ += 32ULL * 32ULL * 32ULL * 8ULL;
+                    sky_atmo_static_luts_baked_ = false;
+                    sky_aerial_lut_valid_ = false;
+                }
+
                 MTLTextureDescriptor* dcd = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                                   size:1
                                                                                              mipmapped:NO];
@@ -1438,6 +1473,7 @@ public:
             dedup_static_cache_.clear();
             dedup_skin_cache_.clear();
             motion_vec_tex_ = nil;
+            reactive_mask_tex_ = nil;
             object_vel_tex_ = nil;
             actor_id_tex_ = nil;
             hdr_cloud_tmp_tex_ = nil;
@@ -1472,6 +1508,14 @@ public:
             for (int m = 0; m < 5; ++m) sky_ibl_mip_views_[m] = nil;
             brdf_lut_tex_ = nil;
             brdf_lut_baked_ = false;
+            sky_trans_lut_tex_ = nil;
+            sky_ms_lut_tex_ = nil;
+            sky_aerial_lut_tex_ = nil;
+            sky_atmo_static_luts_baked_ = false;
+            sky_aerial_lut_valid_ = false;
+            sky_trans_lut_pso_ = nil;
+            sky_ms_lut_pso_ = nil;
+            sky_aerial_lut_pso_ = nil;
             sky_ibl_valid_ = false;
             sky_ibl_frame_ = 0;
             brdf_lut_pso_ = nil;
@@ -1570,9 +1614,11 @@ public:
             pbr_opaque_pso_ = nil;
             pbr_masked_pso_ = nil;
             pbr_translucent_pso_ = nil;
+            pbr_translucent_rt_pso_ = nil;
             pbr_instanced_opaque_pso_ = nil;
             pbr_instanced_masked_pso_ = nil;
             pbr_instanced_translucent_pso_ = nil;
+            pbr_instanced_translucent_rt_pso_ = nil;
             decal_pso_ = nil;
             gtao_pso_ = nil;
             gtao_blur_pso_ = nil;
@@ -1955,6 +2001,90 @@ public:
     }
 
     float GetRenderScale() const override { return render_scale_; }
+
+    void SetNativeTemporalAAEnabled(bool enabled) override {
+        if (enabled == native_taa_enabled_) return;
+        native_taa_enabled_ = enabled;
+        if (initialized_) {
+            @autoreleasepool {
+                DrainInFlightFrames();
+                CreateTargets(width_, height_);
+            }
+        }
+    }
+
+    bool IsNativeTemporalAAEnabled() const override {
+        return native_taa_enabled_ && (metalfx_scaler_ != nil);
+    }
+
+    bool ReadbackSkyAtmosphereLuts(GpuSkyAtmosphereLutSnapshot& out_luts) override {
+        out_luts = {};
+        if (!initialized_ || !device_ || !queue_ || !sky_trans_lut_tex_ || !sky_ms_lut_tex_ || !sky_aerial_lut_tex_ ||
+            !sky_atmo_static_luts_baked_) {
+            return false;
+        }
+        auto halfToFloat = [](uint16_t h) -> float {
+            const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16u;
+            const uint32_t exp  = (h >> 10u) & 0x1Fu;
+            const uint32_t mant = h & 0x03FFu;
+            uint32_t fbits = 0u;
+            if (exp == 0u) {
+                if (mant == 0u) {
+                    fbits = sign;
+                } else {
+                    float v = std::ldexp(static_cast<float>(mant), -24);
+                    return (sign != 0u) ? -v : v;
+                }
+            } else if (exp == 31u) {
+                fbits = sign | 0x7F800000u | (mant << 13u);
+            } else {
+                fbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+            }
+            float f = 0.0f;
+            std::memcpy(&f, &fbits, sizeof(f));
+            return f;
+        };
+        @autoreleasepool {
+            DrainInFlightFrames();
+            auto readTex = [&](id<MTLTexture> tex, uint32_t w, uint32_t h, uint32_t d, std::vector<float>& dst) -> bool {
+                const NSUInteger bpr = static_cast<NSUInteger>(w) * 8u;
+                const NSUInteger bpi = bpr * static_cast<NSUInteger>(h);
+                const NSUInteger total = bpi * static_cast<NSUInteger>(d);
+                id<MTLBuffer> buf = [device_ newBufferWithLength:total options:MTLResourceStorageModeShared];
+                if (!buf) return false;
+                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromTexture:tex
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(w, h, d)
+                             toBuffer:buf
+                    destinationOffset:0
+               destinationBytesPerRow:bpr
+             destinationBytesPerImage:bpi];
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                const uint16_t* src = static_cast<const uint16_t*>([buf contents]);
+                const size_t count = static_cast<size_t>(w) * h * d * 4u;
+                dst.resize(count);
+                for (size_t i = 0; i < count; ++i) dst[i] = halfToFloat(src[i]);
+                return true;
+            };
+            out_luts.trans_w = static_cast<uint32_t>(sky_trans_lut_tex_.width);
+            out_luts.trans_h = static_cast<uint32_t>(sky_trans_lut_tex_.height);
+            out_luts.ms_w    = static_cast<uint32_t>(sky_ms_lut_tex_.width);
+            out_luts.ms_h    = static_cast<uint32_t>(sky_ms_lut_tex_.height);
+            out_luts.aerial_w = static_cast<uint32_t>(sky_aerial_lut_tex_.width);
+            out_luts.aerial_h = static_cast<uint32_t>(sky_aerial_lut_tex_.height);
+            out_luts.aerial_d = static_cast<uint32_t>(sky_aerial_lut_tex_.depth);
+            out_luts.valid = readTex(sky_trans_lut_tex_, out_luts.trans_w, out_luts.trans_h, 1u, out_luts.transmittance_rgba) &&
+                             readTex(sky_ms_lut_tex_, out_luts.ms_w, out_luts.ms_h, 1u, out_luts.multiscatter_rgba) &&
+                             readTex(sky_aerial_lut_tex_, out_luts.aerial_w, out_luts.aerial_h, out_luts.aerial_d, out_luts.aerial_rgba);
+            return out_luts.valid;
+        }
+    }
 
     std::vector<PassTimingEntry> LastPassTimings() const override {
         EnsureFrame0Synced();
@@ -4106,7 +4236,9 @@ public:
             }
             markPass("SkinningCompute", tp);
 
-            // Pass 0b: GPU Prefiltered Physical HDR Sky Cubemap IBL (Issue #73: cached mip views + skip 32-frame rebake when static)
+            // Pass 0b: Phase 2 Precomputed Hillaire 2020 Sky Atmosphere LUTs + Prefiltered HDR Sky Cubemap IBL
+            // Transmittance (256x64) & Multi-Scattering (32x32) LUTs bake ONCE (~0.00ms steady state).
+            // Aerial Perspective 3D LUT (32x32x32) & Sky IBL recompute ONLY when sun/sky/camera changes (~0.00ms steady state).
             tp = beginPassTiming();
             if (sky_ibl_cubemap_ && brdf_lut_tex_ && brdf_lut_pso_ && sky_ibl_bake_pso_ && sky_ibl_prefilter_pso_) {
                 bool sun_changed = !sky_ibl_valid_;
@@ -4120,9 +4252,37 @@ public:
                         if (std::fabs(cur_sun[k] - last_ibl_sun_[k]) > 1e-3f) { sun_changed = true; break; }
                     }
                 }
+                const float cur_aerial_key[16] = {
+                    frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2], frame.sun_dir[3],
+                    frame.sun_color[0], frame.sun_color[1], frame.sun_color[2], frame.sun_color[3],
+                    frame.sky_color[0], frame.sky_color[1], frame.sky_color[2],
+                    frame.camera_pos[0], frame.camera_pos[1], frame.camera_pos[2],
+                    frame.view_proj.m[0] + frame.view_proj.m[5] + frame.view_proj.m[10],
+                    frame.view_proj.m[2] + frame.view_proj.m[6] + frame.view_proj.m[8]
+                };
+                bool aerial_dirty = !sky_aerial_lut_valid_ || sun_changed;
+                if (!aerial_dirty) {
+                    for (int k = 0; k < 11; ++k) {
+                        if (std::fabs(cur_aerial_key[k] - last_aerial_key_[k]) > 1e-3f) { aerial_dirty = true; break; }
+                    }
+                    if (!aerial_dirty) {
+                        const float dx = cur_aerial_key[11] - last_aerial_key_[11];
+                        const float dy = cur_aerial_key[12] - last_aerial_key_[12];
+                        const float dz = cur_aerial_key[13] - last_aerial_key_[13];
+                        if (dx * dx + dy * dy + dz * dz > 2500.0f ||
+                            std::fabs(cur_aerial_key[14] - last_aerial_key_[14]) > 2e-3f ||
+                            std::fabs(cur_aerial_key[15] - last_aerial_key_[15]) > 2e-3f) {
+                            aerial_dirty = true;
+                        }
+                    }
+                }
+                const bool need_static_atmo = !sky_atmo_static_luts_baked_ &&
+                    sky_trans_lut_pso_ && sky_ms_lut_pso_ && sky_trans_lut_tex_ && sky_ms_lut_tex_;
+                const bool need_aerial = (aerial_dirty || need_static_atmo) &&
+                    sky_aerial_lut_pso_ && sky_trans_lut_tex_ && sky_ms_lut_tex_ && sky_aerial_lut_tex_;
                 const bool dynamic_sky_clouds = ((aaa_flags & 256u) != 0u) || (cloud_u_.altitude_coverage[3] > 0.5f);
-                const bool refresh_sky = sun_changed || (dynamic_sky_clouds && ((++sky_ibl_frame_ % 32u) == 0u));
-                if (!brdf_lut_baked_ || refresh_sky) {
+                const bool refresh_sky = sun_changed || need_static_atmo || (dynamic_sky_clouds && ((++sky_ibl_frame_ % 32u) == 0u));
+                if (!brdf_lut_baked_ || need_static_atmo || need_aerial || refresh_sky) {
                     id<MTLComputeCommandEncoder> ienc = newComputeEncoder(cb);
                     if (!brdf_lut_baked_) {
                         [ienc setComputePipelineState:brdf_lut_pso_];
@@ -4130,10 +4290,35 @@ public:
                         [ienc dispatchThreadgroups:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                         brdf_lut_baked_ = true;
                     }
+                    if (need_static_atmo) {
+                        [ienc setComputePipelineState:sky_trans_lut_pso_];
+                        [ienc setTexture:sky_trans_lut_tex_ atIndex:0];
+                        [ienc dispatchThreadgroups:MTLSizeMake(32, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [ienc memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        [ienc setComputePipelineState:sky_ms_lut_pso_];
+                        [ienc setTexture:sky_trans_lut_tex_ atIndex:0];
+                        [ienc setTexture:sky_ms_lut_tex_ atIndex:1];
+                        [ienc dispatchThreadgroups:MTLSizeMake(4, 4, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [ienc memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        sky_atmo_static_luts_baked_ = true;
+                    }
+                    if (need_aerial) {
+                        [ienc setComputePipelineState:sky_aerial_lut_pso_];
+                        [ienc setBuffer:frame_cb offset:0 atIndex:0];
+                        [ienc setTexture:sky_trans_lut_tex_ atIndex:0];
+                        [ienc setTexture:sky_ms_lut_tex_ atIndex:1];
+                        [ienc setTexture:sky_aerial_lut_tex_ atIndex:2];
+                        [ienc dispatchThreadgroups:MTLSizeMake(8, 8, 8) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+                        [ienc memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        std::memcpy(last_aerial_key_, cur_aerial_key, sizeof(cur_aerial_key));
+                        sky_aerial_lut_valid_ = true;
+                    }
                     if (refresh_sky && sky_ibl_cubemap_ && sky_ibl_mip_views_[0]) {
                         [ienc setComputePipelineState:sky_ibl_bake_pso_];
                         [ienc setBuffer:frame_cb offset:0 atIndex:0];
                         [ienc setTexture:sky_ibl_mip_views_[0] atIndex:0];
+                        [ienc setTexture:(sky_trans_lut_tex_ ? sky_trans_lut_tex_ : white_tex_) atIndex:1];
+                        [ienc setTexture:(sky_ms_lut_tex_ ? sky_ms_lut_tex_ : white_tex_) atIndex:2];
                         [ienc dispatchThreadgroups:MTLSizeMake(8, 8, 6) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                         [ienc memoryBarrierWithScope:MTLBarrierScopeTextures];
                         [ienc setComputePipelineState:sky_ibl_prefilter_pso_];
@@ -5503,6 +5688,8 @@ public:
                                 uint64_t probe_sh3_tex;
                                 uint64_t rvt_page_table_tex;
                                 uint64_t rvt_physical_atlas_tex;
+                                uint64_t sky_aerial_lut;
+                                uint64_t sky_trans_lut;
                                 uint32_t cluster_info[4];
                                 VsmGpuUniformsGpu vsm_u;
                                 GpuPointShadowInfo point_shadow_u;
@@ -5564,6 +5751,10 @@ public:
                             sargs.probe_sh3_tex = ind_sh3.gpuResourceID._impl;
                             sargs.rvt_page_table_tex = active_rvt_pt.gpuResourceID._impl;
                             sargs.rvt_physical_atlas_tex = active_rvt_atlas.gpuResourceID._impl;
+                            id<MTLTexture> ind_aerial = sky_aerial_lut_tex_ ? sky_aerial_lut_tex_ : dummy_probe_sh_zero_tex_;
+                            id<MTLTexture> ind_trans = sky_trans_lut_tex_ ? sky_trans_lut_tex_ : white_tex_;
+                            sargs.sky_aerial_lut = ind_aerial.gpuResourceID._impl;
+                            sargs.sky_trans_lut = ind_trans.gpuResourceID._impl;
                             std::memcpy(sargs.cluster_info, cluster_info_u, sizeof(cluster_info_u));
                             sargs.vsm_u = vsm_u;
                             sargs.point_shadow_u = point_shadow_info_;
@@ -5574,7 +5765,7 @@ public:
                             for (id<MTLTexture> stex : {shadow_depth_tex_, local_shadow_depth_tex_, white_tex_,
                                                         dummy_vsm_atlas_tex_, active_vsm_atlas, ind_ibl, ind_brdf,
                                                         ind_point_shadow, ind_sh0, ind_sh1, ind_sh2, ind_sh3,
-                                                        active_rvt_pt, active_rvt_atlas}) {
+                                                        active_rvt_pt, active_rvt_atlas, ind_aerial, ind_trans}) {
                                 if (stex) indirect_fs_resources.push_back(stex);
                             }
 
@@ -5829,8 +6020,14 @@ public:
 
                 auto encodeGeomSubpass = [&](id<MTLRenderCommandEncoder> enc, bool wantTrans,
                                              id<MTLTexture> sceneColTex, id<MTLTexture> sceneDepthTex) {
-                    id<MTLRenderPipelineState> stdPSO = wantTrans ? pbr_translucent_pso_ : pbr_opaque_pso_;
-                    id<MTLRenderPipelineState> instPSO = wantTrans ? pbr_instanced_translucent_pso_ : pbr_instanced_opaque_pso_;
+                    const bool use_trans_rt = wantTrans && rt_tlas_ready && pbr_translucent_rt_pso_ &&
+                                              rt_instance_meta_buf_ && rt_instance_geom_buf_;
+                    id<MTLRenderPipelineState> stdPSO = wantTrans
+                        ? (use_trans_rt ? pbr_translucent_rt_pso_ : pbr_translucent_pso_)
+                        : pbr_opaque_pso_;
+                    id<MTLRenderPipelineState> instPSO = wantTrans
+                        ? ((use_trans_rt && pbr_instanced_translucent_rt_pso_) ? pbr_instanced_translucent_rt_pso_ : pbr_instanced_translucent_pso_)
+                        : pbr_instanced_opaque_pso_;
                     id<MTLRenderPipelineState> activePSO = stdPSO;
                     [enc setRenderPipelineState:activePSO];
                     [enc setDepthStencilState:wantTrans ? depth_readonly_ : depth_opaque_];
@@ -5846,6 +6043,23 @@ public:
                     [enc setFragmentBytes:&point_shadow_info_ length:sizeof(point_shadow_info_) atIndex:8];
                     [enc setFragmentBytes:&surface_cache_u_ length:sizeof(surface_cache_u_) atIndex:9];
                     [enc setFragmentBytes:&mpc_uniforms_ length:sizeof(mpc_uniforms_) atIndex:10];
+                    if (use_trans_rt) {
+                        uint32_t rt_trans_u[4] = {rt_instance_meta_count_, 1u, 0u, 0u};
+                        [enc setFragmentAccelerationStructure:rt_tlas_ atBufferIndex:11];
+                        [enc setFragmentBuffer:rt_instance_meta_buf_ offset:0 atIndex:12];
+                        [enc setFragmentBuffer:rt_instance_geom_buf_ offset:0 atIndex:13];
+                        [enc setFragmentBytes:rt_trans_u length:sizeof(rt_trans_u) atIndex:14];
+                        if (!rt_blas_res.empty()) {
+                            [enc useResources:rt_blas_res.data() count:rt_blas_res.size()
+                                        usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+                        }
+                        if (!rt_bindless_resources_.empty()) {
+                            [enc useResources:rt_bindless_resources_.data() count:rt_bindless_resources_.size()
+                                        usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+                        } else if (white_tex_) {
+                            [enc useResource:white_tex_ usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+                        }
+                    }
                     [enc setFragmentTexture:shadow_depth_tex_ atIndex:1];
                     [enc setFragmentTexture:local_shadow_depth_tex_ atIndex:4];
                     [enc setFragmentTexture:sceneColTex atIndex:5];
@@ -5861,6 +6075,7 @@ public:
                     [enc setFragmentTexture:(sc_active ? probe_sh_tex_[1] : dummy_probe_sh_zero_tex_) atIndex:19];
                     [enc setFragmentTexture:(sc_active ? probe_sh_tex_[2] : dummy_probe_sh_zero_tex_) atIndex:20];
                     [enc setFragmentTexture:(sc_active ? probe_sh_tex_[3] : dummy_probe_sh_zero_tex_) atIndex:21];
+                    [enc setFragmentTexture:(sky_aerial_lut_tex_ ? sky_aerial_lut_tex_ : dummy_probe_sh_zero_tex_) atIndex:22];
                     [enc setFragmentSamplerState:linear_sampler_ atIndex:0];
 
                     // Execute GPU-Driven PSO-Bucketed Indirect Command Buffer batches for standard & custom opaque materials
@@ -6200,6 +6415,8 @@ public:
                     [enc setRenderPipelineState:sky_pso_];
                     [enc setDepthStencilState:depth_none_];
                     [enc setFragmentBuffer:frame_cb offset:0 atIndex:0];
+                    [enc setFragmentTexture:(sky_trans_lut_tex_ ? sky_trans_lut_tex_ : white_tex_) atIndex:0];
+                    [enc setFragmentTexture:(sky_ms_lut_tex_ ? sky_ms_lut_tex_ : white_tex_) atIndex:1];
                     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
                     encodeGeomSubpass(enc, false, white_tex_, dummy_vsm_atlas_tex_);
@@ -6433,6 +6650,7 @@ public:
                         [ce setTexture:(sc_active ? probe_sh_tex_[3] : dummy_probe_sh_zero_tex_) atIndex:14];
                         [ce setTexture:rt_recv_tex_ atIndex:15];
                         [ce setTexture:sun_direct_tex_ atIndex:16];
+                        [ce setTexture:(sky_aerial_lut_tex_ ? sky_aerial_lut_tex_ : dummy_probe_sh_zero_tex_) atIndex:17];
                         [ce dispatchThreadgroups:MTLSizeMake((vp.width + 15u) / 16u, (vp.height + 15u) / 16u, 1)
                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                         if (transient_fence_) [ce updateFence:transient_fence_];
@@ -7506,13 +7724,17 @@ public:
                 markPass("Fluid3DRayMarch", tp);
             }
 
-            // Pass 4a: Optional Native Apple MetalFX Hardware Temporal Super-Resolution (#64)
+            // Pass 4a: Optional Native Apple MetalFX Hardware Temporal AA / Super-Resolution (#64, Phase 2 NativeAA)
             id<MTLTexture> resolved_hdr_for_post = current_hdr;
             tp = beginPassTiming();
             bool used_metalfx = false;
-            if (render_scale_ < 0.99f && metalfx_scaler_ && motion_vec_pso_ && motion_vec_tex_ && upscaled_hdr_tex_) {
+            const bool enable_taa_flag = ((aaa_flags & 8u) != 0u);
+            const bool run_metalfx = (render_scale_ < 0.99f) ||
+                                     (native_taa_enabled_ && enable_taa_flag && ((aaa_flags & kRhiAaaFlagDebugMaterialDecode) == 0u));
+            if (run_metalfx && metalfx_scaler_ && motion_vec_pso_ && motion_vec_tex_ && upscaled_hdr_tex_) {
                 if (@available(macOS 13.0, *)) {
-                    uint32_t mv_flags[4] = {(ran_vel_pass && object_vel_tex_) ? 1u : 0u, 0u, 0u, 0u};
+                    const bool has_reactive = (reactive_mask_tex_ != nil);
+                    uint32_t mv_flags[4] = {(ran_vel_pass && object_vel_tex_) ? 1u : 0u, has_reactive ? 1u : 0u, 0u, 0u};
                     id<MTLComputeCommandEncoder> menc = newComputeEncoder(cb);
                     [menc setComputePipelineState:motion_vec_pso_];
                     [menc setBuffer:frame_cb offset:0 atIndex:0];
@@ -7521,6 +7743,8 @@ public:
                     [menc setTexture:motion_vec_tex_ atIndex:1];
                     [menc setTexture:(ran_vel_pass && object_vel_tex_ ? object_vel_tex_ : white_tex_) atIndex:2];
                     [menc setTexture:(ran_vel_pass && actor_id_tex_ ? actor_id_tex_ : dummy_rvt_pt_tex_) atIndex:3];
+                    [menc setTexture:(has_reactive ? reactive_mask_tex_ : upscaled_hdr_tex_) atIndex:4];
+                    [menc setTexture:(normal_rough_tex_ ? normal_rough_tex_ : white_tex_) atIndex:5];
                     [menc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((render_w_ + 15) / 16),
                                                            static_cast<NSUInteger>((render_h_ + 15) / 16), 1)
                          threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -7530,11 +7754,19 @@ public:
                     metalfx_scaler_.depthTexture = depth_tex_;
                     metalfx_scaler_.motionTexture = motion_vec_tex_;
                     metalfx_scaler_.outputTexture = upscaled_hdr_tex_;
+                    metalfx_scaler_.inputContentWidth = static_cast<NSUInteger>(render_w_);
+                    metalfx_scaler_.inputContentHeight = static_cast<NSUInteger>(render_h_);
+                    metalfx_scaler_.depthReversed = NO;
+                    if (@available(macOS 14.4, *)) {
+                        if (has_reactive) {
+                            metalfx_scaler_.reactiveMaskTexture = reactive_mask_tex_;
+                        }
+                    }
                     metalfx_scaler_.jitterOffsetX = frame.jitter_params[0] * static_cast<float>(render_w_) * 0.5f;
                     metalfx_scaler_.jitterOffsetY = -frame.jitter_params[1] * static_cast<float>(render_h_) * 0.5f;
                     metalfx_scaler_.motionVectorScaleX = 1.0f;
                     metalfx_scaler_.motionVectorScaleY = 1.0f;
-                    metalfx_scaler_.reset = (!taa_initialized_ || camera_cut) ? YES : NO;
+                    metalfx_scaler_.reset = (!taa_initialized_ || camera_cut || frame.jitter_params[2] <= 0.01f) ? YES : NO;
                     [metalfx_scaler_ encodeToCommandBuffer:cb];
                     resolved_hdr_for_post = upscaled_hdr_tex_;
                     used_metalfx = true;
@@ -9304,6 +9536,9 @@ private:
         ocean_fft_pass_pso_             = makeComputePSO(@"ocean_fft_radix2_pass_kernel", false);
         ocean_fft_final_pso_            = makeComputePSO(@"ocean_fft_finalize_kernel", false);
         brdf_lut_pso_                   = makeComputePSO(@"generate_brdf_lut_kernel", true);
+        sky_trans_lut_pso_              = makeComputePSO(@"sky_transmittance_lut_kernel", true);
+        sky_ms_lut_pso_                 = makeComputePSO(@"sky_multiscatter_lut_kernel", true);
+        sky_aerial_lut_pso_             = makeComputePSO(@"sky_aerial_lut_kernel", true);
         sky_ibl_bake_pso_               = makeComputePSO(@"bake_sky_cubemap_mip0_kernel", true);
         sky_ibl_prefilter_pso_          = makeComputePSO(@"prefilter_ibl_cubemap_kernel", false);
         sparse_gi_gather_pso_           = makeComputePSO(@"sparse_gi_gather_kernel", true);
@@ -9404,6 +9639,13 @@ private:
         pbr_instanced_opaque_pso_ = makeMRTPSO(@"pbr_instanced_vs", pbrOpaqueFn, false);
         pbr_instanced_masked_pso_ = makeMRTPSO(@"pbr_instanced_vs", pbrFs, false);
         pbr_instanced_translucent_pso_ = makeMRTPSO(@"pbr_instanced_vs", pbrFs, true);
+        if (supports_metal3_ && !is_paravirtual_ && [device_ supportsRaytracing]) {
+            id<MTLFunction> pbrTransRtFs = [library_ newFunctionWithName:@"pbr_translucent_rt_fs"];
+            if (pbrTransRtFs) {
+                pbr_translucent_rt_pso_ = makeMRTPSO(@"pbr_vs", pbrTransRtFs, true);
+                pbr_instanced_translucent_rt_pso_ = makeMRTPSO(@"pbr_instanced_vs", pbrTransRtFs, true);
+            }
+        }
         decal_pso_ = makeSinglePSO(@"decal_vs", @"decal_fs", MTLPixelFormatRGBA16Float, true, false);
         gtao_pso_ = makeSinglePSO(@"fullscreen_vs", @"gtao_fs", MTLPixelFormatR8Unorm, false, false);
         gtao_blur_pso_ = makeSinglePSO(@"fullscreen_vs", @"gtao_blur_fs", MTLPixelFormatR8Unorm, false, false);
@@ -9632,11 +9874,12 @@ private:
         sun_direct_tex_   = makeTex(MTLPixelFormatRG11B10Float,render_w_, render_h_, MTLStorageModePrivate, 4, MTLTextureUsageShaderWrite);
         hdr_lit_tex_      = makeTex(MTLPixelFormatRGBA16Float, render_w_, render_h_, MTLStorageModePrivate, 8, MTLTextureUsageShaderWrite);
 
-        // MetalFX temporal upscaler targets when render_scale_ < 1.0
+        // MetalFX temporal scaler targets when render_scale_ < 1.0 OR r.MetalFX.NativeAA=1 (1.0x native AA + reactive mask!)
         metalfx_scaler_ = nil;
         motion_vec_tex_ = nil;
+        reactive_mask_tex_ = nil;
         upscaled_hdr_tex_ = nil;
-        if (render_scale_ < 0.99f) {
+        if (render_scale_ < 0.99f || native_taa_enabled_) {
             if (@available(macOS 13.0, *)) {
                 if ([MTLFXTemporalScalerDescriptor class] && [MTLFXTemporalScalerDescriptor supportsDevice:device_]) {
                     motion_vec_tex_ = makeTex(MTLPixelFormatRG16Float, render_w_, render_h_, MTLStorageModePrivate, 4, MTLTextureUsageShaderWrite);
@@ -9651,7 +9894,17 @@ private:
                     fd.outputWidth = static_cast<NSUInteger>(w);
                     fd.outputHeight = static_cast<NSUInteger>(h);
                     fd.autoExposureEnabled = NO;
+                    if (@available(macOS 14.4, *)) {
+                        reactive_mask_tex_ = makeTex(MTLPixelFormatR8Unorm, render_w_, render_h_, MTLStorageModePrivate, 1, MTLTextureUsageShaderWrite);
+                        if (reactive_mask_tex_) {
+                            fd.reactiveMaskTextureEnabled = YES;
+                            fd.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+                        }
+                    }
                     metalfx_scaler_ = [fd newTemporalScalerWithDevice:device_];
+                    if (!metalfx_scaler_) {
+                        reactive_mask_tex_ = nil;
+                    }
                 }
             }
         }
@@ -10179,6 +10432,9 @@ private:
     id<MTLRenderPipelineState> object_vel_pick_instanced_pso_ = nil;
     id<MTLComputePipelineState> brdf_lut_pso_ = nil;
     id<MTLComputePipelineState> sky_ibl_bake_pso_ = nil;
+    id<MTLComputePipelineState> sky_trans_lut_pso_ = nil;
+    id<MTLComputePipelineState> sky_ms_lut_pso_ = nil;
+    id<MTLComputePipelineState> sky_aerial_lut_pso_ = nil;
     id<MTLComputePipelineState> sky_ibl_prefilter_pso_ = nil;
 
     // Wave 7/8 + Issues #59/#71/#73 Metal 3 PSOs & Persistent Pools
@@ -10304,9 +10560,11 @@ private:
     id<MTLFunction> meshlet_object_fn_ = nil;
     id<MTLFunction> meshlet_mesh_fn_ = nil;
     id<MTLRenderPipelineState> pbr_translucent_pso_ = nil;
+    id<MTLRenderPipelineState> pbr_translucent_rt_pso_ = nil;
     id<MTLRenderPipelineState> pbr_instanced_opaque_pso_ = nil;
     id<MTLRenderPipelineState> pbr_instanced_masked_pso_ = nil;
     id<MTLRenderPipelineState> pbr_instanced_translucent_pso_ = nil;
+    id<MTLRenderPipelineState> pbr_instanced_translucent_rt_pso_ = nil;
     id<MTLRenderPipelineState> decal_pso_ = nil;
     id<MTLRenderPipelineState> gtao_pso_ = nil;
     id<MTLRenderPipelineState> gtao_blur_pso_ = nil;
@@ -10376,6 +10634,7 @@ private:
     id<MTLTexture> rt_prev_depth_tex_ = nil;
     id<MTLTexture> rt_prev_normal_tex_ = nil;
     id<MTLTexture> motion_vec_tex_ = nil;
+    id<MTLTexture> reactive_mask_tex_ = nil;
     id<MTLTexture> object_vel_tex_ = nil;
     id<MTLTexture> actor_id_tex_ = nil;
     bool last_frame_ran_vel_pass_ = false;
@@ -10424,6 +10683,12 @@ private:
     id<MTLTexture> sky_ibl_mip_views_[5] = {nil, nil, nil, nil, nil};
     id<MTLTexture> brdf_lut_tex_ = nil;
     bool brdf_lut_baked_ = false;
+    id<MTLTexture> sky_trans_lut_tex_ = nil;
+    id<MTLTexture> sky_ms_lut_tex_ = nil;
+    id<MTLTexture> sky_aerial_lut_tex_ = nil;
+    bool sky_atmo_static_luts_baked_ = false;
+    bool sky_aerial_lut_valid_ = false;
+    float last_aerial_key_[16]{};
     bool sky_ibl_valid_ = false;
     float last_ibl_sun_[12] = {};
     uint32_t sky_ibl_frame_ = 0;
@@ -10507,6 +10772,7 @@ private:
     bool has_global_sdf_ = false;
     bool hiz_valid_ = false;
     float render_scale_ = 1.0f;
+    bool native_taa_enabled_ = false;
     int render_w_ = 1280;
     int render_h_ = 720;
     std::unordered_map<Uuid7, id<MTLAccelerationStructure>> rt_blas_cache_;

@@ -2702,8 +2702,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     {
         int sp = std::clamp(cvarInt(TEXT("r.ScreenPercentage"), 100), 50, 100);
         bool mfx_on = cvarInt(TEXT("r.MetalFX"), 1) != 0;
+        bool mfx_native_aa = mfx_on && (cvarInt(TEXT("r.MetalFX.NativeAA"), 0) != 0);
         float desired_scale = (mfx_on && sp < 100) ? (static_cast<float>(sp) / 100.0f) : 1.0f;
         device_->SetRenderScale(desired_scale);
+        device_->SetNativeTemporalAAEnabled(mfx_native_aa);
 
         int pool_mb = std::max(64, cvarInt(TEXT("r.Streaming.PoolSizeMB"), 1024));
         cs.streaming_pool.SetBudgetMB(static_cast<uint64_t>(pool_mb));
@@ -2774,6 +2776,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     if (enable_rt_soft_shadows)                       aaa_flags |= kRhiAaaFlagRtSoftShadows;
     if (enable_rt_restir_di)                          aaa_flags |= kRhiAaaFlagRtRestirDI;
     if (camera_cut)                                   aaa_flags |= kRhiAaaFlagCameraCut;
+    if (cvarInt(TEXT("r.SpecularAA"), 1) != 0)        aaa_flags |= kRhiAaaFlagSpecularAA;
     if ((aaa_flags & 8u) == 0u) {
         frame.jitter_params[0] = 0.f;
         frame.jitter_params[1] = 0.f;

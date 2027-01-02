@@ -251,7 +251,11 @@ bool ValidateDX12ShaderParity(std::string* out_report) {
         "rt_restir_di_temporal_cs",
         "rt_restir_di_spatial_shade_cs",
         "rt_restir_di_denoise_cs",
-        "rt_direct_resolve_cs"
+        "rt_direct_resolve_cs",
+        "ApplyGeometricSpecularAA",
+        "sky_transmittance_lut_cs",
+        "sky_multiscatter_lut_cs",
+        "sky_aerial_lut_cs"
     };
     std::vector<std::string> missing_stages;
     for (const char* sym : kRequiredSymbols) {

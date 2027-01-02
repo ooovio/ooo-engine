@@ -329,6 +329,17 @@ static constexpr uint32_t kRhiAaaFlagDebugMaterialDecode = 32768u;
 static constexpr uint32_t kRhiAaaFlagRtSoftShadows       = 65536u;
 static constexpr uint32_t kRhiAaaFlagRtRestirDI          = 131072u;
 static constexpr uint32_t kRhiAaaFlagCameraCut           = 262144u; // Bit 18 (exact in float32 jitter_params[3])
+static constexpr uint32_t kRhiAaaFlagSpecularAA          = 524288u; // Bit 19 (exact in float32 jitter_params[3])
+
+struct GpuSkyAtmosphereLutSnapshot {
+    bool               valid = false;
+    uint32_t           trans_w = 0u, trans_h = 0u;
+    uint32_t           ms_w = 0u, ms_h = 0u;
+    uint32_t           aerial_w = 0u, aerial_h = 0u, aerial_d = 0u;
+    std::vector<float> transmittance_rgba;
+    std::vector<float> multiscatter_rgba;
+    std::vector<float> aerial_rgba;
+};
 
 struct alignas(16) GpuDecalUniforms {
     GpuMat4 inv_model;     // world -> decal unit box [-1,1]^3
@@ -1341,6 +1352,13 @@ public:
     virtual bool SupportsTemporalUpscaler() const { return false; }
     virtual void SetRenderScale(float scale) { (void)scale; }
     virtual float GetRenderScale() const { return 1.0f; }
+    virtual void SetNativeTemporalAAEnabled(bool enabled) { (void)enabled; }
+    virtual bool IsNativeTemporalAAEnabled() const { return false; }
+    virtual bool ReadbackSkyAtmosphereLuts(GpuSkyAtmosphereLutSnapshot& out_luts) {
+        out_luts = {};
+        return false;
+    }
+    virtual float GetMaxSamplerAnisotropy() const { return 1.0f; }
 
     // Dynamic GPU 3D Global SDF Upload, 3D Surface-Cache GI Probes & Point-Light Shadow Cubemaps
     virtual bool UploadGlobalSDF(const FVioGlobalSDF& sdf) { (void)sdf; return false; }

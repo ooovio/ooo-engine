@@ -197,6 +197,8 @@ struct IndirectSceneArgs {
     texture3d<float>                     probe_sh3_tex;
     texture2d<uint>                      rvt_page_table_tex;
     texture2d<float>                     rvt_physical_atlas_tex;
+    texture3d<float>                     sky_aerial_lut;
+    texture2d<float>                     sky_trans_lut;
     uint4                                cluster_info;
     VsmGpuUniforms                       vsm_u;
     PointShadowGpuUniforms               point_shadow_u;
@@ -381,10 +383,10 @@ static inline float3 SRGBToLinear(float3 c) {
 }
 
 static inline float D_GGX(float ndh, float rough) {
-    float a = rough * rough;
+    float a = max(rough * rough, 0.005f);
     float a2 = a * a;
     float d = ndh * ndh * (a2 - 1.0f) + 1.0f;
-    return a2 / max(3.14159265f * d * d, 1e-5f);
+    return a2 / max(3.14159265f * d * d, 1e-12f);
 }
 
 static inline float G_Smith(float ndv, float ndl, float rough) {
@@ -400,6 +402,26 @@ static inline half3 FresnelSchlickRoughness(half cosTheta, half3 F0, half rough)
     half f2 = f * f;
     half f5 = f2 * f2 * f;
     return F0 + (max(half3(1.0h - rough), F0) - F0) * f5;
+}
+
+// Phase 2: Kaplanyan-Hill Geometric Specular Antialiasing (normal-variance roughness)
+// Zero change on flat/analytic planes (kappa == 0 -> exact bit-parity for Issue #93!).
+static inline float ApplyGeometricSpecularAA(float3 N, float rough, bool enabled) {
+    if (!enabled) return rough;
+    float3 dNdx = dfdx(N);
+    float3 dNdy = dfdy(N);
+    float kappa = max(dot(dNdx, dNdx), dot(dNdy, dNdy));
+    float var = min(0.18f, kappa * 0.25f);
+    if (var <= 1e-7f) return rough;
+    return max(rough, sqrt(clamp(rough * rough + var, 0.0009f, 0.96f)));
+}
+
+static inline float ApplyGeometricSpecularAAAnalytic(float3 dNdx, float3 dNdy, float rough, bool enabled) {
+    if (!enabled) return rough;
+    float kappa = max(dot(dNdx, dNdx), dot(dNdy, dNdy));
+    float var = min(0.18f, kappa * 0.25f);
+    if (var <= 1e-7f) return rough;
+    return max(rough, sqrt(clamp(rough * rough + var, 0.0009f, 0.96f)));
 }
 
 static inline float3 PerturbNormalScreenSpace(float3 N, float3 wp, float2 uv, float3 map_n) {

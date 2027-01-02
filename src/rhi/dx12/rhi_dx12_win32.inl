@@ -1260,6 +1260,8 @@ public:
         frame_count_ = 0;
         brdf_lut_baked_ = false;
         sky_ibl_valid_ = false;
+        sky_atmo_static_luts_baked_ = false;
+        sky_aerial_lut_valid_ = false;
         taa_history_valid_ = false;
         taa_hist_idx_ = 0;
         last_use_hdr_post_ = false;
@@ -1291,6 +1293,8 @@ public:
         zero_rgba8_tex_.Reset(); zero_hdr_tex_.Reset(); default_3d_tex_.Reset();
         shadow_arr_tex_.Reset(); point_shadow_cube_tex_.Reset();
         brdf_lut_tex_.Reset(); sky_ibl_cube_tex_.Reset(); sky_ibl_src_cube_.Reset();
+        sky_trans_lut_tex_.Reset(); sky_ms_lut_tex_.Reset(); sky_aerial_lut_tex_.Reset();
+        scene_color_copy_.Reset(); scene_depth_copy_.Reset();
         froxel_scatter_tex_.Reset(); froxel_accum_tex_.Reset(); hiz_tex_.Reset();
         for (int i = 0; i < 4; ++i) probe_sh_tex_[i].Reset();
         hdr_color_.Reset(); hdr_post_.Reset(); gtao_raw_.Reset(); gtao_blur_.Reset();
@@ -1302,7 +1306,8 @@ public:
         ts_query_heap_.Reset(); ts_readback_buf_.Reset();
         swapchain_.Reset();
 
-        post_root_sig_.Reset(); sky_ibl_rs_.Reset(); auto_exp_rs_.Reset(); hiz_rs_.Reset(); froxel_rs_.Reset();
+        post_root_sig_.Reset(); sky_ibl_rs_.Reset(); sky_atmo_rs_.Reset(); auto_exp_rs_.Reset(); hiz_rs_.Reset(); froxel_rs_.Reset();
+        sky_trans_pso_.Reset(); sky_ms_pso_.Reset(); sky_aerial_pso_.Reset();
         rt_rs_.Reset(); rt_svgf_rs_.Reset(); vsm_mark_rs_.Reset(); clustered_cull_rs_.Reset();
         meshlet_cull_rs_.Reset(); meshlet_hw_rs_.Reset(); sparse_gi_rs_.Reset(); fluid_rs_.Reset();
         sdf_gi_rs_.Reset(); particle_billboard_rs_.Reset();
@@ -2443,7 +2448,36 @@ public:
                 if (std::fabs(cur_ibl_sun[k] - last_ibl_sun_[k]) > 1e-4f) { ibl_dirty = true; break; }
             }
         }
+        const float cur_aerial_key[16] = {
+            frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2], frame.sun_dir[3],
+            frame.sun_color[0], frame.sun_color[1], frame.sun_color[2], frame.sun_color[3],
+            frame.sky_color[0], frame.sky_color[1], frame.sky_color[2],
+            frame.camera_pos[0], frame.camera_pos[1], frame.camera_pos[2],
+            frame.view_proj.m[0] + frame.view_proj.m[5] + frame.view_proj.m[10],
+            frame.view_proj.m[2] + frame.view_proj.m[6] + frame.view_proj.m[8]
+        };
+        bool aerial_dirty = !sky_aerial_lut_valid_ || ibl_dirty;
+        if (!aerial_dirty) {
+            for (int k = 0; k < 11; ++k) {
+                if (std::fabs(cur_aerial_key[k] - last_aerial_key_[k]) > 1e-3f) { aerial_dirty = true; break; }
+            }
+            if (!aerial_dirty) {
+                const float dx = cur_aerial_key[11] - last_aerial_key_[11];
+                const float dy = cur_aerial_key[12] - last_aerial_key_[12];
+                const float dz = cur_aerial_key[13] - last_aerial_key_[13];
+                if (dx * dx + dy * dy + dz * dz > 2500.0f ||
+                    std::fabs(cur_aerial_key[14] - last_aerial_key_[14]) > 2e-3f ||
+                    std::fabs(cur_aerial_key[15] - last_aerial_key_[15]) > 2e-3f) {
+                    aerial_dirty = true;
+                }
+            }
+        }
+        const bool need_static_atmo = !sky_atmo_static_luts_baked_ && sky_atmo_rs_ && sky_trans_pso_ && sky_ms_pso_ &&
+                                      sky_trans_lut_tex_ && sky_ms_lut_tex_;
+        const bool need_aerial_atmo = (aerial_dirty || need_static_atmo) && sky_atmo_rs_ && sky_aerial_pso_ &&
+                                      sky_trans_lut_tex_ && sky_ms_lut_tex_ && sky_aerial_lut_tex_;
         if ((!brdf_lut_baked_ && brdf_lut_pso_ && brdf_lut_rs_ && brdf_lut_tex_) ||
+            need_static_atmo || need_aerial_atmo ||
             (ibl_dirty && sky_bake_pso_ && sky_prefilter_pso_ && sky_ibl_rs_ && sky_ibl_cube_tex_ && sky_ibl_src_cube_ && ibl_cb_)) {
             const int ts_ibl = tsBegin("SkyIBL_Prefilter");
             if (!brdf_lut_baked_ && brdf_lut_pso_ && brdf_lut_rs_ && brdf_lut_tex_) {
@@ -2457,6 +2491,44 @@ public:
                 cmd_list_->ResourceBarrier(1, &bToPsr);
                 brdf_lut_baked_ = true;
             }
+            constexpr D3D12_RESOURCE_STATES kAtmoSrvState =
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (need_static_atmo) {
+                cmd_list_->SetComputeRootSignature(sky_atmo_rs_.Get());
+                cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+                auto trUav = MakeTransition(sky_trans_lut_tex_.Get(), kAtmoSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                cmd_list_->ResourceBarrier(1, &trUav);
+                cmd_list_->SetPipelineState(sky_trans_pso_.Get());
+                cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(sky_atmo_uav_base_));
+                cmd_list_->Dispatch(32u, 8u, 1u);
+                D3D12_RESOURCE_BARRIER trToMs[2] = {
+                    MakeTransition(sky_trans_lut_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kAtmoSrvState),
+                    MakeTransition(sky_ms_lut_tex_.Get(), kAtmoSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                };
+                cmd_list_->ResourceBarrier(2, trToMs);
+                cmd_list_->SetPipelineState(sky_ms_pso_.Get());
+                cmd_list_->SetComputeRootDescriptorTable(1, srvGpuHandle(sky_atmo_srv_base_));
+                cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(sky_atmo_uav_base_));
+                cmd_list_->Dispatch(4u, 4u, 1u);
+                auto msSrv = MakeTransition(sky_ms_lut_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kAtmoSrvState);
+                cmd_list_->ResourceBarrier(1, &msSrv);
+                sky_atmo_static_luts_baked_ = true;
+                ibl_dirty = true;
+            }
+            if (need_aerial_atmo) {
+                cmd_list_->SetComputeRootSignature(sky_atmo_rs_.Get());
+                cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+                auto arUav = MakeTransition(sky_aerial_lut_tex_.Get(), kAtmoSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                cmd_list_->ResourceBarrier(1, &arUav);
+                cmd_list_->SetPipelineState(sky_aerial_pso_.Get());
+                cmd_list_->SetComputeRootDescriptorTable(1, srvGpuHandle(sky_atmo_srv_base_));
+                cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(sky_atmo_uav_base_));
+                cmd_list_->Dispatch(8u, 8u, 8u);
+                auto arSrv = MakeTransition(sky_aerial_lut_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kAtmoSrvState);
+                cmd_list_->ResourceBarrier(1, &arSrv);
+                std::memcpy(last_aerial_key_, cur_aerial_key, sizeof(cur_aerial_key));
+                sky_aerial_lut_valid_ = true;
+            }
             if (ibl_dirty && sky_bake_pso_ && sky_prefilter_pso_ && sky_ibl_rs_ && sky_ibl_cube_tex_ && sky_ibl_src_cube_ && ibl_cb_) {
                 cmd_list_->SetComputeRootSignature(sky_ibl_rs_.Get());
                 cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
@@ -2465,6 +2537,7 @@ public:
                 cmd_list_->SetPipelineState(sky_bake_pso_.Get());
                 cmd_list_->SetComputeRootConstantBufferView(1, ibl_cb_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootDescriptorTable(3, srvGpuHandle(ibl_src_uav_index_));
+                cmd_list_->SetComputeRootDescriptorTable(4, srvGpuHandle(sky_atmo_srv_base_));
                 cmd_list_->Dispatch(8u, 8u, 6u);
                 auto srcToNpsr = MakeTransition(sky_ibl_src_cube_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE);
                 cmd_list_->ResourceBarrier(1, &srcToNpsr);
@@ -3473,6 +3546,7 @@ public:
         cmd_list_->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
         const int ts_geom = tsBegin("HdrGeometryMRT");
+        cmd_list_->SetGraphicsRootDescriptorTable(34, srvGpuHandle(sky_atmo_srv_base_));
         // Sky pass
         if (use_hdr_post) {
             D3D12_CPU_DESCRIPTOR_HANDLE hdr_mrts[4] = {hdr_rtv, nr_rtv, am_rtv, sun_dir_rtv};
@@ -3505,6 +3579,7 @@ public:
         cmd_list_->SetGraphicsRootShaderResourceView(31, rt_tlas_ ? rt_tlas_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
         cmd_list_->SetGraphicsRootShaderResourceView(32, rt_inst_meta_buf_ ? rt_inst_meta_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
         cmd_list_->SetGraphicsRootShaderResourceView(33, rt_inst_geom_buf_ ? rt_inst_geom_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+        cmd_list_->SetGraphicsRootDescriptorTable(34, srvGpuHandle(sky_atmo_srv_base_));
 
         // Extract 6 clip frustum planes for GPU-driven culling + two-phase Hi-Z stats
         float fplanes[6][4]{};
@@ -3806,6 +3881,7 @@ public:
                             cmd_list_->SetGraphicsRootShaderResourceView(26, rt_inst_meta_buf_ ? rt_inst_meta_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
                             cmd_list_->SetGraphicsRootDescriptorTable(27, srvGpuHandle(default_depth_srv_index_));
                             cmd_list_->SetGraphicsRootShaderResourceView(28, rt_inst_geom_buf_ ? rt_inst_geom_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+                            cmd_list_->SetGraphicsRootDescriptorTable(29, srvGpuHandle(sky_atmo_srv_base_));
                             cl6->DispatchMesh((mcnt + 31u) / 32u, 1u, 1u);
                             cmd_list_->SetGraphicsRootSignature(gfx_root_sig_.Get());
                             cmd_list_->SetGraphicsRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
@@ -3829,6 +3905,7 @@ public:
         cmd_list_->SetGraphicsRootShaderResourceView(31, rt_tlas_ ? rt_tlas_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
         cmd_list_->SetGraphicsRootShaderResourceView(32, rt_inst_meta_buf_ ? rt_inst_meta_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
         cmd_list_->SetGraphicsRootShaderResourceView(33, rt_inst_geom_buf_ ? rt_inst_geom_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+                            cmd_list_->SetGraphicsRootDescriptorTable(34, srvGpuHandle(sky_atmo_srv_base_));
                             cmd_list_->SetGraphicsRootDescriptorTable(19, srvGpuHandle(has_rvt_ && vt_page_srv_index_ ? vt_page_srv_index_ : zero_rgba8_srv_index_));
                             cmd_list_->SetGraphicsRootDescriptorTable(20, srvGpuHandle(has_rvt_ && vt_atlas_srv_index_ ? vt_atlas_srv_index_ : white_srv_index_));
                             cmd_list_->SetGraphicsRootDescriptorTable(21, srvGpuHandle(vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : white_srv_index_));
@@ -4064,9 +4141,76 @@ public:
                 cmd_list_->SetGraphicsRootShaderResourceView(31, rt_tlas_ ? rt_tlas_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
                 cmd_list_->SetGraphicsRootShaderResourceView(32, rt_inst_meta_buf_ ? rt_inst_meta_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
                 cmd_list_->SetGraphicsRootShaderResourceView(33, rt_inst_geom_buf_ ? rt_inst_geom_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+                cmd_list_->SetGraphicsRootDescriptorTable(34, srvGpuHandle(sky_atmo_srv_base_));
                 tsEnd(ts_rtd);
             }
+            // Phase 2: Copy lit HDR & depth before translucent draws so water/glass refraction sees full sunlit scene!
+            bool has_trans_dx = false;
+            for (size_t i = 0; i < draws.size(); ++i) {
+                if (draws[i].translucent && draw_visible[i]) { has_trans_dx = true; break; }
+            }
+            bool bound_trans_copies = false;
+            if (has_trans_dx && hdr_color_ && offscreen_depth_) {
+                if (!scene_color_copy_ || !scene_depth_copy_) {
+                    auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+                    D3D12_RESOURCE_DESC scd = hdr_color_->GetDesc();
+                    scd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                    device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &scd,
+                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&scene_color_copy_));
+                    if (scene_color_copy_) {
+                        if (scene_color_copy_srv_ == 0u) scene_color_copy_srv_ = next_srv_index_++;
+                        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                        sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        sd.Texture2D.MipLevels = 1;
+                        D3D12_CPU_DESCRIPTOR_HANDLE sh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+                        sh.ptr += static_cast<SIZE_T>(scene_color_copy_srv_) * srv_step_;
+                        device_->CreateShaderResourceView(scene_color_copy_.Get(), &sd, sh);
+                    }
+                    D3D12_RESOURCE_DESC sdd = offscreen_depth_->GetDesc();
+                    sdd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                    device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &sdd,
+                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&scene_depth_copy_));
+                    if (scene_depth_copy_) {
+                        if (scene_depth_copy_srv_ == 0u) scene_depth_copy_srv_ = next_srv_index_++;
+                        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                        sd.Format = DXGI_FORMAT_R32_FLOAT;
+                        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        sd.Texture2D.MipLevels = 1;
+                        D3D12_CPU_DESCRIPTOR_HANDLE sh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+                        sh.ptr += static_cast<SIZE_T>(scene_depth_copy_srv_) * srv_step_;
+                        device_->CreateShaderResourceView(scene_depth_copy_.Get(), &sd, sh);
+                    }
+                }
+                if (scene_color_copy_ && scene_depth_copy_ && scene_color_copy_srv_ && scene_depth_copy_srv_) {
+                    D3D12_RESOURCE_BARRIER preCopy[4] = {
+                        MakeTransition(hdr_color_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        MakeTransition(scene_color_copy_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                        MakeTransition(offscreen_depth_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        MakeTransition(scene_depth_copy_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    };
+                    cmd_list_->ResourceBarrier(4, preCopy);
+                    cmd_list_->CopyResource(scene_color_copy_.Get(), hdr_color_.Get());
+                    cmd_list_->CopyResource(scene_depth_copy_.Get(), offscreen_depth_.Get());
+                    D3D12_RESOURCE_BARRIER postCopy[4] = {
+                        MakeTransition(hdr_color_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                        MakeTransition(scene_color_copy_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                        MakeTransition(offscreen_depth_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+                        MakeTransition(scene_depth_copy_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    };
+                    cmd_list_->ResourceBarrier(4, postCopy);
+                    cmd_list_->SetGraphicsRootDescriptorTable(14, srvGpuHandle(scene_depth_copy_srv_));
+                    cmd_list_->SetGraphicsRootDescriptorTable(27, srvGpuHandle(scene_color_copy_srv_));
+                    bound_trans_copies = true;
+                }
+            }
             drawSubset(true);
+            if (bound_trans_copies) {
+                cmd_list_->SetGraphicsRootDescriptorTable(14, srvGpuHandle(default_depth_srv_index_));
+                cmd_list_->SetGraphicsRootDescriptorTable(27, srvGpuHandle(zero_hdr_srv_index_));
+            }
             // Pass 2a2: GPU Particle Billboard Rendering (active when SimulateGpuParticles populated gpu_particles_buf_)
             if (gpu_particle_count_ > 0u && gpu_particles_buf_) EnsureParticlePipelines();
             if (gpu_particle_count_ > 0u && gpu_particles_buf_ && particle_billboard_rs_ && particle_billboard_pso_) {
@@ -8369,7 +8513,8 @@ PSOut aux_skin_ps(VSOut i) {
                 mr[8] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 31, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
                 mr[9] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 32, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
                 mr[10] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                D3D12_ROOT_PARAMETER mp[29]{};
+                mr[11] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 71, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                D3D12_ROOT_PARAMETER mp[30]{};
                 mp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[0].Descriptor = {0, 0};
                 mp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[1].Descriptor = {1, 0};
                 mp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[2].Descriptor = {5, 0};
@@ -8399,13 +8544,16 @@ PSOut aux_skin_ps(VSOut i) {
                 mp[27].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
                 mp[28].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[28].Descriptor = {65, 0};
                 mp[28].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                mp[29].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                mp[29].DescriptorTable = {1, &mr[11]};
+                mp[29].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
                 D3D12_STATIC_SAMPLER_DESC msamps[3]{};
                 msamps[0] = {D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, -0.5f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 msamps[1] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 msamps[2] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 D3D12_ROOT_SIGNATURE_FLAGS mrs_flags = visbuf_sm66_supported_
                     ? D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED : D3D12_ROOT_SIGNATURE_FLAG_NONE;
-                D3D12_ROOT_SIGNATURE_DESC mrs{29, mp, 3, msamps, mrs_flags};
+                D3D12_ROOT_SIGNATURE_DESC mrs{30, mp, 3, msamps, mrs_flags};
                 if (meshlet_hw_rs_ || SerializeRootSig(mrs, meshlet_hw_rs_)) {
                     struct alignas(void*) MeshStream {
                         alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tRS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
@@ -8595,6 +8743,9 @@ PSOut aux_skin_ps(VSOut i) {
             {"hud_ps", "ps_6_5"},
             {"generate_brdf_lut_cs", "cs_6_5"},
             {"bake_sky_cubemap_mip0_cs", "cs_6_5"},
+            {"sky_transmittance_lut_cs", "cs_6_5"},
+            {"sky_multiscatter_lut_cs", "cs_6_5"},
+            {"sky_aerial_lut_cs", "cs_6_5"},
             {"prefilter_ibl_cubemap_cs", "cs_6_5"},
             {"auto_exposure_histogram_cs", "cs_6_5"},
             {"auto_exposure_adapt_cs", "cs_6_5"},
@@ -8637,9 +8788,9 @@ PSOut aux_skin_ps(VSOut i) {
             if (!CreateComputePSO("skin_and_morph_cs", compute_skin_rs_.Get(), skin_pso_)) return false;
         }
 
-        // 7. Graphics Root Signature (b0, b1, b2, b3, b6, b7, b10, b11, b12, b14, b16, b27, t0..t5, t7, t18, t20..t23, t29..t36, t63..t64, s0..s2) = 49 DW <= 64 DW
+        // 7. Graphics Root Signature (b0, b1, b2, b3, b6, b7, b10, b11, b12, b14, b16, b27, t0..t5, t7, t18, t20..t23, t29..t36, t63..t65, t71..t73, s0..s2) = 56 DW <= 64 DW
         {
-            D3D12_DESCRIPTOR_RANGE srvRanges[15]{};
+            D3D12_DESCRIPTOR_RANGE srvRanges[16]{};
             srvRanges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};  // t0
             srvRanges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};  // t1
             srvRanges[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};  // t2
@@ -8655,8 +8806,9 @@ PSOut aux_skin_ps(VSOut i) {
             srvRanges[12] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 22, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}; // t22
             srvRanges[13] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 23, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}; // t23
             srvRanges[14] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};  // t5 (g_hdr_tex for refract)
+            srvRanges[15] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 71, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}; // t71..t73 (Hillaire Sky LUTs)
 
-            D3D12_ROOT_PARAMETER gparams[34]{};
+            D3D12_ROOT_PARAMETER gparams[35]{};
             gparams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; gparams[0].Descriptor = {0, 0};
             gparams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; gparams[1].Descriptor = {1, 0};
             gparams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; gparams[2].Constants = {2, 0, 4};
@@ -8722,6 +8874,9 @@ PSOut aux_skin_ps(VSOut i) {
             gparams[32].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
             gparams[33].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; gparams[33].Descriptor = {65, 0}; // t65 g_rt_inst_geom
             gparams[33].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            gparams[34].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            gparams[34].DescriptorTable = {1, &srvRanges[15]}; // t71..t73 Hillaire Sky LUTs
+            gparams[34].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
             D3D12_STATIC_SAMPLER_DESC samps[3]{};
             samps[0].Filter = D3D12_FILTER_ANISOTROPIC;
@@ -8743,7 +8898,7 @@ PSOut aux_skin_ps(VSOut i) {
 
             D3D12_ROOT_SIGNATURE_FLAGS grs_flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
             if (visbuf_sm66_supported_) grs_flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
-            D3D12_ROOT_SIGNATURE_DESC grs{34, gparams, 3, samps, grs_flags};
+            D3D12_ROOT_SIGNATURE_DESC grs{35, gparams, 3, samps, grs_flags};
             if (!SerializeRootSig(grs, gfx_root_sig_)) return false;
         }
 
@@ -8867,21 +9022,46 @@ PSOut aux_skin_ps(VSOut i) {
         {
             D3D12_DESCRIPTOR_RANGE sr{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 29, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             D3D12_DESCRIPTOR_RANGE ur{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 17, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER p[4]{};
+            D3D12_DESCRIPTOR_RANGE ar{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 71, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_ROOT_PARAMETER p[5]{};
             p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor = {0, 0};
             p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[1].Descriptor = {13, 0};
             p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[2].DescriptorTable = {1, &sr};
             p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[3].DescriptorTable = {1, &ur};
-            D3D12_STATIC_SAMPLER_DESC samp{};
-            samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-            samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            samp.ShaderRegister = 0; samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            D3D12_ROOT_SIGNATURE_DESC rs{4, p, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[4].DescriptorTable = {1, &ar};
+            D3D12_STATIC_SAMPLER_DESC samps[2]{};
+            samps[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            samps[0].AddressU = samps[0].AddressV = samps[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            samps[0].ShaderRegister = 0; samps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            samps[1] = samps[0]; samps[1].ShaderRegister = 2;
+            D3D12_ROOT_SIGNATURE_DESC rs{5, p, 2, samps, D3D12_ROOT_SIGNATURE_FLAG_NONE};
             if (SerializeRootSig(rs, sky_ibl_rs_)) {
                 if (!CreateComputePSO("bake_sky_cubemap_mip0_cs", sky_ibl_rs_.Get(), sky_bake_pso_))
                     std::fprintf(stderr, "[DX12] sky_bake_pso failed\n");
                 if (!CreateComputePSO("prefilter_ibl_cubemap_cs", sky_ibl_rs_.Get(), sky_prefilter_pso_))
                     std::fprintf(stderr, "[DX12] sky_prefilter_pso failed\n");
+            }
+        }
+        // Phase 2: Precomputed Hillaire 2020 Sky Atmosphere LUT compute RS & PSOs (b0, t71..t73, u44..u46, s2)
+        {
+            D3D12_DESCRIPTOR_RANGE sr{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 71, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_DESCRIPTOR_RANGE ur{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 44, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_ROOT_PARAMETER p[3]{};
+            p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor = {0, 0};
+            p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[1].DescriptorTable = {1, &sr};
+            p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[2].DescriptorTable = {1, &ur};
+            D3D12_STATIC_SAMPLER_DESC samp{};
+            samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            samp.ShaderRegister = 2; samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            D3D12_ROOT_SIGNATURE_DESC rs{3, p, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            if (SerializeRootSig(rs, sky_atmo_rs_)) {
+                if (!CreateComputePSO("sky_transmittance_lut_cs", sky_atmo_rs_.Get(), sky_trans_pso_))
+                    std::fprintf(stderr, "[DX12] sky_trans_pso failed\n");
+                if (!CreateComputePSO("sky_multiscatter_lut_cs", sky_atmo_rs_.Get(), sky_ms_pso_))
+                    std::fprintf(stderr, "[DX12] sky_ms_pso failed\n");
+                if (!CreateComputePSO("sky_aerial_lut_cs", sky_atmo_rs_.Get(), sky_aerial_pso_))
+                    std::fprintf(stderr, "[DX12] sky_aerial_pso failed\n");
             }
         }
         {
@@ -9273,6 +9453,8 @@ PSOut aux_skin_ps(VSOut i) {
         device_->CreateRenderTargetView(actor_pick_rt_.Get(), nullptr, rtv3);
 
         // HDR color target (RTV 4 + SRV + UAV for VisBuf Shade)
+        scene_color_copy_.Reset();
+        scene_depth_copy_.Reset();
         D3D12_RESOURCE_DESC hdesc = cdesc; hdesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         hdesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         D3D12_CLEAR_VALUE hcv{}; hcv.Format = hdesc.Format;
@@ -9709,6 +9891,77 @@ PSOut aux_skin_ps(VSOut i) {
             device_->CreateUnorderedAccessView(brdf_lut_tex_.Get(), nullptr, &buav, buh);
         }
 
+        // Phase 2: Precomputed Hillaire 2020 Sky Atmosphere LUTs (256x64 Transmittance, 32x32 MultiScatter, 32x32x32 Aerial)
+        {
+            constexpr D3D12_RESOURCE_STATES kAtmoSrvState =
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            D3D12_RESOURCE_DESC td{};
+            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            td.Width = 256; td.Height = 64; td.DepthOrArraySize = 1;
+            td.MipLevels = 1; td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            td.SampleDesc.Count = 1;
+            td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &td, kAtmoSrvState, nullptr, IID_PPV_ARGS(&sky_trans_lut_tex_));
+
+            D3D12_RESOURCE_DESC md = td;
+            md.Width = 32; md.Height = 32;
+            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &md, kAtmoSrvState, nullptr, IID_PPV_ARGS(&sky_ms_lut_tex_));
+
+            D3D12_RESOURCE_DESC ad{};
+            ad.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            ad.Width = 32; ad.Height = 32; ad.DepthOrArraySize = 32;
+            ad.MipLevels = 1; ad.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            ad.SampleDesc.Count = 1;
+            ad.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &ad, kAtmoSrvState, nullptr, IID_PPV_ARGS(&sky_aerial_lut_tex_));
+
+            // 3 contiguous SRVs (t71..t73) and 3 contiguous UAVs (u44..u46)
+            sky_atmo_srv_base_ = next_srv_index_; next_srv_index_ += 3u;
+            sky_atmo_uav_base_ = next_srv_index_; next_srv_index_ += 3u;
+            auto writeSrv2D = [&](ID3D12Resource* res, uint32_t slot) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sd.Texture2D.MipLevels = 1;
+                D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+                h.ptr += static_cast<SIZE_T>(slot) * srv_step_;
+                device_->CreateShaderResourceView(res, &sd, h);
+            };
+            auto writeSrv3D = [&](ID3D12Resource* res, uint32_t slot) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                sd.Texture3D.MipLevels = 1;
+                D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+                h.ptr += static_cast<SIZE_T>(slot) * srv_step_;
+                device_->CreateShaderResourceView(res, &sd, h);
+            };
+            auto writeUav2D = [&](ID3D12Resource* res, uint32_t slot) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+                ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+                h.ptr += static_cast<SIZE_T>(slot) * srv_step_;
+                device_->CreateUnorderedAccessView(res, nullptr, &ud, h);
+            };
+            auto writeUav3D = [&](ID3D12Resource* res, uint32_t slot, UINT depth) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+                ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                ud.Texture3D.WSize = depth;
+                D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+                h.ptr += static_cast<SIZE_T>(slot) * srv_step_;
+                device_->CreateUnorderedAccessView(res, nullptr, &ud, h);
+            };
+            if (sky_trans_lut_tex_)  { writeSrv2D(sky_trans_lut_tex_.Get(), sky_atmo_srv_base_ + 0u); writeUav2D(sky_trans_lut_tex_.Get(), sky_atmo_uav_base_ + 0u); }
+            if (sky_ms_lut_tex_)     { writeSrv2D(sky_ms_lut_tex_.Get(), sky_atmo_srv_base_ + 1u);    writeUav2D(sky_ms_lut_tex_.Get(), sky_atmo_uav_base_ + 1u); }
+            if (sky_aerial_lut_tex_) { writeSrv3D(sky_aerial_lut_tex_.Get(), sky_atmo_srv_base_ + 2u); writeUav3D(sky_aerial_lut_tex_.Get(), sky_atmo_uav_base_ + 2u, 32u); }
+            sky_atmo_static_luts_baked_ = false;
+            sky_aerial_lut_valid_ = false;
+        }
+
         // 3D Froxel Volumetric Fog textures (128x72x48 RGBA16F)
         {
             D3D12_RESOURCE_DESC fd{};
@@ -9996,7 +10249,7 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<ID3D12RootSignature> cloth_rs_, hair_rs_;
     ComPtr<ID3D12RootSignature> ocean_wave_rs_, ocean_fft_rs_;
     ComPtr<ID3D12RootSignature> contact_sheet_rs_, brdf_lut_rs_;
-    ComPtr<ID3D12RootSignature> sky_ibl_rs_, auto_exp_rs_, hiz_rs_, froxel_rs_;
+    ComPtr<ID3D12RootSignature> sky_ibl_rs_, sky_atmo_rs_, auto_exp_rs_, hiz_rs_, froxel_rs_;
     // Lazy Phase 1 RT Direct Shadows + ReSTIR DI pipelines (zero synchronous DX12 startup compile cost!)
     bool EnsureRtDirectPipelines() {
         if (rt_direct_rs_ && rt_soft_sun_pso_ && rt_direct_resolve_pso_) return true;
@@ -10140,12 +10393,15 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<ID3D12PipelineState> ocean_wave_pso_, ocean_fft_spec_pso_, ocean_fft_pass_pso_, ocean_fft_final_pso_;
     ComPtr<ID3D12PipelineState> fluid_inject_pso_, fluid_advect_pso_, fluid_div_pso_, fluid_jacobi_pso_, fluid_project_pso_;
     ComPtr<ID3D12PipelineState> sparse_gi_pso_, sparse_atrous_pso_, contact_sheet_pso_, brdf_lut_pso_;
-    ComPtr<ID3D12PipelineState> sky_bake_pso_, sky_prefilter_pso_, ae_hist_pso_, ae_adapt_pso_, hiz_mip0_pso_, hiz_down_pso_, froxel_inject_pso_, froxel_integrate_pso_;
+    ComPtr<ID3D12PipelineState> sky_bake_pso_, sky_prefilter_pso_, sky_trans_pso_, sky_ms_pso_, sky_aerial_pso_, ae_hist_pso_, ae_adapt_pso_, hiz_mip0_pso_, hiz_down_pso_, froxel_inject_pso_, froxel_integrate_pso_;
 
     struct RecordedTsPass { const char* name; uint32_t q_start; uint32_t q_end; };
     std::vector<RecordedTsPass> frame_ts_passes_;
     bool last_use_hdr_post_ = false;
     bool brdf_lut_baked_ = false;
+    bool sky_atmo_static_luts_baked_ = false;
+    bool sky_aerial_lut_valid_ = false;
+    float last_aerial_key_[16] = {};
     bool sky_ibl_valid_ = false;
     bool last_ibl_sun_valid_ = false;
     float last_ibl_sun_[10] = {};
@@ -10167,6 +10423,8 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<IDXGISwapChain4> swapchain_;
     ComPtr<ID3D12Resource> shadow_arr_tex_, point_shadow_cube_tex_, probe_sh_tex_[4];
     ComPtr<ID3D12Resource> brdf_lut_tex_, sky_ibl_cube_tex_, sky_ibl_src_cube_;
+    ComPtr<ID3D12Resource> sky_trans_lut_tex_, sky_ms_lut_tex_, sky_aerial_lut_tex_;
+    ComPtr<ID3D12Resource> scene_color_copy_, scene_depth_copy_;
     ComPtr<ID3D12Resource> froxel_scatter_tex_, froxel_accum_tex_, hiz_tex_;
     ComPtr<ID3D12Resource> ae_hist_buf_, ae_state_buf_;
     ComPtr<ID3D12Resource> rt_tlas_, rt_tlas_scratch_, rt_tlas_inst_buf_, rt_blas_scratch_, rt_inst_meta_buf_, rt_inst_geom_buf_, restir_lights_buf_, rt_direct_cb_;
@@ -10485,6 +10743,8 @@ PSOut aux_skin_ps(VSOut i) {
     uint32_t fluid_div_srv_ = 0, fluid_div_uav_ = 0, fluid_pres_srv_[2] = {}, fluid_pres_uav_[2] = {};
     uint32_t font_srv_index_ = 0, ibl_srv_index_ = 0, ibl_src_srv_index_ = 0, ibl_src_uav_index_ = 0, ibl_mip_uav_indices_[5] = {};
     uint32_t brdf_srv_index_ = 0, brdf_uav_index_ = 0, hdr_uav_index_ = 0, hdr_srv_index_ = 0;
+    uint32_t sky_atmo_srv_base_ = 0, sky_atmo_uav_base_ = 0;
+    uint32_t scene_color_copy_srv_ = 0, scene_depth_copy_srv_ = 0;
     uint32_t normal_rough_srv_index_ = 0, albedo_metal_srv_index_ = 0, hdr_post_srv_index_ = 0, gtao_raw_srv_index_ = 0, gtao_blur_srv_index_ = 0;
     uint32_t bloom_m0_srv_index_ = 0, bloom_m1_srv_index_ = 0, bloom_m2_srv_index_ = 0, taa_hist_srv_index_[2] = {};
     uint32_t hiz_mip_srv_[5] = {}, hiz_mip_uav_[5] = {};

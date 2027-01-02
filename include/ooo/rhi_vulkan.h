@@ -69,12 +69,16 @@ struct VioVkInstanceCreateInfo {
 };
 
 struct alignas(8) VioVkPhysicalDeviceLimits {
-    uint8_t raw_before_timestamps[420]{};
+    uint8_t raw_before_aniso[272]{};
+    float maxSamplerAnisotropy = 1.0f;
+    uint8_t raw_between_aniso_and_ts[144]{};
     VioVkBool32 timestampComputeAndGraphics = 0;
     float timestampPeriod = 0.0f;
     uint8_t raw_after_timestamps[76]{};
 };
 static_assert(sizeof(VioVkPhysicalDeviceLimits) == 504, "VkPhysicalDeviceLimits must be 504 bytes");
+static_assert(offsetof(VioVkPhysicalDeviceLimits, maxSamplerAnisotropy) == 272,
+              "VkPhysicalDeviceLimits::maxSamplerAnisotropy offset must be 272");
 static_assert(offsetof(VioVkPhysicalDeviceLimits, timestampComputeAndGraphics) == 420,
               "VkPhysicalDeviceLimits::timestampComputeAndGraphics offset must be 420");
 static_assert(offsetof(VioVkPhysicalDeviceLimits, timestampPeriod) == 424,

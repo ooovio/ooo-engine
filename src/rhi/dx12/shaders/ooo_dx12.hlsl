@@ -345,12 +345,18 @@ Texture2D<float4>          g_sun_direct_srv    : register(t67);
 Texture2D<float2>          g_rt_sun_shadow_srv : register(t68);
 Texture2D<float4>          g_restir_di_res_srv : register(t69);
 Texture2D<float4>          g_restir_di_tex_srv : register(t70);
+Texture2D<float4>          g_sky_trans_lut     : register(t71);
+Texture2D<float4>          g_sky_ms_lut        : register(t72);
+Texture3D<float4>          g_sky_aerial_lut    : register(t73);
 #if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6) && (__SHADER_TARGET_MINOR >= 5)
 RaytracingAccelerationStructure g_rt_tlas      : register(t28);
 #endif
 
 RWTexture2D<float2>        g_brdf_lut_uav      : register(u16);
 RWTexture2DArray<float4>   g_sky_ibl_dst_uav   : register(u17);
+RWTexture2D<float4>        g_sky_trans_uav     : register(u44);
+RWTexture2D<float4>        g_sky_ms_uav        : register(u45);
+RWTexture3D<float4>        g_sky_aerial_uav    : register(u46);
 
 SamplerState g_linear_samp       : register(s0);
 SamplerState g_nearest_samp      : register(s1);
@@ -652,10 +658,10 @@ static float3 YCoCgToRgb(float3 ycc) {
 }
 
 static float D_GGX(float ndh, float rough) {
-    float a = rough * rough;
+    float a = max(rough * rough, 0.005);
     float a2 = a * a;
     float d = ndh * ndh * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159265 * d * d, 1e-5);
+    return a2 / max(3.14159265 * d * d, 1e-12);
 }
 
 static float G_Smith(float ndv, float ndl, float rough) {
@@ -736,6 +742,256 @@ void shadow_masked_ps(ShadowMaskedVSOut input) {
 }
 
 // ============================================================================
+// Phase 2: Kaplanyan-Hill Geometric Specular Antialiasing + Hillaire 2020 Sky Atmosphere LUTs
+// ============================================================================
+static float ApplyGeometricSpecularAA(float3 N, float rough, bool enabled) {
+    if (!enabled) return rough;
+    float3 dNdx = ddx(N);
+    float3 dNdy = ddy(N);
+    float kappa = max(dot(dNdx, dNdx), dot(dNdy, dNdy));
+    float var = min(0.18, kappa * 0.25);
+    if (var <= 1e-7) return rough;
+    return max(rough, sqrt(clamp(rough * rough + var, 0.0009, 0.96)));
+}
+
+static float ApplyGeometricSpecularAAAnalytic(float3 dNdx, float3 dNdy, float rough, bool enabled) {
+    if (!enabled) return rough;
+    float kappa = max(dot(dNdx, dNdx), dot(dNdy, dNdy));
+    float var = min(0.18, kappa * 0.25);
+    if (var <= 1e-7) return rough;
+    return max(rough, sqrt(clamp(rough * rough + var, 0.0009, 0.96)));
+}
+
+static const float  kAtmoBottomKmDX       = 6360.0;
+static const float  kAtmoTopKmDX          = 6460.0;
+static const float  kAtmoAerialMaxDistKmDX = 32.0;
+static const float3 kAtmoRayleighScatDX   = float3(5.802e-3, 13.558e-3, 33.1e-3);
+static const float3 kAtmoMieScatDX        = float3(3.996e-3, 3.996e-3, 3.996e-3);
+static const float3 kAtmoMieExtDX         = float3(4.440e-3, 4.440e-3, 4.440e-3);
+static const float3 kAtmoOzoneAbsDX       = float3(0.650e-3, 1.881e-3, 0.085e-3);
+
+static float AtmoRaySphereNearestDX(float r, float mu, float radius) {
+    float disc = r * r * (mu * mu - 1.0) + radius * radius;
+    if (disc < 0.0) return -1.0;
+    float s = sqrt(disc);
+    float t0 = -r * mu - s;
+    float t1 = -r * mu + s;
+    return (t0 >= 0.0) ? t0 : ((t1 >= 0.0) ? t1 : -1.0);
+}
+
+static bool AtmoRayIntersectsGroundDX(float r, float mu) {
+    return (mu < 0.0) && ((r * r * (mu * mu - 1.0) + kAtmoBottomKmDX * kAtmoBottomKmDX) >= 0.0);
+}
+
+static void AtmoSampleMediumDX(float h_km, out float3 out_sr, out float3 out_sm, out float3 out_ext) {
+    float h = max(h_km, 0.0);
+    float rho_r = exp(-h * (1.0 / 8.0));
+    float rho_m = exp(-h * (1.0 / 1.2));
+    float rho_o = max(0.0, 1.0 - abs(h - 25.0) * (1.0 / 15.0));
+    out_sr = kAtmoRayleighScatDX * rho_r;
+    out_sm = kAtmoMieScatDX * rho_m;
+    out_ext = out_sr + kAtmoMieExtDX * rho_m + kAtmoOzoneAbsDX * rho_o;
+}
+
+static float2 AtmoTransmittanceUvFromRMuDX(float r, float mu) {
+    float r_c = clamp(r, kAtmoBottomKmDX, kAtmoTopKmDX);
+    float H = sqrt(max(kAtmoTopKmDX * kAtmoTopKmDX - kAtmoBottomKmDX * kAtmoBottomKmDX, 1e-4));
+    float rho = sqrt(max(r_c * r_c - kAtmoBottomKmDX * kAtmoBottomKmDX, 0.0));
+    float disc = r_c * r_c * (mu * mu - 1.0) + kAtmoTopKmDX * kAtmoTopKmDX;
+    float d = max(0.0, -r_c * mu + sqrt(max(disc, 0.0)));
+    float d_min = kAtmoTopKmDX - r_c;
+    float d_max = rho + H;
+    float x_mu = saturate((d - d_min) / max(d_max - d_min, 1e-5));
+    float x_r = saturate(rho / H);
+    return float2(x_mu, x_r);
+}
+
+static void AtmoRMuFromTransmittanceUvDX(float2 uv, out float out_r, out float out_mu) {
+    float H = sqrt(max(kAtmoTopKmDX * kAtmoTopKmDX - kAtmoBottomKmDX * kAtmoBottomKmDX, 1e-4));
+    float rho = H * saturate(uv.y);
+    out_r = sqrt(rho * rho + kAtmoBottomKmDX * kAtmoBottomKmDX);
+    float d_min = kAtmoTopKmDX - out_r;
+    float d_max = rho + H;
+    float d = d_min + saturate(uv.x) * (d_max - d_min);
+    out_mu = (d <= 1e-5) ? 1.0 : clamp((H * H - rho * rho - d * d) / max(2.0 * out_r * d, 1e-5), -1.0, 1.0);
+}
+
+static float3 SampleTransmittanceLutDX(float r, float mu) {
+    float2 uv = AtmoTransmittanceUvFromRMuDX(r, mu);
+    return saturate(g_sky_trans_lut.SampleLevel(g_clamp_linear_samp, uv, 0.0).rgb);
+}
+
+static float3 SampleMultiScatterLutDX(float r, float mu_s) {
+    float u = saturate(mu_s * 0.5 + 0.5);
+    float v = saturate((r - kAtmoBottomKmDX) / (kAtmoTopKmDX - kAtmoBottomKmDX));
+    return max(g_sky_ms_lut.SampleLevel(g_clamp_linear_samp, float2(u, v), 0.0).rgb, float3(0.0, 0.0, 0.0));
+}
+
+static float AtmoRayleighPhaseDX(float cos_theta) {
+    return (3.0 / (16.0 * 3.14159265)) * (1.0 + cos_theta * cos_theta);
+}
+
+static float AtmoMiePhaseDX(float cos_theta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / max(4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-3), 1.5), 1e-4);
+}
+
+[numthreads(8, 8, 1)]
+void sky_transmittance_lut_cs(uint3 gid : SV_DispatchThreadID) {
+    uint w = 0u, h = 0u;
+    g_sky_trans_uav.GetDimensions(w, h);
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = ((float2)gid.xy + 0.5) / float2((float)w, (float)h);
+    float r = kAtmoBottomKmDX, mu = 1.0;
+    AtmoRMuFromTransmittanceUvDX(uv, r, mu);
+    float d_top = AtmoRaySphereNearestDX(r, mu, kAtmoTopKmDX);
+    if (d_top <= 0.0) {
+        g_sky_trans_uav[gid.xy] = float4(1.0, 1.0, 1.0, 1.0);
+        return;
+    }
+    const uint kSteps = 40u;
+    float dt = d_top / (float)kSteps;
+    float3 od = float3(0.0, 0.0, 0.0);
+    for (uint i = 0u; i < kSteps; ++i) {
+        float t = ((float)i + 0.5) * dt;
+        float ri = sqrt(max(r * r + t * t + 2.0 * r * t * mu, kAtmoBottomKmDX * kAtmoBottomKmDX));
+        float3 sr, sm, ext;
+        AtmoSampleMediumDX(ri - kAtmoBottomKmDX, sr, sm, ext);
+        od += ext * dt;
+    }
+    g_sky_trans_uav[gid.xy] = float4(exp(-od), 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void sky_multiscatter_lut_cs(uint3 gid : SV_DispatchThreadID) {
+    uint w = 0u, h = 0u;
+    g_sky_ms_uav.GetDimensions(w, h);
+    if (gid.x >= w || gid.y >= h) return;
+    float u = ((float)gid.x + 0.5) / (float)w;
+    float v = ((float)gid.y + 0.5) / (float)h;
+    float mu_s = clamp(u * 2.0 - 1.0, -1.0, 1.0);
+    float r0 = kAtmoBottomKmDX + saturate(v) * (kAtmoTopKmDX - kAtmoBottomKmDX);
+    float3 sun_dir = float3(sqrt(max(1.0 - mu_s * mu_s, 0.0)), 0.0, mu_s);
+
+    const uint kDirs = 64u;
+    const uint kSteps = 20u;
+    const float kIsoPhase = 1.0 / (4.0 * 3.14159265);
+    const float3 kGroundAlbedo = float3(0.28, 0.27, 0.24);
+    float3 L_2nd = float3(0.0, 0.0, 0.0);
+    float3 f_ms = float3(0.0, 0.0, 0.0);
+
+    for (uint di = 0u; di < kDirs; ++di) {
+        float fi = ((float)di + 0.5) / (float)kDirs;
+        float z = 1.0 - 2.0 * fi;
+        float rad = sqrt(max(1.0 - z * z, 0.0));
+        float phi = 2.39996323 * (float)di;
+        float3 wdir = float3(cos(phi) * rad, sin(phi) * rad, z);
+
+        float d_top = AtmoRaySphereNearestDX(r0, wdir.z, kAtmoTopKmDX);
+        float d_gnd = AtmoRayIntersectsGroundDX(r0, wdir.z) ? AtmoRaySphereNearestDX(r0, wdir.z, kAtmoBottomKmDX) : -1.0;
+        bool hit_gnd = (d_gnd > 0.0);
+        float t_max = hit_gnd ? min(d_gnd, d_top) : d_top;
+        if (t_max <= 0.0) continue;
+
+        float dt = t_max / (float)kSteps;
+        float3 thru = float3(1.0, 1.0, 1.0);
+        float3 ray_L = float3(0.0, 0.0, 0.0);
+        float3 ray_f = float3(0.0, 0.0, 0.0);
+        for (uint si = 0u; si < kSteps; ++si) {
+            float t = ((float)si + 0.5) * dt;
+            float3 pos = float3(0.0, 0.0, r0) + wdir * t;
+            float ri = length(pos);
+            float3 up = pos / max(ri, 1e-4);
+            float mu_si = dot(up, sun_dir);
+            float3 sr, sm, ext;
+            AtmoSampleMediumDX(ri - kAtmoBottomKmDX, sr, sm, ext);
+            float3 scat = sr + sm;
+            float3 step_tr = exp(-ext * dt);
+            float3 int_factor = (float3(1.0, 1.0, 1.0) - step_tr) / max(ext, float3(1e-6, 1e-6, 1e-6));
+            float3 g_vis = AtmoRayIntersectsGroundDX(ri, mu_si) ? float3(0.0, 0.0, 0.0) : float3(1.0, 1.0, 1.0);
+            float3 T_sun = SampleTransmittanceLutDX(ri, mu_si);
+            ray_L += thru * scat * kIsoPhase * T_sun * g_vis * int_factor;
+            ray_f += thru * scat * int_factor;
+            thru *= step_tr;
+        }
+        if (hit_gnd) {
+            float3 gpos = float3(0.0, 0.0, r0) + wdir * t_max;
+            float3 gup = normalize(gpos);
+            float g_mus = max(dot(gup, sun_dir), 0.0);
+            if (g_mus > 0.0) {
+                float3 T_g = SampleTransmittanceLutDX(kAtmoBottomKmDX + 0.001, g_mus);
+                ray_L += thru * (kGroundAlbedo * (1.0 / 3.14159265)) * g_mus * T_g;
+            }
+        }
+        L_2nd += ray_L;
+        f_ms += ray_f;
+    }
+    L_2nd *= (1.0 / (float)kDirs);
+    f_ms *= (1.0 / (float)kDirs);
+    float3 psi_ms = L_2nd / max(float3(1.0, 1.0, 1.0) - f_ms, float3(0.05, 0.05, 0.05));
+    psi_ms = max(psi_ms, float3(1.5e-4, 2.0e-4, 3.0e-4));
+    g_sky_ms_uav[gid.xy] = float4(psi_ms, 1.0);
+}
+
+[numthreads(4, 4, 4)]
+void sky_aerial_lut_cs(uint3 gid : SV_DispatchThreadID) {
+    uint w = 0u, h = 0u, d_slices = 0u;
+    g_sky_aerial_uav.GetDimensions(w, h, d_slices);
+    if (gid.x >= w || gid.y >= h || gid.z >= d_slices) return;
+
+    float2 uv = ((float2)gid.xy + 0.5) / float2((float)w, (float)h);
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float4 far_p = mul(g_frame.inv_view_proj, float4(ndc, 1.0, 1.0));
+    float3 world_far = far_p.xyz / max(abs(far_p.w), 1e-5);
+    float3 dir = normalize(world_far - g_frame.camera_pos.xyz);
+
+    float z_frac = ((float)gid.z + 0.5) / (float)d_slices;
+    float dist_km = z_frac * z_frac * kAtmoAerialMaxDistKmDX;
+
+    float3 sun_dir = normalize(g_frame.sun_dir.xyz);
+    float cos_theta = dot(dir, sun_dir);
+    float p_r = AtmoRayleighPhaseDX(cos_theta);
+    float p_m = AtmoMiePhaseDX(cos_theta, 0.78);
+
+    float sky_norm = max(g_frame.sun_color.w, 0.0) * (1.0 / 1.8);
+    float fog_sky_w = saturate(sky_norm);
+    float fog_sun_w = (g_frame.sun_dir.w > 1e-4) ? 1.0 : 0.0;
+    float sun_illum = clamp(g_frame.sun_dir.w * 2.2, 0.0, 12.0) * fog_sun_w;
+
+    float r0 = kAtmoBottomKmDX + clamp(max(g_frame.camera_pos.z * 1e-5, 0.01), 0.01, 80.0);
+    const uint kSteps = 16u;
+    float dt = max(dist_km, 1e-4) / (float)kSteps;
+    float3 thru = float3(1.0, 1.0, 1.0);
+    float3 in_scat = float3(0.0, 0.0, 0.0);
+
+    for (uint i = 0u; i < kSteps; ++i) {
+        float t = ((float)i + 0.5) * dt;
+        float3 pos = float3(0.0, 0.0, r0) + dir * t;
+        float ri = max(length(pos), kAtmoBottomKmDX + 0.001);
+        float3 up = pos / ri;
+        float mu_s = dot(up, sun_dir);
+        float3 sr, sm, ext;
+        AtmoSampleMediumDX(ri - kAtmoBottomKmDX, sr, sm, ext);
+        float3 step_tr = exp(-ext * dt);
+        float3 int_factor = (float3(1.0, 1.0, 1.0) - step_tr) / max(ext, float3(1e-6, 1e-6, 1e-6));
+        if (fog_sun_w > 0.0 || fog_sky_w > 0.0) {
+            float3 g_vis = AtmoRayIntersectsGroundDX(ri, mu_s) ? float3(0.0, 0.0, 0.0) : float3(1.0, 1.0, 1.0);
+            float3 T_sun = SampleTransmittanceLutDX(ri, mu_s);
+            float3 psi_ms = SampleMultiScatterLutDX(ri, mu_s);
+            float3 S_sun = (T_sun * g_vis * (sr * p_r + sm * p_m) + psi_ms * (sr + sm)) * (g_frame.sun_color.rgb * sun_illum);
+            float3 S_sky = (sr + sm) * g_frame.sky_color.rgb * (0.28 * fog_sky_w);
+            in_scat += thru * (S_sun + S_sky) * int_factor;
+        }
+        thru *= step_tr;
+    }
+    if (fog_sun_w <= 0.0 && fog_sky_w <= 0.0) {
+        in_scat = float3(0.0, 0.0, 0.0);
+    }
+    float avg_trans = saturate(dot(thru, float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)));
+    g_sky_aerial_uav[gid] = float4(max(in_scat, float3(0.0, 0.0, 0.0)), avg_trans);
+}
+
+// ============================================================================
 // Physical Sky Radiance + GPU Prefiltered HDR Sky Cubemap IBL & GGX BRDF LUT
 // ============================================================================
 static float3 EvaluatePhysicalSkyRadiance(float3 dir, bool include_sun_disk) {
@@ -768,6 +1024,66 @@ static float3 EvaluatePhysicalSkyRadiance(float3 dir, bool include_sun_disk) {
         float aureole = pow(sun_cos, 16.0) * 0.18 + pow(sun_cos, 512.0) * 3.8;
         sky += sun_radiance * tau_sun * aureole * smoothstep(-0.04, 0.04, dir.z);
     }
+    if (dir.z < 0.0) {
+        float3 warm_ground = float3(0.26, 0.26, 0.22) + sun_radiance * (max(sun_elev, 0.0) * 0.16);
+        float3 deep_ground = float3(0.11, 0.13, 0.12);
+        float3 ground_col = lerp(warm_ground, deep_ground, saturate(-dir.z * 2.5));
+        sky = lerp(sky, ground_col, smoothstep(0.0, -0.14, dir.z));
+    }
+    return max(sky, float3(0.0, 0.0, 0.0));
+}
+
+static float3 EvaluatePhysicalSkyRadianceLut(float3 dir, bool include_sun_disk) {
+    uint tw = 0u, th = 0u, mw = 0u, mh = 0u;
+    g_sky_trans_lut.GetDimensions(tw, th);
+    g_sky_ms_lut.GetDimensions(mw, mh);
+    if (tw <= 1u || mw <= 1u) {
+        return EvaluatePhysicalSkyRadiance(dir, include_sun_disk);
+    }
+    float3 sun_dir = normalize(g_frame.sun_dir.xyz);
+    float sun_elev = clamp(sun_dir.z, -0.18, 1.0);
+    float cos_theta = dot(dir, sun_dir);
+    float p_r = AtmoRayleighPhaseDX(cos_theta);
+    float p_m = AtmoMiePhaseDX(cos_theta, 0.78);
+
+    float r0 = kAtmoBottomKmDX + clamp(max(g_frame.camera_pos.z * 1e-5, 0.01), 0.01, 80.0);
+    float3 ray_dir = normalize(float3(dir.xy, max(dir.z, 0.002)));
+    float d_top = AtmoRaySphereNearestDX(r0, ray_dir.z, kAtmoTopKmDX);
+    const uint kSteps = 16u;
+    float dt = max(d_top, 0.1) / (float)kSteps;
+    float3 thru = float3(1.0, 1.0, 1.0);
+    float3 L_phys = float3(0.0, 0.0, 0.0);
+    for (uint i = 0u; i < kSteps; ++i) {
+        float t = ((float)i + 0.5) * dt;
+        float3 pos = float3(0.0, 0.0, r0) + ray_dir * t;
+        float ri = max(length(pos), kAtmoBottomKmDX + 0.001);
+        float3 up = pos / ri;
+        float mu_s = dot(up, sun_dir);
+        float3 sr, sm, ext;
+        AtmoSampleMediumDX(ri - kAtmoBottomKmDX, sr, sm, ext);
+        float3 step_tr = exp(-ext * dt);
+        float3 int_factor = (float3(1.0, 1.0, 1.0) - step_tr) / max(ext, float3(1e-6, 1e-6, 1e-6));
+        float3 g_vis = AtmoRayIntersectsGroundDX(ri, mu_s) ? float3(0.0, 0.0, 0.0) : float3(1.0, 1.0, 1.0);
+        float3 T_sun = SampleTransmittanceLutDX(ri, mu_s);
+        float3 psi_ms = SampleMultiScatterLutDX(ri, mu_s);
+        float3 S = T_sun * g_vis * (sr * p_r + sm * p_m) + psi_ms * (sr + sm) * 1.15;
+        L_phys += thru * S * int_factor;
+        thru *= step_tr;
+    }
+    float3 sky_tint_rel = clamp(g_frame.sky_color.rgb / float3(0.72, 0.85, 1.0), float3(0.25, 0.25, 0.25), float3(2.2, 2.2, 2.2));
+    float midday_w = smoothstep(0.15, 0.65, sun_elev);
+    float3 tint_mix = lerp(float3(1.0, 1.0, 1.0), sky_tint_rel, midday_w * 0.65);
+    float3 sky = L_phys * g_frame.sun_color.rgb * tint_mix * lerp(8.6, 7.6, midday_w);
+    float view_elev = max(dir.z, 0.0);
+    float horizon_haze = pow(1.0 - view_elev, 4.5);
+    sky += g_frame.sky_color.rgb * (0.075 + 0.14 * horizon_haze) * smoothstep(-0.08, 0.45, sun_elev) * midday_w;
+    float3 T_sun_cam = SampleTransmittanceLutDX(r0, max(sun_elev, -0.05));
+    if (include_sun_disk) {
+        float sun_cos = max(cos_theta, 0.0);
+        float aureole = pow(sun_cos, 16.0) * 0.16 + pow(sun_cos, 512.0) * 3.8;
+        sky += g_frame.sun_color.rgb * T_sun_cam * aureole * smoothstep(-0.04, 0.04, dir.z);
+    }
+    float3 sun_radiance = g_frame.sun_color.rgb * lerp(float3(1.15, 0.65, 0.35), float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.35, sun_elev));
     if (dir.z < 0.0) {
         float3 warm_ground = float3(0.26, 0.26, 0.22) + sun_radiance * (max(sun_elev, 0.0) * 0.16);
         float3 deep_ground = float3(0.11, 0.13, 0.12);
@@ -855,7 +1171,7 @@ void bake_sky_cubemap_mip0_cs(uint3 gid : SV_DispatchThreadID) {
     if (gid.x >= w || gid.y >= h || gid.z >= 6u) return;
     float2 uv = ((float2)gid.xy + 0.5) / float2((float)w, (float)h) * 2.0 - 1.0;
     float3 dir = CubemapFaceDir(gid.z, uv);
-    float3 rad = EvaluatePhysicalSkyRadiance(dir, false);
+    float3 rad = min(EvaluatePhysicalSkyRadianceLut(dir, false), float3(6.0, 6.0, 6.0));
     g_sky_ibl_dst_uav[gid] = float4(rad, 1.0);
 }
 
@@ -914,7 +1230,7 @@ PbrMRTOut sky_atmosphere_mrt_ps(SkyVSOut input) {
     float3 world_far = far_p.xyz / max(abs(far_p.w), 1e-5);
     float3 dir = normalize(world_far - g_frame.camera_pos.xyz);
 
-    float3 sky = EvaluatePhysicalSkyRadiance(dir, true);
+    float3 sky = EvaluatePhysicalSkyRadianceLut(dir, true);
     float sky_exp_adj = exp2(-clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.35);
     PbrMRTOut o;
     o.hdr_color = float4(max(sky, float3(0.0, 0.0, 0.0)) * sky_exp_adj, 1.0);
@@ -929,39 +1245,7 @@ float4 sky_atmosphere_ps(SkyVSOut input) : SV_Target {
     float3 world_far = far_p.xyz / max(abs(far_p.w), 1e-5);
     float3 dir = normalize(world_far - g_frame.camera_pos.xyz);
 
-    // Physical Single-Scattering Rayleigh + Henyey-Greenstein Mie SkyAtmosphere (parity with Vulkan 1.3 & Metal 3)
-    float3 sun_dir = normalize(g_frame.sun_dir.xyz);
-    float sun_elev = clamp(sun_dir.z, -0.15, 1.0);
-    float view_elev = max(dir.z, 0.0);
-    const float3 beta_R = float3(5.8e-3, 13.5e-3, 33.1e-3);
-    const float beta_M = 21.0e-3;
-    float opt_view = 1.0 / (view_elev + 0.085);
-    float opt_sun  = 1.0 / (max(sun_elev, 0.03) + 0.14);
-    float cos_theta = dot(dir, sun_dir);
-    float rayleigh_phase = 0.75 * (1.0 + cos_theta * cos_theta);
-    const float g = 0.78;
-    float g2 = g * g;
-    float mie_phase = (1.0 - g2) / max(4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-3), 1.5), 1e-4);
-    float3 tau_sun = exp(-(beta_R * 22.0 + float3(beta_M * 6.0, beta_M * 6.0, beta_M * 6.0)) * opt_sun);
-    float3 tau_view = exp(-(beta_R * 18.0 + float3(beta_M * 4.5, beta_M * 4.5, beta_M * 4.5)) * opt_view);
-    float3 scatter_R = beta_R * 26.0 * rayleigh_phase * (float3(1.0, 1.0, 1.0) - tau_view);
-    float3 scatter_M = float3(beta_M * 2.4, beta_M * 2.4, beta_M * 2.4) * (0.35 + mie_phase * 2.2) * (1.0 - exp(-beta_M * 6.5 * opt_view));
-    float3 sun_rad = g_frame.sun_color.rgb * lerp(float3(1.15, 0.65, 0.35), float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.35, sun_elev));
-    float3 sky = (scatter_R + scatter_M) * tau_sun * sun_rad * 1.15;
-    float horizon_haze = pow(1.0 - view_elev, 4.5);
-    sky += g_frame.sky_color.rgb * (0.14 + 0.28 * horizon_haze) * max(sun_elev + 0.22, 0.12);
-    float ms_horizon = pow(1.0 - view_elev, 2.2);
-    float3 multi_scatter = (sun_rad * 0.65 + g_frame.sky_color.rgb * 0.42) * max(sun_elev + 0.22, 0.12);
-    sky = lerp(sky, multi_scatter, ms_horizon * 0.68);
-    float sun_cos = max(cos_theta, 0.0);
-    float aureole = pow(sun_cos, 16.0) * 0.18 + pow(sun_cos, 512.0) * 3.8;
-    sky += sun_rad * tau_sun * aureole * smoothstep(-0.04, 0.04, dir.z);
-    if (dir.z < 0.0) {
-        float3 warm_g = float3(0.26, 0.26, 0.22) + sun_rad * (max(sun_elev, 0.0) * 0.16);
-        float3 deep_g = float3(0.11, 0.13, 0.12);
-        float3 gcol = lerp(warm_g, deep_g, clamp(-dir.z * 2.5, 0.0, 1.0));
-        sky = lerp(sky, gcol, smoothstep(0.0, -0.14, dir.z));
-    }
+    float3 sky = EvaluatePhysicalSkyRadianceLut(dir, true);
 
     float exposure = exp2(clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.65);
     float3 col = ACESFilm(max(sky, float3(0.0, 0.0, 0.0)) * exposure) * g_frame.scene_tint.rgb;
@@ -1337,6 +1621,7 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
         } else if (g_draw.material_flags.y > 0.5) {
             g_rough = clamp(g_rough_tex.Sample(g_linear_samp, input.uv).g, 0.04, 0.48);
         }
+        g_rough = clamp(ApplyGeometricSpecularAA(N, g_rough, ((((uint)g_frame.jitter_params.w) & 524288u) != 0u)), 0.04, 0.65);
         float fresnel = FresnelSchlickRoughness(ndv, float3(0.04, 0.04, 0.04), g_rough).x;
         float3 R_g = reflect(-V, N);
         float3 L_g = normalize(g_frame.sun_dir.xyz);
@@ -1444,6 +1729,7 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
         dbg.sun_direct = float4(0.0, 0.0, 0.0, 0.0);
         return dbg;
     }
+    rough = ApplyGeometricSpecularAA(N, rough, ((((uint)g_frame.jitter_params.w) & 524288u) != 0u));
     albedo *= lerp(1.0, mat_ao, 0.55);
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
 
@@ -1720,12 +2006,154 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
         ambient_col += kD_ibl * albedo * sh_irrad * mb_ao * (g_frame.pp_fade_sss.z * 0.60);
     }
     float3 color = direct_col + ambient_col;
-    if (is_water) {
-        float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-        float3 sky_refl = min(g_sky_ibl_cubemap.SampleLevel(g_clamp_linear_samp, R_env, 0.35).rgb, float3(2.6, 2.6, 2.6)) * sky_norm;
-        float crest_sss = pow(saturate(dot(V, -L + N * 0.45)), 4.0) * clamp(g_frame.sun_dir.w * 0.18, 0.0, 1.5);
-        float3 sss_col = float3(0.05, 0.42, 0.38) * g_frame.sun_color.rgb * crest_sss;
-        color = lerp(color + sss_col, sky_refl * 0.92, clamp(fresnel * 0.85, 0.02, 0.92));
+    // Phase 2: Ray-Traced + Screen-Space Water & Thick Glass Refraction + Physical Beer-Lambert Depth Absorption
+    const bool is_refractive_trans = is_water || (allow_discard && !is_hair && !is_foliage_mat && g_draw.base_color.a < 0.99);
+    bool precomposited_trans = false;
+    if (is_refractive_trans) {
+        const float ior = is_water ? 1.333 : 1.5;
+        const float F0_diel = is_water ? 0.02 : 0.04;
+        float3 T_ray = refract(-V, N, 1.0 / ior);
+        bool tir = (dot(T_ray, T_ray) < 1e-4);
+        float F_phys = tir ? 1.0 : (F0_diel + (1.0 - F0_diel) * pow(saturate(1.0 - ndv), 5.0));
+        float3 refl_col = min(g_sky_ibl_cubemap.SampleLevel(g_clamp_linear_samp, R_env, clamp(rough * 3.5, 0.15, 3.5)).rgb, float3(2.6, 2.6, 2.6)) * sky_norm;
+
+        bool rt_refr_hit = false;
+        float depth_m = is_water ? 1.5 : 0.05;
+        float3 hit_wp = input.world_pos;
+        float3 bg_refr = float3(0.0, 0.0, 0.0);
+        uint sw = 0u, sh = 0u;
+        g_hdr_tex.GetDimensions(sw, sh);
+        bool has_scene_copy = (sw > 1u && sh > 1u);
+
+#if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6) && (__SHADER_TARGET_MINOR >= 5)
+        if (rt_active && !tir) {
+            float3 T_dir = normalize(T_ray);
+            RayDesc rray;
+            rray.Origin = input.world_pos - N * 0.5 + T_dir * 0.5;
+            rray.Direction = T_dir;
+            rray.TMin = 0.25;
+            rray.TMax = 8000.0;
+            RayQuery<RAY_FLAG_NONE> rq;
+            rq.TraceRayInline(g_rt_tlas, RAY_FLAG_NONE, 0x0D, rray);
+            rq.Proceed();
+            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+                rt_refr_hit = true;
+                depth_m = clamp(rq.CommittedRayT() * 0.01, 0.005, 20.0);
+                hit_wp = rray.Origin + T_dir * rq.CommittedRayT();
+                float3 hit_albedo = SampleRtHitAlbedoDX12(
+                    rq.CommittedInstanceIndex(), rq.CommittedPrimitiveIndex(),
+                    rq.CommittedTriangleBarycentrics(), rq.CommittedRayT(), rough, float3(0.75, 0.75, 0.75));
+                uint meta_cnt = 0u, meta_stride = 0u;
+                g_rt_inst_meta.GetDimensions(meta_cnt, meta_stride);
+                float3 hit_emissive = float3(0.0, 0.0, 0.0);
+                if (meta_cnt > 0u) {
+                    uint midx = min(rq.CommittedInstanceIndex(), meta_cnt - 1u);
+                    hit_emissive = g_rt_inst_meta[midx].emissive_flags.rgb;
+                }
+                bool used_sc = false;
+                if (has_scene_copy) {
+                    float4 hc = mul(g_frame.view_proj, float4(hit_wp, 1.0));
+                    float2 huv = hc.xy / max(abs(hc.w), 1e-4) * float2(0.5, -0.5) + 0.5;
+                    float hndc_z = hc.z / max(abs(hc.w), 1e-4);
+                    if (hc.w > 0.1 && huv.x > 0.005 && huv.x < 0.995 && huv.y > 0.005 && huv.y < 0.995) {
+                        float sd = g_depth_tex.SampleLevel(g_nearest_samp, huv, 0);
+                        if (abs(hndc_z - sd) < 0.015) {
+                            bg_refr = min(g_hdr_tex.SampleLevel(g_clamp_linear_samp, huv, 0).rgb + hit_emissive * 0.65, float3(8.0, 8.0, 8.0));
+                            used_sc = true;
+                        }
+                    }
+                }
+                if (!used_sc) {
+                    float hit_sun_vis = SampleCascadeShadowPCF(hit_wp - T_dir * 8.0 + L * 12.0, -T_dir, length(hit_wp - g_frame.camera_pos.xyz), max(dot(-T_dir, L), 0.15));
+                    float ndl_h = clamp(max(dot(-T_dir, L), sun_elev), 0.15, 1.0);
+                    bg_refr = min(max(hit_albedo * (sun_trans * (g_frame.sun_dir.w * (1.24 / 3.14159265) * ndl_h * hit_sun_vis)
+                                                    + g_frame.sky_color.rgb * (0.28 * sky_norm)) + hit_emissive,
+                                      float3(0.0, 0.0, 0.0)), float3(8.0, 8.0, 8.0));
+                }
+            }
+            // Hardware RT sharp water/glass reflection
+            RayDesc rf_ray;
+            rf_ray.Origin = input.world_pos + N * 3.0;
+            rf_ray.Direction = R_env;
+            rf_ray.TMin = 2.0;
+            rf_ray.TMax = 8000.0;
+            RayQuery<RAY_FLAG_NONE> rfq;
+            rfq.TraceRayInline(g_rt_tlas, RAY_FLAG_NONE, 0x0D, rf_ray);
+            rfq.Proceed();
+            if (rfq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+                float3 ra = SampleRtHitAlbedoDX12(
+                    rfq.CommittedInstanceIndex(), rfq.CommittedPrimitiveIndex(),
+                    rfq.CommittedTriangleBarycentrics(), rfq.CommittedRayT(), rough, float3(0.65, 0.65, 0.65));
+                uint mc2 = 0u, ms2 = 0u;
+                g_rt_inst_meta.GetDimensions(mc2, ms2);
+                float3 re = float3(0.0, 0.0, 0.0);
+                if (mc2 > 0u) re = g_rt_inst_meta[min(rfq.CommittedInstanceIndex(), mc2 - 1u)].emissive_flags.rgb;
+                float3 rhp = rf_ray.Origin + R_env * rfq.CommittedRayT();
+                float rsv = SampleCascadeShadowPCF(rhp - R_env * 8.0 + L * 12.0, -R_env, length(rhp - g_frame.camera_pos.xyz), max(sun_elev, 0.15));
+                refl_col = min(ra * (sun_trans * (g_frame.sun_dir.w * (0.22 * rsv + 0.035 * sun_elev)) + g_frame.sky_color.rgb * (0.36 * sky_norm)) + re * 1.15, float3(3.5, 3.5, 3.5));
+            }
+        }
+#endif
+        if (!rt_refr_hit && has_scene_copy) {
+            float2 suv = clamp(input.position.xy / float2((float)sw, (float)sh), float2(0.001, 0.001), float2(0.999, 0.999));
+            float base_d = g_depth_tex.SampleLevel(g_nearest_samp, suv, 0);
+            float est_dist_cm = is_water ? 60.0 : 15.0;
+            if (base_d < 0.9998) {
+                float3 base_wp = ReconstructWorldPos(suv, base_d);
+                est_dist_cm = clamp(length(base_wp - input.world_pos), 1.0, 600.0);
+            }
+            float3 refr_probe_wp = input.world_pos + (tir ? R_env : T_ray) * min(est_dist_cm, 240.0);
+            float4 rc = mul(g_frame.view_proj, float4(refr_probe_wp, 1.0));
+            float2 ruv = (rc.w > 1e-3) ? (rc.xy / rc.w * float2(0.5, -0.5) + 0.5)
+                                       : (suv + clamp(N.xy * (is_water ? 0.022 : 0.012), float2(-0.03, -0.03), float2(0.03, 0.03)));
+            ruv = clamp(suv + clamp(ruv - suv, float2(-0.06, -0.06), float2(0.06, 0.06)), float2(0.001, 0.001), float2(0.999, 0.999));
+            float rdepth = g_depth_tex.SampleLevel(g_nearest_samp, ruv, 0);
+            if (rdepth < input.position.z) {
+                ruv = suv;
+                rdepth = base_d;
+            }
+            bg_refr = g_hdr_tex.SampleLevel(g_clamp_linear_samp, ruv, 0).rgb;
+            if (rdepth < 0.9998) {
+                hit_wp = ReconstructWorldPos(ruv, rdepth);
+                depth_m = clamp(length(hit_wp - input.world_pos) * 0.01, 0.005, 15.0);
+            }
+        }
+
+        if (rt_refr_hit || has_scene_copy) {
+            float r_F = F0_diel + (1.0 - F0_diel) * pow(1.0 - vdh, 5.0);
+            float r_rough = is_water ? clamp(rough, 0.04, 0.30) : clamp(rough, 0.04, 0.45);
+            float3 surf_sun_spec = min(sun_trans * (g_frame.sun_dir.w * 1.24) * D_GGX(ndh, r_rough) * G_Smith(ndv, ndl, r_rough) * r_F
+                                       / max(4.0 * ndv * ndl, 0.001) * ndl, float3(8.0, 8.0, 8.0));
+            if (is_water) {
+                const float3 sigma_a_water = float3(0.42, 0.14, 0.06);
+                float3 transmittance = exp(-sigma_a_water * depth_m);
+                float2 p1 = hit_wp.xy * 0.042 + float2(g_frame.camera_pos.w * 0.55, -g_frame.camera_pos.w * 0.41);
+                float2 p2 = float2(hit_wp.x * 0.058 - hit_wp.y * 0.036, hit_wp.x * 0.036 + hit_wp.y * 0.058) + float2(-g_frame.camera_pos.w * 0.48, g_frame.camera_pos.w * 0.62);
+                float c1 = sin(p1.x + sin(p1.y * 1.3 + g_frame.camera_pos.w * 0.7)) * cos(p1.y + cos(p1.x * 1.1 - g_frame.camera_pos.w * 0.6));
+                float c2 = sin(p2.x - cos(p2.y * 1.2 - g_frame.camera_pos.w * 0.8)) * cos(p2.y + sin(p2.x * 1.4 + g_frame.camera_pos.w * 0.5));
+                float caustic = pow(saturate(1.0 - abs(c1 + c2) * 0.65), 5.0);
+                float caustic_vis = exp(-depth_m * 0.45) * smoothstep(0.03, 0.22, depth_m);
+                float3 bg_caustic = bg_refr + g_frame.sun_color.rgb * (caustic * caustic_vis * clamp(g_frame.sun_dir.w * 0.14, 0.0, 0.65));
+                float3 deep_scatter = clamp(albedo, float3(0.015, 0.075, 0.11), float3(0.18, 0.34, 0.42)) * sky_irrad * sky_diff_scale;
+                float3 refr_lit = bg_caustic * transmittance + deep_scatter * (1.0 - transmittance);
+                float crest_sss = pow(saturate(dot(V, -L + N * 0.45)), 4.0) * clamp(g_frame.sun_dir.w * 0.18, 0.0, 1.5);
+                float3 sss_col = float3(0.05, 0.42, 0.38) * g_frame.sun_color.rgb * crest_sss;
+                color = refl_col * F_phys + (refr_lit + sss_col * 0.45) * (1.0 - F_phys) + surf_sun_spec;
+                alpha = 1.0;
+                precomposited_trans = true;
+            } else {
+                float3 sigma_a_glass = max(-log(clamp(albedo, float3(0.04, 0.04, 0.04), float3(0.995, 0.995, 0.995))), float3(0.015, 0.015, 0.015)) * 0.85;
+                float3 transmittance = exp(-sigma_a_glass * depth_m);
+                float3 glass_phys = refl_col * F_phys + (bg_refr * transmittance) * (1.0 - F_phys) + surf_sun_spec;
+                color = lerp(glass_phys, color, smoothstep(0.55, 0.98, alpha));
+                alpha = 1.0;
+                precomposited_trans = true;
+            }
+        } else if (is_water) {
+            float crest_sss = pow(saturate(dot(V, -L + N * 0.45)), 4.0) * clamp(g_frame.sun_dir.w * 0.18, 0.0, 1.5);
+            float3 sss_col = float3(0.05, 0.42, 0.38) * g_frame.sun_color.rgb * crest_sss;
+            color = lerp(color + sss_col, refl_col * 0.92, clamp(F_phys * 0.85, 0.02, 0.92));
+        }
     }
 
     float fog_w = 0.0;
@@ -1742,18 +2170,27 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
         float3 fog_col = lerp(base_fog, g_frame.sun_color.rgb * (0.95 * fog_sun_w), mie_phase * 0.30);
         fog_w = clamp(fog, 0.0, 0.26);
         color = lerp(color, fog_col, fog_w);
+        uint aw = 0u, ah = 0u, ad = 0u;
+        g_sky_aerial_lut.GetDimensions(aw, ah, ad);
+        if (ad > 1u && (fog_sun_w > 0.0 || fog_sky_w > 0.0)) {
+            float2 screen_uv = saturate((input.cur_clip.xy / max(abs(input.cur_clip.w), 1e-4)) * float2(0.5, -0.5) + 0.5);
+            float z_slice = sqrt(saturate((dist_m * 0.001) / kAtmoAerialMaxDistKmDX));
+            float4 aerial = g_sky_aerial_lut.SampleLevel(g_clamp_linear_samp, float3(screen_uv, z_slice), 0.0);
+            float aerial_w = smoothstep(120.0, 450.0, dist_m);
+            color = color * lerp(1.0, clamp(aerial.a, 0.05, 1.0), aerial_w) + max(aerial.rgb, float3(0.0, 0.0, 0.0)) * aerial_w;
+        }
     }
 
     float amb_luma = dot(ambient_col, float3(0.2126, 0.7152, 0.0722));
     float tot_luma = dot(direct_col + ambient_col, float3(0.2126, 0.7152, 0.0722));
     float amb_ratio = saturate(amb_luma / max(tot_luma, 1e-4));
     PbrMRTOut o;
-    const bool defer_any = defer_rt_sun || defer_restir_di;
+    const bool defer_any = !precomposited_trans && (defer_rt_sun || defer_restir_di);
     // Store un-fogged amb_luma and un-fogged sun_unshadowed (syncs Metal 3): rt_direct_resolve_cs applies (1 - fog_w) ONCE!
-    o.hdr_color = float4(color, defer_any ? (2.0 + max(amb_luma, 0.0)) : ((alpha > 0.99) ? amb_ratio : alpha));
+    o.hdr_color = float4(color, precomposited_trans ? 1.0 : (defer_any ? (2.0 + max(amb_luma, 0.0)) : ((alpha > 0.99) ? amb_ratio : alpha)));
     o.normal_rough = float4(N * 0.5 + 0.5, rough);
     o.albedo_metal = float4(sqrt(saturate(albedo)), metallic);
-    o.sun_direct = float4(defer_rt_sun ? max(sun_unshadowed, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0), 0.0);
+    o.sun_direct = float4((!precomposited_trans && defer_rt_sun) ? max(sun_unshadowed, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0), 0.0);
     return o;
 }
 
@@ -2211,50 +2648,96 @@ TaaTonemapOut taa_tonemap_mrt_ps(SkyVSOut input) {
     float d = g_depth_tex.Sample(g_nearest_samp, input.uv);
     float3 resolved = cur;
     uint flags = (uint)g_frame.jitter_params.w;
-    float taa_blend = ((flags & 8u) != 0u) ? clamp(g_frame.jitter_params.z, 0.0, 0.90) : 0.0;
+    float taa_blend = ((flags & 8u) != 0u && ((flags & 262144u) == 0u)) ? clamp(g_frame.jitter_params.z, 0.0, 0.90) : 0.0;
     if (taa_blend > 0.01) {
+        uint hw = 0u, hh = 0u;
+        g_hdr_tex.GetDimensions(hw, hh);
+        float2 tex_size = max(float2((float)hw, (float)hh), float2(1.0, 1.0));
+        float2 step_uv = 1.0 / tex_size;
+        // Phase 2 TSR-Class VioTAA: 3x3 closest-depth velocity dilation + depth-edge detection
+        float d_min = d;
+        float d_max = d;
+        float2 best_uv = input.uv;
+        float d_l = d, d_r = d, d_u = d, d_dn = d;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float2 nuv = clamp(input.uv + float2(dx, dy) * step_uv, float2(0.001, 0.001), float2(0.999, 0.999));
+                float nd = g_depth_tex.SampleLevel(g_nearest_samp, nuv, 0);
+                if (nd < d_min) { d_min = nd; best_uv = nuv; }
+                d_max = max(d_max, nd);
+                if (dx == -1 && dy == 0) d_l = nd;
+                if (dx ==  1 && dy == 0) d_r = nd;
+                if (dx ==  0 && dy == -1) d_u = nd;
+                if (dx ==  0 && dy ==  1) d_dn = nd;
+            }
+        }
+        float d_lap = abs(d_l + d_r - 2.0 * d) + abs(d_u + d_dn - 2.0 * d);
+        float depth_edge = smoothstep(0.0008, 0.0055, d_lap);
         float2 prev_uv = input.uv;
         float reproj_d = d;
-        if (d < 0.9998) {
-            float3 wp = ReconstructWorldPos(input.uv, d);
+        if (d_min < 0.9998) {
+            float3 wp = ReconstructWorldPos(best_uv, d_min);
             float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp);
-            prev_uv = prev_clip.xy / max(abs(prev_clip.w), 1e-4) * float2(0.5, -0.5) + 0.5;
-            reproj_d = prev_clip.z / max(abs(prev_clip.w), 1e-4);
+            float inv_w = 1.0 / max(abs(prev_clip.w), 1e-4);
+            float2 prev_best_uv = prev_clip.xy * inv_w * float2(0.5, -0.5) + 0.5;
+            prev_uv = input.uv + (prev_best_uv - best_uv);
+            if (d < 0.9998) {
+                float4 c_prev = ProjectWorldPosPrevCameraRelative(ReconstructWorldPos(input.uv, d));
+                reproj_d = c_prev.z / max(abs(c_prev.w), 1e-4);
+            } else {
+                reproj_d = prev_clip.z * inv_w;
+            }
         }
         if (prev_uv.x >= 0.001 && prev_uv.x <= 0.999 && prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
             float4 hist_raw = g_hist_tex.SampleLevel(g_nearest_samp, prev_uv, 0);
-            // Reject stale TAA history on dynamic actor removal/movement (nearest depth disocclusion)
-            if (abs(hist_raw.a - reproj_d) <= 0.0020) {
-                float disocc_weight = 1.0 - smoothstep(0.0005, 0.0020, abs(hist_raw.a - reproj_d));
+            float d_slope = max(abs(d_r - d_l), abs(d_dn - d_u));
+            float disocc_hi = max(0.0022, d_slope * 1.75);
+            float disocc_lo = disocc_hi * 0.30;
+            float depth_diff = abs(hist_raw.a - reproj_d);
+            if (abs(hist_raw.a - reproj_d) <= 0.0020 || depth_diff <= disocc_hi) {
+                float disocc_weight = 1.0 - smoothstep(disocc_lo, disocc_hi, depth_diff);
                 float3 cur_tm = KarisToneMap(cur);
+                float3 cur_ycc = RgbToYCoCg(cur_tm);
                 float3 m1 = float3(0, 0, 0), m2 = float3(0, 0, 0);
+                float w_sum = 0.0;
                 float3 cross_sum = float3(0, 0, 0);
                 float3 min_tm = cur_tm;
                 float3 max_tm = cur_tm;
-                uint hw = 0u, hh = 0u;
-                g_hdr_tex.GetDimensions(hw, hh);
-                float2 tex_size = max(float2((float)hw, (float)hh), float2(1.0, 1.0));
-                float2 step_uv = 1.0 / tex_size;
                 [unroll]
                 for (int dy = -1; dy <= 1; ++dy) {
                     [unroll]
                     for (int dx = -1; dx <= 1; ++dx) {
-                        float3 rgb = g_hdr_tex.SampleLevel(g_clamp_linear_samp, saturate(input.uv + float2(dx, dy) * step_uv), 0).rgb;
+                        float3 rgb = (dx == 0 && dy == 0)
+                            ? cur
+                            : g_hdr_tex.SampleLevel(g_clamp_linear_samp, saturate(input.uv + float2(dx, dy) * step_uv), 0).rgb;
                         float3 tm = KarisToneMap(rgb);
                         min_tm = min(min_tm, tm);
                         max_tm = max(max_tm, tm);
                         if ((abs(dx) + abs(dy)) == 1) cross_sum += tm;
+                        float luma = dot(max(rgb, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+                        float w = 1.0 / (1.0 + max(luma - 1.0, 0.0) * 0.65);
                         float3 s = RgbToYCoCg(tm);
-                        m1 += s; m2 += s * s;
+                        m1 += s * w; m2 += (s * s) * w; w_sum += w;
                     }
                 }
-                float3 mu = m1 / 9.0;
-                float3 sigma = sqrt(max(m2 / 9.0 - mu * mu, float3(0, 0, 0)));
+                float inv_wsum = 1.0 / max(w_sum, 1e-4);
+                float3 mu = m1 * inv_wsum;
+                float3 sigma = sqrt(max(m2 * inv_wsum - mu * mu, float3(0, 0, 0)));
+                float mv_px = length((input.uv - prev_uv) * tex_size);
+                float motion_f = smoothstep(0.15, 2.5, mv_px);
+                float aabb_gamma = lerp(1.40, 0.80, motion_f * max(depth_edge, 0.35));
                 float3 hist_rgb = SampleTextureCatmullRom(g_hist_tex, g_clamp_linear_samp, prev_uv, tex_size);
                 float3 hist_ycc = RgbToYCoCg(KarisToneMap(hist_rgb));
-                float3 clipped_tm = max(YCoCgToRgb(ClipToYCoCgAABB(mu - sigma * 1.05, mu + sigma * 1.05, mu, hist_ycc)), float3(0, 0, 0));
-                float3 cur_sharp_tm = clamp(cur_tm + (cur_tm - cross_sum * 0.25) * 0.14, min_tm, max_tm);
-                float eff_blend = taa_blend * disocc_weight * clamp(1.0 - length(input.uv - prev_uv) * 18.0, 0.15, 1.0);
+                float3 clipped_tm = max(YCoCgToRgb(ClipToYCoCgAABB(mu - sigma * aabb_gamma, mu + sigma * aabb_gamma, mu, hist_ycc)), float3(0, 0, 0));
+                float cas_amt = lerp(0.14, 0.06, depth_edge);
+                float3 cur_sharp_tm = clamp(cur_tm + (cur_tm - cross_sum * 0.25) * cas_amt, min_tm, max_tm);
+                float vel_clamp = clamp(1.0 - mv_px * 0.045, 0.14, 1.0);
+                float hist_luma_diff = abs(hist_ycc.x - cur_ycc.x);
+                float reactive = clamp(depth_edge * motion_f * 0.55 + smoothstep(0.18, 0.55, hist_luma_diff) * smoothstep(0.5, 3.0, mv_px) * 0.40, 0.0, 0.80);
+                float eff_blend = taa_blend * disocc_weight * vel_clamp * (1.0 - reactive);
                 resolved = KarisInvToneMap(lerp(cur_sharp_tm, clipped_tm, eff_blend));
             }
         }
@@ -4916,7 +5399,28 @@ static void VisBufShadeImpl(uint3 gid,
 
     float3 rel_p = rel0 * bary.x + rel1 * bary.y + rel2 * bary.z;
     float3 ln = normalize(gv0.norm_v.xyz * bary.x + gv1.norm_v.xyz * bary.y + gv2.norm_v.xyz * bary.z + float3(0, 0, 1e-5));
-    float3 wn = normalize(mul((float3x3)d.model, ln) + float3(0, 0, 1e-5));
+    float3 wn_raw = mul((float3x3)d.model, ln) + float3(0, 0, 1e-5);
+    float wn_len = max(length(wn_raw), 1e-5);
+    float3 wn = wn_raw / wn_len;
+    float3 dwn_dx = float3(0.0, 0.0, 0.0);
+    float3 dwn_dy = float3(0.0, 0.0, 0.0);
+    if (abs(area) > 1e-5) {
+        float inv_a = 1.0 / area;
+        float2 px = p + float2(1.0, 0.0);
+        float2 py = p + float2(0.0, 1.0);
+        float ix0 = saturate(VisEdgeFn(s1, s2, px) * inv_a) / max(c0.w, 1e-4);
+        float ix1 = saturate(VisEdgeFn(s2, s0, px) * inv_a) / max(c1.w, 1e-4);
+        float ix2 = saturate(VisEdgeFn(s0, s1, px) * inv_a) / max(c2.w, 1e-4);
+        float3 bx = float3(ix0, ix1, ix2) / max(ix0 + ix1 + ix2, 1e-6);
+        float iy0 = saturate(VisEdgeFn(s1, s2, py) * inv_a) / max(c0.w, 1e-4);
+        float iy1 = saturate(VisEdgeFn(s2, s0, py) * inv_a) / max(c1.w, 1e-4);
+        float iy2 = saturate(VisEdgeFn(s0, s1, py) * inv_a) / max(c2.w, 1e-4);
+        float3 by = float3(iy0, iy1, iy2) / max(iy0 + iy1 + iy2, 1e-6);
+        float3 wnx = normalize(mul((float3x3)d.model, normalize(gv0.norm_v.xyz * bx.x + gv1.norm_v.xyz * bx.y + gv2.norm_v.xyz * bx.z + float3(0, 0, 1e-5))) + float3(0, 0, 1e-5));
+        float3 wny = normalize(mul((float3x3)d.model, normalize(gv0.norm_v.xyz * by.x + gv1.norm_v.xyz * by.y + gv2.norm_v.xyz * by.z + float3(0, 0, 1e-5))) + float3(0, 0, 1e-5));
+        dwn_dx = wnx - wn;
+        dwn_dy = wny - wn;
+    }
     float3 vc = pow(saturate(gv0.color.rgb * bary.x + gv1.color.rgb * bary.y + gv2.color.rgb * bary.z), 2.2);
     float3 albedo = d.base_color.rgb * vc;
 #if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 6))
@@ -4931,7 +5435,7 @@ static void VisBufShadeImpl(uint3 gid,
     (void)use_bindless_albedo;
 #endif
     float metallic = saturate(d.mat_params.x);
-    float rough = clamp(d.mat_params.y, 0.05, 1.0);
+    float rough = ApplyGeometricSpecularAAAnalytic(dwn_dx, dwn_dy, clamp(d.mat_params.y, 0.05, 1.0), true);
     float3 V = normalize(-rel_p);
     float3 L = normalize(g_vb_sun_dir.xyz);
     float3 H = normalize(V + L);

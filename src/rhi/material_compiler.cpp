@@ -2558,6 +2558,7 @@ static inline PbrMRTOut CustomShadeFullPbr(PbrVSOut in,
 )";
     }
     ss << R"(
+    rough = ApplyGeometricSpecularAA(N, rough, ((uint(frame.jitter_params.w) & 524288u) != 0u));
     albedo *= mix(1.0f, mat_ao, 0.55f);
     float ndv = max(dot(N, V), 0.001f);
     float dielectric_f0 = 0.08f * saturate(mo.specular);
@@ -3112,6 +3113,16 @@ float VkMatSampleCsmPCF(vec3 wp, vec3 wn, float dist_cm, float ndl) {
     return vis / 9.0;
 }
 
+float ApplyGeometricSpecularAA(vec3 N, float rough, bool enabled) {
+    if (!enabled) return rough;
+    vec3 dNdx = dFdx(N);
+    vec3 dNdy = dFdy(N);
+    float kappa = max(dot(dNdx, dNdx), dot(dNdy, dNdy));
+    float var = min(0.18, kappa * 0.25);
+    if (var <= 1e-7) return rough;
+    return max(rough, sqrt(clamp(rough * rough + var, 0.0009, 0.96)));
+}
+
 void main() {
     vec3 to_cam = u_frame.camera_pos.xyz - v_world_pos;
     float dist_cm = length(to_cam);
@@ -3138,6 +3149,7 @@ void main() {
 
     vec3 albedo = clamp(mo.base_color * u_push.g_draw.base_color.rgb, 0.0, 4.0) * mix(1.0, mo.ambient_occlusion, 0.55);
     float rough = clamp(mo.roughness, 0.05, 0.98);
+    rough = ApplyGeometricSpecularAA(N, rough, ((uint(u_frame.jitter_params.w) & 524288u) != 0u));
     float metallic = clamp(mo.metallic, 0.0, 1.0);
     vec3 F0 = mix(vec3(0.08 * clamp(mo.specular, 0.0, 1.0)), albedo, metallic);
 
@@ -3371,6 +3383,16 @@ static float3 HlslMatLinearToSRGB(float3 c) {
     return lerp(hi, lo, step(c, float3(0.0031308, 0.0031308, 0.0031308)));
 }
 
+static float ApplyGeometricSpecularAA(float3 N, float rough, bool enabled) {
+    if (!enabled) return rough;
+    float3 dNdx = ddx(N);
+    float3 dNdy = ddy(N);
+    float kappa = max(dot(dNdx, dNdx), dot(dNdy, dNdy));
+    float var = min(0.18, kappa * 0.25);
+    if (var <= 1e-7) return rough;
+    return max(rough, sqrt(clamp(rough * rough + var, 0.0009, 0.96)));
+}
+
 struct CustomPbrMRTOut {
     float4 hdr_color    : SV_Target0;
     float4 normal_rough : SV_Target1;
@@ -3402,6 +3424,7 @@ static CustomPbrMRTOut EvaluateCustomMaterialHDR(PbrVSOut input, bool is_front) 
 
     float3 albedo = clamp(mo.base_color * g_draw.base_color.rgb, 0.0, 4.0) * lerp(1.0, mo.ambient_occlusion, 0.55);
     float rough = clamp(mo.roughness, 0.05, 0.98);
+    rough = ApplyGeometricSpecularAA(N, rough, ((((uint)g_frame.jitter_params.w) & 524288u) != 0u));
     float metallic = clamp(mo.metallic, 0.0, 1.0);
     float3 F0 = lerp(float3(0.08 * clamp(mo.specular, 0.0, 1.0), 0.08 * clamp(mo.specular, 0.0, 1.0), 0.08 * clamp(mo.specular, 0.0, 1.0)), albedo, metallic);
 

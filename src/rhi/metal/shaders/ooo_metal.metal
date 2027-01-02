@@ -5251,6 +5251,7 @@ kernel void rt_refl_ao_kernel(
     constant uint4& rt_params                                  [[buffer(2)]], // x = frame_counter, y = meta_count, z = max_refl_bounces, w = preserve_low_gi (0/1)
     device const GpuRtInstanceMeta* inst_meta                  [[buffer(3)]],
     device const GpuRtInstanceGeom* inst_geom                  [[buffer(4)]],
+    constant SurfaceCacheGpuUniforms& surface_cache_u          [[buffer(5)]],
     depth2d<float, access::sample> depth_tex                   [[texture(0)]],
     texture2d<float, access::sample> normal_rough_tex          [[texture(1)]],
     texture2d<float, access::sample> hdr_tex                   [[texture(2)]],
@@ -5258,6 +5259,10 @@ kernel void rt_refl_ao_kernel(
     texturecube<float, access::sample> sky_ibl_cubemap         [[texture(4)]],
     texture2d<float, access::write> out_refl_ao_tex            [[texture(5)]],
     texture2d<float, access::write> out_low_gi_tex             [[texture(6)]],
+    texture3d<float, access::sample> probe_sh0_tex             [[texture(7)]],
+    texture3d<float, access::sample> probe_sh1_tex             [[texture(8)]],
+    texture3d<float, access::sample> probe_sh2_tex             [[texture(9)]],
+    texture3d<float, access::sample> probe_sh3_tex             [[texture(10)]],
     sampler nearest_samp                                       [[sampler(0)]],
     sampler linear_samp                                        [[sampler(1)]],
     uint2 gid [[thread_position_in_grid]])
@@ -5348,11 +5353,25 @@ kernel void rt_refl_ao_kernel(
                     }
                 }
                 if (!used_screen) {
-                    // ZERO secondary RT rays: evaluate already-bound CSM shadow_arr at hp!
+                    // ZERO secondary RT rays: evaluate already-bound CSM shadow_arr + 3D Surface Cache SH at hp!
                     float3 shadow_p = hp - sray.direction * 2.0f + L * 4.0f;
                     float hit_sun = SampleCascadeShadow1Tap(shadow_arr, frame, shadow_p, length(hp - frame.camera_pos.xyz));
+                    float3 sc_irrad = float3(0.0f);
+                    if (surface_cache_u.bounds_min.w > 0.5f) {
+                        float3 sc_ext = max(surface_cache_u.bounds_max.xyz - surface_cache_u.bounds_min.xyz, float3(1.0f));
+                        float3 hit_n_approx = normalize(-sray.direction);
+                        float3 sc_uvw = (hp + hit_n_approx * 45.0f - surface_cache_u.bounds_min.xyz) / sc_ext;
+                        if (all(sc_uvw >= float3(0.0f)) && all(sc_uvw <= float3(1.0f))) {
+                            float3 cuv = clamp(sc_uvw, float3(0.01f), float3(0.99f));
+                            float3 sh0 = probe_sh0_tex.sample(linear_samp, cuv).rgb;
+                            float3 sh1 = probe_sh1_tex.sample(linear_samp, cuv).rgb;
+                            float3 sh2 = probe_sh2_tex.sample(linear_samp, cuv).rgb;
+                            float3 sh3 = probe_sh3_tex.sample(linear_samp, cuv).rgb;
+                            sc_irrad = max(sh0 + sh1 * hit_n_approx.x + sh2 * hit_n_approx.y + sh3 * hit_n_approx.z, float3(0.0f));
+                        }
+                    }
                     float3 direct_hit = sun_trans * (frame.sun_dir.w * (0.42f * hit_sun + 0.060f * sun_elev));
-                    float3 indirect_hit = warm_bounce_sky * ((hit_sun > 0.5f) ? 1.06f : 1.34f);
+                    float3 indirect_hit = warm_bounce_sky * ((hit_sun > 0.5f) ? 1.06f : 1.34f) + sc_irrad * 0.50f;
                     low_gi_col = hit_albedo * (direct_hit + indirect_hit) + hit_emissive * 1.05f;
                 }
             }

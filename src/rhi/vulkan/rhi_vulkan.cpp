@@ -3875,35 +3875,43 @@ public:
         return true;
     }
 
+    void ClearRayTracingTLAS() {
+        if (stats_.hardware_active && device_) {
+            if (queue_ && vk_.fn.vkQueueWaitIdle) vk_.fn.vkQueueWaitIdle(queue_);
+            if (rt_tlas_.as != VIO_VK_NULL_HANDLE && vk_.fn.vkDestroyAccelerationStructureKHR) {
+                vk_.fn.vkDestroyAccelerationStructureKHR(device_, rt_tlas_.as, nullptr);
+                rt_tlas_.as = VIO_VK_NULL_HANDLE;
+            }
+            DestroyBuffer(rt_tlas_.backing);
+            DestroyBuffer(rt_inst_geom_buf_);
+        }
+        rt_tlas_instances_.clear();
+        rt_inst_geoms_.clear();
+        rt_tlas_has_masked_ = false;
+    }
+
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
         if (!initialized_) return false;
         if (instances.empty()) {
             // Issue #154: Empty instance list must actively clear stale TLAS state so ray queries cannot hit prior geometry.
-            if (stats_.hardware_active && device_) {
-                if (queue_ && vk_.fn.vkQueueWaitIdle) vk_.fn.vkQueueWaitIdle(queue_);
-                if (rt_tlas_.as != VIO_VK_NULL_HANDLE && vk_.fn.vkDestroyAccelerationStructureKHR) {
-                    vk_.fn.vkDestroyAccelerationStructureKHR(device_, rt_tlas_.as, nullptr);
-                    rt_tlas_.as = VIO_VK_NULL_HANDLE;
-                }
-                DestroyBuffer(rt_tlas_.backing);
-                DestroyBuffer(rt_inst_geom_buf_);
-            }
-            rt_tlas_instances_.clear();
-            rt_inst_geoms_.clear();
-            rt_tlas_has_masked_ = false;
+            ClearRayTracingTLAS();
             return false;
         }
-        rt_tlas_instances_ = instances;
-        rt_inst_geoms_.clear();
-        rt_inst_geoms_.reserve(instances.size());
-        rt_tlas_has_masked_ = false;
+        std::vector<RtInstanceDesc> valid_instances;
+        std::vector<GpuRtInstanceGeomVk> valid_geoms;
+        valid_instances.reserve(instances.size());
+        valid_geoms.reserve(instances.size());
+        bool any_masked = false;
         std::unordered_map<Uuid7, std::pair<uint32_t, uint32_t>> mesh_pool_offsets;
         std::unordered_map<Uuid7, uint32_t> tex_slot_map;
         uint32_t next_vb_off = 0u, next_ib_off = 0u, next_tex_slot = 0u;
         for (const auto& inst : instances) {
-            if (rt_blas_bytes_.find(inst.mesh_id) == rt_blas_bytes_.end()) BuildRayTracingBLAS(inst.mesh_id);
+            if (rt_blas_bytes_.find(inst.mesh_id) == rt_blas_bytes_.end()) {
+                BuildRayTracingBLAS(inst.mesh_id);
+            }
+            if (rt_blas_bytes_.find(inst.mesh_id) == rt_blas_bytes_.end()) continue;
             const bool is_masked = ((inst.mask & 0x02u) != 0u && inst.mask != 0xFFu);
-            if (is_masked) rt_tlas_has_masked_ = true;
+            if (is_masked) any_masked = true;
             GpuRtInstanceGeomVk gd{};
             gd.tint_scale[0] = inst.tint_color[0];
             gd.tint_scale[1] = inst.tint_color[1];
@@ -3941,8 +3949,17 @@ public:
                     }
                 }
             }
-            rt_inst_geoms_.push_back(gd);
+            valid_instances.push_back(inst);
+            valid_geoms.push_back(gd);
         }
+        if (valid_instances.empty()) {
+            // Issue #154: Non-empty request with 0 valid BLASes must also clear stale TLAS state.
+            ClearRayTracingTLAS();
+            return false;
+        }
+        rt_tlas_instances_ = std::move(valid_instances);
+        rt_inst_geoms_ = std::move(valid_geoms);
+        rt_tlas_has_masked_ = any_masked;
         if (stats_.hardware_active && !rt_inst_geoms_.empty()) {
             const size_t gbytes = rt_inst_geoms_.size() * sizeof(GpuRtInstanceGeomVk);
             DestroyBuffer(rt_inst_geom_buf_);
@@ -3962,7 +3979,7 @@ public:
                 rt_tlas_.as = VIO_VK_NULL_HANDLE;
             }
             DestroyBuffer(rt_tlas_.backing);
-            CreateBuffer(std::max<size_t>(instances.size() * 64u, 256u),
+            CreateBuffer(std::max<size_t>(rt_tlas_instances_.size() * 64u, 256u),
                          kVkBufferUsageAccelStructStorage | kVkBufferUsageStorage,
                          kVkMemoryPropDeviceLocalBit, rt_tlas_.backing);
             VioVkAccelerationStructureCreateInfoKHR asci{};
@@ -3976,7 +3993,7 @@ public:
                     bgi.dstAccelerationStructure = rt_tlas_.as;
                     bgi.geometryCount = 1u;
                     VioVkAccelerationStructureBuildRangeInfoKHR range{};
-                    range.primitiveCount = static_cast<uint32_t>(instances.size());
+                    range.primitiveCount = static_cast<uint32_t>(rt_tlas_instances_.size());
                     const VioVkAccelerationStructureBuildRangeInfoKHR* pRange = &range;
                     vk_.fn.vkCmdBuildAccelerationStructuresKHR(cmd_buf_, 1u, &bgi, &pRange);
                     EndAndSubmitCommands();

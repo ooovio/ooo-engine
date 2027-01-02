@@ -1404,6 +1404,7 @@ public:
     }
     virtual bool RefitRayTracingBLAS(const Uuid7& mesh_id) { (void)mesh_id; return false; }
     virtual GpuBlasRefitStats LastBlasRefitStats() const { return {}; }
+    virtual void SetRayTracingRefitScratchBudgetCap(size_t max_bytes) { (void)max_bytes; }
     virtual bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) { (void)instances; return false; }
     virtual bool HasRayTracingTLAS() const { return false; }
     virtual void SetRayTracingSunAngularRadius(float tan_half_angle) { (void)tan_half_angle; }

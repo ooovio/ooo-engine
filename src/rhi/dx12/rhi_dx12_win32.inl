@@ -1131,6 +1131,7 @@ public:
         }
         taa_history_valid_ = false;
         rt_temporal_valid_ = false;
+        rt_restir_valid_ = false;
         rt_refl_ao_valid_ = false;
         CreateRenderTargets(width_, height_);
     }
@@ -1213,7 +1214,7 @@ public:
         rt_svgf_hist_[0].Reset(); rt_svgf_hist_[1].Reset();
         rt_svgf_moments_[0].Reset(); rt_svgf_moments_[1].Reset(); rt_svgf_ping_tex_.Reset();
         rt_refl_ao_raw_.Reset(); rt_refl_ao_hist_[0].Reset(); rt_refl_ao_hist_[1].Reset();
-        rt_temporal_valid_ = false; rt_refl_ao_valid_ = false; rt_restir_idx_ = 0; rt_svgf_idx_ = 0; rt_refl_ao_idx_ = 0;
+        rt_temporal_valid_ = false; rt_restir_valid_ = false; rt_refl_ao_valid_ = false; rt_restir_idx_ = 0; rt_svgf_idx_ = 0; rt_refl_ao_idx_ = 0;
         visbuf_sw_depth_.Reset(); visbuf_sw_vis_.Reset(); visbuf_tiles_.Reset();
         visbuf_stats_buf_.Reset();
         vb_zero_stats_buf_.Reset();
@@ -4055,6 +4056,8 @@ public:
                     rt_sun_hist_idx_ = cur_sun;
                     rt_sun_hist_valid_ = true;
                     final_sun_srv = rt_sun_denoise_srv_[cur_sun];
+                } else {
+                    rt_sun_hist_valid_ = false;
                 }
 
                 uint32_t final_di_srv = zero_hdr_srv_index_;
@@ -4094,6 +4097,8 @@ public:
                     rt_restir_di_hist_idx_ = cur_di;
                     rt_restir_di_hist_valid_ = true;
                     final_di_srv = rt_restir_di_denoise_srv_[cur_di];
+                } else {
+                    rt_restir_di_hist_valid_ = false;
                 }
 
                 // Resolve deferred sun_direct * rt_sun_vis + restir_di into hdr_resolve_tmp_ -> copy into hdr_color_
@@ -4153,6 +4158,9 @@ public:
                 cmd_list_->SetGraphicsRootShaderResourceView(33, rt_inst_geom_buf_ ? rt_inst_geom_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
                 cmd_list_->SetGraphicsRootDescriptorTable(34, srvGpuHandle(sky_atmo_srv_base_));
                 tsEnd(ts_rtd);
+            } else {
+                rt_sun_hist_valid_ = false;
+                rt_restir_di_hist_valid_ = false;
             }
             // Phase 2: Copy lit HDR & depth before translucent draws so water/glass refraction sees full sunlit scene!
             bool has_trans_dx = false;
@@ -4349,23 +4357,35 @@ public:
                 const UINT rtw = static_cast<UINT>(std::max(1, width_ / 4));
                 const UINT rth = static_cast<UINT>(std::max(1, height_ / 4));
                 const UINT rgx = (rtw + 7u) / 8u, rgy = (rth + 7u) / 8u;
+                const bool run_refl_ao = rt_refl_ao_pso_ && rt_refl_ao_denoise_pso_ && rt_refl_ao_raw_ &&
+                                         rt_refl_ao_hist_[0] && rt_refl_ao_hist_[1];
                 const bool want_rt_multibounce = ((aaa_flags & 512u) != 0u);
-                const bool preserve_low_gi = !want_rt_multibounce && ((aaa_flags & kRhiAaaFlagRtDiffuseFillPreserve) != 0u);
+                const bool preserve_low_gi = !want_rt_multibounce && ((aaa_flags & kRhiAaaFlagRtDiffuseFillPreserve) != 0u) && run_refl_ao;
                 const bool has_diffuse_gi = want_rt_multibounce || preserve_low_gi;
-                // Populate distinct 256B CB slots: [0]=temporal/RT (with adaptive gi_candidates, max_reflection_bounces, preserve_low_gi), [1..3]=atrous steps
+                const float frame_seed_nz = static_cast<float>(std::max<uint64_t>(cur_frame, 1u));
+                const float trace_seed = camera_cut ? 0.0f : frame_seed_nz;
+                const float refl_ao_seed = (rt_refl_ao_valid_ && !camera_cut) ? frame_seed_nz : 0.0f;
+                const float restir_seed  = (rt_restir_valid_ && !camera_cut) ? frame_seed_nz : 0.0f;
+                const float svgf_seed    = (rt_temporal_valid_ && !camera_cut) ? frame_seed_nz : 0.0f;
+                // Populate distinct 256B CB slots: [0]=RT trace, [1..3]=atrous steps, [4]=refl_ao denoise, [5]=ReSTIR temporal, [6]=SVGF temporal
                 uint8_t* sp = nullptr;
                 if (SUCCEEDED(svgf_cb_ring_->Map(0, nullptr, reinterpret_cast<void**>(&sp))) && sp) {
-                    const float frame_seed = (rt_temporal_valid_ && !camera_cut) ? static_cast<float>(cur_frame) : 0.0f;
                     const float gi_cands_f = static_cast<float>(rt_dispatch_limits_.gi_candidates_per_sample > 0u
                         ? std::clamp(rt_dispatch_limits_.gi_candidates_per_sample, 1u, 2u) : 2u);
                     const float max_refl_f = static_cast<float>(std::min(rt_dispatch_limits_.max_reflection_bounces, 2u));
-                    SvgfParamsCBData sc0{{0.08f, 0.05f, 0.85f, frame_seed}, {gi_cands_f, max_refl_f, preserve_low_gi ? 1.0f : 0.0f, 4.0f}};
+                    SvgfParamsCBData sc0{{0.08f, 0.05f, 0.85f, trace_seed}, {gi_cands_f, max_refl_f, preserve_low_gi ? 1.0f : 0.0f, 4.0f}};
                     std::memcpy(sp + 0u, &sc0, sizeof(sc0));
                     const float steps[3] = {1.0f, 2.0f, 4.0f};
                     for (int k = 0; k < 3; ++k) {
-                        SvgfParamsCBData sck{{0.08f, 0.05f, 0.85f, frame_seed}, {steps[k], 64.0f, 1.0f, 4.0f}};
+                        SvgfParamsCBData sck{{0.08f, 0.05f, 0.85f, svgf_seed}, {steps[k], 64.0f, 1.0f, 4.0f}};
                         std::memcpy(sp + static_cast<size_t>(k + 1) * 256u, &sck, sizeof(sck));
                     }
+                    SvgfParamsCBData sc_ra{{0.08f, 0.05f, 0.85f, refl_ao_seed}, {gi_cands_f, max_refl_f, preserve_low_gi ? 1.0f : 0.0f, 4.0f}};
+                    std::memcpy(sp + 4u * 256u, &sc_ra, sizeof(sc_ra));
+                    SvgfParamsCBData sc_re{{0.08f, 0.05f, 0.85f, restir_seed}, {gi_cands_f, max_refl_f, 0.0f, 4.0f}};
+                    std::memcpy(sp + 5u * 256u, &sc_re, sizeof(sc_re));
+                    SvgfParamsCBData sc_sv{{0.08f, 0.05f, 0.85f, svgf_seed}, {gi_cands_f, max_refl_f, 0.0f, 4.0f}};
+                    std::memcpy(sp + 6u * 256u, &sc_sv, sizeof(sc_sv));
                     svgf_cb_ring_->Unmap(0, nullptr);
                 }
 
@@ -4395,8 +4415,6 @@ public:
                 }
 
                 // Step A2: Adaptive-res (1/rt_res_divisor_) sharp DXR specular reflections + 2-ray sky visibility & near-field cavity AO
-                const bool run_refl_ao = rt_refl_ao_pso_ && rt_refl_ao_denoise_pso_ && rt_refl_ao_raw_ &&
-                                         rt_refl_ao_hist_[0] && rt_refl_ao_hist_[1];
                 if (run_refl_ao) {
                     const UINT hgx = (rhw_cur + 7u) / 8u, hgy = (rhh_cur + 7u) / 8u;
                     if (preserve_low_gi) {
@@ -4428,7 +4446,7 @@ public:
                     cmd_list_->ResourceBarrier(2, radBar);
                     cmd_list_->SetComputeRootSignature(rt_svgf_rs_.Get());
                     cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
-                    cmd_list_->SetComputeRootConstantBufferView(1, svgf_cb_ring_->GetGPUVirtualAddress());
+                    cmd_list_->SetComputeRootConstantBufferView(1, svgf_cb_ring_->GetGPUVirtualAddress() + 4u * 256u);
                     cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(normal_rough_srv_index_));
                     cmd_list_->SetComputeRootDescriptorTable(3, srvGpuHandle(offscreen_depth_srv_index_));
                     cmd_list_->SetComputeRootDescriptorTable(4, srvGpuHandle(rt_refl_ao_raw_srv_));
@@ -4443,12 +4461,13 @@ public:
                     rt_refl_ao_idx_ = cur_ra;
                     rt_refl_ao_valid_ = true;
                     active_rt_refl_ao_srv = rt_refl_ao_srv_[cur_ra];
+                } else {
+                    rt_refl_ao_valid_ = false;
                 }
 
                 uint32_t cur_rt_srv = rt_raw_srv_;
                 cmd_list_->SetComputeRootSignature(rt_svgf_rs_.Get());
                 cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
-                cmd_list_->SetComputeRootConstantBufferView(1, svgf_cb_ring_->GetGPUVirtualAddress());
                 cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(normal_rough_srv_index_));
                 cmd_list_->SetComputeRootDescriptorTable(3, srvGpuHandle(offscreen_depth_srv_index_));
 
@@ -4458,9 +4477,10 @@ public:
                     const uint32_t cur_r = 1u - rt_restir_idx_;
                     auto rToU = MakeTransition(rt_restir_hist_[cur_r].Get(), kRtSR, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     cmd_list_->ResourceBarrier(1, &rToU);
+                    cmd_list_->SetComputeRootConstantBufferView(1, svgf_cb_ring_->GetGPUVirtualAddress() + 5u * 256u);
                     cmd_list_->SetPipelineState(rt_restir_temporal_pso_.Get());
                     cmd_list_->SetComputeRootDescriptorTable(4, srvGpuHandle(cur_rt_srv));
-                    cmd_list_->SetComputeRootDescriptorTable(5, srvGpuHandle(rt_temporal_valid_ ? rt_restir_srv_[prev_r] : cur_rt_srv));
+                    cmd_list_->SetComputeRootDescriptorTable(5, srvGpuHandle((rt_restir_valid_ && !camera_cut) ? rt_restir_srv_[prev_r] : cur_rt_srv));
                     cmd_list_->SetComputeRootDescriptorTable(6, srvGpuHandle(rt_svgf_mom_srv_[prev_r]));
                     cmd_list_->SetComputeRootDescriptorTable(7, srvGpuHandle(rt_restir_uav_[cur_r]));
                     cmd_list_->SetComputeRootDescriptorTable(8, srvGpuHandle(rt_svgf_mom_uav_[cur_r]));
@@ -4478,6 +4498,9 @@ public:
                     cmd_list_->ResourceBarrier(1, &rsToS);
                     cur_rt_srv = rt_restir_sp_srv_;
                     rt_restir_idx_ = cur_r;
+                    rt_restir_valid_ = true;
+                } else {
+                    rt_restir_valid_ = false;
                 }
 
                 // Step C: SVGF Temporal + 2-Pass A-Trous Spatial Wavelet Denoiser (shared seamlessly across Low/Medium/High!)
@@ -4489,9 +4512,10 @@ public:
                         MakeTransition(rt_svgf_moments_[cur_s].Get(), kRtSR, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     };
                     cmd_list_->ResourceBarrier(2, sToU);
+                    cmd_list_->SetComputeRootConstantBufferView(1, svgf_cb_ring_->GetGPUVirtualAddress() + 6u * 256u);
                     cmd_list_->SetPipelineState(rt_svgf_temporal_pso_.Get());
                     cmd_list_->SetComputeRootDescriptorTable(4, srvGpuHandle(cur_rt_srv));
-                    cmd_list_->SetComputeRootDescriptorTable(5, srvGpuHandle(rt_temporal_valid_ ? rt_svgf_srv_[prev_s] : cur_rt_srv));
+                    cmd_list_->SetComputeRootDescriptorTable(5, srvGpuHandle((rt_temporal_valid_ && !camera_cut) ? rt_svgf_srv_[prev_s] : cur_rt_srv));
                     cmd_list_->SetComputeRootDescriptorTable(6, srvGpuHandle(rt_svgf_mom_srv_[prev_s]));
                     cmd_list_->SetComputeRootDescriptorTable(7, srvGpuHandle(rt_svgf_uav_[cur_s]));
                     cmd_list_->SetComputeRootDescriptorTable(8, srvGpuHandle(rt_svgf_mom_uav_[cur_s]));
@@ -4530,6 +4554,10 @@ public:
                 active_rt_gi_srv = cur_rt_srv;
                 rt_gi_weight = 1.0f;
                 tsEnd(ts_rt);
+            } else {
+                rt_temporal_valid_ = false;
+                rt_restir_valid_ = false;
+                rt_refl_ao_valid_ = false;
             }
 
             // Pass 2c3: Sparse Brick SDF GI + 5x5 A-Trous Bilateral Denoiser (when uploaded)
@@ -6900,22 +6928,26 @@ public:
         if (created) RefreshMeshBindlessSrvs(cm);
     }
 
+    void ClearRayTracingTLAS() {
+        WaitForGpu();
+        rt_tlas_.Reset();
+        rt_tlas_scratch_.Reset();
+        rt_tlas_inst_buf_.Reset();
+        rt_inst_meta_buf_.Reset();
+        rt_inst_geom_buf_.Reset();
+        rt_tlas_cap_ = 0u;
+        rt_tlas_scratch_cap_ = 0u;
+        rt_tlas_inst_cap_ = 0u;
+        rt_inst_meta_cap_ = 0u;
+        rt_inst_geom_cap_ = 0u;
+        rt_tlas_has_masked_ = false;
+    }
+
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
         if (!SupportsRayTracingApi()) return false;
         if (instances.empty()) {
             // Issue #154: Empty instance list must actively clear stale TLAS state so ray queries cannot hit prior geometry.
-            WaitForGpu();
-            rt_tlas_.Reset();
-            rt_tlas_scratch_.Reset();
-            rt_tlas_inst_buf_.Reset();
-            rt_inst_meta_buf_.Reset();
-            rt_inst_geom_buf_.Reset();
-            rt_tlas_cap_ = 0u;
-            rt_tlas_scratch_cap_ = 0u;
-            rt_tlas_inst_cap_ = 0u;
-            rt_inst_meta_cap_ = 0u;
-            rt_inst_geom_cap_ = 0u;
-            rt_tlas_has_masked_ = false;
+            ClearRayTracingTLAS();
             return false;
         }
         FlushPendingDefaultUploads();
@@ -6992,7 +7024,11 @@ public:
             }
             geoms.push_back(gd);
         }
-        if (descs.empty()) return false;
+        if (descs.empty()) {
+            // Issue #154: Non-empty request with 0 valid BLASes must also clear stale TLAS state.
+            ClearRayTracingTLAS();
+            return false;
+        }
 
         auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
         auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
@@ -9756,6 +9792,7 @@ PSOut aux_skin_ps(VSOut i) {
         makeUavSrvTex(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, sparse_gi_uav_tex_,     sparse_gi_srv_,         sparse_gi_uav_);
         makeUavSrvTex(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, sparse_gi_ping_tex_,    sparse_gi_ping_srv_,    sparse_gi_ping_uav_);
         rt_temporal_valid_ = false;
+        rt_restir_valid_ = false;
         rt_refl_ao_valid_ = false;
 
         // 2x2 Diagnostic Contact Sheet GPU UAV target + readback
@@ -10579,6 +10616,7 @@ PSOut aux_skin_ps(VSOut i) {
     uint32_t taa_hist_idx_ = 0;
     bool taa_history_valid_ = false;
     bool rt_temporal_valid_ = false;
+    bool rt_restir_valid_ = false;
     bool rt_refl_ao_valid_ = false;
     uint32_t adapter_vendor_id_ = 0u;
     uint32_t dxr_tier_ = 0u;

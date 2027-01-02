@@ -432,12 +432,9 @@ OOO_TEST(Issue153_Metal3_MultiSectionDeformingBlasRefit_12Subranges_200Poses) {
             const GpuBlasRefitStats rs_done = dev->LastBlasRefitStats();
             CHECK_EQ(rs_done.error_cb_count, 0u);
 
-            // Verify section 0 (red), section 1 (green), section 2 (blue) remain distinctly colored in the image
-            // Sections span horizontally across the center band of the viewport (left = -Y = sec 0, right = +Y = sec 11).
-            // Check 3 well-separated horizontal strips in upper-mid screen where the panels project cleanly:
-            // Note: in Z-up camera looking +X with right = +Y (Wait: forward=+X, up=+Z -> right = cross(fwd, up) = -Y or +Y;
-            // we check symmetry-agnostic vibrant RGB presence across the 12-strip band!).
-            int red_px = 0, green_px = 0, blue_px = 0;
+            // Verify primary + secondary section colors (red, green, blue, yellow, cyan, magenta) remain distinct
+            // across pose changes.
+            int red_px = 0, green_px = 0, blue_px = 0, yellow_px = 0, cyan_px = 0, magenta_px = 0;
             for (int y = H / 4; y < (H * 3) / 4; ++y) {
                 for (int x = W / 8; x < (W * 7) / 8; ++x) {
                     const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 4u;
@@ -445,11 +442,17 @@ OOO_TEST(Issue153_Metal3_MultiSectionDeformingBlasRefit_12Subranges_200Poses) {
                     if (r > g + 40 && r > b + 40) ++red_px;
                     if (g > r + 40 && g > b + 40) ++green_px;
                     if (b > r + 40 && b > g + 40) ++blue_px;
+                    if (r > b + 40 && g > b + 40 && std::abs(r - g) < 55) ++yellow_px;
+                    if (g > r + 40 && b > r + 40 && std::abs(g - b) < 55) ++cyan_px;
+                    if (r > g + 40 && b > g + 40 && std::abs(r - b) < 55) ++magenta_px;
                 }
             }
             CHECK(red_px > 50);
             CHECK(green_px > 50);
             CHECK(blue_px > 50);
+            CHECK(yellow_px > 30);
+            CHECK(cyan_px > 30);
+            CHECK(magenta_px > 30);
 
             // Verify mirror floor reflection band (lower strip y in [3*H/4, H-4)) where ONLY hardware RT rays
             // hitting the 12 refit submesh BLASes can produce the colorful red/green/blue reflections!
@@ -481,6 +484,47 @@ OOO_TEST(Issue153_Metal3_MultiSectionDeformingBlasRefit_12Subranges_200Poses) {
     CHECK_EQ(final_stats.overlap_count, 0u);
     CHECK_EQ(final_stats.completed_cb_count, static_cast<uint64_t>(kTotalPoses));
     CHECK_EQ(final_stats.error_cb_count, 0u);
+
+    // Live Metal 3 multi-batch GPU refit verification: cap scratch per encoder to 1024B so the 13 ops
+    // split across >= 4 sequential MTLAccelerationStructureCommandEncoders reusing one scratch buffer from offset 0!
+    {
+        dev->SetRayTracingRefitScratchBudgetCap(1024u);
+        BuildDeformingMultiSectionMesh153(kTotalPoses, mesh_verts, mesh_indices, ranges);
+        CHECK(dev->UploadStaticMesh(multi_mesh_id,
+                                    mesh_verts.data(), static_cast<uint32_t>(mesh_verts.size()),
+                                    mesh_indices.data(), static_cast<uint32_t>(mesh_indices.size()),
+                                    static_cast<uint64_t>(kTotalPoses + 2)));
+        CHECK(dev->RefitRayTracingBLAS(multi_mesh_id));
+        CHECK(dev->BuildRayTracingTLAS(rt_insts));
+        CHECK(dev->RenderFrameAAA(fc, {}, draws, {}, {}, nullptr));
+        std::vector<uint8_t> mb_img;
+        int mb_w = 0, mb_h = 0;
+        CHECK(dev->ReadbackColorRGBA8(mb_img, mb_w, mb_h));
+
+        const GpuBlasRefitStats mb_stats = dev->LastBlasRefitStats();
+        CHECK_EQ(mb_stats.op_count, 13u);
+        CHECK(mb_stats.batch_count >= 4u);
+        CHECK_EQ(mb_stats.overlap_count, 0u);
+        CHECK(mb_stats.scratch_bytes <= 1024u);
+        CHECK_EQ(mb_stats.completed_cb_count, static_cast<uint64_t>(kTotalPoses + 1));
+        CHECK_EQ(mb_stats.error_cb_count, 0u);
+
+        // Multi-batch refit of identical pose 200 must match single-batch pose 200 visually (only tiny RT noise)!
+        const double mb_diff = MeanAbsRgbDiff153(pose200_img, mb_img);
+        CHECK(mb_diff < 5.0);
+
+        // Live single-op overflow guard: cap < 256B must fail cleanly without GPU error
+        dev->SetRayTracingRefitScratchBudgetCap(128u);
+        CHECK(!dev->RefitRayTracingBLAS(multi_mesh_id));
+        CHECK_EQ(dev->LastBlasRefitStats().error_cb_count, 0u);
+        dev->SetRayTracingRefitScratchBudgetCap(0u);
+
+        std::printf("  [Issue153 Metal3 MultiBatch] ops=%u batches=%u overlaps=%u scratch=%lluB completed=%llu errors=%llu diff_vs_single=%.2f\n",
+                    mb_stats.op_count, mb_stats.batch_count, mb_stats.overlap_count,
+                    static_cast<unsigned long long>(mb_stats.scratch_bytes),
+                    static_cast<unsigned long long>(mb_stats.completed_cb_count),
+                    static_cast<unsigned long long>(mb_stats.error_cb_count), mb_diff);
+    }
 
     // Poses must visibly change rendered geometry/reflections (not stuck on pose 0!), including inside the RT mirror band
     const double diff_1_100 = MeanAbsRgbDiff153(pose1_img, pose100_img);

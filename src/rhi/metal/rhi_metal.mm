@@ -1355,15 +1355,14 @@ public:
                 [last_sim_cb_ waitUntilCompleted];
                 last_sim_cb_ = nil;
             }
-            if (last_rt_refit_cb_) {
-                [last_rt_refit_cb_ waitUntilCompleted];
-                last_rt_refit_cb_ = nil;
-            }
+            ReapCompletedRtRefitCbs(true);
             last_blas_refit_op_count_ = 0u;
             last_blas_refit_batch_count_ = 0u;
             last_blas_refit_overlap_count_ = 0u;
             last_blas_refit_scratch_bytes_ = 0u;
-            rt_refit_cb_counters_ = std::make_shared<RtRefitCbCounters>();
+            rt_refit_completed_cb_count_ = 0u;
+            rt_refit_error_cb_count_ = 0u;
+            rt_refit_scratch_cap_override_ = 0u;
             for (const auto& [rid, rc] : resident_cloths_) {
                 allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, rc.gpu_bytes);
             }
@@ -2389,16 +2388,19 @@ public:
     }
 
     GpuBlasRefitStats LastBlasRefitStats() const override {
+        ReapCompletedRtRefitCbs(false);
         GpuBlasRefitStats s{};
-        s.op_count      = last_blas_refit_op_count_;
-        s.batch_count   = last_blas_refit_batch_count_;
-        s.overlap_count = last_blas_refit_overlap_count_;
-        s.scratch_bytes = last_blas_refit_scratch_bytes_;
-        if (rt_refit_cb_counters_) {
-            s.completed_cb_count = rt_refit_cb_counters_->completed.load(std::memory_order_acquire);
-            s.error_cb_count     = rt_refit_cb_counters_->errors.load(std::memory_order_acquire);
-        }
+        s.op_count           = last_blas_refit_op_count_;
+        s.batch_count        = last_blas_refit_batch_count_;
+        s.overlap_count      = last_blas_refit_overlap_count_;
+        s.scratch_bytes      = last_blas_refit_scratch_bytes_;
+        s.completed_cb_count = rt_refit_completed_cb_count_;
+        s.error_cb_count     = rt_refit_error_cb_count_;
         return s;
+    }
+
+    void SetRayTracingRefitScratchBudgetCap(size_t max_bytes) override {
+        rt_refit_scratch_cap_override_ = max_bytes;
     }
 
     bool RefitRayTracingBLAS(const Uuid7& mesh_id) override {
@@ -2514,7 +2516,10 @@ public:
                 for (const auto& op : refit_ops) scratch_sizes.push_back(op.scratch_bytes);
 
                 GpuBlasRefitScratchPlan plan{};
-                const size_t max_buf_len = static_cast<size_t>(device_.maxBufferLength);
+                const size_t device_max_len = static_cast<size_t>(device_.maxBufferLength);
+                const size_t max_buf_len = (rt_refit_scratch_cap_override_ > 0u)
+                    ? std::min<size_t>(rt_refit_scratch_cap_override_, device_max_len)
+                    : device_max_len;
                 if (!PlanBlasRefitScratchBatches(scratch_sizes, max_buf_len, plan, 256u)) {
                     return false;
                 }
@@ -2541,45 +2546,38 @@ public:
                     [enc endEncoding];
                 }
 
-                if (!rt_refit_cb_counters_) {
-                    rt_refit_cb_counters_ = std::make_shared<RtRefitCbCounters>();
-                }
-                auto counters = rt_refit_cb_counters_;
-                [cb addCompletedHandler:^(id<MTLCommandBuffer> done_cb) {
-                    if (!counters) return;
-                    if (done_cb.status == MTLCommandBufferStatusCompleted) {
-                        counters->completed.fetch_add(1u, std::memory_order_release);
-                    } else {
-                        counters->errors.fetch_add(1u, std::memory_order_release);
-                    }
-                }];
-                last_rt_refit_cb_ = cb;
+                ReapCompletedRtRefitCbs(false);
                 last_blas_refit_op_count_ = static_cast<uint32_t>(refit_ops.size());
                 last_blas_refit_batch_count_ = static_cast<uint32_t>(num_batches);
                 last_blas_refit_overlap_count_ = static_cast<uint32_t>(plan.overlap_count);
                 last_blas_refit_scratch_bytes_ = static_cast<uint64_t>(plan.max_batch_bytes);
                 [cb commit];
+                pending_rt_refit_cbs_.push_back(cb);
                 return true;
             }
         }
         return false;
     }
 
+    void ClearRayTracingTLAS() {
+        @autoreleasepool {
+            DrainInFlightFrames();
+            allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, rt_tlas_gpu_bytes_);
+            rt_tlas_gpu_bytes_ = 0u;
+            rt_tlas_ = nil;
+            rt_instance_meta_buf_ = nil;
+            rt_instance_geom_buf_ = nil;
+            rt_bindless_resources_.clear();
+            rt_tlas_has_masked_ = false;
+            rt_instance_meta_count_ = 0u;
+        }
+    }
+
     bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) override {
         if (!SupportsRayTracingApi()) return false;
         if (instances.empty()) {
             // Issue #154: Empty instance list must actively clear stale TLAS state so ray queries cannot hit prior geometry.
-            @autoreleasepool {
-                DrainInFlightFrames();
-                allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, rt_tlas_gpu_bytes_);
-                rt_tlas_gpu_bytes_ = 0u;
-                rt_tlas_ = nil;
-                rt_instance_meta_buf_ = nil;
-                rt_instance_geom_buf_ = nil;
-                rt_bindless_resources_.clear();
-                rt_tlas_has_masked_ = false;
-                rt_instance_meta_count_ = 0u;
-            }
+            ClearRayTracingTLAS();
             return false;
         }
         if (@available(macOS 12.0, *)) {
@@ -2762,18 +2760,18 @@ public:
                     }
                     geoms.push_back(geom);
                 }
-                if (descs.empty() || blasList.count == 0) return false;
+                if (descs.empty() || blasList.count == 0) {
+                    // Issue #154: Non-empty request with 0 valid BLASes must also clear stale TLAS state.
+                    ClearRayTracingTLAS();
+                    return false;
+                }
 
-                rt_instance_meta_buf_ = [device_ newBufferWithBytes:metas.data()
+                id<MTLBuffer> metaBuf = [device_ newBufferWithBytes:metas.data()
                                                              length:metas.size() * sizeof(GpuRtInstanceMeta)
                                                             options:MTLResourceStorageModeShared];
-                rt_instance_geom_buf_ = [device_ newBufferWithBytes:geoms.data()
+                id<MTLBuffer> geomBuf = [device_ newBufferWithBytes:geoms.data()
                                                              length:geoms.size() * sizeof(GpuRtInstanceGeomGpu)
                                                             options:MTLResourceStorageModeShared];
-                rt_bindless_resources_ = std::move(bindless_res);
-                rt_tlas_has_masked_ = any_masked;
-                rt_instance_meta_count_ = static_cast<uint32_t>(metas.size());
-
                 id<MTLBuffer> instBuf = [device_ newBufferWithBytes:descs.data()
                                                              length:descs.size() * sizeof(MTLAccelerationStructureInstanceDescriptor)
                                                             options:MTLResourceStorageModeShared];
@@ -2786,10 +2784,10 @@ public:
                 max_scratch_sz = std::max(max_scratch_sz, sizes.buildScratchBufferSize);
                 id<MTLAccelerationStructure> tlas = [device_ newAccelerationStructureWithSize:sizes.accelerationStructureSize];
                 id<MTLBuffer> scratch = EnsureRtScratchBuffer(max_scratch_sz);
-                if (!tlas || !scratch) return false;
+                id<MTLCommandBuffer> cb = (metaBuf && geomBuf && instBuf && tlas && scratch) ? [queue_ commandBuffer] : nil;
+                if (!cb) return false;
 
                 // Single batched async command buffer: build missing BLASes then build TLAS!
-                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                 for (const auto& pb : pending_blases) {
                     id<MTLAccelerationStructureCommandEncoder> benc = [cb accelerationStructureCommandEncoder];
                     [benc buildAccelerationStructure:pb.as descriptor:pb.desc scratchBuffer:scratch scratchBufferOffset:0];
@@ -2802,7 +2800,12 @@ public:
                 }
                 [cb commit];
 
-                allocated_gpu_bytes_ -= rt_tlas_gpu_bytes_;
+                rt_instance_meta_buf_ = metaBuf;
+                rt_instance_geom_buf_ = geomBuf;
+                rt_bindless_resources_ = std::move(bindless_res);
+                rt_tlas_has_masked_ = any_masked;
+                rt_instance_meta_count_ = static_cast<uint32_t>(metas.size());
+                allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, rt_tlas_gpu_bytes_);
                 rt_tlas_ = tlas;
                 rt_tlas_gpu_bytes_ = sizes.accelerationStructureSize;
                 allocated_gpu_bytes_ += rt_tlas_gpu_bytes_;
@@ -7168,6 +7171,8 @@ public:
                         rt_sun_shadow_idx_ = ss_write;
                         rt_sun_shadow_initialized_ = true;
                         resolved_sun_shadow_tex = rt_sun_shadow_hist_[ss_write];
+                    } else {
+                        rt_sun_shadow_initialized_ = false;
                     }
 
                     id<MTLTexture> resolved_restir_di_tex = white_tex_;
@@ -7235,6 +7240,8 @@ public:
                         rt_restir_di_idx_ = di_write;
                         rt_restir_di_initialized_ = true;
                         resolved_restir_di_tex = rt_restir_di_hist_[di_write];
+                    } else {
+                        rt_restir_di_initialized_ = false;
                     }
 
                     [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
@@ -7253,8 +7260,14 @@ public:
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:1];
                     [cenc dispatchThreadgroups:fullGroups threadsPerThreadgroup:rtTg];
                     [cenc endEncoding];
+                } else {
+                    rt_sun_shadow_initialized_ = false;
+                    rt_restir_di_initialized_ = false;
                 }
                 markPass("RT_DirectShadows_ReSTIR_DI", tp);
+            } else {
+                rt_sun_shadow_initialized_ = false;
+                rt_restir_di_initialized_ = false;
             }
 
             // Pass 2b: Deferred Decals
@@ -7482,6 +7495,7 @@ public:
                     // Step A2: Half-res (1/div) Sharp Glossy RT Reflections (0.06 <= rough < 0.35) + 2-Ray Sky/Cavity AO
                     // Issue #152: When enable_rt_low_gi_preserve is active on Low, reuses the existing sky-vis ray
                     // (ZERO extra rays!) to write energy-matched Low diffuse fill directly to rt_out_tex_.
+                    const bool ra_sc_active = (surface_cache_u_.bounds_min[3] > 0.5f) && (probe_sh_tex_[0] != nil);
                     uint32_t ra_params[4] = {frame_rt_seq, rt_instance_meta_count_, eff_max_refl_bounces,
                                              enable_rt_low_gi_preserve ? 1u : 0u};
                     [cenc setComputePipelineState:rt_refl_ao_pso_];
@@ -7490,6 +7504,7 @@ public:
                     [cenc setBytes:ra_params length:sizeof(ra_params) atIndex:2];
                     [cenc setBuffer:rt_instance_meta_buf_ offset:0 atIndex:3];
                     [cenc setBuffer:rt_instance_geom_buf_ offset:0 atIndex:4];
+                    [cenc setBytes:&surface_cache_u_ length:sizeof(surface_cache_u_) atIndex:5];
                     [cenc setTexture:depth_tex_ atIndex:0];
                     [cenc setTexture:normal_rough_tex_ atIndex:1];
                     [cenc setTexture:hdr_color_tex_ atIndex:2];
@@ -7497,6 +7512,10 @@ public:
                     [cenc setTexture:(sky_ibl_cubemap_ ? sky_ibl_cubemap_ : dummy_sky_cubemap_) atIndex:4];
                     [cenc setTexture:rt_refl_ao_raw_tex_ atIndex:5];
                     [cenc setTexture:(enable_rt_low_gi_preserve ? rt_out_tex_ : (dummy_write_tex_ ? dummy_write_tex_ : rt_out_tex_)) atIndex:6];
+                    [cenc setTexture:(ra_sc_active ? probe_sh_tex_[0] : dummy_probe_sh0_tex_) atIndex:7];
+                    [cenc setTexture:(ra_sc_active ? probe_sh_tex_[1] : dummy_probe_sh_zero_tex_) atIndex:8];
+                    [cenc setTexture:(ra_sc_active ? probe_sh_tex_[2] : dummy_probe_sh_zero_tex_) atIndex:9];
+                    [cenc setTexture:(ra_sc_active ? probe_sh_tex_[3] : dummy_probe_sh_zero_tex_) atIndex:10];
                     [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
                     [cenc setSamplerState:clamp_linear_sampler_ atIndex:1];
                     [cenc dispatchThreadgroups:raGroups threadsPerThreadgroup:rtTg];
@@ -7657,18 +7676,24 @@ public:
                     [cenc dispatchThreadgroups:gbGroups threadsPerThreadgroup:rtTg];
                 }
                 [cenc endEncoding];
-            } else if ((enable_rt_soft_sun || enable_restir_di) && rt_copy_gbuf_pso_ && rt_prev_depth_tex_ && rt_prev_normal_tex_) {
-                id<MTLComputeCommandEncoder> cenc = newComputeEncoder(cb);
-                const MTLSize rtTg = MTLSizeMake(8, 8, 1);
-                const MTLSize gbGroups = MTLSizeMake((rt_prev_depth_tex_.width + 7u) / 8u, (rt_prev_depth_tex_.height + 7u) / 8u, 1);
-                [cenc setComputePipelineState:rt_copy_gbuf_pso_];
-                [cenc setTexture:depth_tex_ atIndex:0];
-                [cenc setTexture:normal_rough_tex_ atIndex:1];
-                [cenc setTexture:rt_prev_depth_tex_ atIndex:2];
-                [cenc setTexture:rt_prev_normal_tex_ atIndex:3];
-                [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
-                [cenc dispatchThreadgroups:gbGroups threadsPerThreadgroup:rtTg];
-                [cenc endEncoding];
+            } else {
+                // Issue #152: Reset RT temporal history whenever RT is inactive so re-enabling RT never blends stale frames.
+                rt_svgf_initialized_ = false;
+                rt_restir_initialized_ = false;
+                rt_refl_ao_initialized_ = false;
+                if ((enable_rt_soft_sun || enable_restir_di) && rt_copy_gbuf_pso_ && rt_prev_depth_tex_ && rt_prev_normal_tex_) {
+                    id<MTLComputeCommandEncoder> cenc = newComputeEncoder(cb);
+                    const MTLSize rtTg = MTLSizeMake(8, 8, 1);
+                    const MTLSize gbGroups = MTLSizeMake((rt_prev_depth_tex_.width + 7u) / 8u, (rt_prev_depth_tex_.height + 7u) / 8u, 1);
+                    [cenc setComputePipelineState:rt_copy_gbuf_pso_];
+                    [cenc setTexture:depth_tex_ atIndex:0];
+                    [cenc setTexture:normal_rough_tex_ atIndex:1];
+                    [cenc setTexture:rt_prev_depth_tex_ atIndex:2];
+                    [cenc setTexture:rt_prev_normal_tex_ atIndex:3];
+                    [cenc setSamplerState:clamp_nearest_sampler_ atIndex:0];
+                    [cenc dispatchThreadgroups:gbGroups threadsPerThreadgroup:rtTg];
+                    [cenc endEncoding];
+                }
             }
             markPass("HardwareRayTracing", tp);
 
@@ -9553,12 +9578,32 @@ public:
     }
 
 private:
+    void ReapCompletedRtRefitCbs(bool wait_all) const {
+        while (!pending_rt_refit_cbs_.empty()) {
+            id<MTLCommandBuffer> cb = pending_rt_refit_cbs_.front();
+            if (!cb) {
+                pending_rt_refit_cbs_.pop_front();
+                continue;
+            }
+            if (wait_all) {
+                [cb waitUntilCompleted];
+            }
+            const MTLCommandBufferStatus st = cb.status;
+            if (st == MTLCommandBufferStatusCompleted) {
+                ++rt_refit_completed_cb_count_;
+                pending_rt_refit_cbs_.pop_front();
+            } else if (st == MTLCommandBufferStatusError) {
+                ++rt_refit_error_cb_count_;
+                pending_rt_refit_cbs_.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
     void DrainInFlightFrames() {
         FlushPendingUploads(true);
-        if (last_rt_refit_cb_) {
-            [last_rt_refit_cb_ waitUntilCompleted];
-            last_rt_refit_cb_ = nil;
-        }
+        ReapCompletedRtRefitCbs(true);
         if (last_submitted_cb_) {
             [last_submitted_cb_ waitUntilCompleted];
             last_submitted_cb_ = nil;
@@ -10989,12 +11034,10 @@ private:
     uint64_t rt_tlas_gpu_bytes_ = 0;
     std::unordered_map<Uuid7, uint64_t> rt_blas_gpu_bytes_;
     std::unordered_map<Uuid7, uint32_t> rt_blas_tri_counts_;
-    struct RtRefitCbCounters {
-        std::atomic<uint64_t> completed{0u};
-        std::atomic<uint64_t> errors{0u};
-    };
-    std::shared_ptr<RtRefitCbCounters> rt_refit_cb_counters_ = std::make_shared<RtRefitCbCounters>();
-    id<MTLCommandBuffer> last_rt_refit_cb_ = nil;
+    mutable std::deque<id<MTLCommandBuffer>> pending_rt_refit_cbs_;
+    mutable uint64_t rt_refit_completed_cb_count_ = 0u;
+    mutable uint64_t rt_refit_error_cb_count_ = 0u;
+    size_t rt_refit_scratch_cap_override_ = 0u;
     uint32_t last_blas_refit_op_count_ = 0u;
     uint32_t last_blas_refit_batch_count_ = 0u;
     uint32_t last_blas_refit_overlap_count_ = 0u;

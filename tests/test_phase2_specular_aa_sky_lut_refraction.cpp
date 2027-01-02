@@ -929,7 +929,8 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
                                     target_i.data(), static_cast<uint32_t>(target_i.size()), 1u));
         CHECK(dev->BuildRayTracingBLAS(target_id));
 
-        auto runTlasOnlyProbe = [&](bool request_rt_flag, bool populate_tlas,
+        enum class TlasProbeMode { Populated, ClearedEmpty, ClearedInvalidOnly };
+        auto runTlasOnlyProbe = [&](bool request_rt_flag, TlasProbeMode tlas_mode,
                                     double& out_r, double& out_g, double& out_b) {
             const float eye[3] = {-110.0f, 0.0f, 285.0f};
             const float at[3]  = {  35.0f, 0.0f, 175.0f};
@@ -956,7 +957,7 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
             wa.uniforms.material_params[0] = 0.05f;
             wa.uniforms.material_flags[2] = 1.0f; // water domain
 
-            if (populate_tlas) {
+            if (tlas_mode == TlasProbeMode::Populated) {
                 RtInstanceDesc fl_inst{};
                 fl_inst.mesh_id = floor_id;
                 fl_inst.transform = MakeIdentityP2();
@@ -977,8 +978,14 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
 
                 CHECK(dev->BuildRayTracingTLAS({fl_inst, tgt_inst}));
                 CHECK(dev->HasRayTracingTLAS());
-            } else {
+            } else if (tlas_mode == TlasProbeMode::ClearedEmpty) {
                 CHECK(!dev->BuildRayTracingTLAS({}));
+                CHECK(!dev->HasRayTracingTLAS());
+            } else {
+                RtInstanceDesc bad_inst{};
+                bad_inst.mesh_id = Uuid7::New(); // never uploaded / no BLAS
+                bad_inst.transform = MakeIdentityP2();
+                CHECK(!dev->BuildRayTracingTLAS({bad_inst}));
                 CHECK(!dev->HasRayTracingTLAS());
             }
 
@@ -996,28 +1003,38 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
         double rt_r = 0.0, rt_g = 0.0, rt_b = 0.0;
         double ss_r = 0.0, ss_g = 0.0, ss_b = 0.0;
         double clr_r = 0.0, clr_g = 0.0, clr_b = 0.0;
+        double inv_r = 0.0, inv_g = 0.0, inv_b = 0.0;
         // (a) Ray path enabled + populated TLAS containing TLAS-only magenta target
-        runTlasOnlyProbe(true,  true,  rt_r,  rt_g,  rt_b);
+        runTlasOnlyProbe(true,  TlasProbeMode::Populated,          rt_r,  rt_g,  rt_b);
         // (b) Screen-space fallback (flag 64u OFF, even with TLAS populated) -> target MUST NOT appear
-        runTlasOnlyProbe(false, true,  ss_r,  ss_g,  ss_b);
+        runTlasOnlyProbe(false, TlasProbeMode::Populated,          ss_r,  ss_g,  ss_b);
         // (c) Ray path requested (flag 64u ON) + BuildRayTracingTLAS({}) -> target MUST be LOST!
-        runTlasOnlyProbe(true,  false, clr_r, clr_g, clr_b);
+        runTlasOnlyProbe(true,  TlasProbeMode::ClearedEmpty,       clr_r, clr_g, clr_b);
+        // (d) Re-populate TLAS, then pass non-empty invalid-mesh list -> stale TLAS MUST ALSO be cleared!
+        double repop_r = 0.0, repop_g = 0.0, repop_b = 0.0;
+        runTlasOnlyProbe(true,  TlasProbeMode::Populated,          repop_r, repop_g, repop_b);
+        runTlasOnlyProbe(true,  TlasProbeMode::ClearedInvalidOnly, inv_r,   inv_g,   inv_b);
 
         ray_path_active = (rt_r > ss_r + 35.0) && (rt_b > ss_b + 25.0);
-        std::printf("  [Phase2 Water RT Probe] requested_ray_path=true ray_path_active=%s acceleration_tier=%s | (a)RT_TLAS=(%.1f,%.1f,%.1f) (b)ScreenSpace=(%.1f,%.1f,%.1f) (c)RT_ClearedTLAS=(%.1f,%.1f,%.1f)\n",
+        std::printf("  [Phase2 Water RT Probe] requested_ray_path=true ray_path_active=%s acceleration_tier=%s | (a)RT_TLAS=(%.1f,%.1f,%.1f) (b)ScreenSpace=(%.1f,%.1f,%.1f) (c)RT_ClearedTLAS=(%.1f,%.1f,%.1f) (d)RT_InvalidCleared=(%.1f,%.1f,%.1f)\n",
                     ray_path_active ? "true" : "false", rt_accel_tier_label,
-                    rt_r, rt_g, rt_b, ss_r, ss_g, ss_b, clr_r, clr_g, clr_b);
+                    rt_r, rt_g, rt_b, ss_r, ss_g, ss_b, clr_r, clr_g, clr_b, inv_r, inv_g, inv_b);
 
         // Strict Issue #154 assertions:
         CHECK(ray_path_active);
         CHECK(rt_r > ss_r + 35.0);
         CHECK(rt_b > ss_b + 25.0);
+        CHECK(repop_r > ss_r + 35.0);
         CHECK(ss_r < rt_r - 35.0);
         CHECK(clr_r < rt_r - 35.0);
         CHECK(clr_b < rt_b - 25.0);
         CHECK(std::abs(clr_r - ss_r) < 5.0);
         CHECK(std::abs(clr_g - ss_g) < 5.0);
         CHECK(std::abs(clr_b - ss_b) < 5.0);
+        CHECK(inv_r < rt_r - 35.0);
+        CHECK(std::abs(inv_r - ss_r) < 5.0);
+        CHECK(std::abs(inv_g - ss_g) < 5.0);
+        CHECK(std::abs(inv_b - ss_b) < 5.0);
     } else {
         std::printf("  [Phase2 Water RT Probe] requested_ray_path=false ray_path_active=false acceleration_tier=%s (ray-traced refraction skipped: RT API unsupported)\n",
                     rt_accel_tier_label);
@@ -1576,7 +1593,7 @@ OOO_TEST(Phase2_Vulkan13_WaterGlassBeerLambertRefraction) {
     CHECK(cr > 160.0 && cg > 160.0 && cb > 160.0);
     CHECK(eg > er + 25.0 && eg > eb + 20.0);
 
-    // Issue #154: Verify Vulkan BuildRayTracingTLAS({}) actively clears stale TLAS state.
+    // Issue #154: Verify Vulkan BuildRayTracingTLAS({}) AND invalid-only lists actively clear stale TLAS state.
     {
         CHECK(dev->BuildRayTracingBLAS(floor_id));
         RtInstanceDesc inst{};
@@ -1588,6 +1605,14 @@ OOO_TEST(Phase2_Vulkan13_WaterGlassBeerLambertRefraction) {
         CHECK(dev->BuildRayTracingTLAS({inst}));
         CHECK(dev->HasRayTracingTLAS());
         CHECK(!dev->BuildRayTracingTLAS({}));
+        CHECK(!dev->HasRayTracingTLAS());
+
+        CHECK(dev->BuildRayTracingTLAS({inst}));
+        CHECK(dev->HasRayTracingTLAS());
+        RtInstanceDesc bad_inst{};
+        bad_inst.mesh_id = Uuid7::New();
+        bad_inst.transform = MakeIdentityP2();
+        CHECK(!dev->BuildRayTracingTLAS({bad_inst}));
         CHECK(!dev->HasRayTracingTLAS());
     }
 

@@ -237,14 +237,17 @@ OOO_TEST(Issue152_Metal3_Exact3SphereReproducerAnd6RowTable) {
     const PatchLumas152 r7_f1 = renderAndCapture(1, img_r7_f1);
     const PatchLumas152 r7    = renderAndCapture(15, img_r7);
 
-    // Denoise=0 verification: Low vs Medium
+    // Denoise=0 verification: BOTH directions (Med -> Low AND Low -> Med, first frame & settled!)
     SetCvarInt152("r.RayTracing.Denoise", 0);
     SetCvarInt152("r.RayTracing.Quality", 2);
-    std::vector<uint8_t> img_nd_med, img_nd_low_f1, img_nd_low;
+    std::vector<uint8_t> img_nd_med, img_nd_low_f1, img_nd_low, img_nd_l2m_f1, img_nd_l2m;
     const PatchLumas152 nd_med = renderAndCapture(6, img_nd_med);
     SetCvarInt152("r.RayTracing.Quality", 1);
     const PatchLumas152 nd_low_f1 = renderAndCapture(1, img_nd_low_f1);
     const PatchLumas152 nd_low    = renderAndCapture(5, img_nd_low);
+    SetCvarInt152("r.RayTracing.Quality", 2);
+    const PatchLumas152 nd_l2m_f1 = renderAndCapture(1, img_nd_l2m_f1);
+    const PatchLumas152 nd_l2m    = renderAndCapture(5, img_nd_l2m);
 
     const int px_gt10_r1_r2 = CountPixelsExceedingDelta152(img_r1, img_r2, 10.0);
     const int px_gt10_r5_r6 = CountPixelsExceedingDelta152(img_r5, img_r6, 10.0);
@@ -258,8 +261,10 @@ OOO_TEST(Issue152_Metal3_Exact3SphereReproducerAnd6RowTable) {
     std::printf("    Row5 Q=1 MB=1 (f1/set):  Dark=%.2f/%.2f  Mid=%.2f/%.2f  Light=%.2f/%.2f\n", r5_f1.dark, r5.dark, r5_f1.mid, r5.mid, r5_f1.light, r5.light);
     std::printf("    Row6 Q=2 MB=1 (f1/set):  Dark=%.2f/%.2f  Mid=%.2f/%.2f  Light=%.2f/%.2f\n", r6_f1.dark, r6.dark, r6_f1.mid, r6.mid, r6_f1.light, r6.light);
     std::printf("    Row7 Q=3 MB=1 (f1/set):  Dark=%.2f/%.2f  Mid=%.2f/%.2f  Light=%.2f/%.2f\n", r7_f1.dark, r7.dark, r7_f1.mid, r7.mid, r7_f1.light, r7.light);
-    std::printf("    Denoise=0 Med vs Low(f1/set): Dark=%.2f vs %.2f/%.2f  Mid=%.2f vs %.2f/%.2f  Light=%.2f vs %.2f/%.2f\n",
+    std::printf("    Denoise=0 Med->Low(f1/set): Dark=%.2f vs %.2f/%.2f  Mid=%.2f vs %.2f/%.2f  Light=%.2f vs %.2f/%.2f\n",
                 nd_med.dark, nd_low_f1.dark, nd_low.dark, nd_med.mid, nd_low_f1.mid, nd_low.mid, nd_med.light, nd_low_f1.light, nd_low.light);
+    std::printf("    Denoise=0 Low->Med(f1/set): Dark=%.2f vs %.2f/%.2f  Mid=%.2f vs %.2f/%.2f  Light=%.2f vs %.2f/%.2f\n",
+                nd_low.dark, nd_l2m_f1.dark, nd_l2m.dark, nd_low.mid, nd_l2m_f1.mid, nd_l2m.mid, nd_low.light, nd_l2m_f1.light, nd_l2m.light);
     std::printf("    Pixels |delta|>10 levels: R1<->R2=%d  R5<->R6=%d\n", px_gt10_r1_r2, px_gt10_r5_r6);
 
     // Sanity ordering: Dark < Mid < Light on all rows
@@ -279,9 +284,11 @@ OOO_TEST(Issue152_Metal3_Exact3SphereReproducerAnd6RowTable) {
     CHECK(MaxPatchDelta152(r6, r7_f1)  < 5.0);
     CHECK(MaxPatchDelta152(r6, r7)     < 5.0);
 
-    // Denoise=0 continuity on both first frame and settled frame
+    // Denoise=0 continuity on both first frame and settled frame in BOTH directions
     CHECK(MaxPatchDelta152(nd_med, nd_low_f1) < 5.0);
     CHECK(MaxPatchDelta152(nd_med, nd_low)    < 5.0);
+    CHECK(MaxPatchDelta152(nd_low, nd_l2m_f1) < 5.0);
+    CHECK(MaxPatchDelta152(nd_low, nd_l2m)    < 5.0);
 
     // MB=0 stays dark and consistent across Low <-> Medium, and clearly darker than MB=1
     CHECK(MaxPatchDelta152(r3, r4) < 5.0);
@@ -534,6 +541,21 @@ OOO_TEST(Issue152_Metal3_MovingOccluderResponsivenessOnLowAndTransition) {
     CHECK(MaxPatchDelta152(occ_low_f16, occ_med_f12) < 5.0);
     // Removing occluder while transitioning Medium -> Low promptly recovers original brightness
     CHECK(MaxPatchDelta152(open_low, rec_low_f16) < 5.0);
+
+    // 5. Disable RT -> move occluder in -> re-enable RT: frame 1 MUST NOT bleed stale bright pre-disable history!
+    SetCvarInt152("r.RayTracing", 0);
+    occluder->SetActorLocation(FVector(650.0, -250.0, 1180.0));
+    (void)renderPatch(2);
+    SetCvarInt152("r.RayTracing", 1);
+    SetCvarInt152("r.RayTracing.Quality", 1);
+    const PatchLumas152 reenable_occ_f1  = renderPatch(1);
+    const PatchLumas152 reenable_occ_f12 = renderPatch(12);
+    std::printf("  [Issue152 RT Re-enable Occ] f1=(%.2f,%.2f,%.2f) f12=(%.2f,%.2f,%.2f)\n",
+                reenable_occ_f1.dark, reenable_occ_f1.mid, reenable_occ_f1.light,
+                reenable_occ_f12.dark, reenable_occ_f12.mid, reenable_occ_f12.light);
+    CHECK(reenable_occ_f1.light < open_low.light - 25.0);
+    CHECK(reenable_occ_f1.mid   < open_low.mid   - 20.0);
+    CHECK(MaxPatchDelta152(reenable_occ_f1, reenable_occ_f12) < 5.0);
 
     srv.Shutdown();
 }

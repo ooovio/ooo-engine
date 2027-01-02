@@ -946,6 +946,79 @@ OOO_TEST(Issue87_LiveMetal3ViewExtensionDepthAndCustomSkinnedGeometry) {
     CHECK(min_depth_left_b > 260.0f);
     CHECK_NEAR(min_depth_right_b, 200.0f, 15.0f);
 
+    // Robustness: invalid out-of-bounds / non-triangle custom skinned inputs are rejected cleanly,
+    // and dynamic geometry_revision bump with changed vertex count (4 -> 8) renders cleanly under MTL_DEBUG_LAYER=1.
+    {
+        ext->submit_custom_mesh = false;
+        FVioCustomSkinnedGeometryInput bad_oob{};
+        bad_oob.vertices.resize(3u);
+        bad_oob.indices = {0u, 1u, 99u};
+        ren->SubmitCustomSkinnedGeometry(std::move(bad_oob));
+
+        FVioCustomSkinnedGeometryInput bad_mod3{};
+        bad_mod3.vertices.resize(4u);
+        bad_mod3.indices = {0u, 1u, 2u, 3u};
+        ren->SubmitCustomSkinnedGeometry(std::move(bad_mod3));
+
+        // Same asset_id & instance_id as Pose A/B, bumped to geometry_revision=2 with 8 vertices (two quads)
+        FVioCustomSkinnedGeometryInput rev2{};
+        rev2.asset_id = ext->custom_asset_id;
+        rev2.instance_id = ext->custom_instance_id;
+        rev2.geometry_revision = 2u;
+        rev2.world_transform = FTransform(FVector(200.0, 0.0, 100.0));
+        rev2.base_color = FLinearColor(1.0f, 0.05f, 0.05f, 1.0f);
+        rev2.roughness = 0.35f;
+        rev2.use_vertex_color = true;
+        rev2.cast_shadow = false;
+        rev2.vertices.resize(8u);
+        const float qcoords[8][3] = {
+            {0.f, -38.f, -38.f}, {0.f, 38.f, -38.f}, {0.f, 38.f, 38.f}, {0.f, -38.f, 38.f},
+            {0.f, -15.f, -15.f}, {0.f, 15.f, -15.f}, {0.f, 15.f, 15.f}, {0.f, -15.f, 15.f}
+        };
+        for (size_t i = 0; i < 8u; ++i) {
+            auto& v = rev2.vertices[i];
+            v.pos[0] = qcoords[i][0]; v.pos[1] = qcoords[i][1]; v.pos[2] = qcoords[i][2];
+            v.source_vertex_id = static_cast<uint32_t>(i);
+            v.normal[0] = -32767;
+            v.color[0] = 255; v.color[1] = 255; v.color[2] = 255; v.color[3] = 255;
+            v.bone_indices[0] = 1u; v.bone_weights[0] = 255u;
+        }
+        rev2.indices = {0u, 1u, 2u, 0u, 2u, 3u, 0u, 2u, 1u, 0u, 3u, 2u,
+                        4u, 5u, 6u, 4u, 6u, 7u};
+        rev2.bone_matrices.push_back(MakeTranslationMat87(0.f, 0.f, 0.f));
+        rev2.bone_matrices.push_back(MakeTranslationMat87(0.f, -75.f, 0.f));
+        ren->SubmitCustomSkinnedGeometry(std::move(rev2));
+
+        FrameMetrics fm_rev2{};
+        CHECK(ren->RenderWorld(world, nullptr, nullptr, fm_rev2));
+        std::vector<uint8_t> rgba_rev2;
+        int rw_r2 = 0, rh_r2 = 0;
+        CHECK(ren->ReadbackRGBA8(rgba_rev2, rw_r2, rh_r2));
+        CHECK(countRedPixelsInHalf(rgba_rev2, rw_r2, rh_r2, false) > 200);
+        CHECK_EQ(countRedPixelsInHalf(rgba_rev2, rw_r2, rh_r2, true), 0);
+    }
+
+    // Verify ooo://rhi/info resource also reflects native view-extension capabilities consistently
+    {
+        const std::string res_reply = srv.HandleJsonRpcMessage(
+            R"({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ooo://rhi/info"}})");
+        TSharedPtr<FJsonObject> env;
+        CHECK(FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FString(res_reply)), env) && env.IsValid());
+        const TSharedPtr<FJsonObject>* res_obj = nullptr;
+        const TArray<TSharedPtr<FJsonValue>>* contents = nullptr;
+        CHECK(env->TryGetObjectField(TEXT("result"), res_obj) && res_obj && (*res_obj)->TryGetArrayField(TEXT("contents"), contents) &&
+              contents && !contents->IsEmpty());
+        if (contents && !contents->IsEmpty()) {
+            FString rtxt = (*contents)[0]->AsObject()->GetStringField(TEXT("text"));
+            TSharedPtr<FJsonObject> rjson;
+            CHECK(FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(rtxt), rjson) && rjson.IsValid());
+            CHECK(rjson->GetBoolField(TEXT("scene_depth_readback")));
+            CHECK(rjson->GetBoolField(TEXT("custom_skinned_geometry")));
+            CHECK(rjson->GetBoolField(TEXT("native_view_extensions")));
+            CHECK_EQ(static_cast<int>(rjson->GetNumberField(TEXT("registered_view_extensions"))), 1);
+        }
+    }
+
     // Unregister cleanly and confirm introspect_runtime reflects 0 registered extensions
     ren->UnregisterViewExtension(ext.get());
     CHECK_EQ(ren->ViewExtensionCount(), 0u);
@@ -1134,6 +1207,318 @@ OOO_TEST(Issue87_EdgeCasesClosuresPreprocessorAndReset) {
         CHECK(!uninit_ren.ReadSceneDepthBuffer(snap));
         CHECK(!snap.IsValid());
     }
+
+    srv.Shutdown();
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+}
+
+// ============================================================================
+// 6. Cross-Dylib Exported *_API Symbols, Single Shadow Image Static State,
+//    Every-Tool Partial Completeness Injection, and Prebuilt Partial Guard
+// ============================================================================
+OOO_TEST(Issue87_CrossDylibApiExportSharedStateAndEveryToolCompleteness) {
+    const fs::path tmp_root = fs::temp_directory_path() / ("ooo_issue87_xmod_" + Uuid7::New().ToString());
+    const fs::path uproj = tmp_root / "CrossMod.uproject";
+    CHECK(WriteText87(uproj, R"({
+        "FileVersion": 3,
+        "EngineAssociation": "5.9",
+        "Modules": [
+            {"Name": "RenderExt", "Type": "Runtime", "LoadingPhase": "Default"},
+            {"Name": "MountApi", "Type": "Runtime", "LoadingPhase": "Default"},
+            {"Name": "MountApiConsumer", "Type": "Runtime", "LoadingPhase": "Default"}
+        ]
+    })"));
+    CHECK(WriteText87(tmp_root / "Config" / "DefaultEngine.ini",
+        "[/Script/EngineSettings.GameMapsSettings]\n"
+        "GlobalDefaultGameMode=/Script/MountApiConsumer.AMountApiCheckGameMode\n"));
+
+    CHECK(WriteText87(tmp_root / "Source" / "RenderExt" / "RenderExt.cpp",
+        "#include \"SceneViewExtension.h\"\n"));
+
+    // MountApi exports non-inline MOUNTAPI_API symbols AND sets static state inside StartupModule()!
+    CHECK(WriteText87(tmp_root / "Source" / "MountApi" / "Public" / "MountApiExport.h",
+        "#pragma once\n"
+        "#include \"CoreMinimal.h\"\n"
+        "MOUNTAPI_API int GetMountApiMagic();\n"
+        "MOUNTAPI_API int GetMountApiStartupFlag();\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "MountApi" / "Private" / "MountApi.cpp",
+        "#include \"MountApiExport.h\"\n"
+        "#include \"Modules/ModuleManager.h\"\n"
+        "static int g_mount_api_started = 0;\n"
+        "int GetMountApiMagic() { return 4242; }\n"
+        "int GetMountApiStartupFlag() { return g_mount_api_started; }\n"
+        "class FMountApiModule : public FDefaultGameModuleImpl {\n"
+        "public:\n"
+        "    void StartupModule() override { g_mount_api_started = 8787; }\n"
+        "};\n"
+        "IMPLEMENT_PRIMARY_GAME_MODULE(FMountApiModule, MountApi, \"MountApi\");\n"));
+
+    // MountApiConsumer imports MOUNTAPI_API symbols from libMountApi and verifies shared static state!
+    CHECK(WriteText87(tmp_root / "Source" / "MountApiConsumer" / "MountApiConsumer.Build.cs",
+        "public class MountApiConsumer : ModuleRules {\n"
+        "  public MountApiConsumer(ReadOnlyTargetRules Target) : base(Target) {\n"
+        "    PublicDependencyModuleNames.AddRange(new string[] { \"Core\", \"MountApi\" });\n"
+        "  }\n"
+        "}\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "MountApiConsumer" / "MountApiConsumer.h",
+        "#pragma once\n"
+        "#include \"CoreMinimal.h\"\n"
+        "#include \"Engine/World.h\"\n"
+        "#include \"GameFramework/GameModeBase.h\"\n"
+        "#include \"MountApiExport.h\"\n"
+        "#include \"MountApiConsumer.generated.h\"\n"
+        "#include <string>\n"
+        "UCLASS()\n"
+        "class AMountApiCheckGameMode : public AGameModeBase {\n"
+        "    GENERATED_BODY()\n"
+        "public:\n"
+        "    void StartPlay() override {\n"
+        "        Super::StartPlay();\n"
+        "        if (GetWorld()) {\n"
+        "            AActor* a = GetWorld()->SpawnActor<AActor>(FTransform::Identity);\n"
+        "            if (a) {\n"
+        "                std::string tag = \"CrossMod_\" + std::to_string(GetMountApiStartupFlag()) + \"_\" + std::to_string(GetMountApiMagic());\n"
+        "                a->NamePrivate = FName(tag.c_str());\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "};\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "MountApiConsumer" / "Private" / "MountApiConsumer.cpp",
+        "#include \"MountApiConsumer.h\"\n"
+        "#include \"Modules/ModuleManager.h\"\n"
+        "IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, MountApiConsumer, \"MountApiConsumer\");\n"));
+
+    McpServer srv;
+    McpServerConfig cfg;
+    cfg.headless = true;
+    cfg.width = 160;
+    cfg.height = 120;
+    cfg.require_initialize = false;
+    CHECK(srv.Initialize(cfg));
+
+    // Partial load of MountApiConsumer pulls in MountApi, defines MOUNTAPI_API import macro,
+    // stages both dylibs in one shared session shadow dir, and shares static state (8787 + 4242)!
+    auto ld = CallMcp87(srv, 1, "project_load",
+        R"({"uproject_path":")" + Telemetry::EscapeJson(uproj.string()) +
+        R"(","selected_modules":["MountApiConsumer"],"allow_partial_modules":true})");
+    CHECK(ld.has_envelope && !ld.is_error && ld.json.IsValid());
+    CHECK(ld.json->GetBoolField(TEXT("ok")));
+    CHECK(!ld.json->GetBoolField(TEXT("project_complete")));
+    CHECK(ld.json->GetBoolField(TEXT("partial_load")));
+
+    auto snap = CallMcp87(srv, 2, "world_get_snapshot", "{}");
+    CHECK(snap.has_envelope && !snap.is_error && snap.json.IsValid());
+    bool found_shared_state_actor = false;
+    const TArray<TSharedPtr<FJsonValue>>* actors = nullptr;
+    if (snap.json->TryGetArrayField(TEXT("actors"), actors) && actors) {
+        for (int32 i = 0; i < actors->Num(); ++i) {
+            auto ao = (*actors)[i]->AsObject();
+            if (ao && ao->GetStringField(TEXT("name")).Std() == "CrossMod_8787_4242") {
+                found_shared_state_actor = true;
+                break;
+            }
+        }
+    }
+    CHECK(found_shared_state_actor);
+
+    // Every simulation/inspection result during a partial session reports excluded modules & capabilities
+    auto tk = CallMcp87(srv, 3, "world_tick", R"({"dt":0.016,"steps":2})");
+    CHECK(tk.has_envelope && !tk.is_error && tk.json.IsValid());
+    CHECK(!tk.json->GetBoolField(TEXT("project_complete")));
+    CHECK(tk.json->GetBoolField(TEXT("partial_load")));
+    CHECK(ContainsStr87(ReadStrArray87(tk.json, TEXT("excluded_modules")), "RenderExt"));
+    CHECK(ContainsStr87(ReadStrArray87(tk.json, TEXT("missing_capabilities")), "scene_view_extension"));
+
+    // project_preflight on an unrelated complete project MUST NOT be polluted by the active partial session
+    const fs::path clean_uproj = tmp_root / "CleanOther" / "CleanOther.uproject";
+    CHECK(WriteText87(clean_uproj,
+        R"({"FileVersion":3,"EngineAssociation":"5.9","Modules":[{"Name":"Solo","Type":"Runtime"}]})"));
+    CHECK(WriteText87(tmp_root / "CleanOther" / "Source" / "Solo" / "Solo.cpp",
+        "#include \"Modules/ModuleManager.h\"\nIMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, Solo, \"Solo\");\n"));
+    auto pf_clean = CallMcp87(srv, 4, "project_preflight",
+        R"({"uproject_path":")" + Telemetry::EscapeJson(clean_uproj.string()) + R"("})");
+    CHECK(pf_clean.has_envelope && !pf_clean.is_error && pf_clean.json.IsValid());
+    CHECK(pf_clean.json->GetBoolField(TEXT("project_complete")));
+
+    // Prebuilt-only project (no Source/ dir) with selected_modules + allow_partial_modules=false MUST be rejected
+    const fs::path prebuilt_uproj = tmp_root / "PrebuiltOnly" / "PrebuiltOnly.uproject";
+    CHECK(WriteText87(prebuilt_uproj, R"({
+        "FileVersion": 3,
+        "EngineAssociation": "5.9",
+        "Modules": [
+            {"Name": "ModA", "Type": "Runtime"},
+            {"Name": "ModB", "Type": "Runtime"}
+        ]
+    })"));
+    auto prebuilt_rej = CallMcp87(srv, 5, "project_load",
+        R"({"uproject_path":")" + Telemetry::EscapeJson(prebuilt_uproj.string()) +
+        R"(","selected_modules":["ModA"],"allow_partial_modules":false})");
+    CHECK(prebuilt_rej.has_envelope && prebuilt_rej.is_error);
+
+    srv.Shutdown();
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+}
+
+// ============================================================================
+// 7. Build.cs Editor Conditionals, 3-State Preprocessor, Line Continuations,
+//    Raw Strings, Normalized Public Providers, and Orphan Reflected Headers
+// ============================================================================
+OOO_TEST(Issue87_BuildCsEditorConditionalsPreprocessorAndOrphanUhtHeaders) {
+    const fs::path tmp_root = fs::temp_directory_path() / ("ooo_issue87_pp_bcs_" + Uuid7::New().ToString());
+    const fs::path uproj = tmp_root / "AdvancedPreflight.uproject";
+    CHECK(WriteText87(uproj, R"({
+        "FileVersion": 3,
+        "EngineAssociation": "5.9",
+        "Modules": [
+            {"Name": "RenderExt", "Type": "Runtime", "LoadingPhase": "Default"},
+            {"Name": "EditorOnlyTools", "Type": "Editor", "LoadingPhase": "PostEngineInit"},
+            {"Name": "MountBase", "Type": "Runtime", "LoadingPhase": "Default"},
+            {"Name": "GameplayClean", "Type": "Runtime", "LoadingPhase": "Default"},
+            {"Name": "NormProviderProbe", "Type": "Runtime", "LoadingPhase": "Default"},
+            {"Name": "OrphanReflected", "Type": "Runtime", "LoadingPhase": "Default"}
+        ]
+    })"));
+
+    CHECK(WriteText87(tmp_root / "Source" / "RenderExt" / "RenderExt.cpp",
+        "#include \"SceneViewExtension.h\"\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "EditorOnlyTools" / "EditorOnlyTools.Build.cs",
+        "public class EditorOnlyTools : ModuleRules {\n"
+        "  public EditorOnlyTools(ReadOnlyTargetRules Target) : base(Target) {\n"
+        "    PrivateDependencyModuleNames.Add(\"RenderExt\");\n"
+        "  }\n"
+        "}\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "EditorOnlyTools" / "EditorOnlyTools.cpp",
+        "#include \"UnrealEdMissing.h\"\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "MountBase" / "Public" / "BaseHeader.h",
+        "#pragma once\nstruct FMountBaseData { int X = 1; };\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "MountBase" / "Private" / "MountBase.cpp",
+        "#include \"BaseHeader.h\"\n#include \"Modules/ModuleManager.h\"\n"
+        "IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, MountBase, \"MountBase\");\n"));
+
+    // GameplayClean: char literal '"', if (Target.bBuildEditor) referencing RenderExt & EditorOnlyTools,
+    // if (!Target.bBuildEditor) ... else referencing RenderExt, AddUnique("MountBase"),
+    // plus active-platform #if/#else, #if 1/#elif/#else, backslash line continuations, and raw string literals!
+    CHECK(WriteText87(tmp_root / "Source" / "GameplayClean" / "GameplayClean.Build.cs",
+        "public class GameplayClean : ModuleRules {\n"
+        "  public GameplayClean(ReadOnlyTargetRules Target) : base(Target) {\n"
+        "    char q = '\"';\n"
+        "    PublicDependencyModuleNames.AddUnique(\"MountBase\");\n"
+        "    if (Target.bBuildEditor)\n"
+        "    {\n"
+        "        PrivateDependencyModuleNames.Add(\"EditorOnlyTools\");\n"
+        "        PrivateDependencyModuleNames.Add(\"RenderExt\");\n"
+        "    }\n"
+        "    if (!Target.bBuildEditor) {\n"
+        "        PublicDependencyModuleNames.Add(\"Core\");\n"
+        "    } else {\n"
+        "        PrivateDependencyModuleNames.Add(\"RenderExt\");\n"
+        "    }\n"
+        "  }\n"
+        "}\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "GameplayClean" / "GameplayClean.cpp",
+        "#include \"BaseHeader.h\"\n"
+        "#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)\n"
+        "#include \"CoreMinimal.h\"\n"
+        "#else\n"
+        "#include \"OtherPlatformMissing.h\"\n"
+        "#endif\n"
+        "#if 1\n"
+        "#include \"Modules/ModuleManager.h\"\n"
+        "#elif UNKNOWN_FEATURE_MACRO\n"
+        "#include \"DeadElifHeader.h\"\n"
+        "#else\n"
+        "#include \"DeadElseHeader.h\"\n"
+        "#endif\n"
+        "#if WITH_EDITOR || \\\n"
+        "    UE_EDITOR\n"
+        "#include \"LineContinuedEditorHeader.h\"\n"
+        "#endif\n"
+        "static const char* kRaw = R\"(\n"
+        "#include \"FakeInsideRawString.h\"\n"
+        ")\";\n"
+        "IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, GameplayClean, \"GameplayClean\");\n"));
+
+    // NormProviderProbe: includes "./BaseHeader.h" without declaring dep on MountBase -> must detect MountBase!
+    CHECK(WriteText87(tmp_root / "Source" / "NormProviderProbe" / "NormProviderProbe.cpp",
+        "#include \"./BaseHeader.h\"\n"));
+
+    // OrphanReflected: UCLASS header with SceneViewExtension.h NOT included by any .cpp -> caught before UHT/compile!
+    CHECK(WriteText87(tmp_root / "Source" / "OrphanReflected" / "Public" / "OrphanExt.h",
+        "#pragma once\n"
+        "#include \"CoreMinimal.h\"\n"
+        "#include \"SceneViewExtension.h\"\n"
+        "#include \"OrphanExt.generated.h\"\n"
+        "UCLASS()\n"
+        "class UOrphanExt : public UObject {\n"
+        "    GENERATED_BODY()\n"
+        "public:\n"
+        "    UPROPERTY() int32 Value = 0;\n"
+        "    UFUNCTION() void Ping() {}\n"
+        "};\n"));
+    CHECK(WriteText87(tmp_root / "Source" / "OrphanReflected" / "Private" / "OrphanReflected.cpp",
+        "#include \"Modules/ModuleManager.h\"\n"
+        "IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, OrphanReflected, \"OrphanReflected\");\n"));
+
+    McpServer srv;
+    McpServerConfig cfg;
+    cfg.headless = true;
+    cfg.width = 160;
+    cfg.height = 120;
+    cfg.require_initialize = false;
+    CHECK(srv.Initialize(cfg));
+
+    auto pf = CallMcp87(srv, 1, "project_preflight",
+        R"({"uproject_path":")" + Telemetry::EscapeJson(uproj.string()) + R"("})");
+    CHECK(pf.has_envelope && !pf.is_error && pf.json.IsValid());
+    CHECK(!pf.json->GetBoolField(TEXT("compiled")));
+    CHECK(!pf.json->GetBoolField(TEXT("project_complete")));
+
+    // GameplayClean MUST be 100% compatible (zero false blockers from Build.cs conditionals, #elif/#else, continuations, raw strings)
+    auto gc = FindModuleObj87(pf.json, "GameplayClean");
+    CHECK(gc.IsValid());
+    CHECK(gc->GetBoolField(TEXT("compatible")));
+    CHECK_EQ(gc->GetStringField(TEXT("status")).Std(), std::string("compatible"));
+    CHECK(ReadStrArray87(gc, TEXT("transitive_blockers")).empty());
+    CHECK(ContainsStr87(ReadStrArray87(gc, TEXT("project_dependencies")), "MountBase"));
+    CHECK(!ContainsStr87(ReadStrArray87(gc, TEXT("project_dependencies")), "RenderExt"));
+    const TArray<TSharedPtr<FJsonValue>>* gc_uh = nullptr;
+    CHECK(gc->TryGetArrayField(TEXT("unavailable_headers"), gc_uh) && gc_uh && gc_uh->Num() == 0);
+    const TArray<TSharedPtr<FJsonValue>>* gc_gw = nullptr;
+    CHECK(gc->TryGetArrayField(TEXT("guarded_warnings"), gc_gw) && gc_gw && gc_gw->Num() == 4);
+
+    // NormProviderProbe detects public_header_provider="MountBase" for "./BaseHeader.h"
+    auto np = FindModuleObj87(pf.json, "NormProviderProbe");
+    CHECK(np.IsValid());
+    CHECK(!np->GetBoolField(TEXT("compatible")));
+    const TArray<TSharedPtr<FJsonValue>>* np_uh = nullptr;
+    CHECK(np->TryGetArrayField(TEXT("unavailable_headers"), np_uh) && np_uh && np_uh->Num() == 1);
+    if (np_uh && np_uh->Num() == 1) {
+        CHECK_EQ((*np_uh)[0]->AsObject()->GetStringField(TEXT("public_header_provider")).Std(), std::string("MountBase"));
+        CHECK_EQ((*np_uh)[0]->AsObject()->GetStringField(TEXT("capability")).Std(), std::string("missing_module_dependency"));
+    }
+
+    // OrphanReflected catches SceneViewExtension.h in Public/OrphanExt.h line 3 BEFORE compile!
+    auto orph = FindModuleObj87(pf.json, "OrphanReflected");
+    CHECK(orph.IsValid());
+    CHECK(!orph->GetBoolField(TEXT("compatible")));
+    CHECK_EQ(orph->GetStringField(TEXT("status")).Std(), std::string("blocked_direct"));
+    const TArray<TSharedPtr<FJsonValue>>* orph_uh = nullptr;
+    CHECK(orph->TryGetArrayField(TEXT("unavailable_headers"), orph_uh) && orph_uh && orph_uh->Num() == 1);
+    if (orph_uh && orph_uh->Num() == 1) {
+        auto h0 = (*orph_uh)[0]->AsObject();
+        CHECK_EQ(h0->GetStringField(TEXT("header")).Std(), std::string("SceneViewExtension.h"));
+        CHECK_EQ(h0->GetStringField(TEXT("file")).Std(), std::string("Source/OrphanReflected/Public/OrphanExt.h"));
+        CHECK_EQ(static_cast<int>(h0->GetNumberField(TEXT("line"))), 3);
+        CHECK_EQ(h0->GetStringField(TEXT("capability")).Std(), std::string("scene_view_extension"));
+    }
+
+    // Attempting to load OrphanReflected MUST fail at preflight with compiled=false!
+    auto orph_ld = CallMcp87(srv, 2, "project_load",
+        R"({"uproject_path":")" + Telemetry::EscapeJson(uproj.string()) + R"(","selected_modules":["OrphanReflected"]})");
+    CHECK(orph_ld.has_envelope && orph_ld.is_error && orph_ld.json.IsValid());
+    CHECK(!orph_ld.json->GetBoolField(TEXT("compiled")));
 
     srv.Shutdown();
     std::error_code ec;

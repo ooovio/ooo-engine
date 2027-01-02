@@ -2494,7 +2494,10 @@ FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
 }
 
 bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, FrameMetrics& out_metrics) {
-    if (!device_ || !world) return false;
+    if (!device_ || !world) {
+        pending_custom_skinned_inputs_.clear();
+        return false;
+    }
     AttachWorld(world);
     OOO_TRACE_SCOPE("Renderer::RenderWorld", "render");
     double t0 = FPlatformTime::Seconds();
@@ -5678,11 +5681,18 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         auto custom_inputs = std::move(pending_custom_skinned_inputs_);
         pending_custom_skinned_inputs_.clear();
         for (const auto& csi : custom_inputs) {
-            if (csi.vertices.empty() || csi.indices.size() < 3u || !csi.asset_id.IsValid() || !csi.instance_id.IsValid()) {
+            if (csi.vertices.empty() || csi.indices.size() < 3u || (csi.indices.size() % 3u) != 0u ||
+                !csi.asset_id.IsValid() || !csi.instance_id.IsValid()) {
                 continue;
             }
             const uint32_t nv = static_cast<uint32_t>(csi.vertices.size());
             const uint32_t ni = static_cast<uint32_t>(csi.indices.size());
+            bool indices_valid = true;
+            for (uint32_t idx : csi.indices) {
+                if (idx >= nv) { indices_valid = false; break; }
+            }
+            if (!indices_valid) continue;
+
             auto rev_it = custom_skinned_asset_revs_.find(csi.asset_id);
             const bool need_upload = (rev_it == custom_skinned_asset_revs_.end()) ||
                                      (rev_it->second != csi.geometry_revision) ||
@@ -5721,11 +5731,20 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             }
             const uint32_t delta_cnt = static_cast<uint32_t>(frame_delta_pool.size() - delta_off);
 
+            auto bait = cs.skinned_bound_asset.find(csi.instance_id);
+            const bool asset_swapped = (bait != cs.skinned_bound_asset.end() && bait->second != csi.asset_id);
+            if (asset_swapped) {
+                cs.skinned_inst_ready.erase(csi.instance_id);
+                cs.prev_comp_models.erase(csi.instance_id);
+            }
+            cs.skinned_bound_asset[csi.instance_id] = csi.asset_id;
+
             const bool first_seen = (cs.skinned_inst_ready.find(csi.instance_id) == cs.skinned_inst_ready.end());
+            const bool reset_motion = csi.reset_motion_history || first_seen || need_upload || asset_swapped;
             pending_skins.push_back({csi.asset_id, csi.instance_id, nv,
                                      bone_off, prev_bone_off, true, nb,
                                      delta_off, delta_cnt,
-                                     csi.reset_motion_history || first_seen});
+                                     reset_motion});
             cs.skinned_inst_ready.insert(csi.instance_id);
             cs.skinned_last_used_frame[csi.instance_id] = cs.frame_counter;
             skinned_cnt++;
@@ -5760,6 +5779,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             const FVector wcenter = has_pt ? wbox.GetCenter() : csi.world_transform.GetLocation();
             const double wradius = has_pt ? std::max(1.0, wbox.GetExtent().Size()) : 50.0;
 
+            auto pm_it = cs.prev_comp_models.find(csi.instance_id);
+            const GpuMat4 prev_model = (!reset_motion && pm_it != cs.prev_comp_models.end()) ? pm_it->second : model;
+            cs.prev_comp_models[csi.instance_id] = model;
+
             RenderDrawItem item{};
             item.mesh_id = csi.instance_id;
             item.vertex_count = nv;
@@ -5778,7 +5801,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             item.uniforms.material_flags[1] = 0.0f;
             item.uniforms.material_flags[2] = 0.0f;
             item.uniforms.material_flags[3] = csi.use_vertex_color ? 1.0f : 0.0f;
-            item.prev_model = model;
+            item.prev_model = prev_model;
             item.has_prev_model = true;
             item.has_skinned_prev_pos = true;
             item.translucent = csi.translucent;
@@ -6977,6 +7000,10 @@ void Renderer::EvictMesh(const Uuid7& mesh_id) {
     cs.meshlet_publish_state.erase(mesh_id);
     cs.static_revisions.erase(mesh_id);
     cs.rt_blas_built.erase(mesh_id);
+    custom_skinned_asset_revs_.erase(mesh_id);
+    cs.skinned_bound_asset.erase(mesh_id);
+    cs.skinned_inst_ready.erase(mesh_id);
+    cs.prev_comp_models.erase(mesh_id);
 }
 
 uint64_t Renderer::TrimCpuStagingMemory(UWorld* world) {

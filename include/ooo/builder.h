@@ -139,6 +139,7 @@ struct FModuleCompileCommandSpec {
     std::string compiler_path;
     std::string sdk_path;
     std::string api_macro;
+    std::vector<std::string> extra_defines;
     bool standalone_gen_cpp = false;
     std::vector<std::string> include_dirs;
     std::string src_path;

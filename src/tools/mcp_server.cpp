@@ -769,12 +769,16 @@ std::string McpServer::FormatSessionCompletenessFieldsJson() const {
 }
 
 std::string McpServer::InjectSessionCompletenessIntoObjectJson(const std::string& obj_json) const {
+    if (obj_json.find("\"project_complete\":") != std::string::npos) return obj_json;
     const size_t close_pos = obj_json.rfind('}');
     if (close_pos == std::string::npos) return obj_json;
+    size_t prev = close_pos;
+    while (prev > 0 && std::isspace(static_cast<unsigned char>(obj_json[prev - 1]))) --prev;
+    const bool is_empty_obj = (prev > 0 && obj_json[prev - 1] == '{');
     std::string out;
     out.reserve(obj_json.size() + 192u);
     out.append(obj_json, 0, close_pos);
-    out.push_back(',');
+    if (!is_empty_obj) out.push_back(',');
     out.append(FormatSessionCompletenessFieldsJson());
     out.append(obj_json, close_pos, std::string::npos);
     return out;
@@ -1254,6 +1258,11 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
         bool is_err = false;
         std::string img_b64;
         std::string text = DispatchToolCallObject(tool_name, args_obj, is_err, img_b64);
+        if (project_session_state_.has_loaded_project &&
+            (!project_session_state_.project_complete || project_session_state_.partial_load) &&
+            tool_name != "project_preflight" && tool_name != "project_load") {
+            text = InjectSessionCompletenessIntoObjectJson(text);
+        }
         std::ostringstream ss;
         ss << "{\"content\":[{\"type\":\"text\",\"text\":\"" << EscapeJsonStr(text) << "\"}";
         if (!img_b64.empty()) {
@@ -1279,6 +1288,10 @@ std::string McpServer::HandleJsonRpcMessage(const std::string& request_json) {
         bool ok = false;
         std::string text = ReadResourceUri(uri, ok);
         if (!ok) return MakeJsonRpcError(id_raw, -32002, "Unknown resource URI: " + uri);
+        if (project_session_state_.has_loaded_project &&
+            (!project_session_state_.project_complete || project_session_state_.partial_load)) {
+            text = InjectSessionCompletenessIntoObjectJson(text);
+        }
         std::ostringstream ss;
         ss << "{\"contents\":[{\"uri\":\"" << EscapeJsonStr(uri) << "\",\"mimeType\":\"application/json\",\"text\":\""
            << EscapeJsonStr(text) << "\"}]}";
@@ -1352,6 +1365,10 @@ std::string McpServer::ReadResourceUri(const std::string& uri, bool& out_ok) {
            << ",\"raytracing_api\":\"" << EscapeJsonStr(rt_cap.api_name) << "\""
            << ",\"raytracing_acceleration_reason\":\"" << EscapeJsonStr(rt_cap.acceleration_reason) << "\""
            << ",\"has_rt_tlas\":" << (has_tlas ? "true" : "false")
+           << ",\"scene_depth_readback\":" << ((renderer_ && renderer_->SupportsSceneDepthReadback()) ? "true" : "false")
+           << ",\"custom_skinned_geometry\":" << ((renderer_ && renderer_->SupportsCustomSkinnedGeometry()) ? "true" : "false")
+           << ",\"native_view_extensions\":" << ((renderer_ && renderer_->SupportsNativeViewExtensions()) ? "true" : "false")
+           << ",\"registered_view_extensions\":" << (renderer_ ? renderer_->ViewExtensionCount() : 0u)
            << ",\"font_atlas\":\"" << EscapeJsonStr(FVioFontAtlas::GetDefault().LoadedSourceName()) << "\""
            << ",\"width\":" << config_.width << ",\"height\":" << config_.height
            << ",\"features\":[\"3-Cascade CSM\",\"Local Spot Shadows\",\"RectLight\",\"HDR MRT\",\"Deferred Decals\",\"GTAO\",\"VioGI+SDF_SH\",\"Dual-Kawase Bloom\",\"VioTAA\",\"PostProcessVolume\",\"VioMeshlet\",\"SDF Typography\",\"Custom Material PSO\"]}";
@@ -1438,7 +1455,13 @@ std::string McpServer::DispatchToolCall(const std::string& tool_name, const std:
     if (!FJsonSerializer::Deserialize(reader, args) || !args.IsValid()) {
         args = MakeShared<FJsonObject>();
     }
-    return DispatchToolCallObject(tool_name, args, out_is_error, out_image_base64);
+    std::string text = DispatchToolCallObject(tool_name, args, out_is_error, out_image_base64);
+    if (project_session_state_.has_loaded_project &&
+        (!project_session_state_.project_complete || project_session_state_.partial_load) &&
+        tool_name != "project_preflight" && tool_name != "project_load") {
+        text = InjectSessionCompletenessIntoObjectJson(text);
+    }
+    return text;
 }
 
 std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
@@ -2585,6 +2608,33 @@ std::string McpServer::DispatchToolCallObject(const std::string& tool_name,
             }
         } else if (allow_partial_set && allow_partial_val && selected_mods.empty()) {
             return fail("allow_partial_modules=true requires an explicit non-empty selected_modules array");
+        } else if (!selected_mods.empty() && allow_partial_set && !allow_partial_val &&
+                   !sec && fs::is_regular_file(uproj_p, sec)) {
+            FString uproj_txt;
+            TSharedPtr<FJsonObject> uproj_root;
+            if (FFileHelper::LoadFileToString(uproj_txt, uproj_p.string().c_str()) &&
+                FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(uproj_txt), uproj_root) && uproj_root) {
+                const auto& mods = uproj_root->GetArrayField(TEXT("Modules"));
+                std::unordered_set<std::string> sel_set(selected_mods.begin(), selected_mods.end());
+                int rt_count = 0;
+                int matched_rt = 0;
+                for (int32 i = 0; i < mods.Num(); ++i) {
+                    if (!mods[i] || mods[i]->Type != EJson::Object) continue;
+                    auto mo = mods[i]->AsObject();
+                    const std::string mn = mo->GetStringField(TEXT("Name")).Std();
+                    const std::string mt = mo->GetStringField(TEXT("Type")).Std();
+                    const bool is_rt = mt.empty() || mt == "Runtime" || mt == "RuntimeNoCommandlet" ||
+                                       mt == "RuntimeAndProgram" || mt == "ClientOnly" ||
+                                       mt == "ClientOnlyNoCommandlet" || mt == "ServerOnly";
+                    if (!mn.empty() && is_rt) {
+                        ++rt_count;
+                        if (sel_set.count(mn)) ++matched_rt;
+                    }
+                }
+                if (matched_rt < rt_count) {
+                    return fail("Partial module selection rejected because allow_partial_modules is explicitly false");
+                }
+            }
         }
 
         std::string info, err;

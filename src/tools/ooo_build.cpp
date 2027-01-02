@@ -92,6 +92,9 @@ std::string FormatModuleCompileCommand(const FModuleCompileCommandSpec& spec) {
             << " /nologo /c /O2 /std:c++20 /EHsc /MD /W3 /bigobj /utf-8 /Zc:preprocessor"
             << " /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS";
         if (!spec.api_macro.empty()) cmd << " /D" << spec.api_macro;
+        for (const auto& def : spec.extra_defines) {
+            if (!def.empty()) cmd << " /D" << def;
+        }
         if (spec.standalone_gen_cpp) cmd << " /DOOO_STANDALONE_GEN_CPP=1";
         if (spec.emit_show_includes) cmd << " /showIncludes";
         for (const auto& inc : spec.include_dirs) {
@@ -107,6 +110,9 @@ std::string FormatModuleCompileCommand(const FModuleCompileCommandSpec& spec) {
         << " -O2 -std=c++20 -fPIC -Wno-switch -Wno-reorder -Wno-unused-variable -Wno-unused-function -Wno-deprecated-declarations";
     if (!spec.sdk_path.empty()) cmd << " -isysroot " << ShellQuote(spec.sdk_path);
     if (!spec.api_macro.empty()) cmd << " -D" << spec.api_macro;
+    for (const auto& def : spec.extra_defines) {
+        if (!def.empty()) cmd << " -D" << ShellQuote(def);
+    }
     if (spec.standalone_gen_cpp) cmd << " -DOOO_STANDALONE_GEN_CPP=1";
     for (const auto& inc : spec.include_dirs) {
         if (!inc.empty()) cmd << " -I" << ShellQuote(inc);
@@ -154,6 +160,13 @@ std::string FormatModuleLinkCommand(const FModuleLinkCommandSpec& spec) {
     }
     for (const auto& obj : spec.obj_paths) {
         if (!obj.empty()) cmd << " " << ShellQuote(obj);
+    }
+    if (!spec.extra_link_libs.empty()) {
+        if (spec.toolchain == EToolchainKind::ClangMacOS) {
+            cmd << " -Wl,-rpath,@loader_path";
+        } else if (spec.toolchain == EToolchainKind::ClangLinux) {
+            cmd << " -Wl,-rpath," << ShellQuote("$ORIGIN");
+        }
     }
     cmd << " -L" << ShellQuote(spec.engine_lib_dir)
         << " -looo"
@@ -901,6 +914,8 @@ static std::string StripCSharpComments(const std::string& src) {
     std::string out;
     out.reserve(src.size());
     bool in_str = false;
+    bool in_verbatim_str = false;
+    bool in_chr = false;
     bool in_line_comment = false;
     bool in_block_comment = false;
     for (size_t i = 0; i < src.size(); ++i) {
@@ -922,6 +937,17 @@ static std::string StripCSharpComments(const std::string& src) {
             }
             continue;
         }
+        if (in_verbatim_str) {
+            out.push_back(c);
+            if (c == '"') {
+                if (next == '"') {
+                    out.push_back(src[++i]);
+                } else {
+                    in_verbatim_str = false;
+                }
+            }
+            continue;
+        }
         if (in_str) {
             out.push_back(c);
             if (c == '\\' && i + 1 < src.size()) {
@@ -931,8 +957,24 @@ static std::string StripCSharpComments(const std::string& src) {
             }
             continue;
         }
-        if (c == '"') {
+        if (in_chr) {
+            out.push_back(c);
+            if (c == '\\' && i + 1 < src.size()) {
+                out.push_back(src[++i]);
+            } else if (c == '\'') {
+                in_chr = false;
+            }
+            continue;
+        }
+        if (c == '@' && next == '"') {
+            in_verbatim_str = true;
+            out.push_back(c);
+            out.push_back(src[++i]);
+        } else if (c == '"') {
             in_str = true;
+            out.push_back(c);
+        } else if (c == '\'') {
+            in_chr = true;
             out.push_back(c);
         } else if (c == '/' && next == '/') {
             in_line_comment = true;
@@ -942,6 +984,250 @@ static std::string StripCSharpComments(const std::string& src) {
             ++i;
         } else {
             out.push_back(c);
+        }
+    }
+    return out;
+}
+
+static std::string StripOuterParens(std::string s);
+
+enum class EBuildCsCondKind { Other, EditorOnlyTrue, EditorOnlyFalse };
+
+static EBuildCsCondKind ClassifyBuildCsCondition(const std::string& raw_cond) {
+    std::string cond = StripOuterParens(raw_cond);
+    if (cond.empty()) return EBuildCsCondKind::Other;
+
+    // Split top-level ||
+    std::vector<std::string> or_parts;
+    {
+        int depth = 0;
+        size_t start = 0;
+        for (size_t i = 0; i + 1 < cond.size(); ++i) {
+            if (cond[i] == '(') ++depth;
+            else if (cond[i] == ')') --depth;
+            else if (depth == 0 && cond[i] == '|' && cond[i + 1] == '|') {
+                or_parts.push_back(cond.substr(start, i - start));
+                ++i;
+                start = i + 1;
+            }
+        }
+        or_parts.push_back(cond.substr(start));
+    }
+
+    auto classifySingleTerm = [](std::string t) -> EBuildCsCondKind {
+        t = StripOuterParens(std::move(t));
+        bool neg = false;
+        while (!t.empty() && t[0] == '!') {
+            neg = !neg;
+            t = StripOuterParens(t.substr(1));
+        }
+        auto flip = [&](EBuildCsCondKind k) -> EBuildCsCondKind {
+            if (!neg) return k;
+            if (k == EBuildCsCondKind::EditorOnlyTrue) return EBuildCsCondKind::EditorOnlyFalse;
+            if (k == EBuildCsCondKind::EditorOnlyFalse) return EBuildCsCondKind::EditorOnlyTrue;
+            return EBuildCsCondKind::Other;
+        };
+        // Strip internal whitespace for simple comparisons
+        std::string compact;
+        compact.reserve(t.size());
+        for (char c : t) {
+            if (!std::isspace(static_cast<unsigned char>(c))) compact.push_back(c);
+        }
+        if (compact == "Target.bBuildEditor" ||
+            compact == "Target.bBuildEditor==true" ||
+            compact == "true==Target.bBuildEditor" ||
+            compact == "Target.bBuildEditor!=false" ||
+            compact == "false!=Target.bBuildEditor" ||
+            compact == "Target.Type==TargetType.Editor" ||
+            compact == "TargetType.Editor==Target.Type" ||
+            compact == "Target.Type==TargetRules.TargetType.Editor") {
+            return flip(EBuildCsCondKind::EditorOnlyTrue);
+        }
+        if (compact == "Target.bBuildEditor==false" ||
+            compact == "false==Target.bBuildEditor" ||
+            compact == "Target.bBuildEditor!=true" ||
+            compact == "true!=Target.bBuildEditor" ||
+            compact == "Target.Type!=TargetType.Editor" ||
+            compact == "TargetType.Editor!=Target.Type" ||
+            compact == "Target.Type!=TargetRules.TargetType.Editor") {
+            return flip(EBuildCsCondKind::EditorOnlyFalse);
+        }
+        return EBuildCsCondKind::Other;
+    };
+
+    auto classifyConj = [&](const std::string& conj) -> EBuildCsCondKind {
+        std::vector<std::string> and_parts;
+        int depth = 0;
+        size_t start = 0;
+        for (size_t i = 0; i + 1 < conj.size(); ++i) {
+            if (conj[i] == '(') ++depth;
+            else if (conj[i] == ')') --depth;
+            else if (depth == 0 && conj[i] == '&' && conj[i + 1] == '&') {
+                and_parts.push_back(conj.substr(start, i - start));
+                ++i;
+                start = i + 1;
+            }
+        }
+        and_parts.push_back(conj.substr(start));
+        bool all_false = true;
+        for (const auto& p : and_parts) {
+            EBuildCsCondKind k = classifySingleTerm(p);
+            if (k == EBuildCsCondKind::EditorOnlyTrue) return EBuildCsCondKind::EditorOnlyTrue;
+            if (k != EBuildCsCondKind::EditorOnlyFalse) all_false = false;
+        }
+        return all_false ? EBuildCsCondKind::EditorOnlyFalse : EBuildCsCondKind::Other;
+    };
+
+    bool all_ed_true = true;
+    for (const auto& op : or_parts) {
+        EBuildCsCondKind k = classifyConj(op);
+        if (k == EBuildCsCondKind::EditorOnlyFalse) return EBuildCsCondKind::EditorOnlyFalse;
+        if (k != EBuildCsCondKind::EditorOnlyTrue) all_ed_true = false;
+    }
+    return all_ed_true ? EBuildCsCondKind::EditorOnlyTrue : EBuildCsCondKind::Other;
+}
+
+static std::string StripEditorOnlyBuildCsBlocks(const std::string& cleaned) {
+    // Skip C# literal helper
+    auto advanceLiteral = [&](size_t i) -> size_t {
+        if (i + 1 < cleaned.size() && cleaned[i] == '@' && cleaned[i + 1] == '"') {
+            i += 2;
+            while (i < cleaned.size()) {
+                if (cleaned[i] == '"') {
+                    if (i + 1 < cleaned.size() && cleaned[i + 1] == '"') { i += 2; continue; }
+                    return i;
+                }
+                ++i;
+            }
+            return cleaned.size() - 1;
+        }
+        if (cleaned[i] == '"' || cleaned[i] == '\'') {
+            char q = cleaned[i++];
+            while (i < cleaned.size()) {
+                if (cleaned[i] == '\\' && i + 1 < cleaned.size()) { i += 2; continue; }
+                if (cleaned[i] == q) return i;
+                ++i;
+            }
+            return cleaned.size() - 1;
+        }
+        return i;
+    };
+
+    auto scanBalanced = [&](size_t start, char open_c, char close_c) -> size_t {
+        int depth = 0;
+        for (size_t i = start; i < cleaned.size(); ++i) {
+            if ((cleaned[i] == '@' && i + 1 < cleaned.size() && cleaned[i + 1] == '"') ||
+                cleaned[i] == '"' || cleaned[i] == '\'') {
+                i = advanceLiteral(i);
+                continue;
+            }
+            if (cleaned[i] == open_c) ++depth;
+            else if (cleaned[i] == close_c) {
+                --depth;
+                if (depth == 0) return i;
+            }
+        }
+        return std::string::npos;
+    };
+
+    auto isWordChar = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+
+    std::function<size_t(size_t)> scanStatementEnd = [&](size_t start) -> size_t {
+        while (start < cleaned.size() && std::isspace(static_cast<unsigned char>(cleaned[start]))) ++start;
+        if (start >= cleaned.size()) return std::string::npos;
+        if (cleaned[start] == '{') {
+            size_t cb = scanBalanced(start, '{', '}');
+            return (cb == std::string::npos) ? std::string::npos : (cb + 1);
+        }
+        if (cleaned.compare(start, 2, "if") == 0 &&
+            (start + 2 >= cleaned.size() || !isWordChar(cleaned[start + 2]))) {
+            size_t p = start + 2;
+            while (p < cleaned.size() && std::isspace(static_cast<unsigned char>(cleaned[p]))) ++p;
+            if (p < cleaned.size() && cleaned[p] == '(') {
+                size_t cp = scanBalanced(p, '(', ')');
+                if (cp != std::string::npos) {
+                    size_t end_if = scanStatementEnd(cp + 1);
+                    if (end_if == std::string::npos) return std::string::npos;
+                    size_t ep = end_if;
+                    while (ep < cleaned.size() && std::isspace(static_cast<unsigned char>(cleaned[ep]))) ++ep;
+                    if (cleaned.compare(ep, 4, "else") == 0 &&
+                        (ep + 4 >= cleaned.size() || !isWordChar(cleaned[ep + 4]))) {
+                        size_t end_else = scanStatementEnd(ep + 4);
+                        return (end_else == std::string::npos) ? end_if : end_else;
+                    }
+                    return end_if;
+                }
+            }
+        }
+        int pdepth = 0;
+        for (size_t i = start; i < cleaned.size(); ++i) {
+            if ((cleaned[i] == '@' && i + 1 < cleaned.size() && cleaned[i + 1] == '"') ||
+                cleaned[i] == '"' || cleaned[i] == '\'') {
+                i = advanceLiteral(i);
+                continue;
+            }
+            if (cleaned[i] == '(') ++pdepth;
+            else if (cleaned[i] == ')') --pdepth;
+            else if (cleaned[i] == ';' && pdepth <= 0) return i + 1;
+        }
+        return std::string::npos;
+    };
+
+    std::string out = cleaned;
+    auto blankSpan = [&](size_t a, size_t b) {
+        for (size_t k = a; k < b && k < out.size(); ++k) {
+            if (out[k] != '\n') out[k] = ' ';
+        }
+    };
+
+    for (size_t i = 0; i < cleaned.size(); ++i) {
+        if ((cleaned[i] == '@' && i + 1 < cleaned.size() && cleaned[i + 1] == '"') ||
+            cleaned[i] == '"' || cleaned[i] == '\'') {
+            i = advanceLiteral(i);
+            continue;
+        }
+        if (cleaned.compare(i, 2, "if") == 0 &&
+            (i == 0 || !isWordChar(cleaned[i - 1])) &&
+            (i + 2 >= cleaned.size() || !isWordChar(cleaned[i + 2]))) {
+            size_t p = i + 2;
+            while (p < cleaned.size() && std::isspace(static_cast<unsigned char>(cleaned[p]))) ++p;
+            if (p >= cleaned.size() || cleaned[p] != '(') continue;
+            size_t cp = scanBalanced(p, '(', ')');
+            if (cp == std::string::npos) continue;
+            const std::string cond = cleaned.substr(p + 1, cp - p - 1);
+            const EBuildCsCondKind ck = ClassifyBuildCsCondition(cond);
+            if (ck == EBuildCsCondKind::Other) continue;
+
+            size_t body_end = scanStatementEnd(cp + 1);
+            if (body_end == std::string::npos) continue;
+
+            // Check optional trailing `else`
+            size_t ep = body_end;
+            while (ep < cleaned.size() && std::isspace(static_cast<unsigned char>(cleaned[ep]))) ++ep;
+            bool has_else = (cleaned.compare(ep, 4, "else") == 0 &&
+                             (ep + 4 >= cleaned.size() || !isWordChar(cleaned[ep + 4])));
+
+            if (ck == EBuildCsCondKind::EditorOnlyTrue) {
+                // Drop `if (Target.bBuildEditor) <body...>` and drop the `else` keyword if present (keeping runtime else body)
+                blankSpan(i, body_end);
+                if (has_else) {
+                    blankSpan(ep, ep + 4);
+                    i = ep + 3;
+                } else {
+                    i = body_end - 1;
+                }
+            } else if (ck == EBuildCsCondKind::EditorOnlyFalse) {
+                // Keep runtime `if` body, drop `else <editor_body...>` if present
+                blankSpan(i, cp + 1);
+                if (has_else) {
+                    size_t else_end = scanStatementEnd(ep + 4);
+                    if (else_end != std::string::npos) {
+                        blankSpan(ep, else_end);
+                    }
+                }
+            }
         }
     }
     return out;
@@ -965,26 +1251,49 @@ static void ExtractCSharpListStrings(const std::string& text,
         }
         ++after;
         while (after < text.size() && std::isspace(static_cast<unsigned char>(text[after]))) ++after;
-        const bool is_add_range = (text.compare(after, 8, "AddRange") == 0);
-        const bool is_add = !is_add_range && (text.compare(after, 3, "Add") == 0);
-        if (!is_add_range && !is_add) {
-            pos = after;
+        size_t method_end = after;
+        while (method_end < text.size() && (std::isalnum(static_cast<unsigned char>(text[method_end])) || text[method_end] == '_')) {
+            ++method_end;
+        }
+        const std::string method = text.substr(after, method_end - after);
+        if (method != "Add" && method != "AddRange" && method != "AddUnique") {
+            pos = method_end;
             continue;
         }
-        size_t open_paren = text.find('(', after);
-        if (open_paren == std::string::npos) break;
-        // Scan balanced parentheses respecting string literals
+        size_t open_paren = method_end;
+        while (open_paren < text.size() && std::isspace(static_cast<unsigned char>(text[open_paren]))) ++open_paren;
+        if (open_paren >= text.size() || text[open_paren] != '(') {
+            pos = open_paren;
+            continue;
+        }
+        // Scan balanced parentheses respecting string and char literals
         int depth = 0;
         bool in_s = false;
+        bool in_vs = false;
+        bool in_c = false;
         size_t close_paren = std::string::npos;
         for (size_t i = open_paren; i < text.size(); ++i) {
             char c = text[i];
+            if (in_vs) {
+                if (c == '"') {
+                    if (i + 1 < text.size() && text[i + 1] == '"') { ++i; continue; }
+                    in_vs = false;
+                }
+                continue;
+            }
             if (in_s) {
                 if (c == '\\' && i + 1 < text.size()) { ++i; continue; }
                 if (c == '"') in_s = false;
                 continue;
             }
+            if (in_c) {
+                if (c == '\\' && i + 1 < text.size()) { ++i; continue; }
+                if (c == '\'') in_c = false;
+                continue;
+            }
+            if (c == '@' && i + 1 < text.size() && text[i + 1] == '"') { in_vs = true; ++i; continue; }
             if (c == '"') { in_s = true; continue; }
+            if (c == '\'') { in_c = true; continue; }
             if (c == '(') ++depth;
             else if (c == ')') {
                 --depth;
@@ -993,9 +1302,29 @@ static void ExtractCSharpListStrings(const std::string& text,
         }
         if (close_paren == std::string::npos) break;
 
-        // Extract every quoted string inside the Add(...) / AddRange(...) call
+        // Extract every quoted string inside the Add(...) / AddRange(...) / AddUnique(...) call
         for (size_t i = open_paren + 1; i < close_paren; ++i) {
-            if (text[i] == '"') {
+            if (text[i] == '\'') {
+                ++i;
+                while (i < close_paren && text[i] != '\'') {
+                    if (text[i] == '\\' && i + 1 < close_paren) ++i;
+                    ++i;
+                }
+                continue;
+            }
+            if (text[i] == '@' && i + 1 < close_paren && text[i + 1] == '"') {
+                i += 2;
+                std::string val;
+                while (i < close_paren) {
+                    if (text[i] == '"') {
+                        if (i + 1 < close_paren && text[i + 1] == '"') { val.push_back('"'); i += 2; continue; }
+                        break;
+                    }
+                    val.push_back(text[i++]);
+                }
+                val = TrimCopy(val);
+                if (!val.empty()) out_names.insert(std::move(val));
+            } else if (text[i] == '"') {
                 ++i;
                 std::string val;
                 while (i < close_paren && text[i] != '"') {
@@ -1036,7 +1365,7 @@ static FModuleBuildCsDeps ParseModuleBuildCsDependencies(const fs::path& mod_src
     if (!f) return out;
     std::ostringstream ss;
     ss << f.rdbuf();
-    const std::string cleaned = StripCSharpComments(ss.str());
+    const std::string cleaned = StripEditorOnlyBuildCsBlocks(StripCSharpComments(ss.str()));
 
     std::unordered_set<std::string> pub_set, priv_set, link_set;
     ExtractCSharpListStrings(cleaned, "PublicDependencyModuleNames", pub_set);
@@ -1067,13 +1396,11 @@ static FModuleBuildCsDeps ParseModuleBuildCsDependencies(const fs::path& mod_src
     return out;
 }
 
-static std::vector<std::string> ResolveModulePublicDepIncludeDirs(
+static std::vector<std::string> ResolveModuleTransitiveProjectDeps(
     const std::string& mod_name,
-    const fs::path& proj_dir,
     const std::unordered_set<std::string>& declared_project_mods,
     const std::unordered_map<std::string, FModuleBuildCsDeps>& deps_by_mod) {
-    // Direct public + private project dependencies expose their Public/ dirs,
-    // and their PublicDependencyModuleNames expose their Public/ dirs transitively.
+    // Direct public + private project dependencies, plus their transitive public dependencies.
     std::unordered_set<std::string> visited;
     std::vector<std::string> queue;
     auto dit = deps_by_mod.find(mod_name);
@@ -1095,15 +1422,41 @@ static std::vector<std::string> ResolveModulePublicDepIncludeDirs(
         }
     }
     std::sort(queue.begin(), queue.end());
+    return queue;
+}
+
+static std::vector<std::string> ResolveModulePublicDepIncludeDirs(
+    const std::string& mod_name,
+    const fs::path& proj_dir,
+    const std::unordered_set<std::string>& declared_project_mods,
+    const std::unordered_map<std::string, FModuleBuildCsDeps>& deps_by_mod) {
+    const std::vector<std::string> dep_mods =
+        ResolveModuleTransitiveProjectDeps(mod_name, declared_project_mods, deps_by_mod);
     std::error_code ec;
     std::vector<std::string> out;
-    for (const auto& dep_mod : queue) {
+    for (const auto& dep_mod : dep_mods) {
         fs::path pub_dir = proj_dir / "Source" / dep_mod / "Public";
         if (fs::is_directory(pub_dir, ec)) {
             out.push_back(pub_dir.string());
         }
     }
     return out;
+}
+
+static std::vector<std::string> ResolveModuleDepApiDefines(
+    const std::string& mod_name,
+    const std::unordered_set<std::string>& declared_project_mods,
+    const std::unordered_map<std::string, FModuleBuildCsDeps>& deps_by_mod,
+    EToolchainKind toolchain) {
+    const std::vector<std::string> dep_mods =
+        ResolveModuleTransitiveProjectDeps(mod_name, declared_project_mods, deps_by_mod);
+    const bool is_win = (toolchain == EToolchainKind::MsvcWindows || toolchain == EToolchainKind::ClangClWindows);
+    std::vector<std::string> defines;
+    defines.reserve(dep_mods.size());
+    for (const auto& dep_mod : dep_mods) {
+        defines.push_back(UpperStr(dep_mod) + (is_win ? "_API=__declspec(dllimport)" : "_API="));
+    }
+    return defines;
 }
 
 static std::vector<std::string> OrderProjectModulesTopologically(
@@ -1210,12 +1563,14 @@ static std::string ComputeToolchainFlagsHash(const FResolvedBuildToolchain& tc,
                                              const fs::path& proj_dir,
                                              const fs::path& mod_src,
                                              const std::vector<std::string>& dep_public_dirs = {},
-                                             const std::vector<std::string>& dep_link_libs = {}) {
+                                             const std::vector<std::string>& dep_link_libs = {},
+                                             const std::vector<std::string>& dep_api_defines = {}) {
     FModuleCompileCommandSpec cspec;
     cspec.toolchain = tc.kind;
     cspec.compiler_path = tc.cxx;
     cspec.sdk_path = tc.sdk;
     cspec.api_macro = UpperStr(mod_name) + "_API=DLLEXPORT";
+    cspec.extra_defines = dep_api_defines;
     cspec.include_dirs = CollectModuleIncludeDirs(engine_dir, proj_dir, mod_src, "<GEN_DIR>", dep_public_dirs);
     cspec.src_path = "<SRC>";
     cspec.obj_path = "<OBJ>";
@@ -1399,6 +1754,19 @@ static bool IsKnownInactiveRuntimeMacro(const std::string& sym) {
     return kInactiveMacros.count(sym) > 0;
 }
 
+static bool IsKnownActiveRuntimeMacro(const std::string& sym) {
+    static const std::unordered_set<std::string> kActiveMacros = {
+#if defined(__APPLE__)
+        "__APPLE__", "PLATFORM_MAC", "__MACH__"
+#elif defined(_WIN32)
+        "_WIN32", "_WIN64", "PLATFORM_WINDOWS"
+#else
+        "__linux__", "PLATFORM_LINUX"
+#endif
+    };
+    return kActiveMacros.count(sym) > 0;
+}
+
 static std::string StripOuterParens(std::string s) {
     s = TrimCopy(s);
     while (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
@@ -1417,23 +1785,36 @@ static std::string StripOuterParens(std::string s) {
     return s;
 }
 
-struct FPpGuardEval {
-    bool is_inactive = false;
-    bool invert_on_else = false;
+enum class EPpTruth { Unknown, KnownTrue, KnownFalse };
+
+struct FPpEval {
+    EPpTruth truth = EPpTruth::Unknown;
     std::string guard_label;
 };
 
-static FPpGuardEval EvaluateSinglePpTerm(std::string term) {
+static EPpTruth InvertPpTruth(EPpTruth t) {
+    if (t == EPpTruth::KnownTrue) return EPpTruth::KnownFalse;
+    if (t == EPpTruth::KnownFalse) return EPpTruth::KnownTrue;
+    return EPpTruth::Unknown;
+}
+
+static FPpEval EvaluateSinglePpTerm(std::string term) {
     term = StripOuterParens(std::move(term));
     if (term.empty()) return {};
-    if (term == "0" || term == "false") return {true, true, "0"};
-    if (term == "1" || term == "true") return {false, true, "1"};
 
     bool negated = false;
     while (!term.empty() && term[0] == '!') {
         negated = !negated;
         term = StripOuterParens(term.substr(1));
     }
+    auto applyNeg = [&](EPpTruth t, std::string lbl) -> FPpEval {
+        EPpTruth out_t = negated ? InvertPpTruth(t) : t;
+        if (out_t == EPpTruth::Unknown) return {};
+        return {out_t, std::move(lbl)};
+    };
+
+    if (term == "0" || term == "false") return applyNeg(EPpTruth::KnownFalse, "0");
+    if (term == "1" || term == "true") return applyNeg(EPpTruth::KnownTrue, "1");
 
     auto extractDefinedSym = [](const std::string& t) -> std::string {
         if (t.rfind("defined", 0) != 0) return {};
@@ -1450,43 +1831,76 @@ static FPpGuardEval EvaluateSinglePpTerm(std::string term) {
 
     std::string sym = extractDefinedSym(term);
     if (!sym.empty()) {
-        if (IsKnownInactiveRuntimeMacro(sym)) {
-            return {!negated, true, sym};
-        }
+        if (IsKnownInactiveRuntimeMacro(sym)) return applyNeg(EPpTruth::KnownFalse, sym);
+        if (IsKnownActiveRuntimeMacro(sym)) return applyNeg(EPpTruth::KnownTrue, sym);
         return {};
     }
 
-    // Handle simple "SYM == 0" / "SYM == 1" / "SYM != 0"
-    auto checkCmp = [&](const std::string& op, bool eq) -> FPpGuardEval {
+    // Handle simple "SYM == 0" / "SYM == 1" / "SYM != 0" (both operand orders)
+    auto checkCmp = [&](const std::string& op, bool eq) -> FPpEval {
         size_t opos = term.find(op);
         if (opos == std::string::npos) return {};
         std::string lhs = StripOuterParens(term.substr(0, opos));
         std::string rhs = StripOuterParens(term.substr(opos + op.size()));
-        if (IsKnownInactiveRuntimeMacro(lhs)) {
-            if ((eq && rhs == "1") || (!eq && rhs == "0")) return {!negated, true, lhs};
-            if ((eq && rhs == "0") || (!eq && rhs == "1")) return {negated, true, lhs};
-        }
+        auto evalSide = [&](const std::string& ident, const std::string& num) -> FPpEval {
+            if (num != "0" && num != "1") return {};
+            const bool cmp_one = (num == "1");
+            if (IsKnownInactiveRuntimeMacro(ident)) {
+                // ident evaluates to 0
+                const bool is_true = eq ? !cmp_one : cmp_one;
+                return applyNeg(is_true ? EPpTruth::KnownTrue : EPpTruth::KnownFalse, ident);
+            }
+            if (IsKnownActiveRuntimeMacro(ident)) {
+                // ident evaluates to 1
+                const bool is_true = eq ? cmp_one : !cmp_one;
+                return applyNeg(is_true ? EPpTruth::KnownTrue : EPpTruth::KnownFalse, ident);
+            }
+            return {};
+        };
+        if (auto r = evalSide(lhs, rhs); r.truth != EPpTruth::Unknown) return r;
+        if (auto r = evalSide(rhs, lhs); r.truth != EPpTruth::Unknown) return r;
         return {};
     };
-    if (auto r = checkCmp("==", true); !r.guard_label.empty()) return r;
-    if (auto r = checkCmp("!=", false); !r.guard_label.empty()) return r;
+    if (auto r = checkCmp("==", true); r.truth != EPpTruth::Unknown) return r;
+    if (auto r = checkCmp("!=", false); r.truth != EPpTruth::Unknown) return r;
 
-    // Bare identifier: #if WITH_EDITOR or #if !WITH_EDITOR
+    // Bare identifier: #if WITH_EDITOR / #if PLATFORM_MAC
     bool is_ident = !term.empty();
     for (char c : term) {
         if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) { is_ident = false; break; }
     }
-    if (is_ident && IsKnownInactiveRuntimeMacro(term)) {
-        return {!negated, true, term};
+    if (is_ident) {
+        if (IsKnownInactiveRuntimeMacro(term)) return applyNeg(EPpTruth::KnownFalse, term);
+        if (IsKnownActiveRuntimeMacro(term)) return applyNeg(EPpTruth::KnownTrue, term);
     }
     return {};
 }
 
-static FPpGuardEval EvaluatePpExpr(const std::string& raw_expr) {
+static FPpEval EvaluatePpExpr(const std::string& raw_expr) {
     std::string expr = StripOuterParens(raw_expr);
     if (expr.empty()) return {};
 
-    // Split top-level || first: only inactive if ALL || branches are inactive
+    // Handle top-level unary negation wrapping a parenthesized compound expression: !(A || B)
+    if (expr[0] == '!') {
+        std::string inner = TrimCopy(expr.substr(1));
+        if (inner.size() >= 2 && inner.front() == '(' && inner.back() == ')') {
+            int depth = 0;
+            bool wraps_all = true;
+            for (size_t i = 0; i < inner.size(); ++i) {
+                if (inner[i] == '(') ++depth;
+                else if (inner[i] == ')') {
+                    --depth;
+                    if (depth == 0 && i + 1 < inner.size()) { wraps_all = false; break; }
+                }
+            }
+            if (wraps_all) {
+                FPpEval sub = EvaluatePpExpr(inner);
+                return {InvertPpTruth(sub.truth), sub.guard_label};
+            }
+        }
+    }
+
+    // Split top-level ||
     std::vector<std::string> or_parts;
     {
         int depth = 0;
@@ -1503,7 +1917,7 @@ static FPpGuardEval EvaluatePpExpr(const std::string& raw_expr) {
         or_parts.push_back(expr.substr(start));
     }
 
-    auto evalConjunction = [](const std::string& conj) -> FPpGuardEval {
+    auto evalConjunction = [&](const std::string& conj) -> FPpEval {
         std::vector<std::string> and_parts;
         int depth = 0;
         size_t start = 0;
@@ -1517,24 +1931,47 @@ static FPpGuardEval EvaluatePpExpr(const std::string& raw_expr) {
             }
         }
         and_parts.push_back(conj.substr(start));
-        if (and_parts.size() == 1u) return EvaluateSinglePpTerm(and_parts[0]);
+        if (and_parts.size() == 1u) {
+            std::string trimmed = StripOuterParens(and_parts[0]);
+            if (trimmed != expr && (trimmed.find("||") != std::string::npos || trimmed.find("&&") != std::string::npos)) {
+                return EvaluatePpExpr(trimmed);
+            }
+            return EvaluateSinglePpTerm(trimmed);
+        }
+        bool all_true = true;
+        std::string first_true_lbl;
         for (const auto& part : and_parts) {
-            FPpGuardEval ev = EvaluateSinglePpTerm(part);
-            if (ev.is_inactive) {
-                return {true, false, ev.guard_label};
+            std::string trimmed = StripOuterParens(part);
+            FPpEval ev = (trimmed.find("||") != std::string::npos || trimmed.find("&&") != std::string::npos)
+                ? EvaluatePpExpr(trimmed)
+                : EvaluateSinglePpTerm(trimmed);
+            if (ev.truth == EPpTruth::KnownFalse) {
+                return {EPpTruth::KnownFalse, ev.guard_label};
+            }
+            if (ev.truth == EPpTruth::KnownTrue) {
+                if (first_true_lbl.empty()) first_true_lbl = ev.guard_label;
+            } else {
+                all_true = false;
             }
         }
-        return {};
+        return all_true ? FPpEval{EPpTruth::KnownTrue, first_true_lbl} : FPpEval{};
     };
 
     if (or_parts.size() == 1u) return evalConjunction(or_parts[0]);
-    std::string first_guard;
+    bool all_false = true;
+    std::string first_false_lbl;
     for (const auto& op : or_parts) {
-        FPpGuardEval ev = evalConjunction(op);
-        if (!ev.is_inactive) return {};
-        if (first_guard.empty()) first_guard = ev.guard_label;
+        FPpEval ev = evalConjunction(op);
+        if (ev.truth == EPpTruth::KnownTrue) {
+            return {EPpTruth::KnownTrue, ev.guard_label};
+        }
+        if (ev.truth == EPpTruth::KnownFalse) {
+            if (first_false_lbl.empty()) first_false_lbl = ev.guard_label;
+        } else {
+            all_false = false;
+        }
     }
-    return {true, false, first_guard};
+    return all_false ? FPpEval{EPpTruth::KnownFalse, first_false_lbl} : FPpEval{};
 }
 
 static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& file_path) {
@@ -1542,21 +1979,57 @@ static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& fil
     std::ifstream f(file_path, std::ios::binary);
     if (!f) return out;
 
+    // Splice backslash line continuations into logical lines while preserving exact 1-based physical line numbers
+    std::vector<std::pair<int, std::string>> logical_lines;
+    {
+        std::string phys;
+        int phys_no = 0;
+        while (std::getline(f, phys)) {
+            ++phys_no;
+            if (!phys.empty() && phys.back() == '\r') phys.pop_back();
+            int start_no = phys_no;
+            std::string combined = phys;
+            while (!combined.empty() && combined.back() == '\\') {
+                combined.pop_back();
+                std::string next_phys;
+                if (!std::getline(f, next_phys)) break;
+                ++phys_no;
+                if (!next_phys.empty() && next_phys.back() == '\r') next_phys.pop_back();
+                combined += next_phys;
+            }
+            logical_lines.emplace_back(start_no, std::move(combined));
+        }
+    }
+
     struct PpFrame {
-        bool is_inactive = false;
-        bool invert_on_else = false;
+        bool any_known_true_taken = false;
+        bool cur_inactive = false;
         std::string guard_label;
     };
     std::vector<PpFrame> pp_stack;
 
     bool in_block_comment = false;
-    std::string raw_line;
-    int line_no = 0;
-    while (std::getline(f, raw_line)) {
-        ++line_no;
-        if (!raw_line.empty() && raw_line.back() == '\r') raw_line.pop_back();
+    bool in_raw_str = false;
+    std::string raw_delim;
 
-        // Strip comments on this line while preserving string literals and angle-bracket includes
+    auto isRawPrefixStart = [](const std::string& line, size_t r_pos) -> bool {
+        if (r_pos == 0) return true;
+        char prev = line[r_pos - 1];
+        if (!(std::isalnum(static_cast<unsigned char>(prev)) || prev == '_')) return true;
+        // Valid encoding prefixes before R": L, u, U, u8
+        if ((prev == 'L' || prev == 'u' || prev == 'U') &&
+            (r_pos == 1 || !(std::isalnum(static_cast<unsigned char>(line[r_pos - 2])) || line[r_pos - 2] == '_'))) {
+            return true;
+        }
+        if (prev == '8' && r_pos >= 2 && line[r_pos - 2] == 'u' &&
+            (r_pos == 2 || !(std::isalnum(static_cast<unsigned char>(line[r_pos - 3])) || line[r_pos - 3] == '_'))) {
+            return true;
+        }
+        return false;
+    };
+
+    for (const auto& [line_no, raw_line] : logical_lines) {
+        // Strip comments & multi-line C++11 raw string literals while preserving directive string/angle tokens
         std::string clean;
         clean.reserve(raw_line.size());
         bool in_str = false;
@@ -1568,6 +2041,17 @@ static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& fil
                 if (c == '*' && next == '/') {
                     in_block_comment = false;
                     ++i;
+                    clean.push_back(' ');
+                }
+                continue;
+            }
+            if (in_raw_str) {
+                if (c == ')' && i + 1 + raw_delim.size() < raw_line.size() &&
+                    raw_line.compare(i + 1, raw_delim.size(), raw_delim) == 0 &&
+                    raw_line[i + 1 + raw_delim.size()] == '"') {
+                    in_raw_str = false;
+                    i += 1 + raw_delim.size();
+                    raw_delim.clear();
                     clean.push_back(' ');
                 }
                 continue;
@@ -1597,6 +2081,25 @@ static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& fil
                 clean.push_back(' ');
                 continue;
             }
+            if (c == 'R' && next == '"' && isRawPrefixStart(raw_line, i)) {
+                size_t open_p = std::string::npos;
+                bool valid_delim = true;
+                for (size_t k = i + 2; k < raw_line.size() && k <= i + 18; ++k) {
+                    char dc = raw_line[k];
+                    if (dc == '(') { open_p = k; break; }
+                    if (dc == ')' || dc == '\\' || std::isspace(static_cast<unsigned char>(dc))) {
+                        valid_delim = false;
+                        break;
+                    }
+                }
+                if (valid_delim && open_p != std::string::npos) {
+                    raw_delim = raw_line.substr(i + 2, open_p - (i + 2));
+                    in_raw_str = true;
+                    i = open_p;
+                    clean.push_back(' ');
+                    continue;
+                }
+            }
             if (c == '"') in_str = true;
             else if (c == '\'') in_chr = true;
             clean.push_back(c);
@@ -1613,14 +2116,22 @@ static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& fil
         const std::string rest = TrimCopy(trimmed.substr(pos));
 
         if (directive == "if") {
-            FPpGuardEval ev = EvaluatePpExpr(rest);
-            pp_stack.push_back({ev.is_inactive, ev.invert_on_else, ev.guard_label});
+            FPpEval ev = EvaluatePpExpr(rest);
+            if (ev.truth == EPpTruth::KnownTrue) {
+                pp_stack.push_back({true, false, ev.guard_label});
+            } else if (ev.truth == EPpTruth::KnownFalse) {
+                pp_stack.push_back({false, true, ev.guard_label});
+            } else {
+                pp_stack.push_back({false, false, {}});
+            }
             continue;
         }
         if (directive == "ifdef") {
             const std::string sym = TrimCopy(rest);
             if (IsKnownInactiveRuntimeMacro(sym)) {
-                pp_stack.push_back({true, true, sym});
+                pp_stack.push_back({false, true, sym});
+            } else if (IsKnownActiveRuntimeMacro(sym)) {
+                pp_stack.push_back({true, false, sym});
             } else {
                 pp_stack.push_back({false, false, {}});
             }
@@ -1629,6 +2140,8 @@ static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& fil
         if (directive == "ifndef") {
             const std::string sym = TrimCopy(rest);
             if (IsKnownInactiveRuntimeMacro(sym)) {
+                pp_stack.push_back({true, false, sym});
+            } else if (IsKnownActiveRuntimeMacro(sym)) {
                 pp_stack.push_back({false, true, sym});
             } else {
                 pp_stack.push_back({false, false, {}});
@@ -1637,19 +2150,40 @@ static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& fil
         }
         if (directive == "elif") {
             if (!pp_stack.empty()) {
-                FPpGuardEval ev = EvaluatePpExpr(rest);
-                pp_stack.back() = {ev.is_inactive, ev.invert_on_else, ev.guard_label};
+                auto& top = pp_stack.back();
+                if (top.any_known_true_taken) {
+                    top.cur_inactive = true;
+                    if (!top.guard_label.empty() && top.guard_label[0] != '!') {
+                        top.guard_label = "!" + top.guard_label;
+                    }
+                } else {
+                    FPpEval ev = EvaluatePpExpr(rest);
+                    if (ev.truth == EPpTruth::KnownTrue) {
+                        top.any_known_true_taken = true;
+                        top.cur_inactive = false;
+                        top.guard_label = ev.guard_label;
+                    } else if (ev.truth == EPpTruth::KnownFalse) {
+                        top.cur_inactive = true;
+                        top.guard_label = ev.guard_label;
+                    } else {
+                        top.cur_inactive = false;
+                        top.guard_label.clear();
+                    }
+                }
             }
             continue;
         }
         if (directive == "else") {
             if (!pp_stack.empty()) {
                 auto& top = pp_stack.back();
-                if (top.invert_on_else) {
-                    top.is_inactive = !top.is_inactive;
-                    if (top.is_inactive && top.guard_label == "1") top.guard_label = "!1";
-                } else if (top.is_inactive) {
-                    top.is_inactive = false;
+                if (top.any_known_true_taken) {
+                    top.cur_inactive = true;
+                    if (!top.guard_label.empty() && top.guard_label[0] != '!') {
+                        top.guard_label = "!" + top.guard_label;
+                    }
+                } else {
+                    top.cur_inactive = false;
+                    top.guard_label.clear();
                 }
             }
             continue;
@@ -1691,7 +2225,7 @@ static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& fil
         bool guarded = false;
         std::string guard_cond;
         for (const auto& fr : pp_stack) {
-            if (fr.is_inactive) {
+            if (fr.cur_inactive) {
                 guarded = true;
                 guard_cond = fr.guard_label;
                 break;
@@ -1700,6 +2234,17 @@ static std::vector<FParsedIncludeEntry> ParseCppFileIncludes(const fs::path& fil
         out.push_back({std::move(inc_target), line_no, is_angle, guarded, std::move(guard_cond)});
     }
     return out;
+}
+
+static bool HeaderNeedsUhtGenUnit(const fs::path& hdr_path) {
+    std::ifstream f(hdr_path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    const std::string cleaned = StripCSharpComments(ss.str());
+    static const std::regex kDeclRe(R"(\b(?:UCLASS|USTRUCT|UINTERFACE)\s*\()");
+    static const std::regex kBodyRe(R"(\b(?:GENERATED_BODY|GENERATED_USTRUCT_BODY)\s*\()");
+    return std::regex_search(cleaned, kDeclRe) && std::regex_search(cleaned, kBodyRe);
 }
 
 static bool PathStartsWithDir(const std::string& norm_path, const std::string& norm_dir);
@@ -1823,7 +2368,11 @@ FProjectPreflightReport PreflightProjectCompatibility(const std::string& uprojec
         const auto& bdeps = deps_by_mod[d.name];
         mr.dependencies = bdeps.all_deps;
         for (const auto& dep : bdeps.all_deps) {
-            if (all_proj_mod_names.count(dep)) mr.project_dependencies.push_back(dep);
+            if (d.is_runtime) {
+                if (runtime_mod_names.count(dep)) mr.project_dependencies.push_back(dep);
+            } else {
+                if (all_proj_mod_names.count(dep)) mr.project_dependencies.push_back(dep);
+            }
         }
         std::sort(mr.project_dependencies.begin(), mr.project_dependencies.end());
 
@@ -1885,7 +2434,8 @@ FProjectPreflightReport PreflightProjectCompatibility(const std::string& uprojec
                     return true;
                 }
             }
-            if (IsStandardOrSystemHeader(header)) {
+            const std::string norm_hdr = fs::path(header).lexically_normal().generic_string();
+            if (IsStandardOrSystemHeader(header) || (!norm_hdr.empty() && IsStandardOrSystemHeader(norm_hdr))) {
                 out_resolved.clear();
                 out_is_project_header = false;
                 return true;
@@ -1893,27 +2443,32 @@ FProjectPreflightReport PreflightProjectCompatibility(const std::string& uprojec
             return false;
         };
 
-        // Collect all translation units (.cpp/.cc/.cxx) deterministically sorted
+        // Collect all translation units (.cpp/.cc/.cxx) and module headers deterministically sorted
         std::vector<fs::path> tu_files;
+        std::vector<fs::path> hdr_files;
         for (const auto& ent : fs::recursive_directory_iterator(mod_src, fs::directory_options::skip_permission_denied, ec)) {
             if (!ent.is_regular_file(ec)) continue;
             std::string ext = LowerAsciiCopy(ent.path().extension().string());
             if (ext == ".cpp" || ext == ".cc" || ext == ".cxx") {
                 tu_files.push_back(ent.path());
+            } else if (ext == ".h" || ext == ".hpp") {
+                hdr_files.push_back(ent.path());
             }
         }
         std::sort(tu_files.begin(), tu_files.end(),
                   [&](const fs::path& a, const fs::path& b) { return relProjPath(a) < relProjPath(b); });
+        std::sort(hdr_files.begin(), hdr_files.end(),
+                  [&](const fs::path& a, const fs::path& b) { return relProjPath(a) < relProjPath(b); });
 
         mr.translation_unit_count = static_cast<int>(tu_files.size());
-        report.runtime_unit_count += mr.translation_unit_count;
 
         // Deduplicated findings maps keyed by "header|file|line"
         std::unordered_map<std::string, FPreflightUnavailableHeader> hard_findings;
         std::unordered_map<std::string, FPreflightUnavailableHeader> guarded_findings;
         std::unordered_set<std::string> blocked_unit_set;
+        std::unordered_set<std::string> visited_unguarded_in_module;
 
-        for (const auto& tu : tu_files) {
+        auto scanTranslationUnitRoot = [&](const fs::path& tu) {
             const std::string tu_rel = relProjPath(tu);
             std::unordered_set<std::string> active_stack;
             std::unordered_set<std::string> visited_in_tu;
@@ -1929,6 +2484,7 @@ FProjectPreflightReport PreflightProjectCompatibility(const std::string& uprojec
                     if (active_stack.count(canon_key)) return; // Include cycle: never false-block or recurse!
                     const std::string visit_key = canon_key + (inherited_guarded ? "|G" : "|U");
                     if (!visited_in_tu.insert(visit_key).second) return;
+                    if (!inherited_guarded) visited_unguarded_in_module.insert(canon_key);
 
                     active_stack.insert(canon_key);
                     const std::string cur_rel = relProjPath(cur_file);
@@ -1950,7 +2506,11 @@ FProjectPreflightReport PreflightProjectCompatibility(const std::string& uprojec
 
                         // Unresolved header: check if another sibling runtime module exposes it under Public/
                         std::string provider;
+                        const std::string norm_inc = fs::path(inc.raw_header).lexically_normal().generic_string();
                         auto pit = public_header_providers.find(inc.raw_header);
+                        if (pit == public_header_providers.end() && !norm_inc.empty()) {
+                            pit = public_header_providers.find(norm_inc);
+                        }
                         if (pit != public_header_providers.end()) {
                             for (const auto& pm : pit->second) {
                                 if (pm != d.name) { provider = pm; break; }
@@ -1992,7 +2552,26 @@ FProjectPreflightReport PreflightProjectCompatibility(const std::string& uprojec
                 };
 
             scanFile(tu, false, "");
+        };
+
+        for (const auto& tu : tu_files) {
+            scanTranslationUnitRoot(tu);
         }
+
+        // Also scan orphan reflected headers (UCLASS/USTRUCT/UINTERFACE + GENERATED_BODY) not reached from any .cpp,
+        // since BuildProject runs ooo-uht and compiles their generated <Stem>.gen.cpp translation units!
+        for (const auto& hdr : hdr_files) {
+            std::error_code cec;
+            fs::path canon = fs::weakly_canonical(hdr, cec);
+            const std::string canon_key = (cec || canon.empty())
+                ? hdr.lexically_normal().generic_string()
+                : canon.generic_string();
+            if (visited_unguarded_in_module.count(canon_key)) continue;
+            if (!HeaderNeedsUhtGenUnit(hdr)) continue;
+            mr.translation_unit_count++;
+            scanTranslationUnitRoot(hdr);
+        }
+        report.runtime_unit_count += mr.translation_unit_count;
 
         // Remove any guarded warning that also appeared as a hard unguarded blocker at the exact same file:line
         for (const auto& [k, _] : hard_findings) {
@@ -2049,7 +2628,7 @@ FProjectPreflightReport PreflightProjectCompatibility(const std::string& uprojec
                 tblockers.insert(dep);
             }
             auto mit = mod_index_by_name.find(dep);
-            if (mit != mod_index_by_name.end()) {
+            if (mit != mod_index_by_name.end() && report.modules[mit->second].is_runtime) {
                 for (const auto& sub : report.modules[mit->second].project_dependencies) {
                     if (!visited_deps.count(sub)) stack.push_back(sub);
                 }
@@ -2525,12 +3104,14 @@ std::string ResolveOrBuildProjectModules(const std::string& uproject_path,
         for (const auto& m : runtime_mods) {
             std::vector<std::string> dep_pub_dirs =
                 ResolveModulePublicDepIncludeDirs(m, proj_dir, target_mod_set, deps_by_mod);
+            std::vector<std::string> dep_api_defines =
+                ResolveModuleDepApiDefines(m, target_mod_set, deps_by_mod, tc.kind);
             std::vector<std::string> dep_link_libs;
             for (const auto& ld : deps_by_mod[m].link_deps) {
                 if (target_mod_set.count(ld)) dep_link_libs.push_back(ld);
             }
             mod_flags_hashes[m] = ComputeToolchainFlagsHash(
-                tc, m, engine_dir, proj_dir, proj_dir / "Source" / m, dep_pub_dirs, dep_link_libs);
+                tc, m, engine_dir, proj_dir, proj_dir / "Source" / m, dep_pub_dirs, dep_link_libs, dep_api_defines);
         }
     }
 
@@ -2904,6 +3485,8 @@ BuildResult BuildProject(const BuildOptions& opts) {
         std::string api_macro = UpperStr(mod_name) + "_API=DLLEXPORT";
         std::vector<std::string> dep_pub_dirs =
             ResolveModulePublicDepIncludeDirs(mod_name, proj_dir, target_mod_set, deps_by_mod);
+        std::vector<std::string> dep_api_defines =
+            ResolveModuleDepApiDefines(mod_name, target_mod_set, deps_by_mod, toolchain);
         std::vector<std::string> dep_link_libs;
         for (const auto& ld : deps_by_mod[mod_name].link_deps) {
             if (target_mod_set.count(ld)) dep_link_libs.push_back(ld);
@@ -2935,6 +3518,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
                 cspec.compiler_path = cxx;
                 cspec.sdk_path = sdk;
                 cspec.api_macro = api_macro;
+                cspec.extra_defines = dep_api_defines;
                 cspec.standalone_gen_cpp = u.standalone_gen_cpp;
                 cspec.include_dirs = include_dirs;
                 cspec.src_path = u.src.string();
@@ -3147,7 +3731,7 @@ BuildResult BuildProject(const BuildOptions& opts) {
         }
 
         const std::string flags_blake3 = ComputeToolchainFlagsHash(
-            tc, mod_name, engine_dir, proj_dir, mod_src, dep_pub_dirs, dep_link_libs);
+            tc, mod_name, engine_dir, proj_dir, mod_src, dep_pub_dirs, dep_link_libs, dep_api_defines);
         const std::string out_lib_blake3 = FileBlake3Hex(out_lib);
         fs::path manifest_sidecar = out_lib;
         manifest_sidecar += ".manifest.json";

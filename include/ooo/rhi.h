@@ -328,6 +328,7 @@ inline void FinalizeFrameCameraRelativeProjection(GpuFrameConstants& frame) {
 static constexpr uint32_t kRhiAaaFlagDebugMaterialDecode = 32768u;
 static constexpr uint32_t kRhiAaaFlagRtSoftShadows       = 65536u;
 static constexpr uint32_t kRhiAaaFlagRtRestirDI          = 131072u;
+static constexpr uint32_t kRhiAaaFlagCameraCut           = 262144u; // Bit 18 (exact in float32 jitter_params[3])
 
 struct alignas(16) GpuDecalUniforms {
     GpuMat4 inv_model;     // world -> decal unit box [-1,1]^3
@@ -1290,6 +1291,20 @@ public:
         out_internal_h = 0u;
     }
     virtual bool BuildRayTracingBLAS(const Uuid7& mesh_id) { (void)mesh_id; return false; }
+    virtual uint32_t BuildRayTracingBLASBatch(const std::vector<Uuid7>& mesh_ids,
+                                              double max_ms,
+                                              std::vector<Uuid7>* out_built = nullptr) {
+        uint32_t built = 0u;
+        const double t0 = FPlatformTime::Seconds();
+        for (const auto& id : mesh_ids) {
+            if (built > 0u && max_ms > 0.0 && ((FPlatformTime::Seconds() - t0) * 1000.0) >= max_ms) break;
+            if (BuildRayTracingBLAS(id)) {
+                built++;
+                if (out_built) out_built->push_back(id);
+            }
+        }
+        return built;
+    }
     virtual bool RefitRayTracingBLAS(const Uuid7& mesh_id) { (void)mesh_id; return false; }
     virtual bool BuildRayTracingTLAS(const std::vector<RtInstanceDesc>& instances) { (void)instances; return false; }
     virtual bool HasRayTracingTLAS() const { return false; }

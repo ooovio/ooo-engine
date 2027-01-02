@@ -1209,6 +1209,7 @@ bool UWorld::SweepMultiByChannel(TArray<FHitResult>& OutHits, const FVector& Sta
 void UWorld::Tick(float DeltaSeconds) {
     OOO_TRACE_SCOPE("UWorld::Tick", "sim");
     const double t_tick_start = FPlatformTime::Seconds();
+    this->DeltaSeconds = DeltaSeconds;
     TimeSeconds += static_cast<double>(DeltaSeconds);
     RaycastCountThisFrame = 0;
     OverlapCountThisFrame = 0;

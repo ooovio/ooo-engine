@@ -2138,6 +2138,104 @@ public:
         return false;
     }
 
+    uint32_t BuildRayTracingBLASBatch(const std::vector<Uuid7>& mesh_ids,
+                                      double max_ms,
+                                      std::vector<Uuid7>* out_built = nullptr) override {
+        if (!SupportsRayTracingApi() || mesh_ids.empty()) return 0u;
+        if (@available(macOS 12.0, *)) {
+            @autoreleasepool {
+                FlushPendingUploads(false);
+                const auto t_start = std::chrono::steady_clock::now();
+                uint32_t built_total = 0u;
+                size_t idx = 0u;
+                constexpr NSUInteger kMaxChunkScratch = 32u * 1024u * 1024u;
+                struct PendingBlasMtl {
+                    Uuid7 mesh_id;
+                    id<MTLAccelerationStructure> as;
+                    MTLPrimitiveAccelerationStructureDescriptor* desc;
+                    NSUInteger scratch_off;
+                    NSUInteger as_bytes;
+                    uint32_t tri_cnt;
+                };
+                while (idx < mesh_ids.size()) {
+                    if (built_total > 0u && max_ms > 0.0) {
+                        const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start).count();
+                        if (elapsed_ms >= max_ms) break;
+                    }
+                    std::vector<PendingBlasMtl> chunk;
+                    chunk.reserve(64u);
+                    NSUInteger total_scratch = 0u;
+                    while (idx < mesh_ids.size() && chunk.size() < 64u) {
+                        const Uuid7 mesh_id = mesh_ids[idx++];
+                        auto it = mesh_cache_.find(mesh_id);
+                        if (it == mesh_cache_.end() || !it->second.vbuf || !it->second.ibuf || it->second.icount < 3) {
+                            continue;
+                        }
+                        MTLAccelerationStructureTriangleGeometryDescriptor* geo =
+                            [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                        geo.vertexBuffer = it->second.vbuf;
+                        geo.vertexStride = sizeof(GpuVertex);
+                        geo.vertexFormat = MTLAttributeFormatFloat3;
+                        geo.indexBuffer = it->second.ibuf;
+                        geo.indexType = it->second.use_16bit_indices ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+                        geo.triangleCount = it->second.icount / 3u;
+
+                        MTLPrimitiveAccelerationStructureDescriptor* desc =
+                            [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                        desc.geometryDescriptors = @[geo];
+                        desc.usage = MTLAccelerationStructureUsageRefit;
+
+                        MTLAccelerationStructureSizes sizes = [device_ accelerationStructureSizesWithDescriptor:desc];
+                        const NSUInteger scr_aligned = (std::max<NSUInteger>(sizes.buildScratchBufferSize, 256u) + 255u) & ~NSUInteger(255u);
+                        if (!chunk.empty() && total_scratch + scr_aligned > kMaxChunkScratch) {
+                            --idx;
+                            break;
+                        }
+                        id<MTLAccelerationStructure> as = [device_ newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+                        if (!as) continue;
+                        PendingBlasMtl op{};
+                        op.mesh_id = mesh_id;
+                        op.as = as;
+                        op.desc = desc;
+                        op.scratch_off = total_scratch;
+                        op.as_bytes = sizes.accelerationStructureSize;
+                        op.tri_cnt = it->second.icount / 3u;
+                        total_scratch += scr_aligned;
+                        chunk.push_back(op);
+                    }
+                    if (chunk.empty()) continue;
+                    // Dedicated private scratch buffer per batch CB so concurrent/queued CBs never alias scratch memory!
+                    id<MTLBuffer> scratch = [device_ newBufferWithLength:std::max<NSUInteger>(total_scratch, 65536u)
+                                                                 options:MTLResourceStorageModePrivate];
+                    if (!scratch) break;
+                    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                    id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+                    for (const auto& op : chunk) {
+                        [enc buildAccelerationStructure:op.as
+                                             descriptor:op.desc
+                                          scratchBuffer:scratch
+                                    scratchBufferOffset:op.scratch_off];
+                    }
+                    [enc endEncoding];
+                    [cb commit];
+                    for (const auto& op : chunk) {
+                        rt_blas_cache_[op.mesh_id] = op.as;
+                        rt_blas_tri_counts_[op.mesh_id] = op.tri_cnt;
+                        auto old_it = rt_blas_gpu_bytes_.find(op.mesh_id);
+                        if (old_it != rt_blas_gpu_bytes_.end()) allocated_gpu_bytes_ -= old_it->second;
+                        rt_blas_gpu_bytes_[op.mesh_id] = op.as_bytes;
+                        allocated_gpu_bytes_ += op.as_bytes;
+                        if (out_built) out_built->push_back(op.mesh_id);
+                        ++built_total;
+                    }
+                }
+                return built_total;
+            }
+        }
+        return 0u;
+    }
+
     bool RefitRayTracingBLAS(const Uuid7& mesh_id) override {
         if (!SupportsRayTracingApi()) return false;
         auto mit = mesh_cache_.find(mesh_id);
@@ -3688,6 +3786,7 @@ public:
                 frame.jitter_params[2] = 0.0f; // Never read uninitialized TAA history on frame 0 / resize!
             }
             const uint32_t aaa_flags = static_cast<uint32_t>(frame.jitter_params[3]);
+            const bool camera_cut = ((aaa_flags & kRhiAaaFlagCameraCut) != 0u);
             const bool enable_gtao = ((aaa_flags & 1u) != 0u);
             const bool enable_bloom = ((aaa_flags & 4u) != 0u) && (frame.post_params[1] > 1e-3f);
             const uint32_t local_shadow_cnt = std::min<uint32_t>(static_cast<uint32_t>(frame.pp_fade_sss[3]), 4u);
@@ -5503,7 +5602,7 @@ public:
                                 // Issue #61: Phase-1 Hi-Z tests previous-frame Hi-Z using frame.prev_view_proj (Phase-2 rescues disocclusions & cuts)
                                 IndirectCullUniformsExGpu cu{};
                                 std::memcpy(cu.frustum_planes, frame_frustum, sizeof(frame_frustum));
-                                const bool use_prev_hiz = (taa_initialized_ && hiz_valid_ && hiz_tex_);
+                                const bool use_prev_hiz = (taa_initialized_ && hiz_valid_ && hiz_tex_ && !camera_cut);
                                 cu.view_proj = use_prev_hiz ? frame.prev_view_proj : frame.view_proj;
                                 cu.screen_dims[0] = static_cast<float>(render_w_);
                                 cu.screen_dims[1] = static_cast<float>(render_h_);
@@ -5558,7 +5657,7 @@ public:
                     uint32_t group_count = 0u;
                 };
                 constexpr uint32_t kMaxVisIdsPerDraw = 16384u;
-                const bool hiz_temporal_valid = (taa_initialized_ && hiz_valid_ && hiz_tex_ && frame.jitter_params[2] > 0.01f);
+                const bool hiz_temporal_valid = (taa_initialized_ && hiz_valid_ && hiz_tex_ && !camera_cut);
                 uint32_t max_meshlets_per_pass = 12000u;
                 if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.MaxMeshletsPerPass"))) {
                     max_meshlets_per_pass = static_cast<uint32_t>(std::clamp(cv->GetInt(), 0, 65536));
@@ -6651,7 +6750,7 @@ public:
                                            rt_prev_depth_tex_ && rt_prev_normal_tex_;
                 if (run_soft_sun || run_restir_di) {
                     const uint32_t rt_dir_frame = frame_rt_seq;
-                    const bool temporal_on = (frame.jitter_params[2] > 0.01f);
+                    const bool temporal_on = !camera_cut;
                     const MTLSize rtTg = MTLSizeMake(8, 8, 1);
                     const MTLSize fullGroups = MTLSizeMake((hdr_color_tex_.width + 7u) / 8u, (hdr_color_tex_.height + 7u) / 8u, 1);
                     id<MTLComputeCommandEncoder> cenc = newComputeEncoder(cb);
@@ -6991,7 +7090,7 @@ public:
                 if (use_decoupled_rt) {
                     // Step A: Quarter-res Decoupled Infinite-Bounce Diffuse RTGI (prev-frame lit feedback + 3D Surface Cache)
                     if (enable_rt_multibounce && eff_gi_cands > 0u) {
-                        const bool prev_lit_ok = taa_initialized_ && (taa_hist_tex_[taa_hist_idx_] != nil) && (frame.jitter_params[2] > 0.01f);
+                        const bool prev_lit_ok = taa_initialized_ && (taa_hist_tex_[taa_hist_idx_] != nil) && !camera_cut;
                         uint32_t gi_params[4] = {rt_params[0], rt_params[1], rt_params[2], rt_params[3] | (prev_lit_ok ? 0x10000u : 0u)};
                         const bool rt_sc_active = (surface_cache_u_.bounds_min[3] > 0.5f) && (probe_sh_tex_[0] != nil);
                         [cenc setComputePipelineState:rt_diffuse_gi_pso_];
@@ -7037,7 +7136,7 @@ public:
 
                     const uint32_t ra_read = rt_refl_ao_idx_;
                     const uint32_t ra_write = 1u - ra_read;
-                    uint32_t ra_dparams[4] = {(rt_refl_ao_initialized_ && frame.jitter_params[2] > 0.01f) ? 0u : 1u, 0u, 0u, 0u};
+                    uint32_t ra_dparams[4] = {(rt_refl_ao_initialized_ && !camera_cut) ? 0u : 1u, 0u, 0u, 0u};
                     [cenc setComputePipelineState:rt_refl_ao_denoise_pso_];
                     [cenc setBuffer:frame_cb offset:0 atIndex:0];
                     [cenc setBytes:ra_dparams length:sizeof(ra_dparams) atIndex:1];
@@ -7089,7 +7188,7 @@ public:
                     [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
                     const uint32_t r_read = rt_restir_idx_;
                     const uint32_t r_write = 1u - r_read;
-                    uint32_t r_tparams[4] = {(rt_restir_initialized_ && frame.jitter_params[2] > 0.01f) ? 0u : 1u,
+                    uint32_t r_tparams[4] = {(rt_restir_initialized_ && !camera_cut) ? 0u : 1u,
                                              rt_frame_counter_, 0u, 0u};
                     [cenc setComputePipelineState:rt_restir_temporal_pso_];
                     [cenc setBuffer:frame_cb offset:0 atIndex:0];
@@ -7131,7 +7230,7 @@ public:
                     [cenc memoryBarrierWithScope:MTLBarrierScopeTextures];
                     const uint32_t read_idx = rt_svgf_hist_idx_;
                     const uint32_t write_idx = 1u - read_idx;
-                    uint32_t svgf_params[4] = {(rt_svgf_initialized_ && frame.jitter_params[2] > 0.01f) ? 0u : 1u, 0u, 0u, 0u};
+                    uint32_t svgf_params[4] = {(rt_svgf_initialized_ && !camera_cut) ? 0u : 1u, 0u, 0u, 0u};
 
                     [cenc setComputePipelineState:rt_svgf_temporal_pso_];
                     [cenc setBuffer:frame_cb offset:0 atIndex:0];
@@ -7435,7 +7534,7 @@ public:
                     metalfx_scaler_.jitterOffsetY = -frame.jitter_params[1] * static_cast<float>(render_h_) * 0.5f;
                     metalfx_scaler_.motionVectorScaleX = 1.0f;
                     metalfx_scaler_.motionVectorScaleY = 1.0f;
-                    metalfx_scaler_.reset = (!taa_initialized_) ? YES : NO;
+                    metalfx_scaler_.reset = (!taa_initialized_ || camera_cut) ? YES : NO;
                     [metalfx_scaler_ encodeToCommandBuffer:cb];
                     resolved_hdr_for_post = upscaled_hdr_tex_;
                     used_metalfx = true;

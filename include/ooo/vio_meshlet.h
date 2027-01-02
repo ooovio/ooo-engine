@@ -113,6 +113,7 @@ void BuildMeshletLodHierarchy(const FVector3f* positions,
 // Compact binary serialization ("MLT4") for persistent DerivedDataCache (DDC) caching of meshlet LOD DAGs.
 bool SerializeMeshletMesh(const FVioMeshletMesh& in, std::vector<uint8_t>& out_blob);
 bool DeserializeMeshletMesh(const uint8_t* data, size_t size, FVioMeshletMesh& out);
+bool ValidateMeshletBlobHeader(const uint8_t* data, size_t size);
 
 // Evaluates per-meshlet screen-space LOD DAG cut, world-space 6-plane frustum sphere test,
 // and conservative normal-cone backface culling.

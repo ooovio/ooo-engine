@@ -6,6 +6,7 @@
 #include <chrono>
 #include <filesystem>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 
 #undef RegisterClass
@@ -405,13 +406,19 @@ public:
 
     bool IsReady() const { return ready_; }
 
-    bool CompileFromSource(const std::string& hlsl_src,
-                           const char* entry,
-                           const char* target,
-                           std::vector<uint8_t>& out_dxil,
-                           std::string* out_err = nullptr) {
+    bool CreateThreadCompiler(ComPtr<IDxcCompiler3>& out_comp) const {
+        if (!ready_ || !create_fn_) return false;
+        return SUCCEEDED(create_fn_(CLSID_DxcCompiler, IID_PPV_ARGS(&out_comp))) && out_comp != nullptr;
+    }
+
+    bool CompileFromSourceWithLocal(const std::string& hlsl_src,
+                                    const char* entry,
+                                    const char* target,
+                                    std::vector<uint8_t>& out_dxil,
+                                    IDxcCompiler3* comp,
+                                    std::string* out_err = nullptr) const {
         out_dxil.clear();
-        if (!ready_ || !compiler_ || !utils_) return false;
+        if (!ready_ || !comp) return false;
 
         DxcBuffer src_buf{};
         src_buf.Ptr = hlsl_src.data();
@@ -428,7 +435,7 @@ public:
         };
 
         ComPtr<IDxcResult> result;
-        HRESULT hr = compiler_->Compile(&src_buf, args, _countof(args), nullptr, IID_PPV_ARGS(&result));
+        HRESULT hr = comp->Compile(&src_buf, args, _countof(args), nullptr, IID_PPV_ARGS(&result));
         if (FAILED(hr) || !result) {
             if (out_err) *out_err = "IDxcCompiler3::Compile failed";
             return false;
@@ -451,6 +458,14 @@ public:
         out_dxil.resize(obj->GetBufferSize());
         std::memcpy(out_dxil.data(), obj->GetBufferPointer(), obj->GetBufferSize());
         return true;
+    }
+
+    bool CompileFromSource(const std::string& hlsl_src,
+                           const char* entry,
+                           const char* target,
+                           std::vector<uint8_t>& out_dxil,
+                           std::string* out_err = nullptr) {
+        return CompileFromSourceWithLocal(hlsl_src, entry, target, out_dxil, compiler_.Get(), out_err);
     }
 
 private:
@@ -616,9 +631,14 @@ struct CachedDX12Meshlet {
 };
 
 static std::string ReadTextFile(const char* path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return {};
-    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::streamoff sz = f.tellg();
+    if (sz <= 0) return {};
+    std::string out(static_cast<size_t>(sz), '\0');
+    f.seekg(0, std::ios::beg);
+    if (!f.read(out.data(), sz)) return {};
+    return out;
 }
 
 } // namespace
@@ -923,6 +943,7 @@ public:
             std::error_code ec;
             shader_cache_path_ = (std::filesystem::temp_directory_path(ec) / "ooo_dxil_cache").string();
         }
+        LoadPsoLibraryFromDisk();
 
         if (!CreatePipelines()) return false;
         if (!CreateDefaultTextures()) return false;
@@ -1008,7 +1029,8 @@ public:
         makeRingCb(vsm_page_vp_cb_, 256u * 32u);
         makeRingCb(svgf_cb_ring_, 256u * 8u);
         makeRingCb(post_ext_cb_ring_, 256u * 8u);
-        makeRingCb(meshlet_cull_cb_, 256u);
+        meshlet_cull_cb_cap_ = 256u;
+        makeRingCb(meshlet_cull_cb_, 256u * meshlet_cull_cb_cap_);
         // Allocate persistent clustered forward+ buffers
         {
             auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
@@ -1130,8 +1152,19 @@ public:
         rt_blas_cache_.clear();
         rt_submesh_blas_cache_.clear();
         rt_tlas_.Reset();
+        rt_tlas_scratch_.Reset();
+        rt_tlas_inst_buf_.Reset();
+        rt_blas_scratch_.Reset();
         rt_inst_meta_buf_.Reset();
         rt_inst_geom_buf_.Reset();
+        rt_tlas_cap_ = 0;
+        rt_tlas_scratch_cap_ = 0;
+        rt_tlas_inst_cap_ = 0;
+        rt_inst_meta_cap_ = 0;
+        rt_inst_geom_cap_ = 0;
+        rt_blas_scratch_cap_ = 0;
+        upload_staging_buf_.Reset();
+        upload_staging_cap_ = 0;
         restir_lights_buf_.Reset();
         restir_lights_cap_ = 0;
         restir_light_count_ = 0;
@@ -1215,7 +1248,7 @@ public:
         point_shadow_cb_.Reset(); surface_cache_cb_.Reset();
         cluster_info_cb_.Reset(); clouds_cb_.Reset(); fluid_vol_cb_.Reset(); sdf_gi_cb_.Reset();
         sparse_sdf_cb_.Reset(); sparse_atrous_cb_ring_.Reset(); substrate_wpo_cb_.Reset();
-        svgf_cb_ring_.Reset(); post_ext_cb_ring_.Reset(); meshlet_cull_cb_.Reset();
+        svgf_cb_ring_.Reset(); post_ext_cb_ring_.Reset(); meshlet_cull_cb_.Reset(); meshlet_cull_cb_cap_ = 0;
         draw_cb_ring_.Reset(); pick_cb_ring_.Reset(); pt_face_cb_.Reset();
         ae_hist_buf_.Reset(); ae_state_buf_.Reset();
         draw_cb_ring_bytes_ = 0; pick_cb_ring_bytes_ = 0;
@@ -1228,7 +1261,27 @@ public:
         last_ibl_sun_valid_ = false;
         frame_ts_passes_.clear();
         for (int i = 0; i < 4; ++i) { pt_shadow_valid_[i] = false; pt_shadow_slot_sig_[i] = 0u; }
-        for (int i = 0; i < 3; ++i) { csm_valid_[i] = false; csm_cache_sig_[i] = 0u; }
+        for (int i = 0; i < 3; ++i) { csm_valid_[i] = false; csm_cache_sig_[i] = 0u; csm_small_cache_sig_[i] = 0u; }
+        dedup_caster_keys_.clear();
+        dedup_small_keys_.clear();
+        vsm_reqs_.clear();
+        vsm_req_unrendered_.clear();
+        vsm_other_unrendered_.clear();
+        vsm_upload_pt_.clear();
+        visbuf_pipelines_attempted_ = false;
+        cloth_hair_pipelines_attempted_ = false;
+        ocean_pipelines_attempted_ = false;
+        fluid_pipelines_attempted_ = false;
+        sparse_gi_pipelines_attempted_ = false;
+        sdf_gi_pipelines_attempted_ = false;
+        particle_pipelines_attempted_ = false;
+        contact_sheet_pipeline_attempted_ = false;
+        decal_pipeline_attempted_ = false;
+        substrate_wpo_pipelines_attempted_ = false;
+        aux_mrt_pipelines_attempted_ = false;
+        meshlet_pipelines_attempted_ = false;
+        clouds_pipeline_attempted_ = false;
+        indirect_cull_pipeline_attempted_ = false;
         white_tex_.Reset(); flat_normal_tex_.Reset(); font_tex_.Reset(); default_depth_tex_.Reset();
         zero_rgba8_tex_.Reset(); zero_hdr_tex_.Reset(); default_3d_tex_.Reset();
         shadow_arr_tex_.Reset(); point_shadow_cube_tex_.Reset();
@@ -1289,6 +1342,10 @@ public:
         brdf_lut_rs_.Reset();
 
         srv_heap_.Reset(); dsv_heap_.Reset(); rtv_heap_.Reset();
+        SavePsoLibraryToDisk();
+        pso_library_.Reset();
+        pso_lib_backing_.clear();
+        pso_lib_dirty_ = false;
         cmd_list_.Reset(); cmd_alloc_.Reset(); queue_.Reset();
         fence_.Reset();
         if (fence_event_) { CloseHandle(fence_event_); fence_event_ = nullptr; }
@@ -1317,7 +1374,9 @@ public:
         if (shader_cache_path_.empty()) return false;
         std::error_code ec;
         std::filesystem::create_directories(shader_cache_path_, ec);
-        return !ec;
+        if (ec) return false;
+        SavePsoLibraryToDisk();
+        return true;
     }
     bool WasLastShaderCacheHit() const override { return last_shader_cache_hit_; }
     bool ReloadShaders() override {
@@ -1327,6 +1386,38 @@ public:
         dxil_mem_cache_.clear();
         custom_material_psos_.clear();
         custom_material_mrt_psos_.clear();
+        visbuf_pipelines_attempted_ = false;
+        cloth_hair_pipelines_attempted_ = false;
+        ocean_pipelines_attempted_ = false;
+        fluid_pipelines_attempted_ = false;
+        sparse_gi_pipelines_attempted_ = false;
+        sdf_gi_pipelines_attempted_ = false;
+        particle_pipelines_attempted_ = false;
+        contact_sheet_pipeline_attempted_ = false;
+        decal_pipeline_attempted_ = false;
+        substrate_wpo_pipelines_attempted_ = false;
+        aux_mrt_pipelines_attempted_ = false;
+        meshlet_pipelines_attempted_ = false;
+        clouds_pipeline_attempted_ = false;
+        indirect_cull_pipeline_attempted_ = false;
+        rt_direct_pipelines_attempted_ = false;
+        // Reset lazy PSOs so they recompile on next use
+        decal_pso_.Reset(); aux_mrt_pso_.Reset(); aux_mrt_skin_pso_.Reset();
+        pbr_wpo_mrt_pso_.Reset(); pbr_substrate_mrt_pso_.Reset();
+        clouds_3d_pso_.Reset(); fluid_comp_pso_.Reset();
+        fluid_inject_pso_.Reset(); fluid_advect_pso_.Reset(); fluid_div_pso_.Reset();
+        fluid_jacobi_pso_.Reset(); fluid_project_pso_.Reset();
+        sparse_gi_pso_.Reset(); sparse_atrous_pso_.Reset(); sdf_gi_pso_.Reset();
+        particle_sim_pso_.Reset(); particle_billboard_pso_.Reset();
+        contact_sheet_pso_.Reset(); indirect_cull_pso_.Reset();
+        meshlet_cull_pso_.Reset(); meshlet_hw_pso_.Reset();
+        cloth_predict_pso_.Reset(); cloth_solve_pso_.Reset(); cloth_apply_pso_.Reset(); hair_sim_pso_.Reset();
+        ocean_wave_pso_.Reset(); ocean_fft_spec_pso_.Reset(); ocean_fft_pass_pso_.Reset(); ocean_fft_final_pso_.Reset();
+        visbuf_clear_pso_.Reset(); visbuf_sw_raster_pso_.Reset(); visbuf_classify_pso_.Reset(); visbuf_shade_pso_.Reset();
+        visbuf_build_tasks_pso_.Reset(); visbuf_sw_raster_sm66_pso_.Reset(); visbuf_shade_sm66_pso_.Reset();
+        rt_soft_sun_pso_.Reset(); rt_soft_sun_denoise_pso_.Reset();
+        rt_restir_di_temp_pso_.Reset(); rt_restir_di_spatial_pso_.Reset();
+        rt_restir_di_denoise_pso_.Reset(); rt_direct_resolve_pso_.Reset();
         return CreatePipelines();
     }
     double LastFrameGpuMs() const override { return last_frame_gpu_ms_; }
@@ -1497,26 +1588,23 @@ public:
             if (cm.vb_srv_index != UINT_MAX || cm.ib_srv_index != UINT_MAX) RefreshMeshBindlessSrvs(cm);
             return true;
         }
-        auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
-        auto vrd = MakeBufferDesc(vbytes);
-        auto ird = MakeBufferDesc(ibytes);
-        if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &vrd,
-                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cm.vb)))) return false;
-        if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &ird,
-                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cm.ib)))) return false;
-        void* vp = nullptr;
-        if (SUCCEEDED(cm.vb->Map(0, nullptr, &vp))) { std::memcpy(vp, vertices, static_cast<size_t>(vbytes)); cm.vb->Unmap(0, nullptr); }
-        void* ip = nullptr;
-        if (SUCCEEDED(cm.ib->Map(0, nullptr, &ip))) {
-            if (use_u16) {
-                std::memset(ip, 0, static_cast<size_t>(ibytes));
-                auto* dst16 = static_cast<uint16_t*>(ip);
-                for (uint32_t i = 0; i < index_count; ++i) dst16[i] = static_cast<uint16_t>(indices[i]);
-            } else {
-                std::memcpy(ip, indices, static_cast<size_t>(ibytes));
-            }
-            cm.ib->Unmap(0, nullptr);
+        std::vector<uint16_t> idx16;
+        const void* idx_src = indices;
+        if (use_u16) {
+            idx16.assign(static_cast<size_t>(ibytes / 2ull), 0u);
+            for (uint32_t i = 0; i < index_count; ++i) idx16[i] = static_cast<uint16_t>(indices[i]);
+            idx_src = idx16.data();
         }
+        constexpr D3D12_RESOURCE_STATES kGeomDefaultState =
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+            D3D12_RESOURCE_STATE_INDEX_BUFFER |
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        const BufferUploadItemDX12 uploads[2] = {
+            {vertices, vbytes, &cm.vb, kGeomDefaultState},
+            {idx_src,  ibytes, &cm.ib, kGeomDefaultState},
+        };
+        if (!UploadBuffersToDefaultHeap(uploads, 2u)) return false;
         cm.vertex_count = vertex_count;
         cm.index_count = index_count;
         cm.revision = revision;
@@ -1866,14 +1954,21 @@ public:
             frame_cb_->Unmap(0, nullptr);
         }
 
+        if (visbuf_enabled_ && !draws.empty() && !meshlet_cache_.empty()) {
+            EnsureVisBufPipelines();
+        }
         const bool run_visbuf = visbuf_enabled_ && visbuf_clear_pso_ && visbuf_sw_raster_pso_ &&
                                 visbuf_classify_pso_ && visbuf_shade_pso_ && !draws.empty() && !meshlet_cache_.empty();
         bool any_moved_draw = false;
         for (const auto& d : draws) {
             if (!d.shadow_only && (d.has_prev_model || d.has_skinned_prev_pos)) { any_moved_draw = true; break; }
         }
-        const bool run_aux_mrt = aux_mrt_pso_ && !draws.empty() &&
-                                 (draws.size() <= 256u || cur_frame <= 1u || !skin_dispatches.empty() || any_moved_draw || run_visbuf);
+        const bool want_aux_mrt = !draws.empty() &&
+                                  (draws.size() <= 256u || cur_frame <= 1u || !skin_dispatches.empty() || any_moved_draw || run_visbuf);
+        if (want_aux_mrt) {
+            EnsureAuxMrtPipelines(!skin_dispatches.empty() || any_moved_draw);
+        }
+        const bool run_aux_mrt = want_aux_mrt && aux_mrt_pso_ != nullptr;
 
         const size_t draw_stride = (sizeof(GpuDrawUniforms) + 255u) & ~255u;
         const size_t pick_stride = (sizeof(PickVelCBData) + 255u) & ~255u;
@@ -1924,8 +2019,14 @@ public:
         }
 
         for (const auto& d : draws) {
-            if (!d.vertices || d.vertex_count == 0 || !d.indices || d.index_count == 0) continue;
-            UploadStaticMesh(d.mesh_id, d.vertices, d.vertex_count, d.indices, d.index_count, d.geometry_revision);
+            if (d.vertices && d.vertex_count > 0 && d.indices && d.index_count > 0) {
+                UploadStaticMesh(d.mesh_id, d.vertices, d.vertex_count, d.indices, d.index_count, d.geometry_revision);
+            } else if (!d.use_meshlet_shader && mesh_cache_.find(d.mesh_id) == mesh_cache_.end()) {
+                auto mit = meshlet_cache_.find(d.mesh_id);
+                if (mit != meshlet_cache_.end()) {
+                    EnsureStaticMeshFromMeshlet(d.mesh_id, mit->second.cpu);
+                }
+            }
         }
 
         // Batched GPU skinning setup (Issues #131 & #132: retained previous deformed positions + full index/history/BLAS invalidation)
@@ -2324,14 +2425,14 @@ public:
         };
 
         // Pass 0b: Real GPU GGX BRDF LUT (once) & Prefiltered 64x64x6 HDR Sky IBL Cubemap (on sun/sky change)
-        const float cur_ibl_sun[9] = {
+        const float cur_ibl_sun[10] = {
             frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2], frame.sun_dir[3],
             frame.sun_color[0], frame.sun_color[1], frame.sun_color[2],
-            frame.sky_color[0], frame.sky_color[1]
+            frame.sky_color[0], frame.sky_color[1], frame.sky_color[2]
         };
         bool ibl_dirty = !sky_ibl_valid_ || !last_ibl_sun_valid_;
         if (!ibl_dirty) {
-            for (int k = 0; k < 9; ++k) {
+            for (int k = 0; k < 10; ++k) {
                 if (std::fabs(cur_ibl_sun[k] - last_ibl_sun_[k]) > 1e-4f) { ibl_dirty = true; break; }
             }
         }
@@ -2466,6 +2567,18 @@ public:
         cmd_list_->SetGraphicsRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
         cmd_list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
+        const uint32_t aaa_flags = static_cast<uint32_t>(frame.jitter_params[3]);
+        const bool camera_cut = ((aaa_flags & kRhiAaaFlagCameraCut) != 0u);
+        bool cam_stationary = !camera_cut;
+        if (cam_stationary) {
+            for (int k = 0; k < 16; ++k) {
+                if (std::fabs(frame.view_proj.m[k] - frame.prev_view_proj.m[k]) > 1e-5f) {
+                    cam_stationary = false;
+                    break;
+                }
+            }
+        }
+
         // Order-independent, deduplicated per-caster 64-bit hash (immune to camera-distance sort & multi-section split/collapse)
         auto splitMix64 = [](uint64_t x) -> uint64_t {
             x += 0x9e3779b97f4a7c15ULL;
@@ -2473,10 +2586,25 @@ public:
             x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
             return x ^ (x >> 31);
         };
+        auto foldDedupKeys = [&](std::vector<uint64_t>& keys) -> uint64_t {
+            if (keys.empty()) return splitMix64(0u);
+            std::sort(keys.begin(), keys.end());
+            auto last = std::unique(keys.begin(), keys.end());
+            uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
+            for (auto it = keys.begin(); it != last; ++it) {
+                const uint64_t ch = *it;
+                xor_acc ^= ch;
+                sum_acc += ch;
+                ++cnt_acc;
+            }
+            return splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
+        };
         auto hashShadowCasterItem = [&](const RenderDrawItem& item) -> uint64_t {
             uint64_t h = splitMix64(static_cast<uint64_t>(std::hash<Uuid7>{}(item.mesh_id)) ^
                                     (static_cast<uint64_t>(item.geometry_revision) * 0x9e3779b97f4a7c15ULL));
-            h = splitMix64(h ^ ((static_cast<uint64_t>(item.first_index) << 32) | item.index_count));
+            if (item.masked) {
+                h = splitMix64(h ^ ((static_cast<uint64_t>(item.first_index) << 32) | item.index_count));
+            }
             if (auto mit = mesh_cache_.find(item.mesh_id); mit != mesh_cache_.end()) {
                 h = splitMix64(h ^ mit->second.deform_revision);
                 h = splitMix64(h ^ mit->second.bound_asset_revision);
@@ -2508,27 +2636,30 @@ public:
             return h;
         };
         dedup_caster_keys_.reserve(draws.size());
+        dedup_small_keys_.reserve(draws.size() / 4u + 16u);
 
-        // Pass 1: 3-Cascade Directional CSM Shadow Pass (commutative deduplicated caching + frustum culling)
+        // Pass 1: 3-Cascade Directional CSM Shadow Pass (Metal-parity cam_stationary + min_offscreen_r caching, zero heap allocs)
+        constexpr D3D12_RESOURCE_STATES kShadowSrvState =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         int ts_csm = -1;
         if (frame.shadow_params[0] > 0.5f && shadow_arr_tex_ && shadow_pso_) {
             const bool force_all_csm = (draws.size() <= 64u) || !skin_dispatches.empty();
             bool csm_dirty[3] = {false, false, false};
             uint64_t csm_sigs[3] = {0u, 0u, 0u};
+            uint64_t csm_small_sigs[3] = {0u, 0u, 0u};
             bool any_csm_dirty = false;
             for (uint32_t ci = 0; ci < 3u; ++ci) {
-                const float max_dist_sq = (ci == 0u) ? (12000.f * 12000.f) : ((ci == 1u) ? (24000.f * 24000.f) : (60000.f * 60000.f));
+                const float min_offscreen_r = (ci == 0u) ? 15.f : ((ci == 1u) ? 40.f : 120.f);
                 const float* cm = frame.cascade_view_proj[ci].m;
                 const float inv_c_ext = 1.0f / std::max(frame.cascade_splits[ci], 100.f);
-                uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
                 bool any_moved = false;
                 dedup_caster_keys_.clear();
+                if (cam_stationary) dedup_small_keys_.clear();
                 for (size_t i = 0; i < draws.size(); ++i) {
                     const auto& d = draws[i];
                     if (d.translucent || !d.cast_shadow || !d.in_shadow_range) continue;
-                    if (ci < 2u && d.camera_dist_sq > max_dist_sq) continue;
                     if (ci == 1u && d.bound_radius > 0.f && d.bound_radius < 25.f) continue;
-                    if (ci == 2u && d.bound_radius > 0.f && d.bound_radius < 80.f) continue;
+                    if (ci == 2u && d.bound_radius > 0.f && d.bound_radius < 120.f) continue;
                     if (d.bound_radius > 0.f) {
                         const float cx = cm[0]*d.bound_origin[0] + cm[4]*d.bound_origin[1] + cm[8]*d.bound_origin[2] + cm[12];
                         const float cy = cm[1]*d.bound_origin[0] + cm[5]*d.bound_origin[1] + cm[9]*d.bound_origin[2] + cm[13];
@@ -2536,22 +2667,24 @@ public:
                         if (std::fabs(cx) > 1.0f + r_ndc || std::fabs(cy) > 1.0f + r_ndc) continue;
                     }
                     if (d.has_prev_model || d.has_skinned_prev_pos) any_moved = true;
-                    const uint64_t ch = hashShadowCasterItem(d);
-                    if (dedup_caster_keys_.insert(ch).second) {
-                        xor_acc ^= ch;
-                        sum_acc += ch;
-                        ++cnt_acc;
+                    const bool is_inst = (d.instance_models != nullptr && d.instance_count > 1u);
+                    if (!is_inst && d.bound_radius > 0.f && d.bound_radius < min_offscreen_r) {
+                        if (cam_stationary) dedup_small_keys_.push_back(hashShadowCasterItem(d));
+                    } else {
+                        dedup_caster_keys_.push_back(hashShadowCasterItem(d));
                     }
                 }
-                csm_sigs[ci] = splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
+                csm_sigs[ci] = foldDedupKeys(dedup_caster_keys_);
+                csm_small_sigs[ci] = cam_stationary ? foldDedupKeys(dedup_small_keys_) : csm_small_cache_sig_[ci];
                 const bool vp_same = csm_valid_[ci] &&
                                      (std::memcmp(&last_csm_vp_[ci], &frame.cascade_view_proj[ci], sizeof(GpuMat4)) == 0);
-                csm_dirty[ci] = force_all_csm || !vp_same || any_moved || (csm_cache_sig_[ci] != csm_sigs[ci]);
+                const bool small_dirty = cam_stationary && (csm_small_cache_sig_[ci] != csm_small_sigs[ci]);
+                csm_dirty[ci] = force_all_csm || !vp_same || any_moved || small_dirty || (csm_cache_sig_[ci] != csm_sigs[ci]);
                 any_csm_dirty = any_csm_dirty || csm_dirty[ci];
             }
             if (any_csm_dirty) {
                 ts_csm = tsBegin("ShadowCSM_3Cascade");
-                auto toDepth = MakeTransition(shadow_arr_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                auto toDepth = MakeTransition(shadow_arr_tex_.Get(), kShadowSrvState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                 cmd_list_->ResourceBarrier(1, &toDepth);
 
                 D3D12_VIEWPORT svp{0.f, 0.f, 2048.f, 2048.f, 0.f, 1.f};
@@ -2569,15 +2702,13 @@ public:
                     cmd_list_->SetGraphicsRoot32BitConstants(2, 4, ccb, 0);
 
                     ID3D12PipelineState* cur_shadow_pso = nullptr;
-                    const float max_dist_sq = (cidx == 0u) ? (12000.f * 12000.f) : ((cidx == 1u) ? (24000.f * 24000.f) : (60000.f * 60000.f));
                     const float* cm = frame.cascade_view_proj[cidx].m;
                     const float inv_c_ext = 1.0f / std::max(frame.cascade_splits[cidx], 100.f);
                     for (size_t i = 0; i < draws.size(); ++i) {
                         const auto& d = draws[i];
                         if (d.translucent || !d.cast_shadow || !d.in_shadow_range) continue;
-                        if (cidx < 2u && d.camera_dist_sq > max_dist_sq) continue;
                         if (cidx == 1u && d.bound_radius > 0.f && d.bound_radius < 25.f) continue;
-                        if (cidx == 2u && d.bound_radius > 0.f && d.bound_radius < 80.f) continue;
+                        if (cidx == 2u && d.bound_radius > 0.f && d.bound_radius < 120.f) continue;
                         if (d.bound_radius > 0.f) {
                             const float cx = cm[0]*d.bound_origin[0] + cm[4]*d.bound_origin[1] + cm[8]*d.bound_origin[2] + cm[12];
                             const float cy = cm[1]*d.bound_origin[0] + cm[5]*d.bound_origin[1] + cm[9]*d.bound_origin[2] + cm[13];
@@ -2620,15 +2751,16 @@ public:
                     }
                     last_csm_vp_[cidx] = frame.cascade_view_proj[cidx];
                     csm_cache_sig_[cidx] = csm_sigs[cidx];
+                    if (cam_stationary) csm_small_cache_sig_[cidx] = csm_small_sigs[cidx];
                     csm_valid_[cidx] = true;
                 }
-                auto toSrv = MakeTransition(shadow_arr_tex_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                auto toSrv = MakeTransition(shadow_arr_tex_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, kShadowSrvState);
                 cmd_list_->ResourceBarrier(1, &toSrv);
                 tsEnd(ts_csm);
             }
         }
 
-        // Pass 1b: Omnidirectional Point Light Shadow Cubemap Array (per-slot commutative deduplicated caching + sphere culling)
+        // Pass 1b: Omnidirectional Point Light Shadow Cubemap Array (cam_stationary guard + 6-plane face frustum culling + hoisted mesh lookup)
         const uint32_t pt_shadow_cnt = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, point_shadow_info_.near_far_cnt[2])), 4u);
         if (pt_shadow_cnt > 0u && point_shadow_cube_tex_ && point_shadow_pso_ && !draws.empty()) {
             const bool force_all_pt = (draws.size() <= 64u) || !skin_dispatches.empty();
@@ -2640,7 +2772,14 @@ public:
                 const float ly = point_shadow_info_.pos_radius[s][1];
                 const float lz = point_shadow_info_.pos_radius[s][2];
                 const float lr = point_shadow_info_.pos_radius[s][3];
-                uint64_t xor_acc = 0u, sum_acc = 0u, cnt_acc = 0u;
+                const bool pos_same = pt_shadow_valid_[s] &&
+                                      (std::memcmp(last_pt_shadow_pos_radius_[s], point_shadow_info_.pos_radius[s], sizeof(float) * 4u) == 0);
+                // During camera motion with static scene & unchanged light slot, skip full caster re-hashing/thrash
+                if (!force_all_pt && pos_same && !cam_stationary && !any_moved_draw) {
+                    slot_sigs[s] = pt_shadow_slot_sig_[s];
+                    slot_dirty[s] = false;
+                    continue;
+                }
                 bool any_moved = false;
                 dedup_caster_keys_.clear();
                 for (size_t i = 0; i < draws.size(); ++i) {
@@ -2655,16 +2794,9 @@ public:
                         if (dx * dx + dy * dy + dz * dz > max_r * max_r) continue;
                     }
                     if (d.has_prev_model || d.has_skinned_prev_pos) any_moved = true;
-                    const uint64_t ch = hashShadowCasterItem(d);
-                    if (dedup_caster_keys_.insert(ch).second) {
-                        xor_acc ^= ch;
-                        sum_acc += ch;
-                        ++cnt_acc;
-                    }
+                    dedup_caster_keys_.push_back(hashShadowCasterItem(d));
                 }
-                slot_sigs[s] = splitMix64(xor_acc ^ (sum_acc * 0x9e3779b97f4a7c15ULL) ^ cnt_acc);
-                const bool pos_same = pt_shadow_valid_[s] &&
-                                      (std::memcmp(last_pt_shadow_pos_radius_[s], point_shadow_info_.pos_radius[s], sizeof(float) * 4u) == 0);
+                slot_sigs[s] = foldDedupKeys(dedup_caster_keys_);
                 slot_dirty[s] = force_all_pt || !pos_same || any_moved || (pt_shadow_slot_sig_[s] != slot_sigs[s]);
                 any_dirty = any_dirty || slot_dirty[s];
             }
@@ -2696,7 +2828,13 @@ public:
                     cmd_list_->RSSetViewports(1, &pvp);
                     cmd_list_->RSSetScissorRects(1, &psc);
                     ID3D12PipelineState* cur_pt_pso = nullptr;
-                    std::vector<size_t> slot_draws;
+                    struct PtSlotDraw {
+                        size_t draw_idx;
+                        const CachedDX12Mesh* mesh;
+                        uint32_t asrv;
+                        bool use_masked;
+                    };
+                    std::vector<PtSlotDraw> slot_draws;
                     slot_draws.reserve(draws.size());
                     for (uint32_t s = 0; s < pt_shadow_cnt; ++s) {
                         if (!slot_dirty[s]) continue;
@@ -2718,49 +2856,67 @@ public:
                                 if (dx * dx + dy * dy + dz * dz > max_r * max_r) continue;
                             }
                             if (!force_all_pt && d.bound_radius > 0.f && d.bound_radius < 15.f) continue;
-                            slot_draws.push_back(i);
+                            const bool use_masked = (d.masked || d.uniforms.extra_params[0] > 0.001f) && point_shadow_masked_pso_ != nullptr;
+                            uint32_t asrv = white_srv_index_;
+                            if (use_masked) {
+                                const Uuid7 tex_id = d.custom_texture_ids[0].IsValid() ? d.custom_texture_ids[0] : d.texture_id;
+                                if (tex_id.IsValid()) { auto tit = texture_cache_.find(tex_id); if (tit != texture_cache_.end()) asrv = tit->second.srv_index; }
+                            }
+                            slot_draws.push_back({i, &it->second, asrv, use_masked});
                         }
-                        static const float kPtFaceFwd[6][3] = {
-                            { 1, 0, 0}, {-1, 0, 0}, { 0, 1, 0}, { 0,-1, 0}, { 0, 0, 1}, { 0, 0,-1}
-                        };
                         for (uint32_t f = 0; f < 6u; ++f) {
-                            const float fx = kPtFaceFwd[f][0], fy = kPtFaceFwd[f][1], fz = kPtFaceFwd[f][2];
+                            // 6-plane perspective frustum extraction for cubemap face f
+                            float face_planes[6][4]{};
+                            {
+                                const float* fm = point_shadow_mats_.face_vp[s][f].m;
+                                auto setFPlane = [&](int p, float a, float b, float c, float d) {
+                                    const float inv = 1.0f / std::max(std::sqrt(a * a + b * b + c * c), 1e-6f);
+                                    face_planes[p][0] = a * inv; face_planes[p][1] = b * inv;
+                                    face_planes[p][2] = c * inv; face_planes[p][3] = d * inv;
+                                };
+                                setFPlane(0, fm[3] + fm[0], fm[7] + fm[4], fm[11] + fm[8],  fm[15] + fm[12]);
+                                setFPlane(1, fm[3] - fm[0], fm[7] - fm[4], fm[11] - fm[8],  fm[15] - fm[12]);
+                                setFPlane(2, fm[3] + fm[1], fm[7] + fm[5], fm[11] + fm[9],  fm[15] + fm[13]);
+                                setFPlane(3, fm[3] - fm[1], fm[7] - fm[5], fm[11] - fm[9],  fm[15] - fm[13]);
+                                setFPlane(4, fm[2],         fm[6],         fm[10],          fm[14]);
+                                setFPlane(5, fm[3] - fm[2], fm[7] - fm[6], fm[11] - fm[10], fm[15] - fm[14]);
+                            }
                             const uint32_t fi = s * 6u + f;
                             D3D12_CPU_DESCRIPTOR_HANDLE pdsv = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
                             pdsv.ptr += static_cast<SIZE_T>(4u + fi) * dsv_step_;
                             cmd_list_->OMSetRenderTargets(0, nullptr, FALSE, &pdsv);
                             cmd_list_->ClearDepthStencilView(pdsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
                             cmd_list_->SetGraphicsRootConstantBufferView(17, pt_face_cb_->GetGPUVirtualAddress() + static_cast<size_t>(fi) * face_stride);
-                            for (size_t i : slot_draws) {
-                                const auto& d = draws[i];
+                            for (const auto& sd : slot_draws) {
+                                const auto& d = draws[sd.draw_idx];
                                 if (d.bound_radius > 0.f) {
-                                    const float dx = d.bound_origin[0] - lx;
-                                    const float dy = d.bound_origin[1] - ly;
-                                    const float dz = d.bound_origin[2] - lz;
-                                    if (dx * fx + dy * fy + dz * fz < -d.bound_radius) continue;
+                                    bool culled = false;
+                                    for (int p = 0; p < 6; ++p) {
+                                        const float dist = face_planes[p][0] * d.bound_origin[0] +
+                                                           face_planes[p][1] * d.bound_origin[1] +
+                                                           face_planes[p][2] * d.bound_origin[2] + face_planes[p][3];
+                                        if (dist < -d.bound_radius) { culled = true; break; }
+                                    }
+                                    if (culled) continue;
                                 }
-                                auto it = mesh_cache_.find(d.mesh_id);
-                                const bool use_masked = (d.masked || d.uniforms.extra_params[0] > 0.001f) && point_shadow_masked_pso_ != nullptr;
-                                ID3D12PipelineState* want_pt_pso = use_masked ? point_shadow_masked_pso_.Get() : point_shadow_pso_.Get();
+                                const CachedDX12Mesh& cm = *sd.mesh;
+                                ID3D12PipelineState* want_pt_pso = sd.use_masked ? point_shadow_masked_pso_.Get() : point_shadow_pso_.Get();
                                 if (want_pt_pso != cur_pt_pso) { cmd_list_->SetPipelineState(want_pt_pso); cur_pt_pso = want_pt_pso; }
-                                if (use_masked) {
-                                    uint32_t asrv = white_srv_index_;
-                                    const Uuid7 tex_id = d.custom_texture_ids[0].IsValid() ? d.custom_texture_ids[0] : d.texture_id;
-                                    if (tex_id.IsValid()) { auto tit = texture_cache_.find(tex_id); if (tit != texture_cache_.end()) asrv = tit->second.srv_index; }
-                                    cmd_list_->SetGraphicsRootDescriptorTable(3, srvGpuHandle(asrv));
+                                if (sd.use_masked) {
+                                    cmd_list_->SetGraphicsRootDescriptorTable(3, srvGpuHandle(sd.asrv));
                                 }
-                                D3D12_VERTEX_BUFFER_VIEW vbv{it->second.vb->GetGPUVirtualAddress(),
-                                                             static_cast<UINT>(sizeof(GpuVertex) * it->second.vertex_count),
+                                D3D12_VERTEX_BUFFER_VIEW vbv{cm.vb->GetGPUVirtualAddress(),
+                                                             static_cast<UINT>(sizeof(GpuVertex) * cm.vertex_count),
                                                              static_cast<UINT>(sizeof(GpuVertex))};
-                                D3D12_INDEX_BUFFER_VIEW ibv{it->second.ib->GetGPUVirtualAddress(),
-                                                            static_cast<UINT>(it->second.index_stride * it->second.index_count),
-                                                            it->second.index_format};
+                                D3D12_INDEX_BUFFER_VIEW ibv{cm.ib->GetGPUVirtualAddress(),
+                                                            static_cast<UINT>(cm.index_stride * cm.index_count),
+                                                            cm.index_format};
                                 cmd_list_->IASetVertexBuffers(0, 1, &vbv);
                                 cmd_list_->IASetIndexBuffer(&ibv);
-                                cmd_list_->SetGraphicsRootConstantBufferView(1, draw_cb_ring_->GetGPUVirtualAddress() + i * draw_stride);
-                                uint32_t icount = (d.index_count > 0 && d.first_index + d.index_count <= it->second.index_count)
-                                    ? d.index_count : it->second.index_count;
-                                uint32_t fidx = (d.first_index + icount <= it->second.index_count) ? d.first_index : 0u;
+                                cmd_list_->SetGraphicsRootConstantBufferView(1, draw_cb_ring_->GetGPUVirtualAddress() + sd.draw_idx * draw_stride);
+                                uint32_t icount = (d.index_count > 0 && d.first_index + d.index_count <= cm.index_count)
+                                    ? d.index_count : cm.index_count;
+                                uint32_t fidx = (d.first_index + icount <= cm.index_count) ? d.first_index : 0u;
                                 cmd_list_->DrawIndexedInstanced(icount, 1, fidx, 0, 0);
                             }
                         }
@@ -2776,13 +2932,13 @@ public:
         }
 
         // Pass 1c: 16K Virtual Shadow Maps (Z-quantized clipmaps, scroll-immune physical rendered mask, amortized per-frame rasterization)
-        const uint32_t aaa_flags = static_cast<uint32_t>(frame.jitter_params[3]);
         const bool run_vsm = ((aaa_flags & 2048u) != 0u) && (frame.shadow_params[0] > 0.5f) &&
                              vsm_physical_atlas_ && vsm_page_table_tex_ && vsm_pt_staging_ && vsm_page_req_buf_ && vsm_page_req_rb_ &&
                              vsm_cb_ && vsm_page_vp_cb_ && vsm_mark_rs_ && vsm_mark_pso_ && point_shadow_pso_;
         bool vsm_invalidated_this_frame = false;
-        if (run_vsm) {
-            // Issue #133: Track dynamic shadow casters and invalidate affected VSM regions immediately.
+        if (run_vsm && (cam_stationary || any_moved_draw || !skin_dispatches.empty() || !vsm_caster_baseline_valid_)) {
+            // Issue #133 & #144: Track dynamic shadow casters and invalidate affected VSM regions immediately.
+            // During camera motion, only invalidate on actual transform/deform changes (never on static props entering/leaving frustum).
             std::unordered_map<VsmCasterKeyDX12, VsmCasterRecordDX12, VsmCasterKeyDX12Hash> cur_casters;
             cur_casters.reserve(draws.size());
             std::unordered_map<VsmCasterKeyDX12, uint32_t, VsmCasterKeyDX12Hash> dup_ordinals;
@@ -2848,22 +3004,26 @@ public:
             }
             if (vsm_caster_baseline_valid_) {
                 const uint64_t inv_before = vsm_.GetStats().total_invalidations;
-                for (const auto& [k, prev] : vsm_caster_cache_) {
-                    if (cur_casters.find(k) == cur_casters.end()) {
-                        if (!prev.instance_bounds.empty()) {
-                            for (const auto& ibb : prev.instance_bounds) vsm_.InvalidateRegion(ibb);
-                        } else {
-                            vsm_.InvalidateRegion(prev.world_bounds);
+                if (cam_stationary) {
+                    for (const auto& [k, prev] : vsm_caster_cache_) {
+                        if (cur_casters.find(k) == cur_casters.end()) {
+                            if (!prev.instance_bounds.empty()) {
+                                for (const auto& ibb : prev.instance_bounds) vsm_.InvalidateRegion(ibb);
+                            } else {
+                                vsm_.InvalidateRegion(prev.world_bounds);
+                            }
                         }
                     }
                 }
                 for (const auto& [k, cur] : cur_casters) {
                     auto pit = vsm_caster_cache_.find(k);
                     if (pit == vsm_caster_cache_.end()) {
-                        if (!cur.instance_bounds.empty()) {
-                            for (const auto& ibb : cur.instance_bounds) vsm_.InvalidateRegion(ibb);
-                        } else {
-                            vsm_.InvalidateRegion(cur.world_bounds);
+                        if (cam_stationary) {
+                            if (!cur.instance_bounds.empty()) {
+                                for (const auto& ibb : cur.instance_bounds) vsm_.InvalidateRegion(ibb);
+                            } else {
+                                vsm_.InvalidateRegion(cur.world_bounds);
+                            }
                         }
                     } else if (pit->second.state_hash != cur.state_hash) {
                         const auto& prev = pit->second;
@@ -2885,7 +3045,7 @@ public:
                 }
                 vsm_invalidated_this_frame = (vsm_.GetStats().total_invalidations > inv_before);
                 if (vsm_invalidated_this_frame) {
-                    auto pt_dirty = vsm_.GetPageTableData();
+                    const auto& pt_dirty = vsm_.GetPageTableRef();
                     for (uint32_t i = 0u; i < static_cast<uint32_t>(pt_dirty.size()); ++i) {
                         const uint32_t e = pt_dirty[i];
                         if (FVioVirtualShadowMap::IsPageResident(e) && FVioVirtualShadowMap::IsPageDirty(e)) {
@@ -2899,19 +3059,20 @@ public:
             vsm_caster_cache_ = std::move(cur_casters);
             vsm_caster_baseline_valid_ = true;
         }
-        const bool vsm_mark_tick = run_vsm && ((cur_frame == 0u) || ((cur_frame & 3u) == 0u) || (frame.jitter_params[2] < 0.01f) || vsm_invalidated_this_frame);
+        const bool vsm_mark_tick = run_vsm && ((cur_frame == 0u) || ((cur_frame & 3u) == 0u) || camera_cut || vsm_invalidated_this_frame);
         const bool vsm_work_tick = vsm_mark_tick || (run_vsm && vsm_has_unrendered_);
         uint32_t vsm_sub_cnt = 0u, vsm_cul_cnt = 0u;
         if (vsm_work_tick && !draws.empty()) {
             const int ts_vsm = tsBegin("VSM_RasterPages");
             bool clipmaps_changed = (cur_frame == 0u);
             std::vector<FVioVsmDirtyPage> dirty_pages;
+            const uint32_t max_pages = (cur_frame == 0u || camera_cut) ? 16u : 5u;
             if (vsm_mark_tick) {
-                std::vector<uint32_t> reqs(65536u, 0u);
+                vsm_reqs_.assign(65536u, 0u);
                 if (vsm_req_rb_valid_) {
                     uint32_t* rp = nullptr;
                     if (SUCCEEDED(vsm_page_req_rb_->Map(0, nullptr, reinterpret_cast<void**>(&rp))) && rp) {
-                        std::memcpy(reqs.data(), rp, 65536u * sizeof(uint32_t));
+                        std::memcpy(vsm_reqs_.data(), rp, 65536u * sizeof(uint32_t));
                         vsm_page_req_rb_->Unmap(0, nullptr);
                     }
                 } else {
@@ -2919,7 +3080,7 @@ public:
                     for (uint32_t lv = 0u; lv < 2u; ++lv) {
                         for (uint32_t py = 62u; py < 66u; ++py)
                             for (uint32_t px = 62u; px < 66u; ++px)
-                                reqs[FVioVirtualShadowMap::FlatPageIndex(lv, px, py)] = 1u;
+                                vsm_reqs_[FVioVirtualShadowMap::FlatPageIndex(lv, px, py)] = 1u;
                     }
                 }
                 int64_t prev_ox[4]{}, prev_oy[4]{}, prev_oz[4]{};
@@ -2937,7 +3098,8 @@ public:
                         clipmaps_changed = true;
                     }
                 }
-                vsm_.ProcessPageRequests(reqs, cur_frame + 1u, dirty_pages);
+                const uint32_t effective_page_cap = (cur_frame == 0u || camera_cut) ? 16u : std::min(max_pages, 8u);
+                vsm_.ProcessPageRequests(vsm_reqs_, cur_frame + 1u, dirty_pages, effective_page_cap);
                 for (const auto& dp : dirty_pages) {
                     const uint32_t slot = dp.physical_page_y * FVioVirtualShadowMap::kPhysicalPagesPerAxis + dp.physical_page_x;
                     if (slot < FVioVirtualShadowMap::kMaxPhysicalPages) vsm_phys_rendered_[slot] = 0u;
@@ -2954,15 +3116,15 @@ public:
                 if (SUCCEEDED(vsm_cb_->Map(0, nullptr, &vp_ptr)) && vp_ptr) { std::memcpy(vp_ptr, &vcb, sizeof(vcb)); vsm_cb_->Unmap(0, nullptr); }
             }
 
-            // Scan resident page table entries whose physical tile has not yet been rasterized (scroll-immune!)
-            auto pt_data = vsm_.GetPageTableData();
-            std::vector<FVioVsmDirtyPage> req_unrendered;
-            std::vector<FVioVsmDirtyPage> other_unrendered;
+            // Scan resident page table entries whose physical tile has not yet been rasterized (scroll-immune, zero 256KB copy!)
+            const auto& pt_ref = vsm_.GetPageTableRef();
+            vsm_req_unrendered_.clear();
+            vsm_other_unrendered_.clear();
             for (uint32_t lv = 0u; lv < FVioVirtualShadowMap::kClipmapLevels; ++lv) {
                 for (uint32_t vy = 0u; vy < FVioVirtualShadowMap::kPagesPerAxis; ++vy) {
                     for (uint32_t vx = 0u; vx < FVioVirtualShadowMap::kPagesPerAxis; ++vx) {
                         const uint32_t fi = FVioVirtualShadowMap::FlatPageIndex(lv, vx, vy);
-                        const uint32_t e = pt_data[fi];
+                        const uint32_t e = pt_ref[fi];
                         if (!FVioVirtualShadowMap::IsPageResident(e)) continue;
                         const uint32_t px = FVioVirtualShadowMap::UnpackPhysX(e);
                         const uint32_t py = FVioVirtualShadowMap::UnpackPhysY(e);
@@ -2974,21 +3136,20 @@ public:
                         dp.virtual_page_y = vy;
                         dp.physical_page_x = px;
                         dp.physical_page_y = py;
-                        if (FVioVirtualShadowMap::IsPageRequested(e)) req_unrendered.push_back(dp);
-                        else other_unrendered.push_back(dp);
+                        if (FVioVirtualShadowMap::IsPageRequested(e)) vsm_req_unrendered_.push_back(dp);
+                        else vsm_other_unrendered_.push_back(dp);
                     }
                 }
             }
-            const uint32_t total_unrendered = static_cast<uint32_t>(req_unrendered.size() + other_unrendered.size());
-            const uint32_t max_pages = (cur_frame == 0u || frame.jitter_params[2] < 0.01f) ? 16u : 5u;
+            const uint32_t total_unrendered = static_cast<uint32_t>(vsm_req_unrendered_.size() + vsm_other_unrendered_.size());
             const uint32_t raster_cap = std::min<uint32_t>(total_unrendered, max_pages);
             std::vector<FVioVsmDirtyPage> batch_pages;
             batch_pages.reserve(raster_cap);
-            for (const auto& dp : req_unrendered) {
+            for (const auto& dp : vsm_req_unrendered_) {
                 if (batch_pages.size() >= raster_cap) break;
                 batch_pages.push_back(dp);
             }
-            for (const auto& dp : other_unrendered) {
+            for (const auto& dp : vsm_other_unrendered_) {
                 if (batch_pages.size() >= raster_cap) break;
                 batch_pages.push_back(dp);
             }
@@ -3001,21 +3162,23 @@ public:
 
             // Upload 128x512 R32_UINT page table via persistent vsm_pt_staging_ ONLY when changed
             if (clipmaps_changed || !dirty_pages.empty() || raster_cap > 0u || cur_frame == 0u || vsm_invalidated_this_frame) {
+                vsm_upload_pt_.resize(65536u);
                 for (uint32_t i = 0u; i < 65536u; ++i) {
-                    const uint32_t e = pt_data[i];
+                    uint32_t e = pt_ref[i];
                     if (FVioVirtualShadowMap::IsPageResident(e)) {
                         const uint32_t slot = FVioVirtualShadowMap::UnpackPhysY(e) * FVioVirtualShadowMap::kPhysicalPagesPerAxis +
                                               FVioVirtualShadowMap::UnpackPhysX(e);
                         if (FVioVirtualShadowMap::IsPageDirty(e) || slot >= FVioVirtualShadowMap::kMaxPhysicalPages || vsm_phys_rendered_[slot] == 0u) {
-                            pt_data[i] = e & ~0x00010000u;
+                            e &= ~0x00010000u;
                         }
                     }
+                    vsm_upload_pt_[i] = e;
                 }
                 uint8_t* mp = nullptr;
                 if (SUCCEEDED(vsm_pt_staging_->Map(0, nullptr, reinterpret_cast<void**>(&mp))) && mp) {
                     for (uint32_t row = 0u; row < 512u; ++row) {
                         std::memcpy(mp + static_cast<size_t>(row) * vsm_pt_fp_.Footprint.RowPitch,
-                                    pt_data.data() + static_cast<size_t>(row) * 128u, 128u * sizeof(uint32_t));
+                                    vsm_upload_pt_.data() + static_cast<size_t>(row) * 128u, 128u * sizeof(uint32_t));
                     }
                     vsm_pt_staging_->Unmap(0, nullptr);
                     auto ptCd = MakeTransition(vsm_page_table_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3029,19 +3192,8 @@ public:
             }
 
             if (raster_cap > 0u) {
-                struct VsmShadowDraw {
-                    D3D12_VERTEX_BUFFER_VIEW vbv;
-                    D3D12_INDEX_BUFFER_VIEW ibv;
-                    uint32_t icount;
-                    uint32_t fidx;
-                    uint32_t asrv;
-                    size_t draw_idx;
-                    float bound_origin[3];
-                    float bound_radius;
-                    bool use_m;
-                };
-                std::vector<VsmShadowDraw> vsm_draws;
-                vsm_draws.reserve(draws.size());
+                vsm_draws_.clear();
+                vsm_draws_.reserve(draws.size());
                 for (size_t i = 0; i < draws.size(); ++i) {
                     const auto& d = draws[i];
                     if (d.translucent || !d.cast_shadow || !d.in_shadow_range) continue;
@@ -3053,7 +3205,7 @@ public:
                         const Uuid7 tid = d.custom_texture_ids[0].IsValid() ? d.custom_texture_ids[0] : d.texture_id;
                         if (tid.IsValid()) { auto tit = texture_cache_.find(tid); if (tit != texture_cache_.end()) asrv = tit->second.srv_index; }
                     }
-                    VsmShadowDraw sd{};
+                    VsmShadowDrawDX12 sd{};
                     sd.vbv = {it->second.vb->GetGPUVirtualAddress(), static_cast<UINT>(sizeof(GpuVertex) * it->second.vertex_count), static_cast<UINT>(sizeof(GpuVertex))};
                     sd.ibv = {it->second.ib->GetGPUVirtualAddress(), static_cast<UINT>(it->second.index_stride * it->second.index_count), it->second.index_format};
                     sd.icount = (d.index_count > 0 && d.first_index + d.index_count <= it->second.index_count) ? d.index_count : it->second.index_count;
@@ -3063,7 +3215,7 @@ public:
                     sd.bound_origin[0] = d.bound_origin[0]; sd.bound_origin[1] = d.bound_origin[1]; sd.bound_origin[2] = d.bound_origin[2];
                     sd.bound_radius = d.bound_radius;
                     sd.use_m = use_m;
-                    vsm_draws.push_back(sd);
+                    vsm_draws_.push_back(sd);
                 }
 
                 uint8_t* pvp_m = nullptr;
@@ -3092,7 +3244,7 @@ public:
                     const float* pm = pg.page_view_proj.m;
                     const float page_half_w = std::max(vsm_.GetClipmap(pg.clipmap_level).page_world_size_cm * 0.5f, 1.0f);
                     const float min_r = (pg.clipmap_level == 3u) ? 150.f : ((pg.clipmap_level == 2u) ? 60.f : ((pg.clipmap_level == 1u) ? 15.f : 0.f));
-                    for (const auto& sd : vsm_draws) {
+                    for (const auto& sd : vsm_draws_) {
                         if (min_r > 0.f && sd.bound_radius > 0.f && sd.bound_radius < min_r) continue;
                         if (sd.bound_radius > 0.f) {
                             const float cx = pm[0]*sd.bound_origin[0] + pm[4]*sd.bound_origin[1] + pm[8]*sd.bound_origin[2] + pm[12];
@@ -3467,42 +3619,81 @@ public:
             }
         }
 
-        // Pass 1e: GPU Meshlet Frustum/LOD Cull for active meshlet draws
-        if (meshlet_cull_rs_ && meshlet_cull_pso_ && meshlet_cull_cb_) {
-            bool any_ml = false;
+        // Pass 1e: GPU Meshlet Frustum/LOD Cull + Per-Draw MeshletCullCB Ring (slot 0 reserved for clustered_light_cull_cs)
+        std::vector<uint32_t> draw_ml_cb_slot(draws.size(), 0u);
+        {
+            uint32_t ml_draw_count = 0u;
             for (size_t i = 0; i < draws.size(); ++i) {
                 if (!draw_visible[i] || !draws[i].use_meshlet_shader) continue;
-                auto mit = meshlet_cache_.find(draws[i].mesh_id);
-                if (mit != meshlet_cache_.end() && mit->second.meshlets_buf && mit->second.vis_buf) { any_ml = true; break; }
-            }
-            if (any_ml) {
-                const int ts_ml = tsBegin("MeshletCull");
-                cmd_list_->SetComputeRootSignature(meshlet_cull_rs_.Get());
-                cmd_list_->SetPipelineState(meshlet_cull_pso_.Get());
-                cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
-                for (size_t i = 0; i < draws.size(); ++i) {
-                    if (!draw_visible[i] || !draws[i].use_meshlet_shader) continue;
-                    auto mit = meshlet_cache_.find(draws[i].mesh_id);
-                    if (mit == meshlet_cache_.end() || !mit->second.meshlets_buf || !mit->second.vis_buf) continue;
-                    const uint32_t mcnt = static_cast<uint32_t>(mit->second.cpu.meshlets.size());
-                    if (mcnt == 0u) continue;
-                    MeshletCullCBData mcb{};
-                    std::memcpy(mcb.frustum, fplanes, sizeof(fplanes));
-                    mcb.lod[0] = 4.0f; mcb.lod[1] = static_cast<float>(height_) * 0.5f;
-                    mcb.lod[2] = static_cast<float>(height_); mcb.lod[3] = 1.0f;
-                    mcb.counts[0] = mcnt;
-                    mcb.counts[1] = static_cast<uint32_t>(clustered_lights_.size());
-                    void* p = nullptr;
-                    if (SUCCEEDED(meshlet_cull_cb_->Map(0, nullptr, &p)) && p) { std::memcpy(p, &mcb, sizeof(mcb)); meshlet_cull_cb_->Unmap(0, nullptr); }
-                    cmd_list_->SetComputeRootConstantBufferView(1, draw_cb_ring_->GetGPUVirtualAddress() + i * draw_stride);
-                    cmd_list_->SetComputeRootConstantBufferView(2, meshlet_cull_cb_->GetGPUVirtualAddress());
-                    cmd_list_->SetComputeRootShaderResourceView(3, mit->second.meshlets_buf->GetGPUVirtualAddress());
-                    cmd_list_->SetComputeRootUnorderedAccessView(4, mit->second.vis_buf->GetGPUVirtualAddress());
-                    cmd_list_->Dispatch((mcnt + 63u) / 64u, 1u, 1u);
+                const Uuid7 ml_key = draws[i].meshlet_id.IsValid() ? draws[i].meshlet_id : draws[i].mesh_id;
+                auto mit = meshlet_cache_.find(ml_key);
+                if (mit != meshlet_cache_.end() && mit->second.meshlets_buf && !mit->second.cpu.meshlets.empty()) {
+                    ++ml_draw_count;
                 }
-                tsEnd(ts_ml);
-                cmd_list_->SetGraphicsRootSignature(gfx_root_sig_.Get());
-                cmd_list_->SetGraphicsRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+            }
+            if (ml_draw_count > 0u) {
+                EnsureMeshletPipelines();
+                const uint32_t needed_slots = 1u + ml_draw_count;
+                if (!meshlet_cull_cb_ || needed_slots > meshlet_cull_cb_cap_) {
+                    const uint32_t new_cap = std::max<uint32_t>(needed_slots, std::max<uint32_t>(256u, meshlet_cull_cb_cap_ * 2u));
+                    auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+                    auto rrd = MakeBufferDesc(static_cast<UINT64>(new_cap) * 256u);
+                    ComPtr<ID3D12Resource> new_cb;
+                    if (SUCCEEDED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &rrd,
+                                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&new_cb)))) {
+                        if (meshlet_cull_cb_) transient_bufs.push_back(std::move(meshlet_cull_cb_));
+                        meshlet_cull_cb_ = std::move(new_cb);
+                        meshlet_cull_cb_cap_ = new_cap;
+                    }
+                }
+                const float proj_scale = std::max(0.5f, std::sqrt(
+                    frame.view_proj.m[1] * frame.view_proj.m[1] +
+                    frame.view_proj.m[5] * frame.view_proj.m[5] +
+                    frame.view_proj.m[9] * frame.view_proj.m[9]));
+                uint8_t* cb_base = nullptr;
+                uint32_t next_slot = 1u;
+                if (meshlet_cull_cb_ && SUCCEEDED(meshlet_cull_cb_->Map(0, nullptr, reinterpret_cast<void**>(&cb_base))) && cb_base) {
+                    for (size_t i = 0; i < draws.size(); ++i) {
+                        if (!draw_visible[i] || !draws[i].use_meshlet_shader) continue;
+                        const Uuid7 ml_key = draws[i].meshlet_id.IsValid() ? draws[i].meshlet_id : draws[i].mesh_id;
+                        auto mit = meshlet_cache_.find(ml_key);
+                        if (mit == meshlet_cache_.end() || !mit->second.meshlets_buf) continue;
+                        const uint32_t mcnt = static_cast<uint32_t>(mit->second.cpu.meshlets.size());
+                        if (mcnt == 0u || next_slot >= meshlet_cull_cb_cap_) continue;
+                        MeshletCullCBData mcb{};
+                        std::memcpy(mcb.frustum, fplanes, sizeof(fplanes));
+                        mcb.lod[0] = 2.0f;
+                        mcb.lod[1] = static_cast<float>(height_) * 0.5f * proj_scale;
+                        mcb.lod[2] = static_cast<float>(height_);
+                        mcb.lod[3] = 1.0f;
+                        mcb.counts[0] = mcnt;
+                        mcb.counts[1] = static_cast<uint32_t>(clustered_lights_.size());
+                        std::memcpy(cb_base + static_cast<size_t>(next_slot) * 256u, &mcb, sizeof(mcb));
+                        draw_ml_cb_slot[i] = next_slot++;
+                    }
+                    meshlet_cull_cb_->Unmap(0, nullptr);
+                }
+                if (meshlet_cull_rs_ && meshlet_cull_pso_ && meshlet_cull_cb_ && next_slot > 1u) {
+                    const int ts_ml = tsBegin("MeshletCull");
+                    cmd_list_->SetComputeRootSignature(meshlet_cull_rs_.Get());
+                    cmd_list_->SetPipelineState(meshlet_cull_pso_.Get());
+                    cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+                    for (size_t i = 0; i < draws.size(); ++i) {
+                        if (draw_ml_cb_slot[i] == 0u) continue;
+                        const Uuid7 ml_key = draws[i].meshlet_id.IsValid() ? draws[i].meshlet_id : draws[i].mesh_id;
+                        auto mit = meshlet_cache_.find(ml_key);
+                        if (mit == meshlet_cache_.end() || !mit->second.meshlets_buf || !mit->second.vis_buf) continue;
+                        const uint32_t mcnt = static_cast<uint32_t>(mit->second.cpu.meshlets.size());
+                        cmd_list_->SetComputeRootConstantBufferView(1, draw_cb_ring_->GetGPUVirtualAddress() + i * draw_stride);
+                        cmd_list_->SetComputeRootConstantBufferView(2, meshlet_cull_cb_->GetGPUVirtualAddress() + static_cast<UINT64>(draw_ml_cb_slot[i]) * 256u);
+                        cmd_list_->SetComputeRootShaderResourceView(3, mit->second.meshlets_buf->GetGPUVirtualAddress());
+                        cmd_list_->SetComputeRootUnorderedAccessView(4, mit->second.vis_buf->GetGPUVirtualAddress());
+                        cmd_list_->Dispatch((mcnt + 63u) / 64u, 1u, 1u);
+                    }
+                    tsEnd(ts_ml);
+                    cmd_list_->SetGraphicsRootSignature(gfx_root_sig_.Get());
+                    cmd_list_->SetGraphicsRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
+                }
             }
         }
 
@@ -3534,14 +3725,17 @@ public:
                     auto cit = custom_material_mrt_psos_.find(d.custom_shader_id);
                     if (cit != custom_material_mrt_psos_.end() && cit->second) draw_pso = cit->second.Get();
                 } else if (use_hdr_post && !translucent_pass && !use_inst && !d.custom_shader_id.IsValid()) {
-                    if (std::fabs(d.uniforms.material_flags[2] - 3.0f) < 0.25f && pbr_wpo_mrt_pso_) {
-                        draw_pso = pbr_wpo_mrt_pso_.Get();
-                    } else if (std::fabs(d.uniforms.material_flags[2] - 2.0f) < 0.25f && pbr_substrate_mrt_pso_) {
-                        draw_pso = pbr_substrate_mrt_pso_.Get();
+                    if (std::fabs(d.uniforms.material_flags[2] - 3.0f) < 0.25f) {
+                        EnsureSubstrateWpoPipelines();
+                        if (pbr_wpo_mrt_pso_) draw_pso = pbr_wpo_mrt_pso_.Get();
+                    } else if (std::fabs(d.uniforms.material_flags[2] - 2.0f) < 0.25f) {
+                        EnsureSubstrateWpoPipelines();
+                        if (pbr_substrate_mrt_pso_) draw_pso = pbr_substrate_mrt_pso_.Get();
                     }
                 }
+                const Uuid7 ml_key = d.meshlet_id.IsValid() ? d.meshlet_id : d.mesh_id;
                 if (d.use_meshlet_shader) {
-                    auto mit = meshlet_cache_.find(d.mesh_id);
+                    auto mit = meshlet_cache_.find(ml_key);
                     if (mit != meshlet_cache_.end() && !mit->second.cpu.meshlets.empty()) {
                         ++meshlet_draws;
                         meshlet_groups += static_cast<uint32_t>(std::max<size_t>(1u, mit->second.cpu.meshlets.size()));
@@ -3559,8 +3753,8 @@ public:
 
                 // Hardware SM 6.5 Mesh Shader path (meshlet_as + meshlet_ms + pbr_mrt_ps)
                 if (use_hdr_post && !translucent_pass && !use_inst && !d.custom_shader_id.IsValid() &&
-                    d.use_meshlet_shader && meshlet_hw_rs_ && meshlet_hw_pso_ && meshlet_cull_cb_) {
-                    auto mit = meshlet_cache_.find(d.mesh_id);
+                    d.use_meshlet_shader && draw_ml_cb_slot[i] > 0u && meshlet_hw_rs_ && meshlet_hw_pso_ && meshlet_cull_cb_) {
+                    auto mit = meshlet_cache_.find(ml_key);
                     ComPtr<ID3D12GraphicsCommandList6> cl6;
                     if (mit != meshlet_cache_.end() && mit->second.meshlets_buf && mit->second.vbuf &&
                         mit->second.vidx_buf && mit->second.tidx_buf && SUCCEEDED(cmd_list_.As(&cl6))) {
@@ -3572,7 +3766,7 @@ public:
                             cmd_list_->SetPipelineState(meshlet_hw_pso_.Get());
                             cmd_list_->SetGraphicsRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
                             cmd_list_->SetGraphicsRootConstantBufferView(1, draw_cb_ring_->GetGPUVirtualAddress() + i * draw_stride);
-                            cmd_list_->SetGraphicsRootConstantBufferView(2, meshlet_cull_cb_->GetGPUVirtualAddress());
+                            cmd_list_->SetGraphicsRootConstantBufferView(2, meshlet_cull_cb_->GetGPUVirtualAddress() + static_cast<UINT64>(draw_ml_cb_slot[i]) * 256u);
                             if (vsm_cb_) cmd_list_->SetGraphicsRootConstantBufferView(3, vsm_cb_->GetGPUVirtualAddress());
                             if (point_shadow_cb_) cmd_list_->SetGraphicsRootConstantBufferView(4, point_shadow_cb_->GetGPUVirtualAddress());
                             if (surface_cache_cb_) cmd_list_->SetGraphicsRootConstantBufferView(5, surface_cache_cb_->GetGPUVirtualAddress());
@@ -3691,7 +3885,7 @@ public:
 
                 const UINT fw = static_cast<UINT>(width_), fh = static_cast<UINT>(height_);
                 const UINT hw = static_cast<UINT>(std::max(1, width_ / 2)), hh = static_cast<UINT>(std::max(1, height_ / 2));
-                const bool reset_hist = !rt_temporal_valid_ || (frame.jitter_params[2] < 0.01f);
+                const bool reset_hist = !rt_temporal_valid_ || camera_cut;
                 const uint32_t cur_sun = 1u - rt_sun_hist_idx_;
                 const uint32_t prev_sun = rt_sun_hist_idx_;
                 const uint32_t cur_di = 1u - rt_restir_di_hist_idx_;
@@ -3699,7 +3893,7 @@ public:
 
                 // Upload 4 distinct 256B CB slots matching HLSL RtDirectParamsCB (b29):
                 // [0]=sun trace, [1]=sun denoise, [2]=restir di (temporal/spatial/denoise), [3]=resolve
-                const bool temporal_on = (frame.jitter_params[2] >= 0.01f);
+                const bool temporal_on = !camera_cut;
                 const uint32_t sun_flags = (rt_tlas_has_masked_ ? 1u : 0u) |
                                            (((aaa_flags & 2048u) != 0u && vsm_page_table_tex_ && vsm_physical_atlas_) ? 2u : 0u);
                 uint8_t* dp = nullptr;
@@ -3736,7 +3930,6 @@ public:
                 if (run_rt_soft_sun) {
                     std::vector<D3D12_RESOURCE_BARRIER> sunPre;
                     sunPre.push_back(MakeTransition(rt_sun_raw_.Get(), kSR, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                    if (shadow_arr_tex_) sunPre.push_back(MakeTransition(shadow_arr_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kSR));
                     if (vsm_page_table_tex_) sunPre.push_back(MakeTransition(vsm_page_table_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kSR));
                     if (vsm_physical_atlas_) sunPre.push_back(MakeTransition(vsm_physical_atlas_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kSR));
                     cmd_list_->ResourceBarrier(static_cast<UINT>(sunPre.size()), sunPre.data());
@@ -3748,7 +3941,6 @@ public:
                     std::vector<D3D12_RESOURCE_BARRIER> dBar;
                     dBar.push_back(MakeTransition(rt_sun_raw_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSR));
                     dBar.push_back(MakeTransition(rt_sun_denoise_[cur_sun].Get(), kSR, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                    if (shadow_arr_tex_) dBar.push_back(MakeTransition(shadow_arr_tex_.Get(), kSR, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     if (vsm_page_table_tex_) dBar.push_back(MakeTransition(vsm_page_table_tex_.Get(), kSR, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     if (vsm_physical_atlas_) dBar.push_back(MakeTransition(vsm_physical_atlas_.Get(), kSR, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     cmd_list_->ResourceBarrier(static_cast<UINT>(dBar.size()), dBar.data());
@@ -3863,6 +4055,7 @@ public:
             }
             drawSubset(true);
             // Pass 2a2: GPU Particle Billboard Rendering (active when SimulateGpuParticles populated gpu_particles_buf_)
+            if (gpu_particle_count_ > 0u && gpu_particles_buf_) EnsureParticlePipelines();
             if (gpu_particle_count_ > 0u && gpu_particles_buf_ && particle_billboard_rs_ && particle_billboard_pso_) {
                 const int ts_pb = tsBegin("GpuParticleBillboards");
                 auto pToSrv = MakeTransition(gpu_particles_buf_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -3916,7 +4109,7 @@ public:
                 tsEnd(ts_hiz);
             }
 
-            // Pass 2c: Real 160x90x64 3D Froxel Volumetric Fog (inject -> integrate)
+            // Pass 2c: Real 128x72x48 3D Froxel Volumetric Fog (inject with 1-tap CSM shadow -> integrate)
             const bool run_froxels = ((aaa_flags & 128u) != 0u) && froxel_rs_ && froxel_inject_pso_ && froxel_integrate_pso_ && froxel_scatter_tex_ && froxel_accum_tex_;
             if (run_froxels) {
                 const int ts_frox = tsBegin("VolumetricFogFroxels");
@@ -3926,7 +4119,8 @@ public:
                 cmd_list_->ResourceBarrier(1, &fsToUav);
                 cmd_list_->SetPipelineState(froxel_inject_pso_.Get());
                 cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(froxel_scatter_uav_index_));
-                cmd_list_->Dispatch(20u, 12u, 16u);
+                cmd_list_->SetComputeRootDescriptorTable(4, srvGpuHandle(shadow_srv_index_));
+                cmd_list_->Dispatch(16u, 9u, 12u);
                 D3D12_RESOURCE_BARRIER fbs[2] = {
                     MakeTransition(froxel_scatter_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     MakeTransition(froxel_accum_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -3935,7 +4129,7 @@ public:
                 cmd_list_->SetPipelineState(froxel_integrate_pso_.Get());
                 cmd_list_->SetComputeRootDescriptorTable(1, srvGpuHandle(froxel_scatter_srv_index_));
                 cmd_list_->SetComputeRootDescriptorTable(3, srvGpuHandle(froxel_accum_uav_index_));
-                cmd_list_->Dispatch(20u, 12u, 1u);
+                cmd_list_->Dispatch(16u, 9u, 1u);
                 auto faToPsr = MakeTransition(froxel_accum_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 cmd_list_->ResourceBarrier(1, &faToPsr);
                 tsEnd(ts_frox);
@@ -3977,19 +4171,25 @@ public:
                                 rt_svgf_temporal_pso_ && rt_svgf_atrous_pso_ && svgf_cb_ring_ && rt_raw_tex_ &&
                                 rt_restir_hist_[0] && rt_restir_hist_[1] && rt_restir_spatial_tex_ &&
                                 rt_svgf_hist_[0] && rt_svgf_hist_[1] && rt_svgf_moments_[0] && rt_svgf_moments_[1] && rt_svgf_ping_tex_;
+            const int rt_div = (rt_res_divisor_ >= 4u) ? 4 : 2;
+            const UINT rhw_cur = static_cast<UINT>(std::max(1, width_ / rt_div));
+            const UINT rhh_cur = static_cast<UINT>(std::max(1, height_ / rt_div));
             last_rt_pass_enabled_ = run_rt;
-            last_rt_internal_w_ = run_rt ? static_cast<uint32_t>(std::max(1, width_ / 4)) : 0u;
-            last_rt_internal_h_ = run_rt ? static_cast<uint32_t>(std::max(1, height_ / 4)) : 0u;
+            last_rt_internal_w_ = run_rt ? rhw_cur : 0u;
+            last_rt_internal_h_ = run_rt ? rhh_cur : 0u;
             if (run_rt) {
                 const int ts_rt = tsBegin("HardwareRayTracing");
                 const UINT rtw = static_cast<UINT>(std::max(1, width_ / 4));
                 const UINT rth = static_cast<UINT>(std::max(1, height_ / 4));
                 const UINT rgx = (rtw + 7u) / 8u, rgy = (rth + 7u) / 8u;
-                // Populate distinct 256B CB slots: [0]=temporal/RT, [1]=atrous step1, [2]=atrous step2, [3]=atrous step4
+                // Populate distinct 256B CB slots: [0]=temporal/RT (with adaptive gi_candidates & max_reflection_bounces), [1..3]=atrous steps
                 uint8_t* sp = nullptr;
                 if (SUCCEEDED(svgf_cb_ring_->Map(0, nullptr, reinterpret_cast<void**>(&sp))) && sp) {
-                    const float frame_seed = (rt_temporal_valid_ && frame.jitter_params[2] >= 0.01f) ? static_cast<float>(cur_frame) : 0.0f;
-                    SvgfParamsCBData sc0{{0.08f, 0.05f, 0.85f, frame_seed}, {1.0f, 64.0f, 1.0f, 4.0f}};
+                    const float frame_seed = (rt_temporal_valid_ && !camera_cut) ? static_cast<float>(cur_frame) : 0.0f;
+                    const float gi_cands_f = static_cast<float>(rt_dispatch_limits_.gi_candidates_per_sample > 0u
+                        ? std::clamp(rt_dispatch_limits_.gi_candidates_per_sample, 1u, 2u) : 2u);
+                    const float max_refl_f = static_cast<float>(std::min(rt_dispatch_limits_.max_reflection_bounces, 2u));
+                    SvgfParamsCBData sc0{{0.08f, 0.05f, 0.85f, frame_seed}, {gi_cands_f, max_refl_f, 1.0f, 4.0f}};
                     std::memcpy(sp + 0u, &sc0, sizeof(sc0));
                     const float steps[3] = {1.0f, 2.0f, 4.0f};
                     for (int k = 0; k < 3; ++k) {
@@ -4014,18 +4214,18 @@ public:
                 cmd_list_->SetComputeRootDescriptorTable(8, srvGpuHandle(rt_raw_uav_));
                 cmd_list_->SetComputeRootDescriptorTable(9, srvGpuHandle(ibl_srv_index_));
                 cmd_list_->SetComputeRootShaderResourceView(10, rt_inst_geom_buf_ ? rt_inst_geom_buf_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootConstantBufferView(11, surface_cache_cb_ ? surface_cache_cb_->GetGPUVirtualAddress() : frame_cb_->GetGPUVirtualAddress());
+                cmd_list_->SetComputeRootDescriptorTable(12, srvGpuHandle(probe_sh_srv_base_));
                 cmd_list_->SetPipelineState(((aaa_flags & 512u) != 0u) ? rt_multibounce_pso_.Get() : rt_basic_pso_.Get());
                 cmd_list_->Dispatch(rgx, rgy, 1u);
                 auto rawToS = MakeTransition(rt_raw_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRtSR);
                 cmd_list_->ResourceBarrier(1, &rawToS);
 
-                // Step A2: Half-res sharp DXR specular reflections + 2-ray sky visibility & near-field cavity AO
+                // Step A2: Adaptive-res (1/rt_res_divisor_) sharp DXR specular reflections + 2-ray sky visibility & near-field cavity AO
                 const bool run_refl_ao = rt_refl_ao_pso_ && rt_refl_ao_denoise_pso_ && rt_refl_ao_raw_ &&
                                          rt_refl_ao_hist_[0] && rt_refl_ao_hist_[1];
                 if (run_refl_ao) {
-                    const UINT hraw = static_cast<UINT>(std::max(1, width_ / 2));
-                    const UINT hrah = static_cast<UINT>(std::max(1, height_ / 2));
-                    const UINT hgx = (hraw + 7u) / 8u, hgy = (hrah + 7u) / 8u;
+                    const UINT hgx = (rhw_cur + 7u) / 8u, hgy = (rhh_cur + 7u) / 8u;
                     auto raToU = MakeTransition(rt_refl_ao_raw_.Get(), kRtSR, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     cmd_list_->ResourceBarrier(1, &raToU);
                     cmd_list_->SetPipelineState(rt_refl_ao_pso_.Get());
@@ -4145,6 +4345,7 @@ public:
             // Pass 2c3: Sparse Brick SDF GI + 5x5 A-Trous Bilateral Denoiser (when uploaded)
             uint32_t active_sparse_gi_srv = zero_hdr_srv_index_;
             float sparse_gi_weight = 0.0f;
+            if (has_sparse_sdf_) EnsureSparseSdfGiPipelines();
             const bool run_sparse = has_sparse_sdf_ && sparse_gi_rs_ && sparse_gi_pso_ && sparse_atrous_pso_ &&
                                     sparse_sdf_cb_ && sparse_atrous_cb_ring_ && sparse_gi_uav_tex_ && sparse_gi_ping_tex_ &&
                                     sparse_brick_table_buf_ && sparse_brick_pool_buf_ && sparse_probes_buf_ && sparse_hash_buf_ && sparse_probe_idx_buf_;
@@ -4290,6 +4491,9 @@ public:
                 cmd_list_->SetGraphicsRootDescriptorTable(4, srvGpuHandle(run_gtao ? gtao_blur_srv_index_ : white_srv_index_));
                 cmd_list_->DrawInstanced(3, 1, 0, 0);
                 // Pass 2e2: 3D Volumetric Clouds (depth-masked sky only, smooth 3D fBM)
+                if (((aaa_flags & 256u) != 0u) && cloud_uniforms_.altitude_coverage[3] > 0.5f && clouds_cb_) {
+                    EnsureCloudsPipeline();
+                }
                 if (((aaa_flags & 256u) != 0u) && cloud_uniforms_.altitude_coverage[3] > 0.5f && clouds_3d_pso_ && clouds_cb_) {
                     const int ts_cl3 = tsBegin("VolumetricClouds3D");
                     void* cp = nullptr;
@@ -4299,6 +4503,9 @@ public:
                     tsEnd(ts_cl3);
                 }
                 // Pass 2e3: 3D Volumetric Fluid Composite
+                if (has_fluid_ && fluid_uniforms_.bounds_min[3] > 0.5f && fluid_vol_cb_ && fluid_dens_tex_) {
+                    EnsureFluid3DPipelines();
+                }
                 if (has_fluid_ && fluid_uniforms_.bounds_min[3] > 0.5f && fluid_comp_pso_ && fluid_vol_cb_ && fluid_dens_tex_) {
                     const int ts_fl = tsBegin("Fluid3D_Composite");
                     void* fp = nullptr;
@@ -4471,6 +4678,7 @@ public:
             if (mpc_cb_) cmd_list_->SetGraphicsRootConstantBufferView(18, mpc_cb_->GetGPUVirtualAddress());
 
             // Deferred decals (depth is already in NPSR|PSR!)
+            if (!decals.empty()) EnsureDecalPipeline();
             if (decal_pso_ && !decals.empty()) {
                 const int ts_dec = tsBegin("DeferredDecals");
                 const UINT decal_stride = 256u;
@@ -4510,6 +4718,7 @@ public:
         } else {
             taa_history_valid_ = false;
             // Pass 2b: Deferred Decal projection (reads offscreen_depth_ SRV with DSV unbound)
+            if (!decals.empty()) EnsureDecalPipeline();
             if (decal_pso_ && !decals.empty()) {
                 const int ts_dec = tsBegin("DeferredDecals");
                 const UINT decal_stride = 256u;
@@ -4910,15 +5119,18 @@ public:
     }
 
     // ---- Wave 7/8 Visibility Buffer Controls ----
-    bool SupportsVisibilityBuffer() const override { return initialized_ && visbuf_shade_pso_ != nullptr; }
-    void SetVisibilityBufferEnabled(bool enabled) override { visbuf_enabled_ = enabled; }
+    bool SupportsVisibilityBuffer() const override { return initialized_ && device_ != nullptr && !hlsl_source_.empty(); }
+    void SetVisibilityBufferEnabled(bool enabled) override {
+        visbuf_enabled_ = enabled;
+        if (enabled && initialized_) EnsureVisBufPipelines();
+    }
     bool IsVisibilityBufferEnabled() const override { return visbuf_enabled_; }
     void SetVisBufTileClassificationEnabled(bool enabled) override { visbuf_tile_classify_ = enabled; }
     bool IsVisBufTileClassificationEnabled() const override { return visbuf_tile_classify_; }
     void SetVisBufDepthResolveEnabled(bool enabled) override { visbuf_depth_resolve_ = enabled; }
     bool IsVisBufDepthResolveEnabled() const override { return visbuf_depth_resolve_; }
     GpuVisBufStats LastVisBufStats() const override { return last_visbuf_stats_; }
-    bool SupportsVisBufBindlessSm66() const override { return initialized_ && visbuf_sm66_supported_ && visbuf_sw_raster_sm66_pso_ != nullptr && visbuf_shade_sm66_pso_ != nullptr; }
+    bool SupportsVisBufBindlessSm66() const override { return initialized_ && visbuf_sm66_supported_ && device_ != nullptr && !hlsl_source_.empty(); }
     void SetVisBufBindlessSm66Enabled(bool enabled) override { visbuf_sm66_enabled_ = enabled && SupportsVisBufBindlessSm66(); }
     bool IsVisBufBindlessSm66Enabled() const override { return visbuf_sm66_enabled_ && SupportsVisBufBindlessSm66(); }
 
@@ -5332,7 +5544,8 @@ public:
                 src.PlacedFootprint = fp;
                 D3D12_TEXTURE_COPY_LOCATION dst{new_tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
                 cmd_list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-                auto toSrv = MakeTransition(new_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                auto toSrv = MakeTransition(new_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 cmd_list_->ResourceBarrier(1, &toSrv);
                 probe_sh_tex_[k] = std::move(new_tex);
             }
@@ -5566,6 +5779,7 @@ public:
         const uint32_t ny = std::max(4u, step.dims[1]);
         const uint32_t nz = std::max(4u, step.dims[2]);
         EnsureFluidTextures(nx, ny, nz);
+        EnsureFluid3DPipelines();
         if (fluid_rs_ && fluid_inject_pso_ && fluid_advect_pso_ && fluid_div_pso_ && fluid_jacobi_pso_ && fluid_project_pso_ &&
             fluid_dens_tex_ && fluid_dens_b_ && fluid_vel_tex_ && fluid_vel_b_ && fluid_div_tex_ && fluid_pres_tex_ && fluid_pres_b_) {
             auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
@@ -5674,7 +5888,9 @@ public:
     // ---- GPU Ocean Wave & Stockham Radix-2 FFT Ocean Compute ----
     bool StepOceanWaveComputeGpu(const GpuOceanComputeParams& params,
                                  std::vector<float>& out_height_foam_rgba) override {
-        if (!initialized_ || !ocean_wave_pso_ || params.grid_size == 0) return false;
+        if (!initialized_ || params.grid_size == 0) return false;
+        EnsureOceanPipelines();
+        if (!ocean_wave_pso_) return false;
         const uint32_t N = params.grid_size;
         const UINT64 bytes = static_cast<UINT64>(N) * N * sizeof(float) * 4u;
         auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
@@ -5716,7 +5932,9 @@ public:
 
     bool StepOceanFftGpu(const GpuOceanFftParams& params,
                          std::vector<float>& out_height_foam_rgba) override {
-        if (!initialized_ || !ocean_fft_spec_pso_ || !ocean_fft_pass_pso_ || !ocean_fft_final_pso_) return false;
+        if (!initialized_) return false;
+        EnsureOceanPipelines();
+        if (!ocean_fft_spec_pso_ || !ocean_fft_pass_pso_ || !ocean_fft_final_pso_) return false;
         uint32_t N = params.grid_size;
         if (N < 4u || (N & (N - 1u)) != 0u) return false;
         const UINT64 cplx_bytes = static_cast<UINT64>(N) * N * sizeof(float) * 2u;
@@ -5813,13 +6031,15 @@ public:
 
     // ---- Wave 7/8 GPU XPBD Cloth & Groom Hair Solvers ----
     bool SupportsGpuClothAndHair() const override {
-        return initialized_ && cloth_predict_pso_ && cloth_solve_pso_ && cloth_apply_pso_ && hair_sim_pso_;
+        return initialized_ && device_ != nullptr && !hlsl_source_.empty();
     }
 
     bool StepClothXpbdGpu(const GpuClothStepParams& params,
                           const std::vector<GpuClothConstraint>& constraints,
                           std::vector<GpuClothParticle>& io_particles) override {
         if (!SupportsGpuClothAndHair() || io_particles.empty()) return false;
+        EnsureClothHairPipelines();
+        if (!cloth_predict_pso_ || !cloth_solve_pso_ || !cloth_apply_pso_) return false;
         const uint32_t np = static_cast<uint32_t>(io_particles.size());
         const uint32_t nc = static_cast<uint32_t>(constraints.size());
         const uint32_t iters = std::clamp(params.counts[2], 1u, 16u);
@@ -5902,6 +6122,8 @@ public:
                           const std::vector<GpuHairPoint>& rest_points,
                           std::vector<GpuHairPoint>& io_points) override {
         if (!SupportsGpuClothAndHair() || rest_points.empty() || io_points.size() != rest_points.size()) return false;
+        EnsureClothHairPipelines();
+        if (!hair_sim_pso_) return false;
         const uint32_t strands = params.counts[0];
         if (strands == 0u) return false;
         const UINT64 bytes = sizeof(GpuHairPoint) * io_points.size();
@@ -5972,6 +6194,36 @@ public:
         out_internal_h = last_rt_internal_h_;
     }
 
+    void SetRayTracingResolutionDivisor(uint32_t divisor) override {
+        const uint32_t clamped = (divisor >= 4u) ? 4u : 2u;
+        if (clamped == rt_res_divisor_) return;
+        rt_res_divisor_ = clamped;
+        if (initialized_ && device_ && srv_heap_ && width_ > 0 && height_ > 0) {
+            WaitForGpu();
+            RecreateRtReflAoTargets();
+        }
+    }
+
+    void SetRayTracingDispatchLimits(const GpuRtDispatchLimits& limits) override {
+        rt_dispatch_limits_ = limits;
+    }
+
+    bool EnsureDefaultUavScratchBuffer(ComPtr<ID3D12Resource>& buf, UINT64& cap, UINT64 needed) {
+        const UINT64 req = std::max<UINT64>((needed + 255ull) & ~255ull, 256ull);
+        if (buf && req <= cap) return true;
+        const UINT64 new_cap = std::max<UINT64>(req, cap * 2ull);
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto rd = MakeBufferDesc(new_cap, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ComPtr<ID3D12Resource> nb;
+        if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&nb)))) {
+            return false;
+        }
+        buf = std::move(nb);
+        cap = new_cap;
+        return true;
+    }
+
     bool BuildRayTracingBLAS(const Uuid7& mesh_id) override {
         if (!SupportsRayTracingApi()) return false;
         auto it = mesh_cache_.find(mesh_id);
@@ -6001,16 +6253,14 @@ public:
         if (prebuild.ResultDataMaxSizeInBytes == 0) return false;
         auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         auto res_rd = MakeBufferDesc(prebuild.ResultDataMaxSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        auto scr_rd = MakeBufferDesc(std::max<UINT64>(prebuild.ScratchDataSizeInBytes, 256), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        ComPtr<ID3D12Resource> blas, scratch;
+        ComPtr<ID3D12Resource> blas;
         if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &res_rd,
                                                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas)))) return false;
-        if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &scr_rd,
-                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&scratch)))) return false;
+        if (!EnsureDefaultUavScratchBuffer(rt_blas_scratch_, rt_blas_scratch_cap_, prebuild.ScratchDataSizeInBytes)) return false;
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC bdesc{};
         bdesc.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
         bdesc.Inputs = inputs;
-        bdesc.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+        bdesc.ScratchAccelerationStructureData = rt_blas_scratch_->GetGPUVirtualAddress();
         cmd_alloc_->Reset();
         cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
         cl4->BuildRaytracingAccelerationStructure(&bdesc, 0, nullptr);
@@ -6022,6 +6272,110 @@ public:
         WaitForGpu();
         rt_blas_cache_[mesh_id] = blas;
         return true;
+    }
+
+    uint32_t BuildRayTracingBLASBatch(const std::vector<Uuid7>& mesh_ids,
+                                      double max_ms,
+                                      std::vector<Uuid7>* out_built = nullptr) override {
+        if (!SupportsRayTracingApi() || mesh_ids.empty()) return 0u;
+        ComPtr<ID3D12Device5> dev5;
+        ComPtr<ID3D12GraphicsCommandList4> cl4;
+        if (FAILED(device_.As(&dev5)) || FAILED(cmd_list_.As(&cl4))) return 0u;
+        const auto t_start = std::chrono::steady_clock::now();
+        uint32_t built_total = 0u;
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+
+        struct PendingBlasOp {
+            Uuid7 mesh_id;
+            ComPtr<ID3D12Resource> blas;
+            D3D12_RAYTRACING_GEOMETRY_DESC gdesc{};
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+            UINT64 scratch_off = 0;
+        };
+
+        size_t idx = 0;
+        while (idx < mesh_ids.size()) {
+            if (built_total > 0u && max_ms > 0.0) {
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_start).count();
+                if (elapsed_ms >= max_ms) break;
+            }
+            std::vector<PendingBlasOp> chunk;
+            chunk.reserve(64u);
+            UINT64 total_scratch = 0u;
+            constexpr UINT64 kMaxChunkScratch = 64ull * 1024ull * 1024ull;
+            while (idx < mesh_ids.size() && chunk.size() < 64u) {
+                const Uuid7 id = mesh_ids[idx++];
+                if (rt_blas_cache_.find(id) != rt_blas_cache_.end()) continue;
+                auto it = mesh_cache_.find(id);
+                if (it == mesh_cache_.end() || !it->second.vb || !it->second.ib) continue;
+
+                PendingBlasOp op{};
+                op.mesh_id = id;
+                op.gdesc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                op.gdesc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+                op.gdesc.Triangles.VertexBuffer.StartAddress = it->second.vb->GetGPUVirtualAddress();
+                op.gdesc.Triangles.VertexBuffer.StrideInBytes = sizeof(GpuVertex);
+                op.gdesc.Triangles.VertexCount = it->second.vertex_count;
+                op.gdesc.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                op.gdesc.Triangles.IndexBuffer = it->second.ib->GetGPUVirtualAddress();
+                op.gdesc.Triangles.IndexCount = it->second.index_count;
+                op.gdesc.Triangles.IndexFormat = it->second.index_format;
+                op.inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                op.inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                op.inputs.NumDescs = 1;
+                op.inputs.pGeometryDescs = &op.gdesc;
+                op.inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
+                                  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+                dev5->GetRaytracingAccelerationStructurePrebuildInfo(&op.inputs, &prebuild);
+                if (prebuild.ResultDataMaxSizeInBytes == 0) continue;
+
+                const UINT64 scr_aligned = (std::max<UINT64>(prebuild.ScratchDataSizeInBytes, 256ull) + 255ull) & ~255ull;
+                if (!chunk.empty() && total_scratch + scr_aligned > kMaxChunkScratch) {
+                    --idx;
+                    break;
+                }
+                auto res_rd = MakeBufferDesc(prebuild.ResultDataMaxSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &res_rd,
+                                                            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                                                            nullptr, IID_PPV_ARGS(&op.blas)))) {
+                    continue;
+                }
+                op.scratch_off = total_scratch;
+                total_scratch += scr_aligned;
+                chunk.push_back(std::move(op));
+            }
+            if (chunk.empty()) continue;
+            if (!EnsureDefaultUavScratchBuffer(rt_blas_scratch_, rt_blas_scratch_cap_, total_scratch)) break;
+
+            cmd_alloc_->Reset();
+            cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+            std::vector<D3D12_RESOURCE_BARRIER> uav_bars;
+            uav_bars.reserve(chunk.size());
+            const D3D12_GPU_VIRTUAL_ADDRESS scr_base = rt_blas_scratch_->GetGPUVirtualAddress();
+            for (auto& op : chunk) {
+                op.inputs.pGeometryDescs = &op.gdesc;
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC bdesc{};
+                bdesc.DestAccelerationStructureData = op.blas->GetGPUVirtualAddress();
+                bdesc.Inputs = op.inputs;
+                bdesc.ScratchAccelerationStructureData = scr_base + op.scratch_off;
+                cl4->BuildRaytracingAccelerationStructure(&bdesc, 0, nullptr);
+                uav_bars.push_back(MakeUavBarrier(op.blas.Get()));
+            }
+            cmd_list_->ResourceBarrier(static_cast<UINT>(uav_bars.size()), uav_bars.data());
+            cmd_list_->Close();
+            ID3D12CommandList* lists[] = {cmd_list_.Get()};
+            queue_->ExecuteCommandLists(1, lists);
+            WaitForGpu();
+
+            for (auto& op : chunk) {
+                rt_blas_cache_[op.mesh_id] = std::move(op.blas);
+                if (out_built) out_built->push_back(op.mesh_id);
+                ++built_total;
+            }
+        }
+        return built_total;
     }
 
     bool RefitRayTracingBLAS(const Uuid7& mesh_id) override {
@@ -6330,46 +6684,64 @@ public:
         const UINT64 inst_bytes = sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * descs.size();
         const UINT64 meta_bytes = sizeof(GpuRtInstanceMetaData) * metas.size();
         const UINT64 geom_bytes = sizeof(GpuRtInstanceGeomDX12) * geoms.size();
-        auto inst_rd = MakeBufferDesc(inst_bytes);
-        auto meta_rd = MakeBufferDesc(meta_bytes);
-        auto geom_rd = MakeBufferDesc(geom_bytes);
-        ComPtr<ID3D12Resource> inst_buf, meta_buf, geom_buf;
-        if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &inst_rd,
-                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&inst_buf)))) return false;
+        auto ensureUploadBuf = [&](ComPtr<ID3D12Resource>& buf, UINT64& cap, UINT64 need) -> bool {
+            if (buf && need <= cap) return true;
+            const UINT64 new_cap = std::max<UINT64>(need, std::max<UINT64>(cap * 2ull, 4096ull));
+            auto rd = MakeBufferDesc(new_cap);
+            ComPtr<ID3D12Resource> nb;
+            if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&nb)))) {
+                return false;
+            }
+            buf = std::move(nb);
+            cap = new_cap;
+            return true;
+        };
+        if (!ensureUploadBuf(rt_tlas_inst_buf_, rt_tlas_inst_cap_, inst_bytes)) return false;
         void* p = nullptr;
-        if (SUCCEEDED(inst_buf->Map(0, nullptr, &p))) { std::memcpy(p, descs.data(), static_cast<size_t>(inst_bytes)); inst_buf->Unmap(0, nullptr); }
-        if (SUCCEEDED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &meta_rd,
-                                                       D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&meta_buf)))) {
-            if (SUCCEEDED(meta_buf->Map(0, nullptr, &p)) && p) { std::memcpy(p, metas.data(), static_cast<size_t>(meta_bytes)); meta_buf->Unmap(0, nullptr); }
+        if (SUCCEEDED(rt_tlas_inst_buf_->Map(0, nullptr, &p)) && p) {
+            std::memcpy(p, descs.data(), static_cast<size_t>(inst_bytes));
+            rt_tlas_inst_buf_->Unmap(0, nullptr);
         }
-        if (SUCCEEDED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &geom_rd,
-                                                       D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&geom_buf)))) {
-            if (SUCCEEDED(geom_buf->Map(0, nullptr, &p)) && p) { std::memcpy(p, geoms.data(), static_cast<size_t>(geom_bytes)); geom_buf->Unmap(0, nullptr); }
+        if (ensureUploadBuf(rt_inst_meta_buf_, rt_inst_meta_cap_, meta_bytes)) {
+            if (SUCCEEDED(rt_inst_meta_buf_->Map(0, nullptr, &p)) && p) {
+                std::memcpy(p, metas.data(), static_cast<size_t>(meta_bytes));
+                rt_inst_meta_buf_->Unmap(0, nullptr);
+            }
+        }
+        if (ensureUploadBuf(rt_inst_geom_buf_, rt_inst_geom_cap_, geom_bytes)) {
+            if (SUCCEEDED(rt_inst_geom_buf_->Map(0, nullptr, &p)) && p) {
+                std::memcpy(p, geoms.data(), static_cast<size_t>(geom_bytes));
+                rt_inst_geom_buf_->Unmap(0, nullptr);
+            }
         }
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
         inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         inputs.NumDescs = static_cast<UINT>(descs.size());
-        inputs.InstanceDescs = inst_buf->GetGPUVirtualAddress();
+        inputs.InstanceDescs = rt_tlas_inst_buf_->GetGPUVirtualAddress();
         inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
 
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
         dev5->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
         if (prebuild.ResultDataMaxSizeInBytes == 0) return false;
 
-        auto res_rd = MakeBufferDesc(prebuild.ResultDataMaxSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        auto scr_rd = MakeBufferDesc(std::max<UINT64>(prebuild.ScratchDataSizeInBytes, 256), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        ComPtr<ID3D12Resource> tlas, scratch;
-        if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &res_rd,
-                                                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&tlas)))) return false;
-        if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &scr_rd,
-                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&scratch)))) return false;
+        if (!rt_tlas_ || prebuild.ResultDataMaxSizeInBytes > rt_tlas_cap_) {
+            const UINT64 new_cap = std::max<UINT64>(prebuild.ResultDataMaxSizeInBytes, rt_tlas_cap_ * 2ull);
+            auto res_rd = MakeBufferDesc(new_cap, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            ComPtr<ID3D12Resource> new_tlas;
+            if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &res_rd,
+                                                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&new_tlas)))) return false;
+            rt_tlas_ = std::move(new_tlas);
+            rt_tlas_cap_ = new_cap;
+        }
+        if (!EnsureDefaultUavScratchBuffer(rt_tlas_scratch_, rt_tlas_scratch_cap_, prebuild.ScratchDataSizeInBytes)) return false;
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC bdesc{};
-        bdesc.DestAccelerationStructureData = tlas->GetGPUVirtualAddress();
+        bdesc.DestAccelerationStructureData = rt_tlas_->GetGPUVirtualAddress();
         bdesc.Inputs = inputs;
-        bdesc.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+        bdesc.ScratchAccelerationStructureData = rt_tlas_scratch_->GetGPUVirtualAddress();
 
         cmd_alloc_->Reset();
         cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
@@ -6388,15 +6760,12 @@ public:
             cmd_list_->ResourceBarrier(static_cast<UINT>(sub_bars.size()), sub_bars.data());
         }
         cl4->BuildRaytracingAccelerationStructure(&bdesc, 0, nullptr);
-        D3D12_RESOURCE_BARRIER uav_b = MakeUavBarrier(tlas.Get());
+        D3D12_RESOURCE_BARRIER uav_b = MakeUavBarrier(rt_tlas_.Get());
         cmd_list_->ResourceBarrier(1, &uav_b);
         cmd_list_->Close();
         ID3D12CommandList* lists[] = {cmd_list_.Get()};
         queue_->ExecuteCommandLists(1, lists);
         WaitForGpu();
-        rt_tlas_ = std::move(tlas);
-        rt_inst_meta_buf_ = std::move(meta_buf);
-        rt_inst_geom_buf_ = std::move(geom_buf);
         rt_tlas_has_masked_ = any_masked;
         return true;
     }
@@ -6404,13 +6773,15 @@ public:
     bool HasRayTracingTLAS() const override { return rt_tlas_ != nullptr; }
 
     // ---- Indirect GPU Frustum Cull ----
-    bool SupportsIndirectDraw() const override { return initialized_ && indirect_cull_pso_ != nullptr; }
+    bool SupportsIndirectDraw() const override { return initialized_ && device_ != nullptr && !hlsl_source_.empty(); }
 
     bool ExecuteIndirectCullAndCount(const GpuFrameConstants& frame,
                                      const std::vector<GpuIndirectDrawRecord>& records,
                                      uint32_t& out_visible_count) override {
         out_visible_count = 0;
-        if (!initialized_ || records.empty() || !indirect_cull_pso_) return false;
+        if (!initialized_ || records.empty()) return false;
+        EnsureIndirectCullPipeline();
+        if (!indirect_cull_pso_) return false;
         const uint32_t count = static_cast<uint32_t>(records.size());
         const float* m = frame.view_proj.m;
         IndirectCullCBData cb_data{};
@@ -6515,6 +6886,7 @@ public:
                                std::vector<FVioSHIrradiance>* out_probes) override {
         if (!initialized_ || nx <= 0 || ny <= 0 || nz <= 0) return false;
         std::vector<FVioSHIrradiance> probes;
+        if (global_sdf_tex_ && frame_cb_) EnsureSdfGiPipeline();
         if (sdf_gi_rs_ && sdf_gi_pso_ && sdf_gi_cb_ && global_sdf_tex_ && frame_cb_) {
             const uint32_t total = static_cast<uint32_t>(nx) * static_cast<uint32_t>(ny) * static_cast<uint32_t>(nz);
             const UINT64 bytes = static_cast<UINT64>(total) * 4u * 16u;
@@ -6615,17 +6987,9 @@ public:
             v.normal[3] = 0;
             v.color[0] = c.R; v.color[1] = c.G; v.color[2] = c.B; v.color[3] = c.A;
         }
-        // Upload GPU-resident meshlet buffers for meshlet_cull_cs & SM 6.5 meshlet_as/meshlet_ms
+        // Upload GPU-resident meshlet buffers directly to VRAM (DEFAULT heap) via batched staging copy
         if (device_) {
-            auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
             auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
-            auto upBuf = [&](const void* data, size_t bytes, ComPtr<ID3D12Resource>& out) {
-                auto rd = MakeBufferDesc(std::max<UINT64>(bytes, 16u));
-                if (SUCCEEDED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&out)))) {
-                    void* mp = nullptr;
-                    if (SUCCEEDED(out->Map(0, nullptr, &mp)) && mp && bytes > 0u) { std::memcpy(mp, data, bytes); out->Unmap(0, nullptr); }
-                }
-            };
             std::vector<GpuMeshletDX12> gms(mm.meshlets.size());
             for (size_t i = 0; i < mm.meshlets.size(); ++i) {
                 const auto& m = mm.meshlets[i];
@@ -6637,53 +7001,76 @@ public:
                 g.lod_error = m.lod_error; g.parent_error = m.parent_error;
                 g.lod_mat_packed = m.lod_level; g.group_id = m.group_id;
             }
-            upBuf(gms.data(), gms.size() * sizeof(GpuMeshletDX12), cm.meshlets_buf);
-            upBuf(verts.data(), verts.size() * sizeof(GpuVertex), cm.vbuf);
-            upBuf(mm.meshlet_vertices.data(), mm.meshlet_vertices.size() * sizeof(uint32_t), cm.vidx_buf);
             std::vector<uint8_t> tidx_pad(mm.meshlet_triangles.begin(), mm.meshlet_triangles.end());
             while (tidx_pad.size() < 8u || (tidx_pad.size() & 3u) != 0u) tidx_pad.push_back(0u);
-            upBuf(tidx_pad.data(), tidx_pad.size(), cm.tidx_buf);
+            constexpr D3D12_RESOURCE_STATES kMlSrvState =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            const BufferUploadItemDX12 uploads[4] = {
+                {gms.data(), gms.size() * sizeof(GpuMeshletDX12), &cm.meshlets_buf, kMlSrvState},
+                {verts.data(), verts.size() * sizeof(GpuVertex), &cm.vbuf, kMlSrvState},
+                {mm.meshlet_vertices.data(), mm.meshlet_vertices.size() * sizeof(uint32_t), &cm.vidx_buf, kMlSrvState},
+                {tidx_pad.data(), tidx_pad.size(), &cm.tidx_buf, kMlSrvState},
+            };
+            UploadBuffersToDefaultHeap(uploads, 4u);
             auto vrd = MakeBufferDesc(std::max<UINT64>(mm.meshlets.size() * sizeof(uint32_t), 16u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &vrd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&cm.vis_buf));
         }
         meshlet_cache_[mesh_id] = std::move(cm);
-        if (mesh_cache_.find(mesh_id) == mesh_cache_.end()) {
-            bool has_lod0 = false;
-            for (const auto& ml : mm.meshlets) {
-                if (ml.lod_level == 0u) { has_lod0 = true; break; }
-            }
-            std::vector<uint32_t> indices;
-            for (const auto& ml : mm.meshlets) {
-                if (has_lod0 && ml.lod_level != 0u) continue;
-                for (uint32_t t = 0; t < ml.triangle_count; ++t) {
-                    const size_t toff = static_cast<size_t>(ml.triangle_offset) + static_cast<size_t>(t) * 3u;
-                    if (toff + 2u >= mm.meshlet_triangles.size()) break;
-                    const size_t mv0 = static_cast<size_t>(ml.vertex_offset) + mm.meshlet_triangles[toff + 0u];
-                    const size_t mv1 = static_cast<size_t>(ml.vertex_offset) + mm.meshlet_triangles[toff + 1u];
-                    const size_t mv2 = static_cast<size_t>(ml.vertex_offset) + mm.meshlet_triangles[toff + 2u];
-                    if (mv0 >= mm.meshlet_vertices.size() || mv1 >= mm.meshlet_vertices.size() || mv2 >= mm.meshlet_vertices.size()) continue;
-                    const uint32_t i0 = mm.meshlet_vertices[mv0];
-                    const uint32_t i1 = mm.meshlet_vertices[mv1];
-                    const uint32_t i2 = mm.meshlet_vertices[mv2];
-                    if (i0 < verts.size() && i1 < verts.size() && i2 < verts.size()) {
-                        indices.push_back(i0);
-                        indices.push_back(i1);
-                        indices.push_back(i2);
-                    }
+        return true;
+    }
+
+    void EnsureStaticMeshFromMeshlet(const Uuid7& mesh_id, const FVioMeshletMesh& mm) {
+        if (mesh_cache_.find(mesh_id) != mesh_cache_.end() || mm.lod_positions.empty()) return;
+        std::vector<GpuVertex> verts(mm.lod_positions.size());
+        for (size_t i = 0; i < mm.lod_positions.size(); ++i) {
+            const auto& p = mm.lod_positions[i];
+            const auto n = (i < mm.lod_normals.size()) ? mm.lod_normals[i] : FVector3f(0.f, 0.f, 1.f);
+            const auto uv = (i < mm.lod_uvs.size()) ? mm.lod_uvs[i] : FVector2f(0.f, 0.f);
+            const auto c = (i < mm.lod_colors.size()) ? mm.lod_colors[i] : FColor(255, 255, 255, 255);
+            auto& v = verts[i];
+            v.pos[0] = p.X; v.pos[1] = p.Y; v.pos[2] = p.Z;
+            v.u = uv.X; v.v = uv.Y;
+            v.normal[0] = PackSNorm16(n.X);
+            v.normal[1] = PackSNorm16(n.Y);
+            v.normal[2] = PackSNorm16(n.Z);
+            v.normal[3] = 0;
+            v.color[0] = c.R; v.color[1] = c.G; v.color[2] = c.B; v.color[3] = c.A;
+        }
+        bool has_lod0 = false;
+        for (const auto& ml : mm.meshlets) {
+            if (ml.lod_level == 0u) { has_lod0 = true; break; }
+        }
+        std::vector<uint32_t> indices;
+        for (const auto& ml : mm.meshlets) {
+            if (has_lod0 && ml.lod_level != 0u) continue;
+            for (uint32_t t = 0; t < ml.triangle_count; ++t) {
+                const size_t toff = static_cast<size_t>(ml.triangle_offset) + static_cast<size_t>(t) * 3u;
+                if (toff + 2u >= mm.meshlet_triangles.size()) break;
+                const size_t mv0 = static_cast<size_t>(ml.vertex_offset) + mm.meshlet_triangles[toff + 0u];
+                const size_t mv1 = static_cast<size_t>(ml.vertex_offset) + mm.meshlet_triangles[toff + 1u];
+                const size_t mv2 = static_cast<size_t>(ml.vertex_offset) + mm.meshlet_triangles[toff + 2u];
+                if (mv0 >= mm.meshlet_vertices.size() || mv1 >= mm.meshlet_vertices.size() || mv2 >= mm.meshlet_vertices.size()) continue;
+                const uint32_t i0 = mm.meshlet_vertices[mv0];
+                const uint32_t i1 = mm.meshlet_vertices[mv1];
+                const uint32_t i2 = mm.meshlet_vertices[mv2];
+                if (i0 < verts.size() && i1 < verts.size() && i2 < verts.size()) {
+                    indices.push_back(i0);
+                    indices.push_back(i1);
+                    indices.push_back(i2);
                 }
             }
-            if (!verts.empty() && indices.size() >= 3u) {
-                UploadStaticMesh(mesh_id, verts.data(), static_cast<uint32_t>(verts.size()),
-                                 indices.data(), static_cast<uint32_t>(indices.size()), 1u);
-            }
         }
-        return true;
+        if (!verts.empty() && indices.size() >= 3u) {
+            UploadStaticMesh(mesh_id, verts.data(), static_cast<uint32_t>(verts.size()),
+                             indices.data(), static_cast<uint32_t>(indices.size()), 1u);
+        }
     }
 
     bool SimulateGpuParticles(const GpuParticleSimParams& params,
                               std::vector<GpuParticleState>& io_particles) override {
         if (!initialized_) return false;
         if (CudaSimulateParticles(params, io_particles)) return true;
+        if (!io_particles.empty()) EnsureParticlePipelines();
         if (particle_sim_pso_ && !io_particles.empty()) {
             const uint32_t cnt = static_cast<uint32_t>(io_particles.size());
             const UINT64 bytes = sizeof(GpuParticleState) * cnt;
@@ -6911,7 +7298,9 @@ public:
     }
 
     bool ReadbackGBufferContactSheetRGBA8(std::vector<uint8_t>& out_rgba8, int& out_w, int& out_h) override {
-        if (!initialized_ || !contact_sheet_pso_ || !contact_sheet_rs_ || !contact_sheet_tex_ || !contact_sheet_rb_) return false;
+        if (!initialized_ || !contact_sheet_tex_ || !contact_sheet_rb_) return false;
+        EnsureContactSheetPipeline();
+        if (!contact_sheet_pso_ || !contact_sheet_rs_) return false;
         out_w = width_; out_h = height_;
         D3D12_RESOURCE_DESC csd = contact_sheet_tex_->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT num_rows = 0; UINT64 row_bytes = 0, total_bytes = 0;
@@ -7054,6 +7443,251 @@ private:
         }
     }
 
+    struct BufferUploadItemDX12 {
+        const void* src = nullptr;
+        UINT64 bytes = 0;
+        ComPtr<ID3D12Resource>* out_res = nullptr;
+        D3D12_RESOURCE_STATES final_state = D3D12_RESOURCE_STATE_COMMON;
+    };
+
+    bool UploadBuffersToDefaultHeap(const BufferUploadItemDX12* items, size_t count) {
+        if (!device_ || !cmd_alloc_ || !cmd_list_ || !queue_ || !items || count == 0u) return false;
+        std::vector<UINT64> offsets(count, 0u);
+        UINT64 total_bytes = 0u;
+        for (size_t i = 0; i < count; ++i) {
+            total_bytes = (total_bytes + 15ull) & ~15ull;
+            offsets[i] = total_bytes;
+            total_bytes += std::max<UINT64>(items[i].bytes, 16ull);
+        }
+        if (!upload_staging_buf_ || total_bytes > upload_staging_cap_) {
+            const UINT64 new_cap = std::max<UINT64>(total_bytes, std::max<UINT64>(upload_staging_cap_ * 2ull, 256ull * 1024ull));
+            auto up_hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+            auto srd = MakeBufferDesc(new_cap);
+            ComPtr<ID3D12Resource> stg;
+            if (FAILED(device_->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &srd,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&stg)))) {
+                return false;
+            }
+            upload_staging_buf_ = std::move(stg);
+            upload_staging_cap_ = new_cap;
+        }
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        std::vector<ComPtr<ID3D12Resource>> dsts(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto drd = MakeBufferDesc(std::max<UINT64>(items[i].bytes, 16ull));
+            if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &drd,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&dsts[i])))) {
+                return false;
+            }
+        }
+        uint8_t* sp = nullptr;
+        if (FAILED(upload_staging_buf_->Map(0, nullptr, reinterpret_cast<void**>(&sp))) || !sp) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (items[i].src && items[i].bytes > 0u) {
+                std::memcpy(sp + offsets[i], items[i].src, static_cast<size_t>(items[i].bytes));
+            } else {
+                std::memset(sp + offsets[i], 0, 16u);
+            }
+        }
+        upload_staging_buf_->Unmap(0, nullptr);
+
+        cmd_alloc_->Reset();
+        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+        std::vector<D3D12_RESOURCE_BARRIER> bars;
+        bars.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const UINT64 copy_bytes = std::max<UINT64>(items[i].bytes, 16ull);
+            cmd_list_->CopyBufferRegion(dsts[i].Get(), 0u, upload_staging_buf_.Get(), offsets[i], copy_bytes);
+            if (items[i].final_state != D3D12_RESOURCE_STATE_COPY_DEST) {
+                bars.push_back(MakeTransition(dsts[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, items[i].final_state));
+            }
+        }
+        if (!bars.empty()) {
+            cmd_list_->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+        }
+        cmd_list_->Close();
+        ID3D12CommandList* lists[] = {cmd_list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+        for (size_t i = 0; i < count; ++i) {
+            if (items[i].out_res) *items[i].out_res = std::move(dsts[i]);
+        }
+        return true;
+    }
+
+    void LoadPsoLibraryFromDisk() {
+        pso_library_.Reset();
+        pso_lib_backing_.clear();
+        pso_lib_dirty_ = false;
+        if (!device_ || shader_cache_path_.empty()) return;
+        ComPtr<ID3D12Device1> dev1;
+        if (FAILED(device_.As(&dev1)) || !dev1) return;
+        std::filesystem::path p = std::filesystem::path(shader_cache_path_) /
+            ("ooo_pso_lib_" + std::to_string(adapter_vendor_id_) + ".bin");
+        std::ifstream f(p, std::ios::binary | std::ios::ate);
+        if (f) {
+            const std::streamoff sz = f.tellg();
+            if (sz > 0 && sz < (256ll * 1024ll * 1024ll)) {
+                pso_lib_backing_.resize(static_cast<size_t>(sz));
+                f.seekg(0, std::ios::beg);
+                if (f.read(reinterpret_cast<char*>(pso_lib_backing_.data()), sz)) {
+                    if (SUCCEEDED(dev1->CreatePipelineLibrary(pso_lib_backing_.data(), pso_lib_backing_.size(), IID_PPV_ARGS(&pso_library_))) && pso_library_) {
+                        return;
+                    }
+                }
+            }
+            pso_lib_backing_.clear();
+        }
+        dev1->CreatePipelineLibrary(nullptr, 0u, IID_PPV_ARGS(&pso_library_));
+    }
+
+    void SavePsoLibraryToDisk() {
+        if (!pso_library_ || !pso_lib_dirty_ || shader_cache_path_.empty()) return;
+        const SIZE_T sz = pso_library_->GetSerializedSize();
+        if (sz == 0u || sz > (256ull * 1024ull * 1024ull)) return;
+        std::vector<uint8_t> buf(sz);
+        if (FAILED(pso_library_->Serialize(buf.data(), sz))) return;
+        std::error_code ec;
+        std::filesystem::create_directories(shader_cache_path_, ec);
+        std::filesystem::path final_p = std::filesystem::path(shader_cache_path_) /
+            ("ooo_pso_lib_" + std::to_string(adapter_vendor_id_) + ".bin");
+        std::filesystem::path tmp_p = final_p;
+        tmp_p += ".tmp";
+        {
+            std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
+            if (!out) return;
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            if (!out.good()) return;
+        }
+        std::filesystem::rename(tmp_p, final_p, ec);
+        if (ec) {
+            std::filesystem::remove(final_p, ec);
+            ec.clear();
+            std::filesystem::rename(tmp_p, final_p, ec);
+        }
+        pso_lib_dirty_ = false;
+    }
+
+    std::wstring MakePsoCacheKey(const char* name, const void* bc0, size_t sz0, const void* bc1 = nullptr, size_t sz1 = 0u) const {
+        OooBlake3Hasher h;
+        ooo_blake3_init(&h);
+        ooo_blake3_update(&h, name, std::strlen(name));
+        if (bc0 && sz0 > 0u) ooo_blake3_update(&h, bc0, sz0);
+        if (bc1 && sz1 > 0u) ooo_blake3_update(&h, bc1, sz1);
+        uint8_t d[16];
+        ooo_blake3_finalize(&h, d, 16);
+        static const char kHex[] = "0123456789abcdef";
+        std::string s = std::string(name) + "_";
+        for (int i = 0; i < 8; ++i) {
+            s.push_back(kHex[(d[i] >> 4) & 0xF]);
+            s.push_back(kHex[d[i] & 0xF]);
+        }
+        return Utf8ToWide(s);
+    }
+
+    HRESULT CreateCachedGraphicsPSO(const char* name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, ComPtr<ID3D12PipelineState>& out) {
+        std::wstring key;
+        if (pso_library_) {
+            key = MakePsoCacheKey(name, desc.VS.pShaderBytecode, desc.VS.BytecodeLength,
+                                  desc.PS.pShaderBytecode, desc.PS.BytecodeLength);
+            if (SUCCEEDED(pso_library_->LoadGraphicsPipeline(key.c_str(), &desc, IID_PPV_ARGS(&out))) && out) {
+                return S_OK;
+            }
+        }
+        HRESULT hr = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&out));
+        if (SUCCEEDED(hr) && out && pso_library_) {
+            if (SUCCEEDED(pso_library_->StorePipeline(key.c_str(), out.Get()))) {
+                pso_lib_dirty_ = true;
+            }
+        }
+        return hr;
+    }
+
+    HRESULT CreateCachedComputePSO(const char* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, ComPtr<ID3D12PipelineState>& out) {
+        std::wstring key;
+        if (pso_library_) {
+            key = MakePsoCacheKey(name, desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
+            if (SUCCEEDED(pso_library_->LoadComputePipeline(key.c_str(), &desc, IID_PPV_ARGS(&out))) && out) {
+                return S_OK;
+            }
+        }
+        HRESULT hr = device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(&out));
+        if (SUCCEEDED(hr) && out && pso_library_) {
+            if (SUCCEEDED(pso_library_->StorePipeline(key.c_str(), out.Get()))) {
+                pso_lib_dirty_ = true;
+            }
+        }
+        return hr;
+    }
+
+    void PrecompileShadersParallel(const std::string& source,
+                                   const std::vector<std::pair<const char*, const char*>>& jobs) {
+        if (!dxc_.IsReady() || source.empty() || jobs.empty()) return;
+        struct MissJob { const char* entry; const char* target; std::string key; };
+        std::vector<MissJob> misses;
+        misses.reserve(jobs.size());
+        for (const auto& j : jobs) {
+            const std::string key = ComputeDxilCacheKey(source, j.first, j.second);
+            if (dxil_mem_cache_.find(key) != dxil_mem_cache_.end()) continue;
+            if (!shader_cache_path_.empty()) {
+                std::filesystem::path cp = std::filesystem::path(shader_cache_path_) / (key + ".dxil");
+                std::ifstream f(cp, std::ios::binary | std::ios::ate);
+                if (f) {
+                    const std::streamoff sz = f.tellg();
+                    if (sz >= 32) {
+                        std::vector<uint8_t> cached(static_cast<size_t>(sz));
+                        f.seekg(0, std::ios::beg);
+                        if (f.read(reinterpret_cast<char*>(cached.data()), sz)) {
+                            dxil_mem_cache_[key] = std::move(cached);
+                            continue;
+                        }
+                    }
+                }
+            }
+            misses.push_back({j.first, j.second, key});
+        }
+        if (misses.size() <= 1u) return;
+        if (!shader_cache_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(shader_cache_path_, ec);
+        }
+        const size_t hw = std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
+        const size_t num_workers = std::min<size_t>(16u, std::min<size_t>(hw, misses.size()));
+        std::atomic<size_t> next_idx{0u};
+        std::mutex cache_mtx;
+        std::vector<std::thread> workers;
+        workers.reserve(num_workers);
+        for (size_t w = 0; w < num_workers; ++w) {
+            workers.emplace_back([&]() {
+                HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                const bool com_uninit = (com_hr == S_OK || com_hr == S_FALSE);
+                {
+                    ComPtr<IDxcCompiler3> local_comp;
+                    if (dxc_.CreateThreadCompiler(local_comp)) {
+                        for (;;) {
+                            const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                            if (i >= misses.size()) break;
+                            std::vector<uint8_t> dxil;
+                            if (dxc_.CompileFromSourceWithLocal(source, misses[i].entry, misses[i].target, dxil, local_comp.Get())) {
+                                if (!shader_cache_path_.empty()) {
+                                    std::filesystem::path cp = std::filesystem::path(shader_cache_path_) / (misses[i].key + ".dxil");
+                                    std::ofstream out(cp, std::ios::binary | std::ios::trunc);
+                                    if (out) out.write(reinterpret_cast<const char*>(dxil.data()), static_cast<std::streamsize>(dxil.size()));
+                                }
+                                std::lock_guard<std::mutex> lk(cache_mtx);
+                                dxil_mem_cache_[misses[i].key] = std::move(dxil);
+                            }
+                        }
+                    }
+                }
+                if (com_uninit) CoUninitialize();
+            });
+        }
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
     bool CompileShaderCached(const std::string& source,
                              const char* entry,
                              const char* target_sm6,
@@ -7069,14 +7703,18 @@ private:
         }
         if (!shader_cache_path_.empty()) {
             std::filesystem::path cp = std::filesystem::path(shader_cache_path_) / (key + ".dxil");
-            std::ifstream f(cp, std::ios::binary);
+            std::ifstream f(cp, std::ios::binary | std::ios::ate);
             if (f) {
-                std::vector<uint8_t> cached((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                if (cached.size() >= 32u) {
-                    out_bytes = cached;
-                    dxil_mem_cache_[key] = std::move(cached);
-                    last_shader_cache_hit_ = true;
-                    return true;
+                const std::streamoff sz = f.tellg();
+                if (sz >= 32) {
+                    std::vector<uint8_t> cached(static_cast<size_t>(sz));
+                    f.seekg(0, std::ios::beg);
+                    if (f.read(reinterpret_cast<char*>(cached.data()), sz)) {
+                        out_bytes = cached;
+                        dxil_mem_cache_[key] = std::move(cached);
+                        last_shader_cache_hit_ = true;
+                        return true;
+                    }
                 }
             }
         }
@@ -7137,11 +7775,799 @@ private:
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs;
         d.CS = {dxil.data(), dxil.size()};
-        return SUCCEEDED(device_->CreateComputePipelineState(&d, IID_PPV_ARGS(&out)));
+        return SUCCEEDED(CreateCachedComputePSO(entry, d, out));
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC MakeBaseGfxDesc() const {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = gfx_root_sig_.Get();
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        d.SampleDesc.Count = 1;
+        return d;
+    }
+
+    static void EnableAlphaBlendDesc(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
+        auto& rt = d.BlendState.RenderTarget[0];
+        rt.BlendEnable = TRUE;
+        rt.SrcBlend = D3D12_BLEND_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.BlendOp = D3D12_BLEND_OP_ADD;
+        rt.SrcBlendAlpha = D3D12_BLEND_ONE; rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA; rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    }
+
+    void EnsureIndirectCullPipeline() {
+        if (indirect_cull_pso_ || indirect_cull_pipeline_attempted_ || !device_ || hlsl_source_.empty()) return;
+        indirect_cull_pipeline_attempted_ = true;
+        D3D12_ROOT_PARAMETER p[4]{};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor = {17, 0};
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[1].Descriptor = {37, 0};
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; p[2].Descriptor = {18, 0};
+        p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; p[3].Descriptor = {19, 0};
+        D3D12_ROOT_SIGNATURE_DESC rs{4, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (indirect_cull_rs_ || SerializeRootSig(rs, indirect_cull_rs_)) {
+            CreateComputePSO("indirect_cull_cs", indirect_cull_rs_.Get(), indirect_cull_pso_);
+        }
+    }
+
+    void EnsureParticlePipelines() {
+        if ((particle_sim_pso_ && particle_billboard_pso_) || particle_pipelines_attempted_ || !device_ || hlsl_source_.empty()) return;
+        particle_pipelines_attempted_ = true;
+        PrecompileShadersParallel(hlsl_source_, {
+            {"particle_sim_cs", "cs_6_5"},
+            {"particle_billboard_vs", "vs_6_5"},
+            {"particle_billboard_ps", "ps_6_5"},
+        });
+        {
+            D3D12_ROOT_PARAMETER p[2]{};
+            p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor = {9, 0};
+            p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; p[1].Descriptor = {15, 0};
+            D3D12_ROOT_SIGNATURE_DESC rs{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            if (particle_sim_rs_ || SerializeRootSig(rs, particle_sim_rs_)) {
+                CreateComputePSO("particle_sim_cs", particle_sim_rs_.Get(), particle_sim_pso_);
+            }
+        }
+        {
+            D3D12_ROOT_PARAMETER bp[2]{};
+            bp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; bp[0].Descriptor = {0, 0};
+            bp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; bp[1].Descriptor = {27, 0};
+            D3D12_ROOT_SIGNATURE_DESC brs{2, bp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            std::vector<uint8_t> pbvs, pbps;
+            if ((particle_billboard_rs_ || SerializeRootSig(brs, particle_billboard_rs_)) &&
+                CompileShaderCached(hlsl_source_, "particle_billboard_vs", "vs_6_5", pbvs, false) &&
+                CompileShaderCached(hlsl_source_, "particle_billboard_ps", "ps_6_5", pbps, false)) {
+                auto d = MakeBaseGfxDesc();
+                d.pRootSignature = particle_billboard_rs_.Get();
+                d.InputLayout = {nullptr, 0};
+                d.VS = {pbvs.data(), pbvs.size()};
+                d.PS = {pbps.data(), pbps.size()};
+                d.NumRenderTargets = 1;
+                d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+                d.DepthStencilState.DepthEnable = TRUE;
+                d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+                d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+                EnableAlphaBlendDesc(d);
+                CreateCachedGraphicsPSO("particle_billboard_pso", d, particle_billboard_pso_);
+            }
+        }
+    }
+
+    void EnsureVisBufPipelines() {
+        if (visbuf_shade_pso_ || visbuf_pipelines_attempted_ || !device_ || hlsl_source_.empty()) return;
+        visbuf_pipelines_attempted_ = true;
+        std::vector<std::pair<const char*, const char*>> jobs = {
+            {"visbuf_clear_cs", "cs_6_5"},
+            {"visbuf_sw_raster_cs", "cs_6_5"},
+            {"visbuf_classify_cs", "cs_6_5"},
+            {"visbuf_shade_cs", "cs_6_5"},
+            {"visbuf_build_tasks_cs", "cs_6_5"},
+        };
+        if (visbuf_sm66_supported_) {
+            jobs.push_back({"visbuf_sw_raster_sm66_cs", "cs_6_6"});
+            jobs.push_back({"visbuf_shade_sm66_cs", "cs_6_6"});
+        }
+        PrecompileShadersParallel(hlsl_source_, jobs);
+
+        D3D12_ROOT_PARAMETER pc[3]{};
+        pc[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pc[0].Descriptor = {23, 0};
+        pc[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pc[1].Descriptor = {27, 0};
+        pc[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pc[2].Descriptor = {28, 0};
+        D3D12_ROOT_SIGNATURE_DESC rs{3, pc, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (visbuf_clear_rs_ || SerializeRootSig(rs, visbuf_clear_rs_)) CreateComputePSO("visbuf_clear_cs", visbuf_clear_rs_.Get(), visbuf_clear_pso_);
+
+        D3D12_ROOT_PARAMETER pr[10]{};
+        pr[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pr[0].Descriptor = {23, 0};
+        for (UINT i = 0; i < 6; ++i) { pr[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pr[1 + i].Descriptor = {51u + i, 0}; }
+        pr[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr[7].Descriptor = {27, 0};
+        pr[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr[8].Descriptor = {28, 0};
+        pr[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr[9].Descriptor = {30, 0};
+        D3D12_ROOT_SIGNATURE_DESC rsr{10, pr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (visbuf_raster_rs_ || SerializeRootSig(rsr, visbuf_raster_rs_)) CreateComputePSO("visbuf_sw_raster_cs", visbuf_raster_rs_.Get(), visbuf_sw_raster_pso_);
+
+        D3D12_ROOT_PARAMETER pcl[5]{};
+        pcl[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pcl[0].Descriptor = {23, 0};
+        pcl[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pcl[1].Descriptor = {51, 0};
+        pcl[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pcl[2].Descriptor = {28, 0};
+        pcl[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pcl[3].Descriptor = {29, 0};
+        pcl[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pcl[4].Descriptor = {30, 0};
+        D3D12_ROOT_SIGNATURE_DESC rscl{5, pcl, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (visbuf_classify_rs_ || SerializeRootSig(rscl, visbuf_classify_rs_)) CreateComputePSO("visbuf_classify_cs", visbuf_classify_rs_.Get(), visbuf_classify_pso_);
+
+        D3D12_DESCRIPTOR_RANGE uavRng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 31, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        D3D12_ROOT_PARAMETER psh[9]{};
+        psh[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; psh[0].Descriptor = {23, 0};
+        for (UINT i = 0; i < 5; ++i) { psh[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; psh[1 + i].Descriptor = {51u + (i == 0 ? 0u : i + 1u), 0}; }
+        psh[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh[6].Descriptor = {28, 0};
+        psh[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh[7].Descriptor = {30, 0};
+        psh[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; psh[8].DescriptorTable = {1, &uavRng};
+        D3D12_ROOT_SIGNATURE_DESC rssh{9, psh, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (visbuf_shade_rs_ || SerializeRootSig(rssh, visbuf_shade_rs_)) CreateComputePSO("visbuf_shade_cs", visbuf_shade_rs_.Get(), visbuf_shade_pso_);
+
+        D3D12_ROOT_PARAMETER pbt[5]{};
+        pbt[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pbt[0].Descriptor = {23, 0};
+        pbt[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pbt[1].Descriptor = {51, 0};
+        pbt[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pbt[2].Descriptor = {53, 0};
+        pbt[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[3].Descriptor = {39, 0};
+        pbt[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[4].Descriptor = {40, 0};
+        D3D12_ROOT_SIGNATURE_DESC rsbt{5, pbt, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (visbuf_build_tasks_rs_ || SerializeRootSig(rsbt, visbuf_build_tasks_rs_)) {
+            CreateComputePSO("visbuf_build_tasks_cs", visbuf_build_tasks_rs_.Get(), visbuf_build_tasks_pso_);
+        }
+
+        if (!visbuf_dispatch_cmd_sig_) {
+            D3D12_INDIRECT_ARGUMENT_DESC iarg{};
+            iarg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            D3D12_COMMAND_SIGNATURE_DESC csdesc{};
+            csdesc.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+            csdesc.NumArgumentDescs = 1u;
+            csdesc.pArgumentDescs = &iarg;
+            device_->CreateCommandSignature(&csdesc, nullptr, IID_PPV_ARGS(&visbuf_dispatch_cmd_sig_));
+        }
+
+        if (visbuf_sm66_supported_) {
+            D3D12_ROOT_PARAMETER pr66[4]{};
+            pr66[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pr66[0].Descriptor = {23, 0};
+            pr66[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[1].Descriptor = {27, 0};
+            pr66[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[2].Descriptor = {28, 0};
+            pr66[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[3].Descriptor = {30, 0};
+            D3D12_ROOT_SIGNATURE_DESC rsr66{4, pr66, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+            const bool ok_r = (visbuf_raster_sm66_rs_ || SerializeRootSig(rsr66, visbuf_raster_sm66_rs_)) &&
+                              CreateComputePSO("visbuf_sw_raster_sm66_cs", visbuf_raster_sm66_rs_.Get(), visbuf_sw_raster_sm66_pso_, "cs_6_6");
+
+            D3D12_STATIC_SAMPLER_DESC ss{};
+            ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+            ss.MaxLOD = D3D12_FLOAT32_MAX;
+            ss.ShaderRegister = 0;
+            ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            D3D12_ROOT_PARAMETER psh66[4]{};
+            psh66[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; psh66[0].Descriptor = {23, 0};
+            psh66[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[1].Descriptor = {28, 0};
+            psh66[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[2].Descriptor = {30, 0};
+            psh66[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; psh66[3].DescriptorTable = {1, &uavRng};
+            D3D12_ROOT_SIGNATURE_DESC rssh66{4, psh66, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+            const bool ok_s = (visbuf_shade_sm66_rs_ || SerializeRootSig(rssh66, visbuf_shade_sm66_rs_)) &&
+                              CreateComputePSO("visbuf_shade_sm66_cs", visbuf_shade_sm66_rs_.Get(), visbuf_shade_sm66_pso_, "cs_6_6");
+
+            if (!ok_r || !ok_s) {
+                visbuf_sm66_supported_ = false;
+                visbuf_sm66_enabled_ = false;
+                visbuf_sw_raster_sm66_pso_.Reset();
+                visbuf_shade_sm66_pso_.Reset();
+            }
+        }
+    }
+
+    void EnsureClothHairPipelines() {
+        if ((cloth_predict_pso_ && hair_sim_pso_) || cloth_hair_pipelines_attempted_ || !device_ || hlsl_source_.empty()) return;
+        cloth_hair_pipelines_attempted_ = true;
+        PrecompileShadersParallel(hlsl_source_, {
+            {"cloth_predict_cs", "cs_6_5"},
+            {"cloth_solve_cs", "cs_6_5"},
+            {"cloth_apply_cs", "cs_6_5"},
+            {"hair_sim_cs", "cs_6_5"},
+        });
+        D3D12_ROOT_PARAMETER pc[4]{};
+        pc[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pc[0].Descriptor = {24, 0};
+        pc[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pc[1].Descriptor = {32, 0};
+        pc[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pc[2].Descriptor = {57, 0};
+        pc[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pc[3].Descriptor = {33, 0};
+        D3D12_ROOT_SIGNATURE_DESC rs{4, pc, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (cloth_rs_ || SerializeRootSig(rs, cloth_rs_)) {
+            CreateComputePSO("cloth_predict_cs", cloth_rs_.Get(), cloth_predict_pso_);
+            CreateComputePSO("cloth_solve_cs", cloth_rs_.Get(), cloth_solve_pso_);
+            CreateComputePSO("cloth_apply_cs", cloth_rs_.Get(), cloth_apply_pso_);
+        }
+        D3D12_ROOT_PARAMETER ph[3]{};
+        ph[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; ph[0].Descriptor = {24, 0};
+        ph[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; ph[1].Descriptor = {58, 0};
+        ph[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; ph[2].Descriptor = {34, 0};
+        D3D12_ROOT_SIGNATURE_DESC rsh{3, ph, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (hair_rs_ || SerializeRootSig(rsh, hair_rs_)) CreateComputePSO("hair_sim_cs", hair_rs_.Get(), hair_sim_pso_);
+    }
+
+    void EnsureOceanPipelines() {
+        if ((ocean_wave_pso_ && ocean_fft_final_pso_) || ocean_pipelines_attempted_ || !device_ || hlsl_source_.empty()) return;
+        ocean_pipelines_attempted_ = true;
+        PrecompileShadersParallel(hlsl_source_, {
+            {"ocean_wave_cs", "cs_6_5"},
+            {"ocean_fft_spectrum_cs", "cs_6_5"},
+            {"ocean_fft_pass_cs", "cs_6_5"},
+            {"ocean_fft_final_cs", "cs_6_5"},
+        });
+        D3D12_ROOT_PARAMETER pw[2]{};
+        pw[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pw[0].Descriptor = {20, 0};
+        pw[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pw[1].Descriptor = {24, 0};
+        D3D12_ROOT_SIGNATURE_DESC rsw{2, pw, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (ocean_wave_rs_ || SerializeRootSig(rsw, ocean_wave_rs_)) CreateComputePSO("ocean_wave_cs", ocean_wave_rs_.Get(), ocean_wave_pso_);
+
+        D3D12_ROOT_PARAMETER pf[7]{};
+        pf[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pf[0].Descriptor = {20, 0};
+        pf[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pf[1].Descriptor = {25, 0};
+        pf[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pf[2].Descriptor = {42, 0};
+        pf[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pf[3].Descriptor = {25, 0};
+        pf[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pf[4].Descriptor = {24, 0};
+        pf[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pf[5].Descriptor = {43, 0};
+        pf[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pf[6].Descriptor = {44, 0};
+        D3D12_ROOT_SIGNATURE_DESC rsf{7, pf, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (ocean_fft_rs_ || SerializeRootSig(rsf, ocean_fft_rs_)) {
+            CreateComputePSO("ocean_fft_spectrum_cs", ocean_fft_rs_.Get(), ocean_fft_spec_pso_);
+            CreateComputePSO("ocean_fft_pass_cs", ocean_fft_rs_.Get(), ocean_fft_pass_pso_);
+            CreateComputePSO("ocean_fft_final_cs", ocean_fft_rs_.Get(), ocean_fft_final_pso_);
+        }
+    }
+
+    void EnsureDecalPipeline() {
+        if (decal_pso_ || decal_pipeline_attempted_ || !device_ || !gfx_root_sig_ || sky_vs_dxil_.empty() || hlsl_source_.empty()) return;
+        decal_pipeline_attempted_ = true;
+        std::vector<uint8_t> decalPS;
+        if (CompileShaderCached(hlsl_source_, "decal_ps", "ps_6_5", decalPS, false) && !decalPS.empty()) {
+            auto d = MakeBaseGfxDesc();
+            d.VS = {sky_vs_dxil_.data(), sky_vs_dxil_.size()};
+            d.PS = {decalPS.data(), decalPS.size()};
+            d.DepthStencilState.DepthEnable = FALSE;
+            d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            d.DSVFormat = DXGI_FORMAT_UNKNOWN;
+            EnableAlphaBlendDesc(d);
+            CreateCachedGraphicsPSO("decal_pso", d, decal_pso_);
+        }
+    }
+
+    void EnsureSubstrateWpoPipelines() {
+        if ((pbr_wpo_mrt_pso_ && pbr_substrate_mrt_pso_) || substrate_wpo_pipelines_attempted_ || !device_ || !gfx_root_sig_ || pbr_vs_dxil_.empty() || hlsl_source_.empty()) return;
+        substrate_wpo_pipelines_attempted_ = true;
+        const char* pbr_ps_prof = visbuf_sm66_supported_ ? "ps_6_6" : "ps_6_5";
+        PrecompileShadersParallel(hlsl_source_, {
+            {"pbr_wpo_vs", "vs_6_5"},
+            {"pbr_substrate_ps", "ps_6_5"},
+        });
+        std::vector<uint8_t> pbrWpoVS, pbrSubPS, pbrMrtPS;
+        (void)CompileShaderCached(hlsl_source_, "pbr_wpo_vs", "vs_6_5", pbrWpoVS, false);
+        (void)CompileShaderCached(hlsl_source_, "pbr_substrate_ps", "ps_6_5", pbrSubPS, false);
+        (void)CompileShaderCached(hlsl_source_, "pbr_mrt_ps", pbr_ps_prof, pbrMrtPS, false);
+        D3D12_INPUT_ELEMENT_DESC pbrLayout[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT,          0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"NORMAL",   0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,          0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM,     0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+        auto dp = MakeBaseGfxDesc();
+        dp.InputLayout = {pbrLayout, 5};
+        dp.NumRenderTargets = 4;
+        dp.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        dp.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        dp.RTVFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        dp.RTVFormats[3] = DXGI_FORMAT_R11G11B10_FLOAT;
+        dp.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        dp.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        dp.BlendState.RenderTarget[3].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        dp.DepthStencilState.DepthEnable = TRUE;
+        dp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        dp.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        if (!pbrWpoVS.empty() && !pbrMrtPS.empty()) {
+            auto dw = dp;
+            dw.VS = {pbrWpoVS.data(), pbrWpoVS.size()};
+            dw.PS = {pbrMrtPS.data(), pbrMrtPS.size()};
+            CreateCachedGraphicsPSO("pbr_wpo_mrt_pso", dw, pbr_wpo_mrt_pso_);
+        }
+        if (!pbrSubPS.empty()) {
+            auto ds = dp;
+            ds.VS = {pbr_vs_dxil_.data(), pbr_vs_dxil_.size()};
+            ds.PS = {pbrSubPS.data(), pbrSubPS.size()};
+            CreateCachedGraphicsPSO("pbr_substrate_mrt_pso", ds, pbr_substrate_mrt_pso_);
+        }
+    }
+
+    void EnsureAuxMrtPipelines(bool need_skin = false) {
+        if (!device_ || !gfx_root_sig_) return;
+        if (aux_mrt_pso_ && (!need_skin || aux_mrt_skin_pso_)) return;
+        if (aux_mrt_pipelines_attempted_ && (!need_skin || aux_mrt_skin_pso_)) return;
+        D3D12_INPUT_ELEMENT_DESC pbrLayout[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT,          0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"NORMAL",   0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,          0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM,     0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+        if (!aux_mrt_pso_ && !aux_mrt_pipelines_attempted_) {
+            aux_mrt_pipelines_attempted_ = true;
+            static const char* kAuxMrtHlsl = R"(
+cbuffer FrameCB : register(b0) {
+    float4x4 view_proj;
+    float4x4 inv_vp;
+    float4x4 prev_vp;
+    float4x4 cascade_vp[3];
+    float4   cascade_splits;
+    float4   camera_pos;
+    float4   sun_dir;
+    float4   sun_color;
+    float4   sky_color;
+    float4   post_params;
+    float4   scene_tint;
+    float4   shadow_params;
+    float4   jitter_params;
+    float4   pad_lights_post[107];
+    float4   prev_camera_pos;
+    float4   proj_depth_params;
+    float4   curr_eye_clip;
+    float4   prev_eye_clip;
+};
+cbuffer DrawCB  : register(b1) { float4x4 model; };
+cbuffer PickCB  : register(b16) { float4x4 prev_model; uint4 pick_info; };
+static float4 ProjectAuxCamRel(float4x4 m, float3 lp, float3 eye, float4x4 vp, float sz, float near_eq, float4 eye_clip) {
+    float3 rel_pos = (float3(m[0][3], m[1][3], m[2][3]) - eye) + mul((float3x3)m, lp);
+    float4 rel_clip = mul(vp, float4(rel_pos, 0.0));
+    if (abs(sz) > 1e-6) return float4(rel_clip.x, rel_clip.y, (rel_clip.w - near_eq) * sz, rel_clip.w);
+    return rel_clip + eye_clip;
+}
+struct VSIn { float3 pos : POSITION; float u : TEXCOORD0; uint2 nrm : NORMAL; float v : TEXCOORD1; uint col : COLOR0; };
+struct VSOut { float4 pos : SV_Position; float3 wn : NORMAL; float4 cur_c : TEXCOORD0; float4 prev_c : TEXCOORD1; };
+VSOut aux_vs(VSIn i) {
+    VSOut o;
+    o.cur_c = ProjectAuxCamRel(model, i.pos, camera_pos.xyz, view_proj, proj_depth_params.x, proj_depth_params.y, curr_eye_clip);
+    o.prev_c = ProjectAuxCamRel(prev_model, i.pos, prev_camera_pos.xyz, prev_vp, proj_depth_params.z, proj_depth_params.w, prev_eye_clip);
+    o.pos = o.cur_c;
+    o.pos.xy += jitter_params.xy * o.cur_c.w;
+    int nx = (int)(i.nrm.x << 16) >> 16; int ny = (int)i.nrm.x >> 16; int nz = (int)(i.nrm.y << 16) >> 16;
+    o.wn = normalize(mul((float3x3)model, float3(nx, ny, nz) * (1.0 / 32767.0)) + float3(0,0,1e-5));
+    return o;
+}
+struct PSOut { float4 nr : SV_Target0; float2 vel : SV_Target1; uint pick : SV_Target2; };
+PSOut aux_ps(VSOut i) {
+    PSOut o;
+    o.nr = float4(i.wn * 0.5 + 0.5, 0.5);
+    float2 cn = i.cur_c.xy / max(abs(i.cur_c.w), 1e-4);
+    float2 pn = i.prev_c.xy / max(abs(i.prev_c.w), 1e-4);
+    o.vel = (pn - cn) * float2(0.5, -0.5);
+    o.pick = pick_info.x;
+    return o;
+}
+)";
+            std::vector<uint8_t> avs, aps;
+            std::string aux_src = std::string("#pragma pack_matrix(column_major)\n") + kAuxMrtHlsl;
+            if (CompileShaderCached(aux_src, "aux_vs", "vs_6_5", avs) &&
+                CompileShaderCached(aux_src, "aux_ps", "ps_6_5", aps)) {
+                auto d = MakeBaseGfxDesc();
+                d.InputLayout = {pbrLayout, 5};
+                d.VS = {avs.data(), avs.size()}; d.PS = {aps.data(), aps.size()};
+                d.NumRenderTargets = 3;
+                d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                d.RTVFormats[1] = DXGI_FORMAT_R32G32_FLOAT;
+                d.RTVFormats[2] = DXGI_FORMAT_R32_UINT;
+                d.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                d.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+                CreateCachedGraphicsPSO("aux_mrt_pso", d, aux_mrt_pso_);
+            }
+        }
+        if (need_skin && !aux_mrt_skin_pso_) {
+            static const char* kAuxSkinHlsl = R"(
+cbuffer FrameCB : register(b0) {
+    float4x4 view_proj;
+    float4x4 inv_vp;
+    float4x4 prev_vp;
+    float4x4 cascade_vp[3];
+    float4   cascade_splits;
+    float4   camera_pos;
+    float4   sun_dir;
+    float4   sun_color;
+    float4   sky_color;
+    float4   post_params;
+    float4   scene_tint;
+    float4   shadow_params;
+    float4   jitter_params;
+    float4   pad_lights_post[107];
+    float4   prev_camera_pos;
+    float4   proj_depth_params;
+    float4   curr_eye_clip;
+    float4   prev_eye_clip;
+};
+cbuffer DrawCB  : register(b1) { float4x4 model; };
+cbuffer PickCB  : register(b16) { float4x4 prev_model; uint4 pick_info; };
+static float4 ProjectAuxCamRel(float4x4 m, float3 lp, float3 eye, float4x4 vp, float sz, float near_eq, float4 eye_clip) {
+    float3 rel_pos = (float3(m[0][3], m[1][3], m[2][3]) - eye) + mul((float3x3)m, lp);
+    float4 rel_clip = mul(vp, float4(rel_pos, 0.0));
+    if (abs(sz) > 1e-6) return float4(rel_clip.x, rel_clip.y, (rel_clip.w - near_eq) * sz, rel_clip.w);
+    return rel_clip + eye_clip;
+}
+struct VSIn { float3 pos : POSITION; float u : TEXCOORD0; uint2 nrm : NORMAL; float v : TEXCOORD1; uint col : COLOR0; float3 prev_pos : POSITION1; };
+struct VSOut { float4 pos : SV_Position; float3 wn : NORMAL; float4 cur_c : TEXCOORD0; float4 prev_c : TEXCOORD1; };
+VSOut aux_skin_vs(VSIn i) {
+    VSOut o;
+    o.cur_c = ProjectAuxCamRel(model, i.pos, camera_pos.xyz, view_proj, proj_depth_params.x, proj_depth_params.y, curr_eye_clip);
+    o.prev_c = ProjectAuxCamRel(prev_model, i.prev_pos, prev_camera_pos.xyz, prev_vp, proj_depth_params.z, proj_depth_params.w, prev_eye_clip);
+    o.pos = o.cur_c;
+    o.pos.xy += jitter_params.xy * o.cur_c.w;
+    int nx = (int)(i.nrm.x << 16) >> 16; int ny = (int)i.nrm.x >> 16; int nz = (int)(i.nrm.y << 16) >> 16;
+    o.wn = normalize(mul((float3x3)model, float3(nx, ny, nz) * (1.0 / 32767.0)) + float3(0,0,1e-5));
+    return o;
+}
+struct PSOut { float4 nr : SV_Target0; float2 vel : SV_Target1; uint pick : SV_Target2; };
+PSOut aux_skin_ps(VSOut i) {
+    PSOut o;
+    o.nr = float4(i.wn * 0.5 + 0.5, 0.5);
+    float2 cn = i.cur_c.xy / max(abs(i.cur_c.w), 1e-4);
+    float2 pn = i.prev_c.xy / max(abs(i.prev_c.w), 1e-4);
+    o.vel = (pn - cn) * float2(0.5, -0.5);
+    o.pick = pick_info.x;
+    return o;
+}
+)";
+            std::vector<uint8_t> asvs, asps;
+            std::string as_src = std::string("#pragma pack_matrix(column_major)\n") + kAuxSkinHlsl;
+            if (CompileShaderCached(as_src, "aux_skin_vs", "vs_6_5", asvs) &&
+                CompileShaderCached(as_src, "aux_skin_ps", "ps_6_5", asps)) {
+                D3D12_INPUT_ELEMENT_DESC pbrSkinLayout[] = {
+                    {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                    {"TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT,          0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                    {"NORMAL",   0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                    {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,          0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                    {"COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM,     0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                    {"POSITION", 1, DXGI_FORMAT_R32G32B32_FLOAT,    1,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                };
+                auto d = MakeBaseGfxDesc();
+                d.InputLayout = {pbrSkinLayout, 6};
+                d.VS = {asvs.data(), asvs.size()}; d.PS = {asps.data(), asps.size()};
+                d.NumRenderTargets = 3;
+                d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                d.RTVFormats[1] = DXGI_FORMAT_R32G32_FLOAT;
+                d.RTVFormats[2] = DXGI_FORMAT_R32_UINT;
+                d.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                d.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+                CreateCachedGraphicsPSO("aux_mrt_skin_pso", d, aux_mrt_skin_pso_);
+            }
+        }
+    }
+
+    void EnsureCloudsPipeline() {
+        if (clouds_3d_pso_ || clouds_pipeline_attempted_ || !device_ || !post_root_sig_ || sky_vs_dxil_.empty() || hlsl_source_.empty()) return;
+        clouds_pipeline_attempted_ = true;
+        std::vector<uint8_t> psb;
+        if (!CompileShaderCached(hlsl_source_, "clouds_3d_ps", "ps_6_5", psb, false)) return;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = post_root_sig_.Get();
+        d.VS = {sky_vs_dxil_.data(), sky_vs_dxil_.size()};
+        d.PS = {psb.data(), psb.size()};
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        auto& rt = d.BlendState.RenderTarget[0];
+        rt.BlendEnable = TRUE;
+        rt.SrcBlend = D3D12_BLEND_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.BlendOp = D3D12_BLEND_OP_ADD;
+        rt.SrcBlendAlpha = D3D12_BLEND_ZERO; rt.DestBlendAlpha = D3D12_BLEND_ONE; rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        d.SampleMask = UINT_MAX;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1u;
+        d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        d.SampleDesc.Count = 1;
+        d.DepthStencilState.DepthEnable = FALSE;
+        CreateCachedGraphicsPSO("clouds_3d_ps", d, clouds_3d_pso_);
+    }
+
+    void EnsureMeshletPipelines() {
+        if ((meshlet_cull_pso_ && (!SupportsMeshShaders() || meshlet_hw_pso_)) || meshlet_pipelines_attempted_ || !device_ || hlsl_source_.empty()) return;
+        meshlet_pipelines_attempted_ = true;
+        std::vector<std::pair<const char*, const char*>> jobs = {{"meshlet_cull_cs", "cs_6_5"}};
+        if (SupportsMeshShaders()) {
+            jobs.push_back({"meshlet_as", "as_6_5"});
+            jobs.push_back({"meshlet_ms", "ms_6_5"});
+        }
+        PrecompileShadersParallel(hlsl_source_, jobs);
+        {
+            D3D12_ROOT_PARAMETER mp[5]{};
+            mp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[0].Descriptor = {0, 0};
+            mp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[1].Descriptor = {1, 0};
+            mp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[2].Descriptor = {5, 0};
+            mp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[3].Descriptor = {14, 0};
+            mp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; mp[4].Descriptor = {5, 0};
+            D3D12_ROOT_SIGNATURE_DESC mrs{5, mp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            if (meshlet_cull_rs_ || SerializeRootSig(mrs, meshlet_cull_rs_)) CreateComputePSO("meshlet_cull_cs", meshlet_cull_rs_.Get(), meshlet_cull_pso_);
+        }
+        if (SupportsMeshShaders()) {
+            std::vector<uint8_t> asb, msb, pbrMrtB;
+            ComPtr<ID3D12Device2> dev2;
+            if (SUCCEEDED(device_.As(&dev2)) &&
+                CompileShaderCached(hlsl_source_, "meshlet_as", "as_6_5", asb, false) &&
+                CompileShaderCached(hlsl_source_, "meshlet_ms", "ms_6_5", msb, false) &&
+                CompileShaderCached(hlsl_source_, "pbr_mrt_ps", visbuf_sm66_supported_ ? "ps_6_6" : "ps_6_5", pbrMrtB, false)) {
+                D3D12_DESCRIPTOR_RANGE mr[11]{};
+                mr[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 22, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[5] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 23, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[6] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 29, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[7] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 30, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[8] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 31, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[9] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 32, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                mr[10] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+                D3D12_ROOT_PARAMETER mp[29]{};
+                mp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[0].Descriptor = {0, 0};
+                mp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[1].Descriptor = {1, 0};
+                mp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[2].Descriptor = {5, 0};
+                mp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[3].Descriptor = {7, 0};
+                mp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[4].Descriptor = {10, 0};
+                mp[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[5].Descriptor = {11, 0};
+                mp[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[6].Descriptor = {14, 0};
+                mp[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[7].Descriptor = {27, 0};
+                mp[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[8].Descriptor = {14, 0};
+                mp[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[9].Descriptor = {15, 0};
+                mp[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[10].Descriptor = {16, 0};
+                mp[11].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[11].Descriptor = {17, 0};
+                mp[12].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[12].Descriptor = {18, 0};
+                mp[13].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[13].Descriptor = {63, 0};
+                mp[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[14].Descriptor = {64, 0};
+                for (int i = 0; i < 10; ++i) {
+                    mp[15 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                    mp[15 + i].DescriptorTable = {1, &mr[i]};
+                    mp[15 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                }
+                mp[25].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[25].Descriptor = {28, 0};
+                mp[25].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                mp[26].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[26].Descriptor = {37, 0};
+                mp[26].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                mp[27].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                mp[27].DescriptorTable = {1, &mr[10]};
+                mp[27].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                mp[28].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[28].Descriptor = {65, 0};
+                mp[28].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                D3D12_STATIC_SAMPLER_DESC msamps[3]{};
+                msamps[0] = {D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, -0.5f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
+                msamps[1] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_PIXEL};
+                msamps[2] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_PIXEL};
+                D3D12_ROOT_SIGNATURE_FLAGS mrs_flags = visbuf_sm66_supported_
+                    ? D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED : D3D12_ROOT_SIGNATURE_FLAG_NONE;
+                D3D12_ROOT_SIGNATURE_DESC mrs{29, mp, 3, msamps, mrs_flags};
+                if (meshlet_hw_rs_ || SerializeRootSig(mrs, meshlet_hw_rs_)) {
+                    struct alignas(void*) MeshStream {
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tRS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+                        ID3D12RootSignature* rs = nullptr;
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tAS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS;
+                        D3D12_SHADER_BYTECODE as{};
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tMS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+                        D3D12_SHADER_BYTECODE ms{};
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tPS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
+                        D3D12_SHADER_BYTECODE ps{};
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tRast = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
+                        D3D12_RASTERIZER_DESC rast{};
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tDS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
+                        D3D12_DEPTH_STENCIL_DESC ds{};
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tBlend = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;
+                        D3D12_BLEND_DESC blend{};
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tRT = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+                        D3D12_RT_FORMAT_ARRAY rts{};
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tDSV = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
+                        DXGI_FORMAT dsv = DXGI_FORMAT_D32_FLOAT;
+                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tSamp = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
+                        DXGI_SAMPLE_DESC samp{1, 0};
+                    } st{};
+                    st.rs = meshlet_hw_rs_.Get();
+                    st.as = {asb.data(), asb.size()};
+                    st.ms = {msb.data(), msb.size()};
+                    st.ps = {pbrMrtB.data(), pbrMrtB.size()};
+                    st.rast.FillMode = D3D12_FILL_MODE_SOLID;
+                    st.rast.CullMode = D3D12_CULL_MODE_NONE;
+                    st.rast.DepthClipEnable = TRUE;
+                    st.ds.DepthEnable = TRUE;
+                    st.ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                    st.ds.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+                    st.blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                    st.blend.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                    st.blend.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                    st.blend.RenderTarget[3].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                    st.rts.NumRenderTargets = 4;
+                    st.rts.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    st.rts.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    st.rts.RTFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    st.rts.RTFormats[3] = DXGI_FORMAT_R11G11B10_FLOAT;
+                    D3D12_PIPELINE_STATE_STREAM_DESC psd{sizeof(st), &st};
+                    if (FAILED(dev2->CreatePipelineState(&psd, IID_PPV_ARGS(&meshlet_hw_pso_)))) {
+                        std::fprintf(stderr, "[DX12] meshlet_hw_pso create failed\n");
+                    }
+                }
+            }
+        }
+    }
+
+    void EnsureContactSheetPipeline() {
+        if (contact_sheet_pso_ || contact_sheet_pipeline_attempted_ || !device_ || hlsl_source_.empty()) return;
+        contact_sheet_pipeline_attempted_ = true;
+        D3D12_STATIC_SAMPLER_DESC cs[2]{};
+        cs[0] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_ALL};
+        cs[1] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_ALL};
+        D3D12_DESCRIPTOR_RANGE cr[5]{};
+        cr[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 59, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        cr[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        cr[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        cr[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 10, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        cr[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 35, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        D3D12_ROOT_PARAMETER cp[5]{};
+        for (int i = 0; i < 5; ++i) { cp[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; cp[i].DescriptorTable = {1, &cr[i]}; }
+        D3D12_ROOT_SIGNATURE_DESC crs{5, cp, 2, cs, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (contact_sheet_rs_ || SerializeRootSig(crs, contact_sheet_rs_)) CreateComputePSO("gbuffer_contact_sheet_cs", contact_sheet_rs_.Get(), contact_sheet_pso_);
+    }
+
+    void EnsureSparseSdfGiPipelines() {
+        if ((sparse_gi_pso_ && sparse_atrous_pso_) || sparse_gi_pipelines_attempted_ || !device_ || hlsl_source_.empty()) return;
+        sparse_gi_pipelines_attempted_ = true;
+        PrecompileShadersParallel(hlsl_source_, {
+            {"sparse_sdf_gi_cs", "cs_6_5"},
+            {"sparse_gi_atrous_cs", "cs_6_5"},
+        });
+        D3D12_STATIC_SAMPLER_DESC cs[2]{};
+        cs[0] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_ALL};
+        cs[1] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_ALL};
+        D3D12_DESCRIPTOR_RANGE sr[4]{};
+        sr[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        sr[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        sr[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 50, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        sr[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 26, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        D3D12_ROOT_PARAMETER sp[12]{};
+        sp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[0].Descriptor = {0, 0};
+        sp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[1].Descriptor = {22, 0};
+        sp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[2].Descriptor = {26, 0};
+        sp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[3].DescriptorTable = {1, &sr[0]};
+        sp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[4].DescriptorTable = {1, &sr[1]};
+        for (int i = 0; i < 5; ++i) { sp[5 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; sp[5 + i].Descriptor = {45u + static_cast<UINT>(i), 0}; }
+        sp[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[10].DescriptorTable = {1, &sr[2]};
+        sp[11].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[11].DescriptorTable = {1, &sr[3]};
+        D3D12_ROOT_SIGNATURE_DESC srs{12, sp, 2, cs, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (sparse_gi_rs_ || SerializeRootSig(srs, sparse_gi_rs_)) {
+            CreateComputePSO("sparse_sdf_gi_cs", sparse_gi_rs_.Get(), sparse_gi_pso_);
+            CreateComputePSO("sparse_gi_atrous_cs", sparse_gi_rs_.Get(), sparse_atrous_pso_);
+        }
+    }
+
+    void EnsureFluid3DPipelines() {
+        if ((fluid_inject_pso_ && fluid_comp_pso_) || fluid_pipelines_attempted_ || !device_ || hlsl_source_.empty()) return;
+        fluid_pipelines_attempted_ = true;
+        PrecompileShadersParallel(hlsl_source_, {
+            {"fluid3d_inject_cs", "cs_6_5"},
+            {"fluid3d_advect_cs", "cs_6_5"},
+            {"fluid3d_divergence_cs", "cs_6_5"},
+            {"fluid3d_jacobi_cs", "cs_6_5"},
+            {"fluid3d_project_cs", "cs_6_5"},
+            {"fluid3d_composite_ps", "ps_6_5"},
+        });
+        D3D12_STATIC_SAMPLER_DESC fs{D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_ALL};
+        D3D12_DESCRIPTOR_RANGE fr[8]{};
+        for (int i = 0; i < 4; ++i) fr[i] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 38u + static_cast<UINT>(i), 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        for (int i = 0; i < 4; ++i) fr[4 + i] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 20u + static_cast<UINT>(i), 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        D3D12_ROOT_PARAMETER fp[9]{};
+        fp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; fp[0].Descriptor = {18, 0};
+        for (int i = 0; i < 8; ++i) { fp[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; fp[1 + i].DescriptorTable = {1, &fr[i]}; }
+        D3D12_ROOT_SIGNATURE_DESC frs{9, fp, 1, &fs, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (fluid_rs_ || SerializeRootSig(frs, fluid_rs_)) {
+            CreateComputePSO("fluid3d_inject_cs", fluid_rs_.Get(), fluid_inject_pso_);
+            CreateComputePSO("fluid3d_advect_cs", fluid_rs_.Get(), fluid_advect_pso_);
+            CreateComputePSO("fluid3d_divergence_cs", fluid_rs_.Get(), fluid_div_pso_);
+            CreateComputePSO("fluid3d_jacobi_cs", fluid_rs_.Get(), fluid_jacobi_pso_);
+            CreateComputePSO("fluid3d_project_cs", fluid_rs_.Get(), fluid_project_pso_);
+        }
+        if (post_root_sig_ && !sky_vs_dxil_.empty()) {
+            std::vector<uint8_t> psb;
+            if (CompileShaderCached(hlsl_source_, "fluid3d_composite_ps", "ps_6_5", psb, false)) {
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+                d.pRootSignature = post_root_sig_.Get();
+                d.VS = {sky_vs_dxil_.data(), sky_vs_dxil_.size()};
+                d.PS = {psb.data(), psb.size()};
+                d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                d.RasterizerState.DepthClipEnable = TRUE;
+                d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                auto& rt = d.BlendState.RenderTarget[0];
+                rt.BlendEnable = TRUE;
+                rt.SrcBlend = D3D12_BLEND_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.BlendOp = D3D12_BLEND_OP_ADD;
+                rt.SrcBlendAlpha = D3D12_BLEND_ZERO; rt.DestBlendAlpha = D3D12_BLEND_ONE; rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                d.SampleMask = UINT_MAX;
+                d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                d.NumRenderTargets = 1u;
+                d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                d.DSVFormat = DXGI_FORMAT_UNKNOWN;
+                d.SampleDesc.Count = 1;
+                d.DepthStencilState.DepthEnable = FALSE;
+                CreateCachedGraphicsPSO("fluid3d_composite_ps", d, fluid_comp_pso_);
+            }
+        }
+    }
+
+    void EnsureSdfGiPipeline() {
+        if (sdf_gi_pso_ || sdf_gi_pipelines_attempted_ || !device_ || hlsl_source_.empty()) return;
+        sdf_gi_pipelines_attempted_ = true;
+        D3D12_STATIC_SAMPLER_DESC ss{D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL};
+        D3D12_DESCRIPTOR_RANGE t12r{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 12, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        D3D12_ROOT_PARAMETER sp[4]{};
+        sp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[0].Descriptor = {0, 0};
+        sp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[1].Descriptor = {4, 0};
+        sp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[2].DescriptorTable = {1, &t12r};
+        sp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; sp[3].Descriptor = {4, 0};
+        D3D12_ROOT_SIGNATURE_DESC srs{4, sp, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (sdf_gi_rs_ || SerializeRootSig(srs, sdf_gi_rs_)) CreateComputePSO("sdf_gi_probe_trace_cs", sdf_gi_rs_.Get(), sdf_gi_pso_);
     }
 
     bool CreatePipelines() {
         if (hlsl_source_.empty()) return false;
+
+        // Parallel DXC precompile of ONLY core rendering shaders (non-core ~35 subsystem shaders compile lazily on first use!)
+        const char* pbr_ps_prof = visbuf_sm66_supported_ ? "ps_6_6" : "ps_6_5";
+        const char* rt_cs_prof  = visbuf_sm66_supported_ ? "cs_6_6" : "cs_6_5";
+        PrecompileShadersParallel(hlsl_source_, {
+            {"skin_and_morph_cs", "cs_6_5"},
+            {"sky_atmosphere_vs", "vs_6_5"},
+            {"sky_atmosphere_ps", "ps_6_5"},
+            {"shadow_vs", "vs_6_5"},
+            {"shadow_masked_vs", "vs_6_5"},
+            {"shadow_masked_ps", "ps_6_5"},
+            {"point_shadow_vs", "vs_6_5"},
+            {"point_shadow_masked_vs", "vs_6_5"},
+            {"pbr_vs", "vs_6_5"},
+            {"pbr_instanced_vs", "vs_6_5"},
+            {"pbr_ps", "ps_6_5"},
+            {"hud_vs", "vs_6_5"},
+            {"hud_ps", "ps_6_5"},
+            {"generate_brdf_lut_cs", "cs_6_5"},
+            {"bake_sky_cubemap_mip0_cs", "cs_6_5"},
+            {"prefilter_ibl_cubemap_cs", "cs_6_5"},
+            {"auto_exposure_histogram_cs", "cs_6_5"},
+            {"auto_exposure_adapt_cs", "cs_6_5"},
+            {"hiz_build_mip0_cs", "cs_6_5"},
+            {"hiz_downsample_cs", "cs_6_5"},
+            {"volumetric_fog_inject_cs", "cs_6_5"},
+            {"volumetric_fog_integrate_cs", "cs_6_5"},
+            {"sky_atmosphere_mrt_ps", "ps_6_5"},
+            {"pbr_mrt_ps", pbr_ps_prof},
+            {"pbr_mrt_opaque_ps", pbr_ps_prof},
+            {"gtao_ps", "ps_6_5"},
+            {"gtao_blur_ps", "ps_6_5"},
+            {"viogi_composite_ps", pbr_ps_prof},
+            {"bloom_threshold_ps", "ps_6_5"},
+            {"bloom_down_ps", "ps_6_5"},
+            {"bloom_up_ps", "ps_6_5"},
+            {"taa_tonemap_mrt_ps", "ps_6_5"},
+            {"rt_shadows_reflections_gi_cs", "cs_6_5"},
+            {"rt_multi_bounce_gi_cs", rt_cs_prof},
+            {"rt_refl_ao_cs", rt_cs_prof},
+            {"rt_restir_temporal_cs", "cs_6_5"},
+            {"rt_restir_spatial_cs", "cs_6_5"},
+            {"rt_svgf_temporal_cs", "cs_6_5"},
+            {"rt_svgf_atrous_cs", "cs_6_5"},
+            {"rt_refl_ao_denoise_cs", "cs_6_5"},
+            {"vsm_mark_pages_cs", "cs_6_5"},
+            {"clustered_light_cull_cs", "cs_6_5"},
+        });
 
         // 1. Skinning compute RS & PSO (b15, t0..t2, u0)
         {
@@ -7154,164 +8580,6 @@ private:
             D3D12_ROOT_SIGNATURE_DESC rs{5, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
             if (!SerializeRootSig(rs, compute_skin_rs_)) return false;
             if (!CreateComputePSO("skin_and_morph_cs", compute_skin_rs_.Get(), skin_pso_)) return false;
-        }
-
-        // 2. Indirect cull RS & PSO (b17, t37, u18, u19)
-        {
-            D3D12_ROOT_PARAMETER p[4]{};
-            p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor = {17, 0};
-            p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[1].Descriptor = {37, 0};
-            p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; p[2].Descriptor = {18, 0};
-            p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; p[3].Descriptor = {19, 0};
-            D3D12_ROOT_SIGNATURE_DESC rs{4, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rs, indirect_cull_rs_)) CreateComputePSO("indirect_cull_cs", indirect_cull_rs_.Get(), indirect_cull_pso_);
-        }
-
-        // 3. Particle sim RS & PSO (b9, u15)
-        {
-            D3D12_ROOT_PARAMETER p[2]{};
-            p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor = {9, 0};
-            p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; p[1].Descriptor = {15, 0};
-            D3D12_ROOT_SIGNATURE_DESC rs{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rs, particle_sim_rs_)) CreateComputePSO("particle_sim_cs", particle_sim_rs_.Get(), particle_sim_pso_);
-        }
-
-        // 4. VisBuf Clear / SW Raster / Classify / Shade RS & PSOs
-        {
-            D3D12_ROOT_PARAMETER pc[3]{};
-            pc[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pc[0].Descriptor = {23, 0};
-            pc[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pc[1].Descriptor = {27, 0};
-            pc[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pc[2].Descriptor = {28, 0};
-            D3D12_ROOT_SIGNATURE_DESC rs{3, pc, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rs, visbuf_clear_rs_)) CreateComputePSO("visbuf_clear_cs", visbuf_clear_rs_.Get(), visbuf_clear_pso_);
-
-            D3D12_ROOT_PARAMETER pr[10]{};
-            pr[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pr[0].Descriptor = {23, 0};
-            for (UINT i = 0; i < 6; ++i) { pr[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pr[1 + i].Descriptor = {51u + i, 0}; }
-            pr[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr[7].Descriptor = {27, 0};
-            pr[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr[8].Descriptor = {28, 0};
-            pr[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr[9].Descriptor = {30, 0};
-            D3D12_ROOT_SIGNATURE_DESC rsr{10, pr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rsr, visbuf_raster_rs_)) CreateComputePSO("visbuf_sw_raster_cs", visbuf_raster_rs_.Get(), visbuf_sw_raster_pso_);
-
-            D3D12_ROOT_PARAMETER pcl[5]{};
-            pcl[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pcl[0].Descriptor = {23, 0};
-            pcl[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pcl[1].Descriptor = {51, 0};
-            pcl[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pcl[2].Descriptor = {28, 0};
-            pcl[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pcl[3].Descriptor = {29, 0};
-            pcl[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pcl[4].Descriptor = {30, 0};
-            D3D12_ROOT_SIGNATURE_DESC rscl{5, pcl, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rscl, visbuf_classify_rs_)) CreateComputePSO("visbuf_classify_cs", visbuf_classify_rs_.Get(), visbuf_classify_pso_);
-
-            D3D12_DESCRIPTOR_RANGE uavRng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 31, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER psh[9]{};
-            psh[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; psh[0].Descriptor = {23, 0};
-            for (UINT i = 0; i < 5; ++i) { psh[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; psh[1 + i].Descriptor = {51u + (i == 0 ? 0u : i + 1u), 0}; }
-            psh[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh[6].Descriptor = {28, 0};
-            psh[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh[7].Descriptor = {30, 0};
-            psh[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; psh[8].DescriptorTable = {1, &uavRng};
-            D3D12_ROOT_SIGNATURE_DESC rssh{9, psh, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rssh, visbuf_shade_rs_)) CreateComputePSO("visbuf_shade_cs", visbuf_shade_rs_.Get(), visbuf_shade_pso_);
-
-            // GPU Task Generation & Frustum Culling RS/PSO (b23, t51, t53, u39, u40)
-            D3D12_ROOT_PARAMETER pbt[5]{};
-            pbt[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pbt[0].Descriptor = {23, 0};
-            pbt[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pbt[1].Descriptor = {51, 0};
-            pbt[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pbt[2].Descriptor = {53, 0};
-            pbt[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[3].Descriptor = {39, 0};
-            pbt[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pbt[4].Descriptor = {40, 0};
-            D3D12_ROOT_SIGNATURE_DESC rsbt{5, pbt, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rsbt, visbuf_build_tasks_rs_)) {
-                CreateComputePSO("visbuf_build_tasks_cs", visbuf_build_tasks_rs_.Get(), visbuf_build_tasks_pso_);
-            }
-
-            // ExecuteIndirect dispatch command signature (stride 12 bytes: ThreadGroupCountX/Y/Z)
-            D3D12_INDIRECT_ARGUMENT_DESC iarg{};
-            iarg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
-            D3D12_COMMAND_SIGNATURE_DESC csdesc{};
-            csdesc.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
-            csdesc.NumArgumentDescs = 1u;
-            csdesc.pArgumentDescs = &iarg;
-            device_->CreateCommandSignature(&csdesc, nullptr, IID_PPV_ARGS(&visbuf_dispatch_cmd_sig_));
-
-            // SM 6.6 ResourceDescriptorHeap bindless VisBuf RS/PSOs (falls back cleanly to SM 6.5 if unavailable)
-            if (visbuf_sm66_supported_) {
-                D3D12_ROOT_PARAMETER pr66[4]{};
-                pr66[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pr66[0].Descriptor = {23, 0};
-                pr66[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[1].Descriptor = {27, 0};
-                pr66[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[2].Descriptor = {28, 0};
-                pr66[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pr66[3].Descriptor = {30, 0};
-                D3D12_ROOT_SIGNATURE_DESC rsr66{4, pr66, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
-                const bool ok_r = SerializeRootSig(rsr66, visbuf_raster_sm66_rs_) &&
-                                  CreateComputePSO("visbuf_sw_raster_sm66_cs", visbuf_raster_sm66_rs_.Get(), visbuf_sw_raster_sm66_pso_, "cs_6_6");
-
-                D3D12_STATIC_SAMPLER_DESC ss{};
-                ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-                ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                ss.MaxLOD = D3D12_FLOAT32_MAX;
-                ss.ShaderRegister = 0;
-                ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-                D3D12_ROOT_PARAMETER psh66[4]{};
-                psh66[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; psh66[0].Descriptor = {23, 0};
-                psh66[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[1].Descriptor = {28, 0};
-                psh66[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; psh66[2].Descriptor = {30, 0};
-                psh66[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; psh66[3].DescriptorTable = {1, &uavRng};
-                D3D12_ROOT_SIGNATURE_DESC rssh66{4, psh66, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
-                const bool ok_s = SerializeRootSig(rssh66, visbuf_shade_sm66_rs_) &&
-                                  CreateComputePSO("visbuf_shade_sm66_cs", visbuf_shade_sm66_rs_.Get(), visbuf_shade_sm66_pso_, "cs_6_6");
-
-                if (!ok_r || !ok_s) {
-                    visbuf_sm66_supported_ = false;
-                    visbuf_sm66_enabled_ = false;
-                    visbuf_sw_raster_sm66_pso_.Reset();
-                    visbuf_shade_sm66_pso_.Reset();
-                }
-            }
-        }
-
-        // 5. Cloth XPBD & Hair Groom RS & PSOs
-        {
-            D3D12_ROOT_PARAMETER pc[4]{};
-            pc[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pc[0].Descriptor = {24, 0};
-            pc[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pc[1].Descriptor = {32, 0};
-            pc[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pc[2].Descriptor = {57, 0};
-            pc[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pc[3].Descriptor = {33, 0};
-            D3D12_ROOT_SIGNATURE_DESC rs{4, pc, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rs, cloth_rs_)) {
-                CreateComputePSO("cloth_predict_cs", cloth_rs_.Get(), cloth_predict_pso_);
-                CreateComputePSO("cloth_solve_cs", cloth_rs_.Get(), cloth_solve_pso_);
-                CreateComputePSO("cloth_apply_cs", cloth_rs_.Get(), cloth_apply_pso_);
-            }
-            D3D12_ROOT_PARAMETER ph[3]{};
-            ph[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; ph[0].Descriptor = {24, 0};
-            ph[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; ph[1].Descriptor = {58, 0};
-            ph[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; ph[2].Descriptor = {34, 0};
-            D3D12_ROOT_SIGNATURE_DESC rsh{3, ph, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rsh, hair_rs_)) CreateComputePSO("hair_sim_cs", hair_rs_.Get(), hair_sim_pso_);
-        }
-
-        // 6. Ocean Wave & Stockham Radix-2 FFT Ocean RS & PSOs
-        {
-            D3D12_ROOT_PARAMETER pw[2]{};
-            pw[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pw[0].Descriptor = {20, 0};
-            pw[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pw[1].Descriptor = {24, 0};
-            D3D12_ROOT_SIGNATURE_DESC rsw{2, pw, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rsw, ocean_wave_rs_)) CreateComputePSO("ocean_wave_cs", ocean_wave_rs_.Get(), ocean_wave_pso_);
-
-            D3D12_ROOT_PARAMETER pf[7]{};
-            pf[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pf[0].Descriptor = {20, 0};
-            pf[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pf[1].Descriptor = {25, 0};
-            pf[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pf[2].Descriptor = {42, 0};
-            pf[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pf[3].Descriptor = {25, 0};
-            pf[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; pf[4].Descriptor = {24, 0};
-            pf[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pf[5].Descriptor = {43, 0};
-            pf[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; pf[6].Descriptor = {44, 0};
-            D3D12_ROOT_SIGNATURE_DESC rsf{7, pf, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(rsf, ocean_fft_rs_)) {
-                CreateComputePSO("ocean_fft_spectrum_cs", ocean_fft_rs_.Get(), ocean_fft_spec_pso_);
-                CreateComputePSO("ocean_fft_pass_cs", ocean_fft_rs_.Get(), ocean_fft_pass_pso_);
-                CreateComputePSO("ocean_fft_final_cs", ocean_fft_rs_.Get(), ocean_fft_final_pso_);
-            }
         }
 
         // 7. Graphics Root Signature (b0, b1, b2, b3, b6, b7, b10, b11, b12, b14, b16, b27, t0..t5, t7, t18, t20..t23, t29..t36, t63..t64, s0..s2) = 49 DW <= 64 DW
@@ -7424,7 +8692,7 @@ private:
             if (!SerializeRootSig(grs, gfx_root_sig_)) return false;
         }
 
-        std::vector<uint8_t> skyVS, skyPS, decalPS, shadowVS, shadowMaskVS, shadowMaskPS, ptShadowVS, ptShadowMaskVS, pbrVS, pbrInstVS, pbrWpoVS, pbrPS, pbrSubPS, pickVelPS, hudVS, hudPS;
+        std::vector<uint8_t> skyVS, skyPS, shadowVS, shadowMaskVS, shadowMaskPS, ptShadowVS, ptShadowMaskVS, pbrVS, pbrInstVS, pbrPS, hudVS, hudPS;
         if (!CompileShaderCached(hlsl_source_, "sky_atmosphere_vs", "vs_6_5", skyVS) ||
             !CompileShaderCached(hlsl_source_, "sky_atmosphere_ps", "ps_6_5", skyPS) ||
             !CompileShaderCached(hlsl_source_, "shadow_vs", "vs_6_5", shadowVS) ||
@@ -7435,54 +8703,22 @@ private:
             !CompileShaderCached(hlsl_source_, "hud_ps", "ps_6_5", hudPS)) {
             return false;
         }
-        (void)CompileShaderCached(hlsl_source_, "decal_ps", "ps_6_5", decalPS, false);
+        sky_vs_dxil_ = skyVS;
         pbr_vs_dxil_ = pbrVS;
         (void)CompileShaderCached(hlsl_source_, "shadow_masked_vs", "vs_6_5", shadowMaskVS, false);
         (void)CompileShaderCached(hlsl_source_, "shadow_masked_ps", "ps_6_5", shadowMaskPS, false);
         (void)CompileShaderCached(hlsl_source_, "point_shadow_vs", "vs_6_5", ptShadowVS, false);
         (void)CompileShaderCached(hlsl_source_, "point_shadow_masked_vs", "vs_6_5", ptShadowMaskVS, false);
-        (void)CompileShaderCached(hlsl_source_, "pbr_wpo_vs", "vs_6_5", pbrWpoVS, false);
-        (void)CompileShaderCached(hlsl_source_, "pbr_substrate_ps", "ps_6_5", pbrSubPS, false);
-        (void)CompileShaderCached(hlsl_source_, "pick_vel_mrt_ps", "ps_6_5", pickVelPS, false);
 
-        auto makeBase = [&]() {
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-            d.pRootSignature = gfx_root_sig_.Get();
-            d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-            d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-            d.RasterizerState.DepthClipEnable = TRUE;
-            d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-            d.SampleMask = UINT_MAX;
-            d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            d.NumRenderTargets = 1;
-            d.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
-            d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-            d.SampleDesc.Count = 1;
-            return d;
-        };
-        auto enableBlend = [](D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
-            auto& rt = d.BlendState.RenderTarget[0];
-            rt.BlendEnable = TRUE;
-            rt.SrcBlend = D3D12_BLEND_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.BlendOp = D3D12_BLEND_OP_ADD;
-            rt.SrcBlendAlpha = D3D12_BLEND_ONE; rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA; rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-        };
+        auto makeBase = [&]() { return MakeBaseGfxDesc(); };
+        auto enableBlend = [](D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) { EnableAlphaBlendDesc(d); };
 
         {
             auto d = makeBase();
             d.VS = {skyVS.data(), skyVS.size()}; d.PS = {skyPS.data(), skyPS.size()};
             d.DepthStencilState.DepthEnable = FALSE;
-            HRESULT hr = device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&sky_pso_));
+            HRESULT hr = CreateCachedGraphicsPSO("sky_pso", d, sky_pso_);
             if (FAILED(hr)) { std::fprintf(stderr, "[DX12] sky_pso failed: 0x%08lX\n", static_cast<unsigned long>(hr)); return false; }
-        }
-        if (!decalPS.empty()) {
-            auto d = makeBase();
-            d.VS = {skyVS.data(), skyVS.size()};
-            d.PS = {decalPS.data(), decalPS.size()};
-            d.DepthStencilState.DepthEnable = FALSE;
-            d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-            d.DSVFormat = DXGI_FORMAT_UNKNOWN;
-            enableBlend(d);
-            device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&decal_pso_));
         }
         D3D12_INPUT_ELEMENT_DESC shadowLayout[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
@@ -7496,12 +8732,12 @@ private:
             d.RasterizerState.DepthBiasClamp = 0.002f;
             d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
             d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-            HRESULT hr = device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&shadow_pso_));
+            HRESULT hr = CreateCachedGraphicsPSO("shadow_pso", d, shadow_pso_);
             if (FAILED(hr)) { std::fprintf(stderr, "[DX12] shadow_pso failed: 0x%08lX\n", static_cast<unsigned long>(hr)); return false; }
             if (!ptShadowVS.empty()) {
                 auto dp = d;
                 dp.VS = {ptShadowVS.data(), ptShadowVS.size()};
-                device_->CreateGraphicsPipelineState(&dp, IID_PPV_ARGS(&point_shadow_pso_));
+                CreateCachedGraphicsPSO("point_shadow_pso", dp, point_shadow_pso_);
             }
         }
         D3D12_INPUT_ELEMENT_DESC pbrLayout[] = {
@@ -7522,11 +8758,11 @@ private:
             d.RasterizerState.DepthBiasClamp = 0.002f;
             d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
             d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-            device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&shadow_masked_pso_));
+            CreateCachedGraphicsPSO("shadow_masked_pso", d, shadow_masked_pso_);
             if (!ptShadowMaskVS.empty()) {
                 auto dp = d;
                 dp.VS = {ptShadowMaskVS.data(), ptShadowMaskVS.size()};
-                device_->CreateGraphicsPipelineState(&dp, IID_PPV_ARGS(&point_shadow_masked_pso_));
+                CreateCachedGraphicsPSO("point_shadow_masked_pso", dp, point_shadow_masked_pso_);
             }
         }
         {
@@ -7535,166 +8771,17 @@ private:
             d.VS = {pbrVS.data(), pbrVS.size()}; d.PS = {pbrPS.data(), pbrPS.size()};
             d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
             d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-            HRESULT hr = device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pbr_opaque_pso_));
+            HRESULT hr = CreateCachedGraphicsPSO("pbr_opaque_pso", d, pbr_opaque_pso_);
             if (FAILED(hr)) { std::fprintf(stderr, "[DX12] pbr_opaque_pso failed: 0x%08lX\n", static_cast<unsigned long>(hr)); return false; }
 
             auto di = d; di.VS = {pbrInstVS.data(), pbrInstVS.size()};
-            hr = device_->CreateGraphicsPipelineState(&di, IID_PPV_ARGS(&pbr_instanced_pso_));
+            hr = CreateCachedGraphicsPSO("pbr_instanced_pso", di, pbr_instanced_pso_);
             if (FAILED(hr)) { std::fprintf(stderr, "[DX12] pbr_instanced_pso failed: 0x%08lX\n", static_cast<unsigned long>(hr)); return false; }
 
             d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
             enableBlend(d);
-            hr = device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pbr_translucent_pso_));
+            hr = CreateCachedGraphicsPSO("pbr_translucent_pso", d, pbr_translucent_pso_);
             if (FAILED(hr)) { std::fprintf(stderr, "[DX12] pbr_translucent_pso failed: 0x%08lX\n", static_cast<unsigned long>(hr)); return false; }
-        }
-        // Auxiliary 4-MRT PSO (uses pick_vel_mrt_ps writing HDR, normal/rough, velocity RG32F, pick R32U — we bind 3 RTVs via separate mini PS compiled inline!)
-        {
-            static const char* kAuxMrtHlsl = R"(
-cbuffer FrameCB : register(b0) {
-    float4x4 view_proj;
-    float4x4 inv_vp;
-    float4x4 prev_vp;
-    float4x4 cascade_vp[3];
-    float4   cascade_splits;
-    float4   camera_pos;
-    float4   sun_dir;
-    float4   sun_color;
-    float4   sky_color;
-    float4   post_params;
-    float4   scene_tint;
-    float4   shadow_params;
-    float4   jitter_params;
-    float4   pad_lights_post[107];
-    float4   prev_camera_pos;
-    float4   proj_depth_params;
-    float4   curr_eye_clip;
-    float4   prev_eye_clip;
-};
-cbuffer DrawCB  : register(b1) { float4x4 model; };
-cbuffer PickCB  : register(b16) { float4x4 prev_model; uint4 pick_info; };
-static float4 ProjectAuxCamRel(float4x4 m, float3 lp, float3 eye, float4x4 vp, float sz, float near_eq, float4 eye_clip) {
-    float3 rel_pos = (float3(m[0][3], m[1][3], m[2][3]) - eye) + mul((float3x3)m, lp);
-    float4 rel_clip = mul(vp, float4(rel_pos, 0.0));
-    if (abs(sz) > 1e-6) return float4(rel_clip.x, rel_clip.y, (rel_clip.w - near_eq) * sz, rel_clip.w);
-    return rel_clip + eye_clip;
-}
-struct VSIn { float3 pos : POSITION; float u : TEXCOORD0; uint2 nrm : NORMAL; float v : TEXCOORD1; uint col : COLOR0; };
-struct VSOut { float4 pos : SV_Position; float3 wn : NORMAL; float4 cur_c : TEXCOORD0; float4 prev_c : TEXCOORD1; };
-VSOut aux_vs(VSIn i) {
-    VSOut o;
-    o.cur_c = ProjectAuxCamRel(model, i.pos, camera_pos.xyz, view_proj, proj_depth_params.x, proj_depth_params.y, curr_eye_clip);
-    o.prev_c = ProjectAuxCamRel(prev_model, i.pos, prev_camera_pos.xyz, prev_vp, proj_depth_params.z, proj_depth_params.w, prev_eye_clip);
-    o.pos = o.cur_c;
-    o.pos.xy += jitter_params.xy * o.cur_c.w;
-    int nx = (int)(i.nrm.x << 16) >> 16; int ny = (int)i.nrm.x >> 16; int nz = (int)(i.nrm.y << 16) >> 16;
-    o.wn = normalize(mul((float3x3)model, float3(nx, ny, nz) * (1.0 / 32767.0)) + float3(0,0,1e-5));
-    return o;
-}
-struct PSOut { float4 nr : SV_Target0; float2 vel : SV_Target1; uint pick : SV_Target2; };
-PSOut aux_ps(VSOut i) {
-    PSOut o;
-    o.nr = float4(i.wn * 0.5 + 0.5, 0.5);
-    float2 cn = i.cur_c.xy / max(abs(i.cur_c.w), 1e-4);
-    float2 pn = i.prev_c.xy / max(abs(i.prev_c.w), 1e-4);
-    o.vel = (pn - cn) * float2(0.5, -0.5);
-    o.pick = pick_info.x;
-    return o;
-}
-)";
-            std::vector<uint8_t> avs, aps;
-            std::string aux_src = std::string("#pragma pack_matrix(column_major)\n") + kAuxMrtHlsl;
-            if (CompileShaderCached(aux_src, "aux_vs", "vs_6_5", avs) &&
-                CompileShaderCached(aux_src, "aux_ps", "ps_6_5", aps)) {
-                auto d = makeBase();
-                d.InputLayout = {pbrLayout, 5};
-                d.VS = {avs.data(), avs.size()}; d.PS = {aps.data(), aps.size()};
-                d.NumRenderTargets = 3;
-                d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                d.RTVFormats[1] = DXGI_FORMAT_R32G32_FLOAT;
-                d.RTVFormats[2] = DXGI_FORMAT_R32_UINT;
-                d.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                d.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-                d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-                device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&aux_mrt_pso_));
-            }
-            static const char* kAuxSkinHlsl = R"(
-cbuffer FrameCB : register(b0) {
-    float4x4 view_proj;
-    float4x4 inv_vp;
-    float4x4 prev_vp;
-    float4x4 cascade_vp[3];
-    float4   cascade_splits;
-    float4   camera_pos;
-    float4   sun_dir;
-    float4   sun_color;
-    float4   sky_color;
-    float4   post_params;
-    float4   scene_tint;
-    float4   shadow_params;
-    float4   jitter_params;
-    float4   pad_lights_post[107];
-    float4   prev_camera_pos;
-    float4   proj_depth_params;
-    float4   curr_eye_clip;
-    float4   prev_eye_clip;
-};
-cbuffer DrawCB  : register(b1) { float4x4 model; };
-cbuffer PickCB  : register(b16) { float4x4 prev_model; uint4 pick_info; };
-static float4 ProjectAuxCamRel(float4x4 m, float3 lp, float3 eye, float4x4 vp, float sz, float near_eq, float4 eye_clip) {
-    float3 rel_pos = (float3(m[0][3], m[1][3], m[2][3]) - eye) + mul((float3x3)m, lp);
-    float4 rel_clip = mul(vp, float4(rel_pos, 0.0));
-    if (abs(sz) > 1e-6) return float4(rel_clip.x, rel_clip.y, (rel_clip.w - near_eq) * sz, rel_clip.w);
-    return rel_clip + eye_clip;
-}
-struct VSIn { float3 pos : POSITION; float u : TEXCOORD0; uint2 nrm : NORMAL; float v : TEXCOORD1; uint col : COLOR0; float3 prev_pos : POSITION1; };
-struct VSOut { float4 pos : SV_Position; float3 wn : NORMAL; float4 cur_c : TEXCOORD0; float4 prev_c : TEXCOORD1; };
-VSOut aux_skin_vs(VSIn i) {
-    VSOut o;
-    o.cur_c = ProjectAuxCamRel(model, i.pos, camera_pos.xyz, view_proj, proj_depth_params.x, proj_depth_params.y, curr_eye_clip);
-    o.prev_c = ProjectAuxCamRel(prev_model, i.prev_pos, prev_camera_pos.xyz, prev_vp, proj_depth_params.z, proj_depth_params.w, prev_eye_clip);
-    o.pos = o.cur_c;
-    o.pos.xy += jitter_params.xy * o.cur_c.w;
-    int nx = (int)(i.nrm.x << 16) >> 16; int ny = (int)i.nrm.x >> 16; int nz = (int)(i.nrm.y << 16) >> 16;
-    o.wn = normalize(mul((float3x3)model, float3(nx, ny, nz) * (1.0 / 32767.0)) + float3(0,0,1e-5));
-    return o;
-}
-struct PSOut { float4 nr : SV_Target0; float2 vel : SV_Target1; uint pick : SV_Target2; };
-PSOut aux_skin_ps(VSOut i) {
-    PSOut o;
-    o.nr = float4(i.wn * 0.5 + 0.5, 0.5);
-    float2 cn = i.cur_c.xy / max(abs(i.cur_c.w), 1e-4);
-    float2 pn = i.prev_c.xy / max(abs(i.prev_c.w), 1e-4);
-    o.vel = (pn - cn) * float2(0.5, -0.5);
-    o.pick = pick_info.x;
-    return o;
-}
-)";
-            std::vector<uint8_t> asvs, asps;
-            std::string as_src = std::string("#pragma pack_matrix(column_major)\n") + kAuxSkinHlsl;
-            if (CompileShaderCached(as_src, "aux_skin_vs", "vs_6_5", asvs) &&
-                CompileShaderCached(as_src, "aux_skin_ps", "ps_6_5", asps)) {
-                D3D12_INPUT_ELEMENT_DESC pbrSkinLayout[] = {
-                    {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-                    {"TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT,          0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-                    {"NORMAL",   0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-                    {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,          0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-                    {"COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM,     0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-                    {"POSITION", 1, DXGI_FORMAT_R32G32B32_FLOAT,    1,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-                };
-                auto d = makeBase();
-                d.InputLayout = {pbrSkinLayout, 6};
-                d.VS = {asvs.data(), asvs.size()}; d.PS = {asps.data(), asps.size()};
-                d.NumRenderTargets = 3;
-                d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                d.RTVFormats[1] = DXGI_FORMAT_R32G32_FLOAT;
-                d.RTVFormats[2] = DXGI_FORMAT_R32_UINT;
-                d.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                d.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-                d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-                device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&aux_mrt_skin_pso_));
-            }
         }
         D3D12_INPUT_ELEMENT_DESC hudLayout[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
@@ -7707,7 +8794,7 @@ PSOut aux_skin_ps(VSOut i) {
             d.InputLayout = {hudLayout, 4}; d.VS = {hudVS.data(), hudVS.size()}; d.PS = {hudPS.data(), hudPS.size()};
             d.DepthStencilState.DepthEnable = FALSE;
             enableBlend(d);
-            HRESULT hr = device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&hud_pso_));
+            HRESULT hr = CreateCachedGraphicsPSO("hud_pso", d, hud_pso_);
             if (FAILED(hr)) { std::fprintf(stderr, "[DX12] hud_pso failed: 0x%08lX\n", static_cast<unsigned long>(hr)); return false; }
         }
 
@@ -7779,12 +8866,18 @@ PSOut aux_skin_ps(VSOut i) {
             D3D12_DESCRIPTOR_RANGE t19r{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 19, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             D3D12_DESCRIPTOR_RANGE u8r{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 8, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             D3D12_DESCRIPTOR_RANGE u9r{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 9, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER p[4]{};
+            D3D12_DESCRIPTOR_RANGE t1r{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_ROOT_PARAMETER p[5]{};
             p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor = {0, 0};
             p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[1].DescriptorTable = {1, &t19r};
             p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[2].DescriptorTable = {1, &u8r};
             p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[3].DescriptorTable = {1, &u9r};
-            D3D12_ROOT_SIGNATURE_DESC rs{4, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[4].DescriptorTable = {1, &t1r};
+            D3D12_STATIC_SAMPLER_DESC fsamp{};
+            fsamp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+            fsamp.AddressU = fsamp.AddressV = fsamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            fsamp.ShaderRegister = 1; fsamp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            D3D12_ROOT_SIGNATURE_DESC rs{5, p, 1, &fsamp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
             if (SerializeRootSig(rs, froxel_rs_)) {
                 if (!CreateComputePSO("volumetric_fog_inject_cs", froxel_rs_.Get(), froxel_inject_pso_))
                     std::fprintf(stderr, "[DX12] froxel_inject_pso failed\n");
@@ -7795,8 +8888,7 @@ PSOut aux_skin_ps(VSOut i) {
 
         // 9. HDR MRT Geometry PSOs + Fullscreen Post-Processing RS & PSOs (CLAMP samplers!)
         {
-            std::vector<uint8_t> skyMrtPS, pbrMrtPS, pbrMrtOpaquePS, gtaoPS, gtaoBlurPS, viogiPS, bloomThreshPS, bloomBlurPS, taaMrtPS;
-            const char* pbr_ps_prof = visbuf_sm66_supported_ ? "ps_6_6" : "ps_6_5";
+            std::vector<uint8_t> skyMrtPS, pbrMrtPS, pbrMrtOpaquePS;
             if (CompileShaderCached(hlsl_source_, "sky_atmosphere_mrt_ps", "ps_6_5", skyMrtPS, false) &&
                 CompileShaderCached(hlsl_source_, "pbr_mrt_ps", pbr_ps_prof, pbrMrtPS, false)) {
                 const bool has_early_z_ps = CompileShaderCached(hlsl_source_, "pbr_mrt_opaque_ps", pbr_ps_prof, pbrMrtOpaquePS, false);
@@ -7811,7 +8903,7 @@ PSOut aux_skin_ps(VSOut i) {
                 dm.BlendState.RenderTarget[3].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
                 dm.VS = {skyVS.data(), skyVS.size()}; dm.PS = {skyMrtPS.data(), skyMrtPS.size()};
                 dm.DepthStencilState.DepthEnable = FALSE;
-                if (FAILED(device_->CreateGraphicsPipelineState(&dm, IID_PPV_ARGS(&sky_mrt_pso_))))
+                if (FAILED(CreateCachedGraphicsPSO("sky_mrt_pso", dm, sky_mrt_pso_)))
                     std::fprintf(stderr, "[DX12] sky_mrt_pso failed\n");
 
                 auto dp = dm;
@@ -7821,22 +8913,22 @@ PSOut aux_skin_ps(VSOut i) {
                 dp.DepthStencilState.DepthEnable = TRUE;
                 dp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
                 dp.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-                if (FAILED(device_->CreateGraphicsPipelineState(&dp, IID_PPV_ARGS(&pbr_mrt_masked_pso_))))
+                if (FAILED(CreateCachedGraphicsPSO("pbr_mrt_masked_pso", dp, pbr_mrt_masked_pso_)))
                     std::fprintf(stderr, "[DX12] pbr_mrt_masked_pso failed\n");
 
                 auto dp_ez = dp;
                 if (has_early_z_ps) dp_ez.PS = {pbrMrtOpaquePS.data(), pbrMrtOpaquePS.size()};
-                if (FAILED(device_->CreateGraphicsPipelineState(&dp_ez, IID_PPV_ARGS(&pbr_mrt_opaque_pso_))))
+                if (FAILED(CreateCachedGraphicsPSO("pbr_mrt_opaque_pso", dp_ez, pbr_mrt_opaque_pso_)))
                     std::fprintf(stderr, "[DX12] pbr_mrt_opaque_pso failed\n");
 
                 auto dpi_m = dp;
                 dpi_m.VS = {pbrInstVS.data(), pbrInstVS.size()};
-                if (FAILED(device_->CreateGraphicsPipelineState(&dpi_m, IID_PPV_ARGS(&pbr_mrt_instanced_masked_pso_))))
+                if (FAILED(CreateCachedGraphicsPSO("pbr_mrt_instanced_masked_pso", dpi_m, pbr_mrt_instanced_masked_pso_)))
                     std::fprintf(stderr, "[DX12] pbr_mrt_instanced_masked_pso failed\n");
 
                 auto dpi = dp_ez;
                 dpi.VS = {pbrInstVS.data(), pbrInstVS.size()};
-                if (FAILED(device_->CreateGraphicsPipelineState(&dpi, IID_PPV_ARGS(&pbr_mrt_instanced_pso_))))
+                if (FAILED(CreateCachedGraphicsPSO("pbr_mrt_instanced_pso", dpi, pbr_mrt_instanced_pso_)))
                     std::fprintf(stderr, "[DX12] pbr_mrt_instanced_pso failed\n");
 
                 auto dpt = dp;
@@ -7845,19 +8937,8 @@ PSOut aux_skin_ps(VSOut i) {
                 dpt.BlendState.RenderTarget[2].RenderTargetWriteMask = 0; // preserve opaque albedo/metal under glass/water
                 dpt.BlendState.RenderTarget[3].RenderTargetWriteMask = 0; // preserve opaque sun_direct under glass/water
                 enableBlend(dpt);
-                if (FAILED(device_->CreateGraphicsPipelineState(&dpt, IID_PPV_ARGS(&pbr_mrt_translucent_pso_))))
+                if (FAILED(CreateCachedGraphicsPSO("pbr_mrt_translucent_pso", dpt, pbr_mrt_translucent_pso_)))
                     std::fprintf(stderr, "[DX12] pbr_mrt_translucent_pso failed\n");
-
-                if (!pbrWpoVS.empty()) {
-                    auto dw = dp;
-                    dw.VS = {pbrWpoVS.data(), pbrWpoVS.size()};
-                    device_->CreateGraphicsPipelineState(&dw, IID_PPV_ARGS(&pbr_wpo_mrt_pso_));
-                }
-                if (!pbrSubPS.empty()) {
-                    auto ds = dp;
-                    ds.PS = {pbrSubPS.data(), pbrSubPS.size()};
-                    device_->CreateGraphicsPipelineState(&ds, IID_PPV_ARGS(&pbr_substrate_mrt_pso_));
-                }
             } else {
                 std::fprintf(stderr, "[DX12] HDR MRT shaders failed to compile\n");
             }
@@ -7965,17 +9046,15 @@ PSOut aux_skin_ps(VSOut i) {
                     d.DSVFormat = DXGI_FORMAT_UNKNOWN;
                     d.SampleDesc.Count = 1;
                     d.DepthStencilState.DepthEnable = FALSE;
-                    if (FAILED(device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out))))
+                    if (FAILED(CreateCachedGraphicsPSO(entry, d, out)))
                         std::fprintf(stderr, "[DX12] post PSO create failed: %s\n", entry);
                 };
                 makePostPso("gtao_ps", DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN, gtao_pso_);
                 makePostPso("gtao_blur_ps", DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN, gtao_blur_pso_);
-                makePostPso("viogi_composite_ps", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, viogi_pso_, 0, visbuf_sm66_supported_ ? "ps_6_6" : "ps_6_5");
+                makePostPso("viogi_composite_ps", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, viogi_pso_, 0, pbr_ps_prof);
                 makePostPso("bloom_threshold_ps", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, bloom_thresh_pso_);
                 makePostPso("bloom_down_ps", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, bloom_down_pso_);
                 makePostPso("bloom_up_ps", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, bloom_up_pso_, 2);
-                makePostPso("clouds_3d_ps", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, clouds_3d_pso_, 2);
-                makePostPso("fluid3d_composite_ps", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, fluid_comp_pso_, 2);
                 makePostPso("taa_tonemap_mrt_ps", DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, taa_tonemap_pso_);
             }
         }
@@ -7987,15 +9066,16 @@ PSOut aux_skin_ps(VSOut i) {
             csamps[1] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_ALL};
             csamps[2] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_ALL};
 
-            // rt_rs_: b0, b8, t5, t6, t7, t28(TLAS), t37(meta), u10, u12, t29(sky_ibl)
-            D3D12_DESCRIPTOR_RANGE rtr[6]{};
+            // rt_rs_: b0, b8, t5, t6, t7, t28(TLAS), t37(meta), u10, u12, t29(sky_ibl), t65(geom), b11(SurfaceCacheCB), t32..t35(probe_sh)
+            D3D12_DESCRIPTOR_RANGE rtr[7]{};
             rtr[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             rtr[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             rtr[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             rtr[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 10, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             rtr[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 12, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             rtr[5] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 29, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER rtp[11]{};
+            rtr[6] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 32, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_ROOT_PARAMETER rtp[13]{};
             rtp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rtp[0].Descriptor = {0, 0};
             rtp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rtp[1].Descriptor = {8, 0};
             for (int i = 0; i < 3; ++i) { rtp[2 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rtp[2 + i].DescriptorTable = {1, &rtr[i]}; }
@@ -8005,11 +9085,12 @@ PSOut aux_skin_ps(VSOut i) {
             rtp[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rtp[8].DescriptorTable = {1, &rtr[4]}; // u12
             rtp[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rtp[9].DescriptorTable = {1, &rtr[5]}; // t29 sky_ibl
             rtp[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; rtp[10].Descriptor = {65, 0}; // t65 g_rt_inst_geom
+            rtp[11].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rtp[11].Descriptor = {11, 0}; // b11 SurfaceCacheCB
+            rtp[12].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rtp[12].DescriptorTable = {1, &rtr[6]}; // t32..t35 probe_sh
             D3D12_ROOT_SIGNATURE_FLAGS rtrs_flags = visbuf_sm66_supported_
                 ? D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED : D3D12_ROOT_SIGNATURE_FLAG_NONE;
-            D3D12_ROOT_SIGNATURE_DESC rtrs{11, rtp, 3, csamps, rtrs_flags};
+            D3D12_ROOT_SIGNATURE_DESC rtrs{13, rtp, 3, csamps, rtrs_flags};
             if (SerializeRootSig(rtrs, rt_rs_)) {
-                const char* rt_cs_prof = visbuf_sm66_supported_ ? "cs_6_6" : "cs_6_5";
                 CreateComputePSO("rt_shadows_reflections_gi_cs", rt_rs_.Get(), rt_basic_pso_);
                 CreateComputePSO("rt_multi_bounce_gi_cs", rt_rs_.Get(), rt_multibounce_pso_, rt_cs_prof);
                 CreateComputePSO("rt_refl_ao_cs", rt_rs_.Get(), rt_refl_ao_pso_, rt_cs_prof);
@@ -8038,7 +9119,7 @@ PSOut aux_skin_ps(VSOut i) {
             }
         }
 
-        // 11. VSM Page Marking, Clustered Light Cull, Meshlet Cull, & SM 6.5 Hardware Mesh Shaders
+        // 11. Core VSM Page Marking & Clustered Light Cull (non-core Meshlet/VisBuf/Cloth/Hair/Ocean/Fluid/SparseGI/SDF/Particles/ContactSheet/Decal compile lazily on first use!)
         {
             D3D12_DESCRIPTOR_RANGE t7r{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
             D3D12_ROOT_PARAMETER vp[4]{};
@@ -8058,215 +9139,6 @@ PSOut aux_skin_ps(VSOut i) {
             cp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; cp[4].Descriptor = {7, 0};
             D3D12_ROOT_SIGNATURE_DESC crs{5, cp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
             if (SerializeRootSig(crs, clustered_cull_rs_)) CreateComputePSO("clustered_light_cull_cs", clustered_cull_rs_.Get(), clustered_cull_pso_);
-        }
-        {
-            D3D12_ROOT_PARAMETER mp[5]{};
-            mp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[0].Descriptor = {0, 0};
-            mp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[1].Descriptor = {1, 0};
-            mp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[2].Descriptor = {5, 0};
-            mp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[3].Descriptor = {14, 0};
-            mp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; mp[4].Descriptor = {5, 0};
-            D3D12_ROOT_SIGNATURE_DESC mrs{5, mp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(mrs, meshlet_cull_rs_)) CreateComputePSO("meshlet_cull_cs", meshlet_cull_rs_.Get(), meshlet_cull_pso_);
-        }
-        // SM 6.5 Hardware Mesh Shader PSO (meshlet_as + meshlet_ms + pbr_mrt_ps)
-        if (SupportsMeshShaders()) {
-            std::vector<uint8_t> asb, msb, pbrMrtB;
-            ComPtr<ID3D12Device2> dev2;
-            if (SUCCEEDED(device_.As(&dev2)) &&
-                CompileShaderCached(hlsl_source_, "meshlet_as", "as_6_5", asb, false) &&
-                CompileShaderCached(hlsl_source_, "meshlet_ms", "ms_6_5", msb, false) &&
-                CompileShaderCached(hlsl_source_, "pbr_mrt_ps", visbuf_sm66_supported_ ? "ps_6_6" : "ps_6_5", pbrMrtB, false)) {
-                D3D12_DESCRIPTOR_RANGE mr[11]{};
-                mr[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 22, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[5] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 23, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[6] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 29, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[7] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 30, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[8] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 31, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[9] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 32, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-                mr[10] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}; // t7 depth
-                D3D12_ROOT_PARAMETER mp[29]{};
-                mp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[0].Descriptor = {0, 0};
-                mp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[1].Descriptor = {1, 0};
-                mp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[2].Descriptor = {5, 0};
-                mp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[3].Descriptor = {7, 0};
-                mp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[4].Descriptor = {10, 0};
-                mp[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[5].Descriptor = {11, 0};
-                mp[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[6].Descriptor = {14, 0};
-                mp[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[7].Descriptor = {27, 0};
-                mp[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[8].Descriptor = {14, 0};
-                mp[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[9].Descriptor = {15, 0};
-                mp[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[10].Descriptor = {16, 0};
-                mp[11].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[11].Descriptor = {17, 0};
-                mp[12].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[12].Descriptor = {18, 0};
-                mp[13].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[13].Descriptor = {63, 0};
-                mp[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[14].Descriptor = {64, 0};
-                for (int i = 0; i < 10; ++i) {
-                    mp[15 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-                    mp[15 + i].DescriptorTable = {1, &mr[i]};
-                    mp[15 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-                }
-                mp[25].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[25].Descriptor = {28, 0}; // t28
-                mp[25].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-                mp[26].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[26].Descriptor = {37, 0}; // t37
-                mp[26].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-                mp[27].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-                mp[27].DescriptorTable = {1, &mr[10]}; // t7 depth
-                mp[27].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-                mp[28].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; mp[28].Descriptor = {65, 0}; // t65 g_rt_inst_geom
-                mp[28].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-                D3D12_STATIC_SAMPLER_DESC msamps[3]{};
-                msamps[0] = {D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, -0.5f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
-                msamps[1] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_PIXEL};
-                msamps[2] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_PIXEL};
-                D3D12_ROOT_SIGNATURE_FLAGS mrs_flags = visbuf_sm66_supported_
-                    ? D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED : D3D12_ROOT_SIGNATURE_FLAG_NONE;
-                D3D12_ROOT_SIGNATURE_DESC mrs{29, mp, 3, msamps, mrs_flags};
-                if (SerializeRootSig(mrs, meshlet_hw_rs_)) {
-                    struct alignas(void*) MeshStream {
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tRS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
-                        ID3D12RootSignature* rs = nullptr;
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tAS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS;
-                        D3D12_SHADER_BYTECODE as{};
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tMS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
-                        D3D12_SHADER_BYTECODE ms{};
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tPS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
-                        D3D12_SHADER_BYTECODE ps{};
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tRast = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
-                        D3D12_RASTERIZER_DESC rast{};
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tDS = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
-                        D3D12_DEPTH_STENCIL_DESC ds{};
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tBlend = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;
-                        D3D12_BLEND_DESC blend{};
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tRT = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
-                        D3D12_RT_FORMAT_ARRAY rts{};
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tDSV = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
-                        DXGI_FORMAT dsv = DXGI_FORMAT_D32_FLOAT;
-                        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tSamp = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
-                        DXGI_SAMPLE_DESC samp{1, 0};
-                    } st{};
-                    st.rs = meshlet_hw_rs_.Get();
-                    st.as = {asb.data(), asb.size()};
-                    st.ms = {msb.data(), msb.size()};
-                    st.ps = {pbrMrtB.data(), pbrMrtB.size()};
-                    st.rast.FillMode = D3D12_FILL_MODE_SOLID;
-                    st.rast.CullMode = D3D12_CULL_MODE_NONE;
-                    st.rast.DepthClipEnable = TRUE;
-                    st.ds.DepthEnable = TRUE;
-                    st.ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-                    st.ds.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-                    st.blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                    st.blend.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                    st.blend.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                    st.blend.RenderTarget[3].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                    st.rts.NumRenderTargets = 4;
-                    st.rts.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                    st.rts.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                    st.rts.RTFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
-                    st.rts.RTFormats[3] = DXGI_FORMAT_R11G11B10_FLOAT;
-                    D3D12_PIPELINE_STATE_STREAM_DESC psd{sizeof(st), &st};
-                    if (FAILED(dev2->CreatePipelineState(&psd, IID_PPV_ARGS(&meshlet_hw_pso_)))) {
-                        std::fprintf(stderr, "[DX12] meshlet_hw_pso create failed\n");
-                    }
-                }
-            }
-        }
-
-        // 12. Remaining Real Compute Passes: Contact Sheet, Sparse SDF GI, 3D Fluid, SDF GI Probe Trace, Particle Billboards
-        {
-            D3D12_STATIC_SAMPLER_DESC cs[2]{};
-            cs[0] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_ALL};
-            cs[1] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_ALL};
-            D3D12_DESCRIPTOR_RANGE cr[5]{};
-            cr[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 59, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            cr[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            cr[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            cr[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 10, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            cr[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 35, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER cp[5]{};
-            for (int i = 0; i < 5; ++i) { cp[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; cp[i].DescriptorTable = {1, &cr[i]}; }
-            D3D12_ROOT_SIGNATURE_DESC crs{5, cp, 2, cs, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(crs, contact_sheet_rs_)) CreateComputePSO("gbuffer_contact_sheet_cs", contact_sheet_rs_.Get(), contact_sheet_pso_);
-        }
-        {
-            D3D12_STATIC_SAMPLER_DESC cs[2]{};
-            cs[0] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_ALL};
-            cs[1] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_ALL};
-            D3D12_DESCRIPTOR_RANGE sr[4]{};
-            sr[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            sr[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            sr[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 50, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            sr[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 26, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER sp[12]{};
-            sp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[0].Descriptor = {0, 0};
-            sp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[1].Descriptor = {22, 0};
-            sp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[2].Descriptor = {26, 0};
-            sp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[3].DescriptorTable = {1, &sr[0]};
-            sp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[4].DescriptorTable = {1, &sr[1]};
-            for (int i = 0; i < 5; ++i) { sp[5 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; sp[5 + i].Descriptor = {45u + static_cast<UINT>(i), 0}; }
-            sp[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[10].DescriptorTable = {1, &sr[2]};
-            sp[11].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[11].DescriptorTable = {1, &sr[3]};
-            D3D12_ROOT_SIGNATURE_DESC srs{12, sp, 2, cs, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(srs, sparse_gi_rs_)) {
-                CreateComputePSO("sparse_sdf_gi_cs", sparse_gi_rs_.Get(), sparse_gi_pso_);
-                CreateComputePSO("sparse_gi_atrous_cs", sparse_gi_rs_.Get(), sparse_atrous_pso_);
-            }
-        }
-        {
-            D3D12_STATIC_SAMPLER_DESC fs{D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_ALL};
-            D3D12_DESCRIPTOR_RANGE fr[8]{};
-            for (int i = 0; i < 4; ++i) fr[i] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 38u + static_cast<UINT>(i), 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            for (int i = 0; i < 4; ++i) fr[4 + i] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 20u + static_cast<UINT>(i), 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER fp[9]{};
-            fp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; fp[0].Descriptor = {18, 0};
-            for (int i = 0; i < 8; ++i) { fp[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; fp[1 + i].DescriptorTable = {1, &fr[i]}; }
-            D3D12_ROOT_SIGNATURE_DESC frs{9, fp, 1, &fs, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(frs, fluid_rs_)) {
-                CreateComputePSO("fluid3d_inject_cs", fluid_rs_.Get(), fluid_inject_pso_);
-                CreateComputePSO("fluid3d_advect_cs", fluid_rs_.Get(), fluid_advect_pso_);
-                CreateComputePSO("fluid3d_divergence_cs", fluid_rs_.Get(), fluid_div_pso_);
-                CreateComputePSO("fluid3d_jacobi_cs", fluid_rs_.Get(), fluid_jacobi_pso_);
-                CreateComputePSO("fluid3d_project_cs", fluid_rs_.Get(), fluid_project_pso_);
-            }
-        }
-        {
-            D3D12_STATIC_SAMPLER_DESC ss{D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_ALL};
-            D3D12_DESCRIPTOR_RANGE t12r{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 12, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER sp[4]{};
-            sp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[0].Descriptor = {0, 0};
-            sp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; sp[1].Descriptor = {4, 0};
-            sp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; sp[2].DescriptorTable = {1, &t12r};
-            sp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; sp[3].Descriptor = {4, 0};
-            D3D12_ROOT_SIGNATURE_DESC srs{4, sp, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            if (SerializeRootSig(srs, sdf_gi_rs_)) CreateComputePSO("sdf_gi_probe_trace_cs", sdf_gi_rs_.Get(), sdf_gi_pso_);
-        }
-        {
-            D3D12_ROOT_PARAMETER bp[2]{};
-            bp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; bp[0].Descriptor = {0, 0};
-            bp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; bp[1].Descriptor = {27, 0};
-            D3D12_ROOT_SIGNATURE_DESC brs{2, bp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-            std::vector<uint8_t> pbvs, pbps;
-            if (SerializeRootSig(brs, particle_billboard_rs_) &&
-                CompileShaderCached(hlsl_source_, "particle_billboard_vs", "vs_6_5", pbvs, false) &&
-                CompileShaderCached(hlsl_source_, "particle_billboard_ps", "ps_6_5", pbps, false)) {
-                auto d = makeBase();
-                d.pRootSignature = particle_billboard_rs_.Get();
-                d.InputLayout = {nullptr, 0};
-                d.VS = {pbvs.data(), pbvs.size()};
-                d.PS = {pbps.data(), pbps.size()};
-                d.NumRenderTargets = 1;
-                d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-                d.DepthStencilState.DepthEnable = TRUE;
-                d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-                d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-                enableBlend(d);
-                device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&particle_billboard_pso_));
-            }
         }
         return true;
     }
@@ -8464,6 +9336,8 @@ PSOut aux_skin_ps(VSOut i) {
             device_->CreateUnorderedAccessView(out_res.Get(), nullptr, &ud, uh_h);
             return true;
         };
+        const int rt_div = (rt_res_divisor_ >= 4u) ? 4 : 2;
+        const int rhw = std::max(1, w / rt_div), rhh = std::max(1, h / rt_div);
         makeUavSrvTex(qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_raw_tex_,            rt_raw_srv_,            rt_raw_uav_);
         makeUavSrvTex(qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_restir_hist_[0],     rt_restir_srv_[0],      rt_restir_uav_[0]);
         makeUavSrvTex(qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_restir_hist_[1],     rt_restir_srv_[1],      rt_restir_uav_[1]);
@@ -8473,9 +9347,9 @@ PSOut aux_skin_ps(VSOut i) {
         makeUavSrvTex(qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_svgf_moments_[0],    rt_svgf_mom_srv_[0],    rt_svgf_mom_uav_[0]);
         makeUavSrvTex(qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_svgf_moments_[1],    rt_svgf_mom_srv_[1],    rt_svgf_mom_uav_[1]);
         makeUavSrvTex(qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_svgf_ping_tex_,      rt_svgf_ping_srv_,      rt_svgf_ping_uav_);
-        makeUavSrvTex(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_refl_ao_raw_,        rt_refl_ao_raw_srv_,    rt_refl_ao_raw_uav_);
-        makeUavSrvTex(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_refl_ao_hist_[0],    rt_refl_ao_srv_[0],     rt_refl_ao_uav_[0]);
-        makeUavSrvTex(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_refl_ao_hist_[1],    rt_refl_ao_srv_[1],     rt_refl_ao_uav_[1]);
+        makeUavSrvTex(rhw, rhh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_refl_ao_raw_,      rt_refl_ao_raw_srv_,    rt_refl_ao_raw_uav_);
+        makeUavSrvTex(rhw, rhh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_refl_ao_hist_[0],  rt_refl_ao_srv_[0],     rt_refl_ao_uav_[0]);
+        makeUavSrvTex(rhw, rhh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_refl_ao_hist_[1],  rt_refl_ao_srv_[1],     rt_refl_ao_uav_[1]);
         makeUavSrvTex(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, sparse_gi_uav_tex_,     sparse_gi_srv_,         sparse_gi_uav_);
         makeUavSrvTex(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, sparse_gi_ping_tex_,    sparse_gi_ping_srv_,    sparse_gi_ping_uav_);
         rt_temporal_valid_ = false;
@@ -8781,7 +9655,7 @@ PSOut aux_skin_ps(VSOut i) {
         {
             D3D12_RESOURCE_DESC fd{};
             fd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-            fd.Width = 160; fd.Height = 90; fd.DepthOrArraySize = 64;
+            fd.Width = 128; fd.Height = 72; fd.DepthOrArraySize = 48;
             fd.MipLevels = 1; fd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             fd.SampleDesc.Count = 1;
             fd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -8804,7 +9678,7 @@ PSOut aux_skin_ps(VSOut i) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
                 u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-                u.Texture3D.WSize = 64;
+                u.Texture3D.WSize = 48;
                 D3D12_CPU_DESCRIPTOR_HANDLE uh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
                 uh.ptr += static_cast<SIZE_T>(uav_i) * srv_step_;
                 device_->CreateUnorderedAccessView(tex, nullptr, &u, uh);
@@ -8844,7 +9718,7 @@ PSOut aux_skin_ps(VSOut i) {
             }
         }
 
-        // 3-Cascade 2048x2048x3 Shadow Map Texture2DArray
+        // 3-Cascade 2048x2048x3 Shadow Map Texture2DArray (kept in PSR|NPSR so compute Froxel + RT SoftSun read without barriers)
         D3D12_RESOURCE_DESC sdesc{};
         sdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         sdesc.Width = 2048; sdesc.Height = 2048; sdesc.DepthOrArraySize = 3;
@@ -8852,7 +9726,7 @@ PSOut aux_skin_ps(VSOut i) {
         sdesc.SampleDesc.Count = 1; sdesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         D3D12_CLEAR_VALUE scv{}; scv.Format = DXGI_FORMAT_D32_FLOAT; scv.DepthStencil.Depth = 1.0f;
         if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &sdesc,
-                                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &scv,
+                                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &scv,
                                                     IID_PPV_ARGS(&shadow_arr_tex_)))) return false;
         for (UINT ci = 0; ci < 3; ++ci) {
             D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
@@ -8945,7 +9819,7 @@ PSOut aux_skin_ps(VSOut i) {
                 t3d.MipLevels = 1; t3d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 t3d.SampleDesc.Count = 1;
                 if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &t3d,
-                                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
                                                             IID_PPV_ARGS(&probe_sh_tex_[k])))) {
                     return false;
                 }
@@ -8967,14 +9841,68 @@ PSOut aux_skin_ps(VSOut i) {
         return UploadTexture2D(DXGI_FORMAT_R8_UNORM, fw, fh, 1, fontPix.data(), font_tex_, font_srv_index_);
     }
 
+    void RecreateRtReflAoTargets() {
+        if (!device_ || !srv_heap_ || width_ <= 0 || height_ <= 0) return;
+        const int rt_div = (rt_res_divisor_ >= 4u) ? 4 : 2;
+        const int rhw = std::max(1, width_ / rt_div);
+        const int rhh = std::max(1, height_ / rt_div);
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto remake = [&](ComPtr<ID3D12Resource>& out_res, uint32_t& out_srv, uint32_t& out_uav) {
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = static_cast<UINT64>(rhw);
+            rd.Height = static_cast<UINT>(rhh);
+            rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                        nullptr, IID_PPV_ARGS(&out_res)))) return;
+            if (out_srv == 0u) out_srv = next_srv_index_++;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE sh_h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+            sh_h.ptr += static_cast<SIZE_T>(out_srv) * srv_step_;
+            device_->CreateShaderResourceView(out_res.Get(), &sd, sh_h);
+            if (out_uav == 0u) out_uav = next_srv_index_++;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            D3D12_CPU_DESCRIPTOR_HANDLE uh_h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+            uh_h.ptr += static_cast<SIZE_T>(out_uav) * srv_step_;
+            device_->CreateUnorderedAccessView(out_res.Get(), nullptr, &ud, uh_h);
+        };
+        remake(rt_refl_ao_raw_, rt_refl_ao_raw_srv_, rt_refl_ao_raw_uav_);
+        remake(rt_refl_ao_hist_[0], rt_refl_ao_srv_[0], rt_refl_ao_uav_[0]);
+        remake(rt_refl_ao_hist_[1], rt_refl_ao_srv_[1], rt_refl_ao_uav_[1]);
+        rt_temporal_valid_ = false;
+    }
+
     RuntimeDxcCompiler dxc_;
     std::string hlsl_source_;
     std::string shader_cache_path_;
     std::unordered_map<std::string, std::vector<uint8_t>> dxil_mem_cache_;
+    std::vector<uint8_t> pso_lib_backing_;
+    ComPtr<ID3D12PipelineLibrary> pso_library_;
+    bool pso_lib_dirty_ = false;
     bool last_shader_cache_hit_ = false;
     bool debug_layer_enabled_ = false;
     bool gbv_enabled_ = false;
     bool agility_sdk_factory_active_ = false;
+    bool visbuf_pipelines_attempted_ = false;
+    bool cloth_hair_pipelines_attempted_ = false;
+    bool ocean_pipelines_attempted_ = false;
+    bool fluid_pipelines_attempted_ = false;
+    bool sparse_gi_pipelines_attempted_ = false;
+    bool sdf_gi_pipelines_attempted_ = false;
+    bool particle_pipelines_attempted_ = false;
+    bool contact_sheet_pipeline_attempted_ = false;
+    bool decal_pipeline_attempted_ = false;
+    bool substrate_wpo_pipelines_attempted_ = false;
+    bool aux_mrt_pipelines_attempted_ = false;
+    bool meshlet_pipelines_attempted_ = false;
+    bool clouds_pipeline_attempted_ = false;
+    bool indirect_cull_pipeline_attempted_ = false;
 
 #ifdef __ID3D12SDKConfiguration1_INTERFACE_DEFINED__
     ComPtr<ID3D12DeviceFactory> device_factory_;
@@ -9058,6 +9986,14 @@ PSOut aux_skin_ps(VSOut i) {
         if (!SerializeRootSig(rsd, rt_direct_rs_)) return false;
 
         const char* rt_dir_cs_prof = visbuf_sm66_supported_ ? "cs_6_6" : "cs_6_5";
+        PrecompileShadersParallel(hlsl_source_, {
+            {"rt_soft_sun_shadow_cs", rt_dir_cs_prof},
+            {"rt_soft_sun_shadow_denoise_cs", "cs_6_5"},
+            {"rt_restir_di_temporal_cs", rt_dir_cs_prof},
+            {"rt_restir_di_spatial_shade_cs", rt_dir_cs_prof},
+            {"rt_restir_di_denoise_cs", "cs_6_5"},
+            {"rt_direct_resolve_cs", "cs_6_5"},
+        });
         CreateComputePSO("rt_soft_sun_shadow_cs", rt_direct_rs_.Get(), rt_soft_sun_pso_, rt_dir_cs_prof);
         CreateComputePSO("rt_soft_sun_shadow_denoise_cs", rt_direct_rs_.Get(), rt_soft_sun_denoise_pso_);
         CreateComputePSO("rt_restir_di_temporal_cs", rt_direct_rs_.Get(), rt_restir_di_temp_pso_, rt_dir_cs_prof);
@@ -9154,7 +10090,9 @@ PSOut aux_skin_ps(VSOut i) {
     bool brdf_lut_baked_ = false;
     bool sky_ibl_valid_ = false;
     bool last_ibl_sun_valid_ = false;
-    float last_ibl_sun_[9] = {};
+    float last_ibl_sun_[10] = {};
+    uint32_t rt_res_divisor_ = 2u;
+    GpuRtDispatchLimits rt_dispatch_limits_{};
     uint32_t taa_hist_idx_ = 0;
     bool taa_history_valid_ = false;
     bool rt_temporal_valid_ = false;
@@ -9173,7 +10111,10 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<ID3D12Resource> brdf_lut_tex_, sky_ibl_cube_tex_, sky_ibl_src_cube_;
     ComPtr<ID3D12Resource> froxel_scatter_tex_, froxel_accum_tex_, hiz_tex_;
     ComPtr<ID3D12Resource> ae_hist_buf_, ae_state_buf_;
-    ComPtr<ID3D12Resource> rt_tlas_, rt_inst_meta_buf_, rt_inst_geom_buf_, restir_lights_buf_, rt_direct_cb_;
+    ComPtr<ID3D12Resource> rt_tlas_, rt_tlas_scratch_, rt_tlas_inst_buf_, rt_blas_scratch_, rt_inst_meta_buf_, rt_inst_geom_buf_, restir_lights_buf_, rt_direct_cb_;
+    UINT64 rt_tlas_cap_ = 0, rt_tlas_scratch_cap_ = 0, rt_tlas_inst_cap_ = 0, rt_inst_meta_cap_ = 0, rt_inst_geom_cap_ = 0, rt_blas_scratch_cap_ = 0;
+    ComPtr<ID3D12Resource> upload_staging_buf_;
+    UINT64 upload_staging_cap_ = 0;
     uint32_t restir_lights_cap_ = 0u, restir_light_count_ = 0u;
     bool restir_lights_explicit_ = false;
     bool rt_tlas_has_masked_ = false;
@@ -9423,6 +10364,7 @@ PSOut aux_skin_ps(VSOut i) {
     ComPtr<ID3D12Resource> vsm_page_table_tex_, vsm_pt_staging_, vsm_physical_atlas_, vsm_page_req_buf_, vsm_zero_req_buf_, vsm_page_req_rb_;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT vsm_pt_fp_{};
     ComPtr<ID3D12Resource> vsm_cb_, vsm_page_vp_cb_, svgf_cb_ring_, post_ext_cb_ring_, meshlet_cull_cb_;
+    uint32_t meshlet_cull_cb_cap_ = 0;
     ComPtr<ID3D12Resource> cluster_info_cb_, clouds_cb_, fluid_vol_cb_, sdf_gi_cb_, sparse_sdf_cb_, sparse_atrous_cb_ring_, substrate_wpo_cb_;
     ComPtr<ID3D12Resource> frame_cb_, mpc_cb_, ibl_cb_, point_shadow_cb_, surface_cache_cb_;
     ComPtr<ID3D12Resource> draw_cb_ring_, pick_cb_ring_, pt_face_cb_;
@@ -9435,12 +10377,30 @@ PSOut aux_skin_ps(VSOut i) {
     bool vsm_caster_baseline_valid_ = false;
     std::array<uint8_t, FVioVirtualShadowMap::kMaxPhysicalPages> vsm_phys_rendered_{};
     bool vsm_has_unrendered_ = false;
+    struct VsmShadowDrawDX12 {
+        D3D12_VERTEX_BUFFER_VIEW vbv;
+        D3D12_INDEX_BUFFER_VIEW ibv;
+        uint32_t icount;
+        uint32_t fidx;
+        uint32_t asrv;
+        size_t draw_idx;
+        float bound_origin[3];
+        float bound_radius;
+        bool use_m;
+    };
+    std::vector<uint32_t> vsm_reqs_;
+    std::vector<FVioVsmDirtyPage> vsm_req_unrendered_;
+    std::vector<FVioVsmDirtyPage> vsm_other_unrendered_;
+    std::vector<uint32_t> vsm_upload_pt_;
+    std::vector<VsmShadowDrawDX12> vsm_draws_;
     bool pt_shadow_valid_[4] = {false, false, false, false};
     uint64_t pt_shadow_slot_sig_[4] = {0u, 0u, 0u, 0u};
     float last_pt_shadow_pos_radius_[4][4] = {};
     bool csm_valid_[3] = {false, false, false};
     uint64_t csm_cache_sig_[3] = {0u, 0u, 0u};
-    std::unordered_set<uint64_t> dedup_caster_keys_;
+    uint64_t csm_small_cache_sig_[3] = {0u, 0u, 0u};
+    std::vector<uint64_t> dedup_caster_keys_;
+    std::vector<uint64_t> dedup_small_keys_;
     GpuMat4 last_csm_vp_[3] = {};
 
     ComPtr<ID3D12Resource> white_tex_, flat_normal_tex_, font_tex_, default_depth_tex_, zero_rgba8_tex_, zero_hdr_tex_, default_3d_tex_;
@@ -9471,6 +10431,7 @@ PSOut aux_skin_ps(VSOut i) {
     uint32_t default_depth_srv_index_ = 0, offscreen_depth_srv_index_ = 0, point_shadow_srv_index_ = 0, probe_sh_srv_base_ = 0;
     uint64_t allocated_gpu_bytes_ = 0;
 
+    std::vector<uint8_t> sky_vs_dxil_;
     std::vector<uint8_t> pbr_vs_dxil_;
     std::unordered_map<Uuid7, CachedDX12Mesh> mesh_cache_;
     std::unordered_map<Uuid7, CachedDX12SkinnedAsset> skinned_assets_;

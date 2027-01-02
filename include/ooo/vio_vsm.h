@@ -99,6 +99,7 @@ public:
 
     // Returns flat [kClipmapLevels * kPagesPerClipmap] page table ready for GPU upload.
     std::vector<uint32_t> GetPageTableData() const;
+    const std::vector<uint32_t>& GetPageTableRef() const { return page_table_; }
 
     uint32_t GetPageEntry(uint32_t level, uint32_t vx, uint32_t vy) const;
     const FVioVsmClipmap& GetClipmap(uint32_t level) const;

@@ -21,6 +21,7 @@ struct IoStoreChunkId {
 struct IoStoreFileInput {
     std::string virtual_path;
     std::string disk_path;
+    std::vector<uint8_t> memory_bytes; // If disk_path is empty, read directly from memory_bytes (zero temp-file churn)
 };
 
 struct PakEntryInfo {
@@ -81,7 +82,9 @@ public:
                                              uint32_t compression_method = 1,
                                              uint32_t compression_block_size = 65536,
                                              std::vector<IoStoreChunkId>* out_chunk_ids = nullptr,
-                                             std::string* out_err = nullptr);
+                                             std::string* out_err = nullptr,
+                                             std::string* out_utoc_blake3 = nullptr,
+                                             std::string* out_ucas_blake3 = nullptr);
 
     // Cook all files in src_dir into a compressed IoStore (.utoc + .ucas) archive
     static bool CookDirectoryToIoStore(const std::string& src_dir,

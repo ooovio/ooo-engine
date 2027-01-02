@@ -757,7 +757,7 @@ static float3 EvaluatePhysicalSkyRadiance(float3 dir, bool include_sun_disk) {
     float3 scatter_M = float3(beta_M * 2.4, beta_M * 2.4, beta_M * 2.4) * (0.35 + mie_phase * 2.2) * (1.0 - exp(-beta_M * 6.5 * opt_view));
 
     float3 sun_radiance = g_frame.sun_color.rgb * lerp(float3(1.15, 0.65, 0.35), float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.35, sun_elev));
-    float3 sky = (scatter_R + scatter_M) * tau_sun * sun_radiance * g_frame.sky_color.rgb * 1.15;
+    float3 sky = (scatter_R + scatter_M) * tau_sun * sun_radiance * 1.15;
     float horizon_haze = pow(1.0 - view_elev, 4.5);
     sky += g_frame.sky_color.rgb * (0.14 + 0.28 * horizon_haze) * max(sun_elev + 0.22, 0.12);
     float ms_horizon = pow(1.0 - view_elev, 2.2);
@@ -914,34 +914,7 @@ PbrMRTOut sky_atmosphere_mrt_ps(SkyVSOut input) {
     float3 world_far = far_p.xyz / max(abs(far_p.w), 1e-5);
     float3 dir = normalize(world_far - g_frame.camera_pos.xyz);
 
-    // Physical Single-Scattering Rayleigh + Henyey-Greenstein Mie SkyAtmosphere (parity with Metal 3)
-    float elev = clamp(dir.z, -0.25, 1.0);
-    float3 sun_dir = normalize(g_frame.sun_dir.xyz);
-    float sun_elev = clamp(sun_dir.z, -0.1, 1.0);
-    float cos_theta = dot(dir, sun_dir);
-    float mu = max(elev, 0.02);
-    float optical_depth = 1.0 / (mu + 0.15 * pow(max(mu * 90.0 + 3.885, 0.1), -1.253));
-    float3 beta_r = float3(0.0058, 0.0135, 0.0331) * 8.0;
-    float3 beta_m = float3(0.0038, 0.0040, 0.0044) * 6.0;
-    float3 tau = (beta_r + beta_m) * min(optical_depth, 18.0);
-    float3 trans = exp(-tau);
-    float phase_r = 0.75 * (1.0 + cos_theta * cos_theta);
-    float g = 0.76;
-    float denom = max(1.0 + g * g - 2.0 * g * cos_theta, 0.05);
-    float phase_m = (1.0 - g * g) / (4.0 * 3.14159265 * pow(denom, 1.5));
-    float sun_warm = lerp(0.45, 1.0, saturate(sun_elev * 2.5));
-    float3 scatter_r = (float3(1.0, 1.0, 1.0) - trans) * (beta_r / (beta_r + beta_m)) * phase_r * 1.45;
-    float3 scatter_m = (float3(1.0, 1.0, 1.0) - trans) * (beta_m / (beta_r + beta_m)) * min(phase_m, 12.0) * 0.65;
-    float3 sky = (scatter_r * g_frame.sky_color.rgb + scatter_m * g_frame.sun_color.rgb) * sun_warm;
-    float3 horizon_haze = lerp(g_frame.sky_color.rgb * 0.72, g_frame.sun_color.rgb * 0.85, saturate(pow(max(cos_theta, 0.0), 4.0) * 0.35));
-    sky = lerp(sky, horizon_haze, exp(-max(elev, 0.0) * 9.0) * 0.48);
-    if (elev < 0.0) {
-        float3 ground = float3(0.22, 0.24, 0.22) * sun_warm;
-        sky = lerp(horizon_haze * 0.85, ground, saturate(-elev * 5.0));
-    }
-    float sun_disc = smoothstep(0.9993, 0.99985, cos_theta);
-    sky += g_frame.sun_color.rgb * sun_disc * 4.5 * saturate(sun_elev * 4.0 + 0.2);
-
+    float3 sky = EvaluatePhysicalSkyRadiance(dir, true);
     float sky_exp_adj = exp2(-clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.35);
     PbrMRTOut o;
     o.hdr_color = float4(max(sky, float3(0.0, 0.0, 0.0)) * sky_exp_adj, 1.0);
@@ -1222,11 +1195,13 @@ static float3 SampleSurfaceCacheGI(float3 world_pos, float3 N, out float out_sky
     if (g_sc_bounds_min.w < 0.5) return float3(0.0, 0.0, 0.0);
     float3 ext = max(g_sc_bounds_max.xyz - g_sc_bounds_min.xyz, float3(1.0, 1.0, 1.0));
     float3 sample_wp = world_pos + N * clamp(length(ext) * 0.015, 35.0, 180.0);
-    float3 uvw = saturate((sample_wp - g_sc_bounds_min.xyz) / ext);
-    float4 sh0 = g_probe_sh0_tex.SampleLevel(g_linear_samp, uvw, 0.0);
-    float4 sh1 = g_probe_sh1_tex.SampleLevel(g_linear_samp, uvw, 0.0);
-    float4 sh2 = g_probe_sh2_tex.SampleLevel(g_linear_samp, uvw, 0.0);
-    float4 sh3 = g_probe_sh3_tex.SampleLevel(g_linear_samp, uvw, 0.0);
+    float3 uvw = (sample_wp - g_sc_bounds_min.xyz) / ext;
+    if (any(uvw < 0.0) || any(uvw > 1.0)) return float3(0.0, 0.0, 0.0);
+    float3 cuv = clamp(uvw, float3(0.01, 0.01, 0.01), float3(0.99, 0.99, 0.99));
+    float4 sh0 = g_probe_sh0_tex.SampleLevel(g_clamp_linear_samp, cuv, 0.0);
+    float4 sh1 = g_probe_sh1_tex.SampleLevel(g_clamp_linear_samp, cuv, 0.0);
+    float4 sh2 = g_probe_sh2_tex.SampleLevel(g_clamp_linear_samp, cuv, 0.0);
+    float4 sh3 = g_probe_sh3_tex.SampleLevel(g_clamp_linear_samp, cuv, 0.0);
     out_sky_vis = saturate(sh0.a);
     return max(sh0.rgb + sh1.rgb * N.x + sh2.rgb * N.y + sh3.rgb * N.z, float3(0.0, 0.0, 0.0));
 }
@@ -1366,16 +1341,19 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
         float3 R_g = reflect(-V, N);
         float3 L_g = normalize(g_frame.sun_dir.xyz);
         float sun_el = saturate(L_g.z);
-        float3 r_sun = exp(-float3(0.022, 0.135, 0.430) / max(sun_el, 0.22));
+        float3 r_sun = exp(-float3(0.022, 0.115, 0.340) / max(sun_el, 0.22));
         float3 s_trans = g_frame.sun_color.rgb * r_sun;
-        float3 warm_sky = lerp(g_frame.sky_color.rgb * 0.35, s_trans * float3(1.10, 0.96, 0.74) * 0.30, 0.45);
-        float g_sky_i = clamp(g_frame.sun_color.w, 0.35, 4.0);
-        float g_sky_spec_s = lerp(0.14, 0.24, saturate((g_sky_i - 1.0) / 3.0));
+        float g_sky_i = max(g_frame.sun_color.w, 0.0);
+        float g_sky_norm = g_sky_i * (1.0 / 1.8);
+        float g_sky_spec_s = 0.16666667;
+        float3 warm_sky = lerp(g_frame.sky_color.rgb * 0.35, s_trans * float3(1.10, 0.96, 0.74) * 0.30, 0.45) * g_sky_norm;
         float g_sc_sky_vis = 1.0;
         SampleSurfaceCacheGI(input.world_pos, N, g_sc_sky_vis);
-        float g_sky_occ = lerp(1.0, lerp(0.18, 1.0, g_sc_sky_vis), saturate(g_sc_bounds_max.w) * step(0.5, g_sc_bounds_min.w));
-        float3 ibl_refl = min(g_sky_ibl_cubemap.SampleLevel(g_clamp_linear_samp, R_g, clamp(g_rough * 5.0, 0.8, 4.0)).rgb, float3(1.2, 1.2, 1.2)) * (g_sky_spec_s * g_sky_occ * 0.82);
-        float3 glass_refl = ibl_refl;
+        float g_sky_occ = lerp(1.0, lerp(0.55, 1.0, g_sc_sky_vis), saturate(g_sc_bounds_max.w) * step(0.5, g_sc_bounds_min.w));
+        float3 g_env_ground = (s_trans * (0.66 * sun_el) + g_frame.sky_color.rgb * 0.10) * float3(1.14, 0.99, 0.68);
+        float3 g_ibl = g_sky_ibl_cubemap.SampleLevel(g_clamp_linear_samp, R_g, clamp(g_rough * 5.0, 0.8, 4.0)).rgb;
+        float3 g_env = lerp(g_env_ground * 0.42, min(g_ibl, float3(1.5, 1.5, 1.5)), smoothstep(-0.15, 0.25, R_g.z)) * g_sky_norm;
+        float3 glass_refl = g_env * (g_sky_spec_s * g_sky_occ * 0.85);
 #if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6) && (__SHADER_TARGET_MINOR >= 5)
         if ((g_cluster_info.y & 2u) != 0u) {
             RayDesc gray;
@@ -1410,15 +1388,15 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
                 if (hsq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) hit_sun_vis = 0.0;
                 float hit_sc_vis = 1.0;
                 float3 hit_sc_irrad = SampleSurfaceCacheGI(hp, -R_g, hit_sc_vis);
-                float3 rt_hit_col = hit_albedo * (s_trans * (g_frame.sun_dir.w * (0.22 * hit_sun_vis + 0.05 * sun_el)) + warm_sky * 0.36 + hit_sc_irrad * 0.22) + hit_emissive * 1.15;
-                glass_refl = min(rt_hit_col, float3(3.5, 3.5, 3.5));
+                float3 rt_hit_col = hit_albedo * (s_trans * (g_frame.sun_dir.w * (0.22 * hit_sun_vis + 0.035 * sun_el)) + warm_sky * 0.36 + hit_sc_irrad * 0.22) + hit_emissive * 1.15;
+                glass_refl = min(rt_hit_col, float3(3.5, 3.5, 3.5)) * (g_sky_spec_s * g_sky_occ * 0.85);
             }
         }
 #endif
         float3 H_g = normalize(V + L_g);
         float g_ndl = max(dot(N, L_g), 0.0);
         float g_ndh = max(dot(N, H_g), 0.0);
-        float3 glass_spec = s_trans * (g_frame.sun_dir.w * 2.35) * D_GGX(g_ndh, g_rough) * G_Smith(ndv, g_ndl, g_rough) * fresnel / max(4.0 * ndv * g_ndl, 0.001) * g_ndl;
+        float3 glass_spec = s_trans * (g_frame.sun_dir.w * 1.32) * D_GGX(g_ndh, g_rough) * G_Smith(ndv, g_ndl, g_rough) * fresnel / max(4.0 * ndv * g_ndl, 0.001) * g_ndl;
         glass_spec = min(glass_spec, float3(8.0, 8.0, 8.0));
         float eff_alpha = saturate(alpha + fresnel * (1.0 - alpha));
         float3 glass_out = (glass_refl * fresnel + glass_spec + albedo * alpha * 0.14) / max(eff_alpha, 0.01);
@@ -1697,51 +1675,54 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
         }
     }
 
-    // Photometric warm daylight hemisphere Sky IBL + sunlit ground/wall bounce + 3D Surface-Cache GI
-    float sky_i = clamp(g_frame.sun_color.w, 0.35, 4.0);
-    float sky_diff_scale = ((g_cluster_info.y & 2u) != 0u)
-        ? lerp(0.09, 0.15, saturate((sky_i - 1.0) / 3.0))
-        : lerp(0.14, 0.22, saturate((sky_i - 1.0) / 3.0));
-    float sky_spec_scale = lerp(0.45, 0.65, saturate((sky_i - 1.0) / 3.0));
+    // Photometric warm daylight hemisphere Sky IBL + sunlit ground/wall bounce + 3D Surface-Cache GI (synced to Metal 3, #145/#147)
+    const bool rt_active = ((g_cluster_info.y & 2u) != 0u);
+    float sky_i = max(g_frame.sun_color.w, 0.0);
+    float sky_norm = sky_i * (1.0 / 1.8);
+    float sky_diff_scale = (rt_active ? 0.26666667 : 0.27666667) * sky_norm;
+    float sky_spec_scale = 0.65866667 * sky_norm;
     float3 R_env = reflect(-V, N);
     float sc_sky_vis = 1.0;
     float3 sc_irrad = SampleSurfaceCacheGI(input.world_pos, N, sc_sky_vis);
-    float sky_occ_floor = ((g_cluster_info.y & 2u) != 0u) ? 0.78 : 0.28;
+    float sky_occ_floor = rt_active ? 0.78 : 0.28;
     float sky_occ = lerp(1.0, lerp(sky_occ_floor, 1.0, sc_sky_vis), saturate(g_sc_bounds_max.w) * step(0.5, g_sc_bounds_min.w));
-    float sun_bounce_i = ((g_cluster_info.y & 2u) != 0u) ? clamp(g_frame.sun_dir.w * 0.08, 0.18, 2.2) : clamp(g_frame.sun_dir.w * 0.15, 0.22, 2.5);
+    float sun_bounce_i = clamp(g_frame.sun_dir.w * 0.15, 0.22, 2.5);
     float hemi = N.z * 0.5 + 0.5;
     float3 sky_atmo_tint = lerp(float3(0.95, 0.97, 1.02), float3(0.86, 0.94, 1.06), sun_elev);
     float3 sky_zenith = lerp(g_frame.sky_color.rgb * sky_atmo_tint, sun_trans, lerp(0.46, 0.30, sun_elev)) * lerp(0.38, 0.85, sun_elev);
     float3 env_ground = (sun_trans * (0.66 * sun_elev) + g_frame.sky_color.rgb * 0.10) * float3(1.14, 0.99, 0.68);
-    float3 ground_bounce = (sun_trans * (0.66 * sun_elev * sun_bounce_i) + g_frame.sky_color.rgb * 0.10) * float3(1.16, 0.99, 0.64);
+    float3 ground_bounce = (sun_trans * (0.66 * sun_elev * sun_bounce_i) + g_frame.sky_color.rgb * 0.08) * float3(1.16, 0.99, 0.64);
     float3 sky_irrad = lerp(ground_bounce, sky_zenith, hemi);
     float bounce_w = saturate(dot(N, normalize(float3(-L.x, -L.y, 0.30)))) * sun_elev;
-    sky_irrad += sun_trans * float3(1.10, 1.00, 0.74) * (bounce_w * 0.26 * sun_bounce_i);
-    float3 ibl_cubemap = g_sky_ibl_cubemap.SampleLevel(g_linear_samp, R_env, rough * 4.0).rgb;
-    float3 prefiltered_env = lerp(env_ground * 0.65, ibl_cubemap, smoothstep(-0.15, 0.25, R_env.z));
+    sky_irrad += sun_trans * float3(1.10, 1.00, 0.74) * (bounce_w * (rt_active ? 0.26 : 0.22) * sun_bounce_i);
+    float3 ibl_cubemap = min(g_sky_ibl_cubemap.SampleLevel(g_clamp_linear_samp, R_env, rough * 4.0).rgb, float3(1.25, 1.25, 1.25));
+    float3 env_ground_neutral = lerp(env_ground * 0.48, sky_irrad * 0.62, 0.55);
+    float3 prefiltered_env = lerp(env_ground_neutral, ibl_cubemap, smoothstep(-0.20, 0.25, R_env.z));
+    prefiltered_env = lerp(prefiltered_env, sky_irrad * 0.58, rough * rough * 0.45);
     if (g_frame.reflection_probe.w > 0.001) {
         prefiltered_env = lerp(prefiltered_env, g_frame.reflection_probe.rgb * g_frame.pp_fade_color.w, saturate(g_frame.reflection_probe.w));
     }
-    float2 brdf = g_brdf_lut.SampleLevel(g_linear_samp, float2(saturate(ndv), rough), 0.0);
+    float2 brdf = g_brdf_lut.SampleLevel(g_clamp_linear_samp, float2(saturate(ndv), rough), 0.0);
     float3 F_ibl = FresnelSchlickRoughness(ndv, F0, rough);
     float graze_occ = lerp(0.18, 1.0, ndv);
-    float3 F90_ibl = lerp(float3(graze_occ, graze_occ, graze_occ), F0, metallic);
+    float f90_s = saturate(50.0 * F0.g) * graze_occ;
+    float3 F90_ibl = lerp(float3(f90_s, f90_s, f90_s), F0, metallic);
     float3 kD_ibl = (1.0 - F_ibl) * (1.0 - metallic);
     float3 mb_ao = MultiBounceAO(mat_ao, albedo);
-    float spec_rt_fade = ((g_cluster_info.y & 2u) != 0u) ? smoothstep(0.06, 0.30, rough) : 1.0;
+    float spec_rt_fade = rt_active ? smoothstep(0.06, 0.35, rough) : 1.0;
     float3 ambient_col = kD_ibl * albedo * sky_irrad * mb_ao * (sky_diff_scale * sky_occ);
-    ambient_col += prefiltered_env * (F0 * brdf.x + F90_ibl * brdf.y) * (sky_spec_scale * sky_occ * lerp(1.0, mat_ao, 0.65) * spec_rt_fade);
+    ambient_col += prefiltered_env * (F0 * brdf.x + F90_ibl * brdf.y) * (sky_spec_scale * sky_occ * lerp(1.0, mat_ao, 0.75) * spec_rt_fade);
     if (g_sc_bounds_min.w > 0.5) {
-        float sc_w = ((g_cluster_info.y & 2u) != 0u) ? 0.035 : 0.24;
+        float sc_w = rt_active ? 0.13 : 0.18;
         ambient_col += kD_ibl * albedo * sc_irrad * sc_w;
     } else if (g_frame.pp_fade_sss.z > 0.001) {
         float3 sh_irrad = max(g_frame.gi_sh[0].rgb + g_frame.gi_sh[1].rgb * N.x + g_frame.gi_sh[2].rgb * N.y + g_frame.gi_sh[3].rgb * N.z, float3(0, 0, 0));
-        ambient_col += albedo * sh_irrad * g_frame.pp_fade_sss.z;
+        ambient_col += kD_ibl * albedo * sh_irrad * mb_ao * (g_frame.pp_fade_sss.z * 0.60);
     }
     float3 color = direct_col + ambient_col;
     if (is_water) {
         float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-        float3 sky_refl = min(g_sky_ibl_cubemap.SampleLevel(g_linear_samp, R_env, 0.35).rgb, float3(2.6, 2.6, 2.6));
+        float3 sky_refl = min(g_sky_ibl_cubemap.SampleLevel(g_clamp_linear_samp, R_env, 0.35).rgb, float3(2.6, 2.6, 2.6)) * sky_norm;
         float crest_sss = pow(saturate(dot(V, -L + N * 0.45)), 4.0) * clamp(g_frame.sun_dir.w * 0.18, 0.0, 1.5);
         float3 sss_col = float3(0.05, 0.42, 0.38) * g_frame.sun_color.rgb * crest_sss;
         color = lerp(color + sss_col, sky_refl * 0.92, clamp(fresnel * 0.85, 0.02, 0.92));
@@ -1880,17 +1861,20 @@ static float3 TraceSharpSpecularReflection(float3 P, float3 N, float3 R, float r
     float sun_elev = saturate(L.z);
     float3 rayleigh_sun = exp(-float3(0.022, 0.115, 0.340) / max(sun_elev, 0.22));
     float3 sun_trans = g_frame.sun_color.rgb * rayleigh_sun;
-    float3 warm_sky_lin = lerp(g_frame.sky_color.rgb * clamp(g_frame.sun_color.w * 0.35, 0.0, 2.0),
-                               sun_trans * clamp(g_frame.sun_dir.w * 0.25, 0.0, 2.0) * float3(1.10, 0.96, 0.72), 0.45);
-    float sky_spec_s = clamp(g_frame.sun_color.w * 0.30, 0.20, 0.58);
-    float3 env_refl = min(g_sky_ibl_cubemap.SampleLevel(g_clamp_linear_samp, R, max(rough * 3.5, 0.45)).rgb, float3(2.2, 2.2, 2.2)) * sky_spec_s;
+    float sky_i = max(g_frame.sun_color.w, 0.0);
+    float sky_norm = sky_i * (1.0 / 1.8);
+    float sky_s = sky_i * 0.38;
+    float3 sky_atmo = g_frame.sky_color.rgb * lerp(float3(0.95, 0.97, 1.02), float3(0.86, 0.94, 1.06), sun_elev);
+    float3 env_ground = (sun_trans * (0.66 * sun_elev) + g_frame.sky_color.rgb * 0.10) * float3(1.14, 0.99, 0.68);
+    float3 ibl_sky = min(g_sky_ibl_cubemap.SampleLevel(g_clamp_linear_samp, R, clamp(rough * 5.0, 0.0, 4.0)).rgb, float3(2.4, 2.4, 2.4));
+    float3 env_refl = lerp(env_ground * 0.45, ibl_sky, smoothstep(-0.18, 0.22, R.z)) * sky_norm;
     float3 refl_rgb = env_refl;
 #if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6) && (__SHADER_TARGET_MINOR >= 5)
     RayDesc rray;
-    rray.Origin = P + N * 3.0;
+    rray.Origin = P + N * 4.0;
     rray.Direction = R;
-    rray.TMin = 2.0;
-    rray.TMax = 12000.0;
+    rray.TMin = 3.0;
+    rray.TMax = 8000.0;
     RayQuery<RAY_FLAG_NONE> rq;
     rq.TraceRayInline(g_rt_tlas, RAY_FLAG_NONE, 0x0D, rray);
     rq.Proceed();
@@ -1899,7 +1883,7 @@ static float3 TraceSharpSpecularReflection(float3 P, float3 N, float3 R, float r
         g_rt_inst_meta.GetDimensions(meta_cnt, meta_stride);
         float3 hit_albedo = SampleRtHitAlbedoDX12(
             rq.CommittedInstanceIndex(), rq.CommittedPrimitiveIndex(),
-            rq.CommittedTriangleBarycentrics(), rq.CommittedRayT(), rough, float3(0.55, 0.52, 0.48));
+            rq.CommittedTriangleBarycentrics(), rq.CommittedRayT(), rough, float3(0.75, 0.75, 0.75));
         float3 hit_emissive = float3(0.0, 0.0, 0.0);
         if (meta_cnt > 0u) {
             uint midx = min(rq.CommittedInstanceIndex(), meta_cnt - 1u);
@@ -1912,15 +1896,15 @@ static float3 TraceSharpSpecularReflection(float3 P, float3 N, float3 R, float r
         bool used_screen = false;
         if (hclip.w > 0.1 && huv.x > 0.01 && huv.x < 0.99 && huv.y > 0.01 && huv.y < 0.99) {
             float scene_d = g_depth_tex.SampleLevel(g_nearest_samp, huv, 0);
-            if (abs(hit_ndc_z - scene_d) < 0.008) {
-                refl_rgb = min(g_hdr_tex.SampleLevel(g_clamp_linear_samp, huv, 0).rgb + hit_emissive, float3(6.5, 6.5, 6.5));
+            if (abs(hit_ndc_z - scene_d) < 0.012) {
+                refl_rgb = min(g_hdr_tex.SampleLevel(g_clamp_linear_samp, huv, 0).rgb + hit_emissive * 0.85, float3(4.0, 4.0, 4.0));
                 used_screen = true;
             }
         }
         if (!used_screen) {
             float hit_sun_vis = 1.0;
             RayDesc hsray;
-            hsray.Origin = hp - R * 4.0;
+            hsray.Origin = hp - R * 4.0 + L * 4.0;
             hsray.Direction = L;
             hsray.TMin = 4.0;
             hsray.TMax = 8000.0;
@@ -1928,7 +1912,8 @@ static float3 TraceSharpSpecularReflection(float3 P, float3 N, float3 R, float r
             hsq.TraceRayInline(g_rt_tlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, hsray);
             hsq.Proceed();
             if (hsq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) hit_sun_vis = 0.0;
-            float3 hit_lit = hit_albedo * (sun_trans * (g_frame.sun_dir.w * (0.22 * hit_sun_vis + 0.05 * sun_elev)) + warm_sky_lin * 0.36) + hit_emissive * 1.15;
+            float3 hit_lit = hit_albedo * (sun_trans * (g_frame.sun_dir.w * (0.22 * hit_sun_vis + 0.035 * sun_elev))
+                                           + sky_atmo * (sky_s * ((hit_sun_vis > 0.5) ? 0.95 : 1.25))) + hit_emissive * 1.15;
             refl_rgb = min(hit_lit, float3(3.5, 3.5, 3.5));
         }
     }
@@ -1941,7 +1926,7 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
     float4 nr = g_normal_rough.Sample(g_linear_samp, input.uv);
     float d = g_depth_tex.SampleLevel(g_nearest_samp, input.uv, 0.0);
     if (d >= 0.9998 || nr.a <= 0.001) return hdr;
-    float4 am = g_albedo_metal_tex.SampleLevel(g_clamp_linear_samp, input.uv, 0);
+    float4 am = g_albedo_metal_tex.SampleLevel(g_nearest_samp, input.uv, 0);
     float3 surf_albedo = am.rgb * am.rgb;
     float surf_metal = am.a;
     float3 surf_diff = surf_albedo * (1.0 - surf_metal);
@@ -1961,14 +1946,19 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
     float3 to_cam = g_frame.camera_pos.xyz - P;
     float cam_d = length(to_cam);
     float3 V = to_cam / max(cam_d, 1e-4);
+    float ndv = max(dot(N, V), 0.001);
+    float rough = clamp(nr.a, 0.02, 0.98);
+    float3 diel_fresnel = FresnelSchlickRoughness(ndv, float3(0.04, 0.04, 0.04), rough);
+    bool is_conductor = (surf_metal > 0.5);
 
     float amb_ratio = saturate(hdr.a);
     float3 direct_part = hdr.rgb * (1.0 - amb_ratio);
     float3 amb_part = hdr.rgb * amb_ratio;
     float ao = ((flags & 1u) != 0u) ? g_gtao_tex.Sample(g_linear_samp, input.uv) : 1.0;
     float4 ra = (g_post_ext.z > 0.01) ? g_rt_refl_ao_tex.SampleLevel(g_clamp_linear_samp, input.uv, 0) : float4(0.0, 0.0, 0.0, 1.0);
-    float sky_occ_rt = lerp(0.44, 1.0, saturate(ra.a));
-    float direct_cav = smoothstep(0.0, 0.45, saturate(ra.a));
+    float rt_ao_c = saturate(ra.a);
+    float sky_occ_rt = lerp(0.42, 1.0, rt_ao_c);
+    float direct_cav = smoothstep(0.0, 0.48, rt_ao_c);
     // 8-Step Screen-Space Contact Micro-Shadows (skipped when Phase 1 HW RT Soft Sun Shadows handle exact contact shadows)
     float contact_mul = 1.0;
     if ((flags & 4096u) != 0u && (flags & 65536u) == 0u && g_frame.shadow_params.x > 0.5 && dot(direct_part, float3(1.0, 1.0, 1.0)) > 1e-3) {
@@ -1994,10 +1984,10 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
                 }
             }
             float dist_fade = 1.0 - smoothstep(1800.0, 3200.0, cam_d);
-            contact_mul = lerp(1.0, 0.50, contact_occ * dist_fade);
+            contact_mul = lerp(1.0, 0.58, contact_occ * dist_fade);
         }
     }
-    float3 col = direct_part * lerp(0.86, 1.0, direct_cav) * contact_mul + amb_part * sky_occ_rt * lerp(1.0, ao, 0.72);
+    float3 col = direct_part * lerp(0.90, 1.0, direct_cav) * contact_mul + amb_part * sky_occ_rt * lerp(1.0, ao, 0.68);
     if ((flags & 2u) != 0u) {
         float3 bounce = float3(0.0, 0.0, 0.0);
         float bw = 0.0;
@@ -2025,7 +2015,7 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
                 bounce += s_rad * w;
                 bw += w;
             }
-            if (bw > 0.01) col += (bounce / bw) * surf_diff * (0.025 * sky_occ_rt);
+            if (bw > 0.01) col += (bounce / bw) * surf_diff * 0.055;
         } else {
             const float ring_radii[3] = {0.012, 0.032, 0.070};
             const float ring_weights[3] = {1.0, 0.72, 0.45};
@@ -2054,20 +2044,34 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
                     bw += w;
                 }
             }
-            if (bw > 0.01) col += (bounce / bw) * surf_diff * 0.08;
+            if (bw > 0.01) col += (bounce / bw) * surf_diff * 0.14;
         }
     }
     if (g_post_ext.z > 0.01) {
         float3 rt_rad = max(g_rt_gi_tex.SampleLevel(g_clamp_linear_samp, input.uv, 0).rgb, float3(0.0, 0.0, 0.0));
-        col += rt_rad * surf_diff * (0.29 * g_post_ext.z * lerp(0.55, 1.0, ao));
-        float gloss_w = 1.0 - smoothstep(0.06, 0.30, nr.a);
+        // Metal 3 parity (#145): energy-conserving linear diffuse GI + achromatic rough-dielectric bounce specular
+        if (is_conductor) {
+            float cond_rough_w = smoothstep(0.06, 0.35, rough) * 0.17 * lerp(0.55, 1.0, ao) * lerp(0.65, 1.0, rt_ao_c);
+            col += rt_rad * surf_albedo * (cond_rough_w * g_post_ext.z);
+        } else {
+            float cavity_vis = smoothstep(0.0, 0.48, rt_ao_c);
+            float occ_local = saturate(1.0 - sky_occ_rt);
+            float rough_handoff = smoothstep(0.06, 0.35, rough);
+            float matte_atten = clamp(1.0 - 0.55 * rough, 0.35, 1.0);
+            float bounce_gain = 0.23 * lerp(0.62, 1.0, ao) * lerp(0.42, 1.0, cavity_vis);
+            col += rt_rad * surf_diff * ((1.0 - diel_fresnel) * bounce_gain * g_post_ext.z);
+            float rough_spec_w = rough_handoff * matte_atten * lerp(0.24, 1.0, ndv)
+                               * lerp(0.26, 1.0, cavity_vis) * (0.15 + 2.15 * occ_local) * lerp(0.58, 1.0, ao);
+            col += rt_rad * diel_fresnel * (rough_spec_w * g_post_ext.z);
+        }
+        float gloss_w = 1.0 - smoothstep(0.06, 0.35, rough);
         if (gloss_w > 0.001) {
-            float3 F0_surf = lerp(float3(0.04, 0.04, 0.04), surf_albedo, surf_metal);
-            float3 F_refl = FresnelSchlickRoughness(max(dot(N, V), 0.001), F0_surf, nr.a);
-            float3 spec_refl = (nr.a < 0.06)
-                ? TraceSharpSpecularReflection(P, N, reflect(-V, N), nr.a)
+            float3 spec_recv = is_conductor ? FresnelSchlickRoughness(ndv, surf_albedo, rough) : diel_fresnel;
+            float3 spec_refl = (rough < 0.06)
+                ? TraceSharpSpecularReflection(P, N, reflect(-V, N), rough)
                 : max(ra.rgb, float3(0.0, 0.0, 0.0));
-            col += spec_refl * F_refl * (gloss_w * g_post_ext.z * lerp(0.75, 1.0, sky_occ_rt));
+            const float rt_spec_scale = 0.65866667;
+            col += spec_refl * spec_recv * (gloss_w * rt_spec_scale * g_post_ext.z * lerp(0.75, 1.0, sky_occ_rt));
         }
     }
     if (g_post_ext.w > 0.01) {
@@ -2089,7 +2093,7 @@ float4 bloom_threshold_ps(SkyVSOut input) : SV_Target {
     float exp_mul = exp2(clamp(g_frame.sky_color.w, -2.0, 2.5) * 0.65) * auto_exp;
     float3 c = g_hdr_tex.Sample(g_linear_samp, input.uv).rgb * exp_mul;
     float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
-    float contrib = max(luma - 1.00, 0.0);
+    float contrib = max(luma - 1.15, 0.0);
     return float4(c * (contrib / max(luma, 1e-4)), 1.0);
 }
 
@@ -2256,9 +2260,9 @@ TaaTonemapOut taa_tonemap_mrt_ps(SkyVSOut input) {
     float auto_exp = ((flags & 32u) != 0u) ? clamp(g_ae_state_srv[0].x, 0.40, 3.58) : 1.0;
     float exp_mul = exp2(clamp(g_frame.sky_color.w, -2.0, 2.5) * 0.65) * auto_exp;
     float3 lit = resolved * exp_mul;
-    float bloom_amt = (g_frame.post_params.y > 1e-3) ? clamp(g_frame.post_params.y, 0.0, 1.5) : 0.35;
+    float bloom_amt = clamp(g_frame.post_params.y, 0.0, 1.5);
     if (((flags & 4u) != 0u) && bloom_amt > 1e-3) {
-        lit += g_bloom_tex.Sample(g_linear_samp, input.uv).rgb * (bloom_amt * 0.28);
+        lit += g_bloom_tex.Sample(g_linear_samp, input.uv).rgb * (bloom_amt * 0.16);
     }
     float3 col = ACESFilm(lit) * g_frame.scene_tint.rgb;
     float sat = (g_frame.pp_grade.y > 0.001) ? g_frame.pp_grade.y : 1.0;
@@ -2430,8 +2434,10 @@ void auto_exposure_adapt_cs(uint tid : SV_GroupIndex) {
             float avg_luma = exp2((w_sum > 0.0) ? (l_sum / w_sum) : -1.5);
             // Stevens psychophysical partial eye adaptation (0.72 exponent, synced across Metal 3 / DX12 / Vulkan 1.3)
             float target_exp = clamp(pow(0.233 / max(avg_luma, 0.031), 0.72), 0.45, 3.20);
-            bool snap = (g_frame.jitter_params.z < 0.01);
-            float adapted = snap ? target_exp : lerp(prev_exp, target_exp, 0.35);
+            bool snap = ((((uint)g_frame.jitter_params.w) & 262144u) != 0u) || (g_ae_state_uav[0].w < 0.5);
+            float dt = (g_frame.gi_sh[0].w > 1e-4) ? clamp(g_frame.gi_sh[0].w, 1.0 / 240.0, 0.25) : (1.0 / 60.0);
+            float alpha = snap ? 1.0 : (1.0 - exp(-dt * 25.846974));
+            float adapted = lerp(prev_exp, target_exp, alpha);
             g_ae_state_uav[0] = float4(adapted, avg_luma, target_exp, (float)total);
         }
     }
@@ -2504,8 +2510,10 @@ void sdf_gi_probe_trace_cs(uint3 gid : SV_DispatchThreadID) {
         }
     }
     float3 L_sun = normalize(g_frame.sun_dir.xyz);
-    float3 sun_rad = g_frame.sun_color.rgb * clamp(g_frame.sun_dir.w * 0.28, 0.25, 2.2);
-    float3 sky_rad = g_frame.sky_color.rgb * clamp(g_frame.sun_color.w * 0.35, 0.20, 1.8);
+    float sky_i_gi = max(g_frame.sun_color.w, 0.0);
+    float sky_norm_gi = sky_i_gi * (1.0 / 1.8);
+    float3 sun_rad = g_frame.sun_color.rgb * clamp(g_frame.sun_dir.w * 0.28, 0.0, 2.2);
+    float3 sky_rad = g_frame.sky_color.rgb * (sky_i_gi * 0.35);
     float3 sh0 = 0, shx = 0, shy = 0, shz = 0;
     float sky_hits = 0.0;
     for (uint r = 0u; r < 24u; ++r) {
@@ -2527,7 +2535,7 @@ void sdf_gi_probe_trace_cs(uint3 gid : SV_DispatchThreadID) {
         }
         if (!hit && dir.z >= 0.0) sky_hits += 1.0;
         float3 L_in = hit ? (float3(0.32, 0.33, 0.35) * (sun_rad * 0.45 + sky_rad * 0.4))
-                          : ((dir.z >= 0.0) ? min(EvaluatePhysicalSkyRadiance(dir, false), float3(2.2, 2.2, 2.2))
+                          : ((dir.z >= 0.0) ? (min(EvaluatePhysicalSkyRadiance(dir, false), float3(2.2, 2.2, 2.2)) * sky_norm_gi)
                                             : (float3(0.32, 0.33, 0.35) * (sun_rad * max(L_sun.z, 0.1) * 0.55 + sky_rad * 0.25)));
         float w = 1.0 / 24.0;
         sh0 += L_in * w; shx += L_in * (dir.x * w * 1.5); shy += L_in * (dir.y * w * 1.5); shz += L_in * (dir.z * w * 1.5);
@@ -2601,6 +2609,13 @@ void meshlet_as(uint gid : SV_GroupID, uint tid : SV_GroupIndex) {
         [unroll]
         for (int p = 0; p < 6; ++p) {
             if (dot(g_m_frustum[p].xyz, wc) + g_m_frustum[p].w < -wr) vis = false;
+        }
+        if (vis) {
+            // Apply watertight screen-space error LOD cut (matching meshlet_cull_cs, Issue #144)
+            float dist = max(length(wc - g_frame.camera_pos.xyz) - wr, 1.0);
+            float err_px = (m.lod_error * g_m_lod.w * g_m_lod.y) / dist;
+            float parent_px = (m.parent_error >= 1e20) ? 1e30 : ((m.parent_error * g_m_lod.w * g_m_lod.y) / dist);
+            if (!(err_px <= g_m_lod.x && parent_px > g_m_lod.x)) vis = false;
         }
         if (vis) {
             uint slot = 0u;
@@ -2695,9 +2710,9 @@ void clustered_light_cull_cs(uint3 gid : SV_DispatchThreadID) {
 
 [numthreads(8, 8, 4)]
 void volumetric_fog_inject_cs(uint3 gid : SV_DispatchThreadID) {
-    if (gid.x >= 160u || gid.y >= 90u || gid.z >= 64u) return;
-    float2 uv = (float2(gid.xy) + 0.5) / float2(160.0, 90.0);
-    float z_frac = ((float)gid.z + 0.5) / 64.0;
+    if (gid.x >= 128u || gid.y >= 72u || gid.z >= 48u) return;
+    float2 uv = (float2(gid.xy) + 0.5) / float2(128.0, 72.0);
+    float z_frac = ((float)gid.z + 0.5) / 48.0;
     float dist_m = 0.5 * pow(200.0 / 0.5, z_frac);
     float3 far_w = ReconstructWorldPos(uv, 0.999);
     float3 ray_d = normalize(far_w - g_frame.camera_pos.xyz);
@@ -2711,9 +2726,24 @@ void volumetric_fog_inject_cs(uint3 gid : SV_DispatchThreadID) {
     float3 sun_trans = g_frame.sun_color.rgb * exp(-float3(0.022, 0.115, 0.340) / max(sun_elev, 0.22));
     float cos_t = dot(ray_d, L);
     float g = 0.65;
-    float phase = (1.0 - g * g) / max(4.0 * 3.14159265 * pow(max(1.0 + g * g - 2.0 * g * cos_t, 0.05), 1.5), 1e-3);
+    float phase = clamp((1.0 - g * g) / max(4.0 * 3.14159265 * pow(max(1.0 + g * g - 2.0 * g * cos_t, 0.05), 1.5), 1e-3), 0.0, 2.5);
+    // 1-tap CSM directional shadow for physical volumetric god rays (Metal 3 parity, #145)
+    float shadow = 1.0;
+    if (g_frame.shadow_params.x > 0.5) {
+        float dist_cm = dist_m * 100.0;
+        uint cidx = (dist_cm < g_frame.cascade_splits.x) ? 0u : ((dist_cm < g_frame.cascade_splits.y) ? 1u : 2u);
+        float4 lclip = mul(g_frame.cascade_view_proj[cidx], float4(wp, 1.0));
+        if (abs(lclip.w) > 1e-4) {
+            float3 lndc = lclip.xyz / lclip.w;
+            float2 luv = float2(lndc.x * 0.5 + 0.5, 0.5 - lndc.y * 0.5);
+            if (luv.x >= 0.002 && luv.x <= 0.998 && luv.y >= 0.002 && luv.y <= 0.998 && lndc.z >= 0.0 && lndc.z <= 1.0) {
+                float sd = g_shadow_arr.SampleLevel(g_nearest_samp, float3(luv, (float)cidx), 0.0);
+                shadow = (lndc.z - 0.002 <= sd) ? 1.0 : 0.0;
+            }
+        }
+    }
     float3 base_fog = (dot(g_frame.fog_color.rgb, g_frame.fog_color.rgb) > 1e-4) ? g_frame.fog_color.rgb : g_frame.sky_color.rgb;
-    float3 in_scatter = (sun_trans * phase * 0.42 + base_fog * 0.22) * sigma_t;
+    float3 in_scatter = (sun_trans * phase * 0.42 * lerp(0.25, 1.0, shadow) + base_fog * 0.22) * sigma_t;
     if (wp.z < 1600.0 && dist_m < 90.0) {
         uint pl_cnt = min((uint)g_frame.post_params.w, 16u);
         for (uint pi = 0u; pi < pl_cnt; ++pi) {
@@ -2735,12 +2765,12 @@ void volumetric_fog_inject_cs(uint3 gid : SV_DispatchThreadID) {
 
 [numthreads(8, 8, 1)]
 void volumetric_fog_integrate_cs(uint3 gid : SV_DispatchThreadID) {
-    if (gid.x >= 160u || gid.y >= 90u) return;
+    if (gid.x >= 128u || gid.y >= 72u) return;
     float3 accum_light = float3(0.0, 0.0, 0.0);
     float transmittance = 1.0;
     float prev_m = 0.5;
-    for (uint z = 0u; z < 64u; ++z) {
-        float next_m = 0.5 * pow(200.0 / 0.5, (float)(z + 1u) / 64.0);
+    for (uint z = 0u; z < 48u; ++z) {
+        float next_m = 0.5 * pow(200.0 / 0.5, (float)(z + 1u) / 48.0);
         float step_m = max(next_m - prev_m, 0.05);
         prev_m = next_m;
         float4 s = g_froxel_scatter_srv[uint3(gid.xy, z)];
@@ -2773,7 +2803,7 @@ void rt_shadows_reflections_gi_cs(uint3 gid : SV_DispatchThreadID) {
     float3 R = reflect(-V, N);
     float rough = nr.a;
 
-    float sky_s = clamp(g_frame.sun_color.w * 0.35, 0.0, 2.0);
+    float sky_s = max(g_frame.sun_color.w, 0.0) * 0.35;
     float sun_s = clamp(g_frame.sun_dir.w * 0.25, 0.0, 2.0);
     float3 sky_lin = g_frame.sky_color.rgb * sky_s;
     float3 sun_lin = g_frame.sun_color.rgb * sun_s;
@@ -3172,7 +3202,8 @@ PbrMRTOut pbr_substrate_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
         float3 spec_trt = max(albedo, float3(0.01, 0.01, 0.01)) * (M_TRT * (0.35 + 0.65 * pow(max(cos_phi, 0.0), 4.0)) * (1.0 - F_hair) * 0.95);
         float3 hair_diff = albedo * ((cos_th_l * 0.62 + 0.22) / 3.14159265);
         float3 hair_direct = (hair_diff + spec_r + spec_trt + trans_tt) * radiance * lerp(0.08, 1.0, shadow);
-        float3 hair_amb = albedo * g_frame.sky_color.rgb * (0.18 + 0.14 * (N_h.z * 0.5 + 0.5));
+        float sub_sky_norm = max(g_frame.sun_color.w, 0.0) * (1.0 / 1.8);
+        float3 hair_amb = albedo * g_frame.sky_color.rgb * ((0.18 + 0.14 * (N_h.z * 0.5 + 0.5)) * sub_sky_norm);
         color = hair_direct + hair_amb;
     } else {
         // Multi-Slab Layered Substrate BSDF (Base Slab + Energy-Conserving Clearcoat Top Slab)
@@ -3197,9 +3228,10 @@ PbrMRTOut pbr_substrate_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
         float3 coat_trans = (1.0 - F_coat) * exp(-max(g_substrate_absorb.rgb, float3(0, 0, 0)) * (coat_thick / ndv));
 
         color = (slab_base * coat_trans + spec_coat) * radiance * ndl * lerp(0.06, 1.0, shadow);
-        float3 amb = albedo * lerp(float3(0.16, 0.15, 0.13), g_frame.sky_color.rgb * 0.42, N.z * 0.5 + 0.5) * 0.25;
+        float sub_sky_norm = max(g_frame.sun_color.w, 0.0) * (1.0 / 1.8);
+        float3 amb = albedo * lerp(float3(0.16, 0.15, 0.13), g_frame.sky_color.rgb * 0.42, N.z * 0.5 + 0.5) * (0.25 * sub_sky_norm);
         float3 R_env = reflect(-V, N);
-        float3 env_c = lerp(float3(0.15, 0.14, 0.12), g_frame.sky_color.rgb * 0.65, R_env.z * 0.5 + 0.5);
+        float3 env_c = lerp(float3(0.15, 0.14, 0.12), g_frame.sky_color.rgb * 0.65, R_env.z * 0.5 + 0.5) * sub_sky_norm;
         color += amb * coat_trans + env_c * (F0_base * (1.0 - base_rough) * coat_trans + F_coat * (1.0 - coat_rough)) * 0.18;
     }
 
@@ -3232,6 +3264,19 @@ static float3 CosineSampleHemisphere(float3 N, float u1, float u2) {
     return normalize(T * x + B * y + N * z);
 }
 
+static float RtIgnNoiseHlsl(float2 pixel, float frame_seed) {
+    float2 p = pixel + float2(frame_seed * 5.588238, frame_seed * 7.131592);
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+static float3 FireflySoftClampGiHlsl(float3 rgb, float knee, float cap) {
+    float l = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    if (l <= knee) return rgb;
+    float span = max(cap - knee, 1e-3);
+    float mapped = knee + span * (1.0 - exp(-(l - knee) / span));
+    return rgb * (mapped / max(l, 1e-5));
+}
+
 [numthreads(8, 8, 1)]
 void rt_multi_bounce_gi_cs(uint3 gid : SV_DispatchThreadID) {
     uint w = 0u, h = 0u;
@@ -3248,36 +3293,46 @@ void rt_multi_bounce_gi_cs(uint3 gid : SV_DispatchThreadID) {
 
     float3 P = ReconstructWorldPosUnjittered(uv, d);
     float3 N = normalize(nr.xyz * 2.0 - 1.0);
-    float3 V = normalize(g_frame.camera_pos.xyz - P);
     float3 L = normalize(g_frame.sun_dir.xyz);
-    float rough = nr.a;
 
     float frame_seed = g_svgf_temporal.w;
-    float u1 = Hash12(float2(gid.xy) + float2(frame_seed * 17.13, frame_seed * 3.71));
-    float u2 = Hash12(float2(gid.xy) + float2(frame_seed * 9.29, frame_seed * 23.47));
-    float3 gi_dir = CosineSampleHemisphere(N, u1, u2);
+    uint gi_cands = clamp((uint)round(max(g_svgf_atrous.x, 1.0)), 1u, 2u);
+    float base_u1 = RtIgnNoiseHlsl(float2(gid.xy), frame_seed);
+    float base_u2 = RtIgnNoiseHlsl(float2(gid.xy) + float2(17.3, 31.7), frame_seed + 13.0);
 
     float sun_elev = saturate(L.z);
     float3 rayleigh_sun = exp(-float3(0.022, 0.115, 0.340) / max(sun_elev, 0.22));
     float3 sun_trans = g_frame.sun_color.rgb * rayleigh_sun;
-    float sky_s = clamp(g_frame.sun_color.w * 0.35, 0.0, 2.0);
-    float3 sky_lin = g_frame.sky_color.rgb * sky_s;
-    float3 warm_sky_lin = lerp(sky_lin, sun_trans * (clamp(g_frame.sun_dir.w * 0.25, 0.0, 2.0)) * float3(1.12, 0.96, 0.72), 0.50);
+    float sky_s = max(g_frame.sun_color.w, 0.0) * 0.38;
+    float3 sky_atmo = g_frame.sky_color.rgb * lerp(float3(0.95, 0.97, 1.02), float3(0.86, 0.94, 1.06), sun_elev);
+    float3 warm_bounce_sky = lerp(sky_atmo * sky_s,
+                                  sun_trans * clamp(g_frame.sun_dir.w * 0.34, 0.0, 2.5) * float3(1.16, 0.98, 0.65), 0.58);
+    float3 open_sky_rad = lerp(sky_atmo, sun_trans * float3(1.14, 1.00, 0.72), 0.44) * (sky_s * 0.24);
     float shadow_vis = 1.0;
-    float3 gi_bounce = max(g_frame.gi_sh[0].rgb + g_frame.gi_sh[1].rgb * N.x
-                         + g_frame.gi_sh[2].rgb * N.y + g_frame.gi_sh[3].rgb * N.z, float3(0, 0, 0));
+    float3 combined = max(g_frame.gi_sh[0].rgb + g_frame.gi_sh[1].rgb * N.x
+                        + g_frame.gi_sh[2].rgb * N.y + g_frame.gi_sh[3].rgb * N.z, float3(0, 0, 0));
 
 #if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6) && (__SHADER_TARGET_MINOR >= 5)
-    // Ray: DXR Inline Multi-Bounce Diffuse GI Ray (sharp reflections handled by rt_refl_ao_cs!)
-    {
+    // 2-candidate antipodal stratified RIS + SurfaceCache multi-bounce GI (synced to Metal 3, #145)
+    float3 res_rad = float3(0.0, 0.0, 0.0);
+    float wsum = 0.0;
+    float selected_p = 0.01;
+    float res_M = 0.0;
+    for (uint ci = 0u; ci < gi_cands; ++ci) {
+        float u1 = frac(base_u1 + (float)ci * 0.5);
+        float u2 = frac(base_u2 + (float)ci * 0.6180339);
+        float u_sel = RtIgnNoiseHlsl(float2(gid.xy) + float2((float)ci * 23.7 + 3.9, 53.3), frame_seed + 29.0);
+        float3 gi_dir = CosineSampleHemisphere(N, u1, u2);
+
         RayDesc gray;
         gray.Origin = P + N * 5.0;
         gray.Direction = gi_dir;
-        gray.TMin = 3.0;
-        gray.TMax = 4500.0;
+        gray.TMin = 4.0;
+        gray.TMax = 5500.0;
         RayQuery<RAY_FLAG_NONE> gq;
         gq.TraceRayInline(g_rt_tlas, RAY_FLAG_NONE, 0x0D, gray);
         gq.Proceed();
+        float3 gi_col = float3(0.0, 0.0, 0.0);
         if (gq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
             uint meta_cnt = 0u, meta_stride = 0u;
             g_rt_inst_meta.GetDimensions(meta_cnt, meta_stride);
@@ -3297,39 +3352,45 @@ void rt_multi_bounce_gi_cs(uint3 gid : SV_DispatchThreadID) {
             if (hclip.w > 0.1 && huv.x > 0.01 && huv.x < 0.99 && huv.y > 0.01 && huv.y < 0.99) {
                 float scene_d = g_depth_tex.SampleLevel(g_nearest_samp, huv, 0);
                 if (abs(hit_ndc_z - scene_d) < 0.010) {
-                    gi_bounce = min(g_hdr_tex.SampleLevel(g_clamp_linear_samp, huv, 0).rgb + hit_emissive * 0.85, float3(3.0, 3.0, 3.0));
+                    gi_col = FireflySoftClampGiHlsl(max(g_hdr_tex.SampleLevel(g_nearest_samp, huv, 0).rgb, float3(0.0, 0.0, 0.0)) + hit_emissive, 1.95, 3.60);
                     used_screen = true;
                 }
             }
             if (!used_screen) {
-                // Fast off-screen sun shadow ray so sunlit walls/cobbles bounce warm light while shadows stay cool
                 float hit_sun_vis = 1.0;
                 RayDesc sray;
-                sray.Origin = hp - gi_dir * 4.0;
+                sray.Origin = hp - gi_dir * 6.0 + L * 4.0;
                 sray.Direction = L;
                 sray.TMin = 4.0;
-                sray.TMax = 8000.0;
+                sray.TMax = 6000.0;
                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
                 sq.TraceRayInline(g_rt_tlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, sray);
                 sq.Proceed();
                 if (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) hit_sun_vis = 0.0;
-                gi_bounce = hit_albedo * (sun_trans * (g_frame.sun_dir.w * (0.24 * hit_sun_vis + 0.04 * sun_elev)) + warm_sky_lin * ((hit_sun_vis > 0.5) ? 0.28 : 0.36)) + hit_emissive * 0.90;
+
+                float hit_sc_vis = 1.0;
+                float3 sc_irrad = SampleSurfaceCacheGI(hp, normalize(-gi_dir), hit_sc_vis);
+                float3 direct_hit = sun_trans * (g_frame.sun_dir.w * (0.42 * hit_sun_vis + 0.060 * sun_elev));
+                float3 indirect_hit = warm_bounce_sky * ((hit_sun_vis > 0.5) ? 1.06 : 1.34) + sc_irrad * 0.50;
+                gi_col = hit_albedo * (direct_hit + indirect_hit) + hit_emissive * 1.05;
             }
         } else {
-            gi_bounce = float3(0.0, 0.0, 0.0);
+            gi_col = open_sky_rad;
+        }
+        gi_col = FireflySoftClampGiHlsl(gi_col, 1.75, 3.45);
+        float p_hat = max(dot(gi_col, float3(0.2126, 0.7152, 0.0722)), 0.01);
+        wsum += p_hat;
+        res_M += 1.0;
+        if (ci == 0u || u_sel * wsum < p_hat) {
+            res_rad = gi_col;
+            selected_p = p_hat;
         }
     }
+    float res_W = (wsum > 1e-5 && res_M > 0.0) ? clamp((wsum / res_M) / max(selected_p, 1e-4), 0.0, 2.5) : 0.0;
+    combined = FireflySoftClampGiHlsl(res_rad * res_W, 1.75, 3.45);
 #else
     shadow_vis = SampleVirtualShadowMap(P, N, length(g_frame.camera_pos.xyz - P), max(dot(N, L), 0.0));
 #endif
-
-    float3 combined = gi_bounce;
-    // Energy-preserving soft firefly luminance knee clamp
-    float c_luma = dot(combined, float3(0.2126, 0.7152, 0.0722));
-    if (c_luma > 1.55) {
-        float mapped = 1.55 + 1.75 * (1.0 - exp(-(c_luma - 1.55) / 1.75));
-        combined *= (mapped / max(c_luma, 1e-5));
-    }
     g_rt_gi_out_uav[gid.xy] = float4(combined, shadow_vis);
 }
 
@@ -3387,7 +3448,7 @@ void rt_refl_ao_cs(uint3 gid : SV_DispatchThreadID) {
         if (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) vis_long = 0.0;
     }
 
-    // Ray B: Short-range near-field cavity & leaf-to-leaf AO (1.4 m)
+    // Ray B: Short-range near-field cavity & leaf-to-leaf AO (1.4 m) with RAY_FLAG_FORCE_OPAQUE (#144)
     float vis_short = 1.0;
     {
         RayDesc cray;
@@ -3395,8 +3456,8 @@ void rt_refl_ao_cs(uint3 gid : SV_DispatchThreadID) {
         cray.Direction = CosineSampleHemisphere(N, u3, u4);
         cray.TMin = 0.6;
         cray.TMax = 140.0;
-        RayQuery<RAY_FLAG_NONE> cq;
-        cq.TraceRayInline(g_rt_tlas, RAY_FLAG_NONE, 0xFF, cray);
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> cq;
+        cq.TraceRayInline(g_rt_tlas, RAY_FLAG_FORCE_OPAQUE, 0xFF, cray);
         cq.Proceed();
         if (cq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
             vis_short = saturate(cq.CommittedRayT() / 140.0);
@@ -3404,8 +3465,8 @@ void rt_refl_ao_cs(uint3 gid : SV_DispatchThreadID) {
     }
     sky_vis = saturate(vis_long * 0.55 + vis_short * 0.45);
 
-    // DXR Specular Reflection Ray for mid-gloss surfaces (0.06 <= rough < 0.30); mirrors (< 0.06) trace full-res in viogi_composite_ps
-    if (rough >= 0.06 && rough < 0.30) {
+    // DXR Specular Reflection Ray for mid-gloss surfaces (0.06 <= rough < 0.35); mirrors (< 0.06) trace full-res in viogi_composite_ps
+    if (rough >= 0.06 && rough < 0.35 && g_svgf_atrous.y >= 0.5) {
         refl_rgb = TraceSharpSpecularReflection(P, N, R, rough);
     }
 #endif
@@ -3432,7 +3493,7 @@ void rt_refl_ao_denoise_cs(uint3 gid : SV_DispatchThreadID) {
     float3 c_n = normalize(c_nr.xyz * 2.0 - 1.0);
     float c_rough = clamp(c_nr.a, 0.02, 0.98);
     bool is_mirror = (c_rough <= 0.08);
-    bool need_refl = (c_rough < 0.30);
+    bool need_refl = (c_rough < 0.35);
 
     // 3x3 edge-stopping bilateral filter (smooth sky_vis .a; preserve razor-sharp mirror .rgb!)
     float ao_sum = c_val.a;
@@ -3476,7 +3537,7 @@ void rt_refl_ao_denoise_cs(uint3 gid : SV_DispatchThreadID) {
     float2 prev_uv = (prev_clip.xy / max(abs(prev_clip.w), 1e-4)) * float2(0.5, -0.5) + 0.5;
     float out_ao = cur_ao;
     float3 out_refl = cur_refl;
-    if (g_frame.jitter_params.z >= 0.01 && g_svgf_temporal.w >= 0.5 &&
+    if ((((uint)g_frame.jitter_params.w) & 262144u) == 0u && g_svgf_temporal.w >= 0.5 &&
         prev_clip.w > 1e-3 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
         prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
         float4 prev_nr = g_normal_rough.SampleLevel(g_nearest_samp, prev_uv, 0);
@@ -3525,7 +3586,7 @@ void rt_restir_temporal_cs(uint3 gid : SV_DispatchThreadID) {
     float wsum = p_cur;
     float total_M = 1.0;
 
-    if (g_frame.jitter_params.z >= 0.01 && g_svgf_temporal.w >= 0.5 &&
+    if ((((uint)g_frame.jitter_params.w) & 262144u) == 0u && g_svgf_temporal.w >= 0.5 &&
         prev_clip.w > 1e-3 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
         prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
         float4 prev_nr = g_normal_rough.SampleLevel(g_nearest_samp, prev_uv, 0);
@@ -3614,7 +3675,7 @@ void rt_svgf_temporal_cs(uint3 gid : SV_DispatchThreadID) {
     float depth_thresh = (g_svgf_temporal.y > 1e-4) ? g_svgf_temporal.y : 0.05;
     float normal_thresh = (g_svgf_temporal.z > 1e-4) ? g_svgf_temporal.z : 0.85;
 
-    bool valid_hist = (g_frame.jitter_params.z >= 0.01 && g_svgf_temporal.w >= 0.5 &&
+    bool valid_hist = ((((uint)g_frame.jitter_params.w) & 262144u) == 0u && g_svgf_temporal.w >= 0.5 &&
                        prev_clip.w > 1e-3 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
                        prev_uv.y >= 0.001 && prev_uv.y <= 0.999);
     float4 hist_rad = float4(0.0, 0.0, 0.0, 0.0);

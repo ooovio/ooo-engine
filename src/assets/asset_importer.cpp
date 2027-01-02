@@ -10,13 +10,17 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1859,20 +1863,196 @@ size_t CookDerivedMeshletsForContentFiles(
     std::vector<FCookedMeshletSidecar>& out_sidecars,
     uint32_t min_triangles) {
     out_sidecars.clear();
-    if (content_virtual_and_disk_paths.empty() || temp_stage_dir.empty()) return 0u;
+    if (content_virtual_and_disk_paths.empty()) return 0u;
 
-    std::error_code ec;
+    const bool write_staged_files = !temp_stage_dir.empty();
     fs::path stage_root(temp_stage_dir);
-    std::unordered_set<std::string> seen_keys;
+    if (write_staged_files) {
+        std::error_code ec;
+        fs::create_directories(stage_root, ec);
+        if (ec) return 0u;
+    }
+
     const bool ddc_on = DerivedDataCache::Get().IsEnabled();
     const FVioMeshletBuildSettings settings{};
 
+    auto makeFileMetaIndexKey = [&](const std::string& dpath, std::string& out_idx_key) -> bool {
+        if (!ddc_on) return false;
+        std::error_code ec;
+        const uint64_t fsz = fs::file_size(dpath, ec);
+        if (ec) return false;
+        const auto ft = fs::last_write_time(dpath, ec);
+        if (ec) return false;
+        const int64_t mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count();
+        std::string meta = dpath + "|" + std::to_string(fsz) + "|" + std::to_string(mtime_ns) +
+                           "|" + std::to_string(min_triangles);
+        out_idx_key = DerivedDataCache::ComputeKey("meshlet_file_index_v1", meta.data(), meta.size(), fsz,
+                                                   static_cast<uint64_t>(mtime_ns));
+        return !out_idx_key.empty();
+    };
+
+    struct WorkItem {
+        std::string dpath;
+        std::string ext;
+        std::string idx_key;
+    };
+
+    std::mutex out_mu;
+    std::unordered_set<std::string> seen_keys;
+
+    auto emitSidecar = [&](const std::string& ml_key, std::vector<uint8_t>&& blob) {
+        if (ml_key.empty() || blob.empty()) return;
+        std::string staged_str;
+        if (write_staged_files) {
+            fs::path staged_file = stage_root / (ml_key + ".mlt4");
+            std::ofstream ofs(staged_file, std::ios::binary | std::ios::trunc);
+            if (!ofs) return;
+            ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+            ofs.flush();
+            if (!ofs.good()) return;
+            staged_str = staged_file.string();
+            blob.clear();
+            blob.shrink_to_fit();
+        }
+        std::lock_guard<std::mutex> lk(out_mu);
+        out_sidecars.push_back(FCookedMeshletSidecar{
+            "/Game/__DerivedMeshlets__/" + ml_key + ".mlt4",
+            std::move(staged_str),
+            ml_key,
+            std::move(blob)});
+    };
+
+    // Pass 1: Fast warm DDC (path,size,mtime) index lookup + header-only .uasset StaticMesh pre-filter
+    // Skips all non-StaticMesh .uasset files (Texture2Ds, Materials, Maps) with zero VioLZ payload decode!
+    std::vector<WorkItem> cold_items;
+    cold_items.reserve(content_virtual_and_disk_paths.size());
+
+    struct CandidateFile {
+        std::string dpath;
+        std::string ext;
+    };
+    std::vector<CandidateFile> candidates;
+    candidates.reserve(content_virtual_and_disk_paths.size());
+    for (const auto& [vpath, dpath] : content_virtual_and_disk_paths) {
+        (void)vpath;
+        const std::string ext = ToLowerAscii(fs::path(dpath).extension().string());
+        if (ext == ".uasset" || ext == ".gltf" || ext == ".glb" || ext == ".obj") {
+            candidates.push_back({dpath, ext});
+        }
+    }
+    if (candidates.empty()) return 0u;
+
+    // Parallel pre-filter & warm DDC hit resolution across hardware threads
+    std::mutex cold_mu;
+    const size_t n_cand = candidates.size();
+    const size_t pre_threads = std::min<size_t>(
+        std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency())),
+        std::min<size_t>(n_cand, 16u));
+    std::atomic<size_t> pre_next{0u};
+
+    auto prefilterWorker = [&]() {
+        std::vector<WorkItem> local_cold;
+        while (true) {
+            const size_t idx = pre_next.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= n_cand) break;
+            const auto& cf = candidates[idx];
+            std::string idx_key;
+            if (makeFileMetaIndexKey(cf.dpath, idx_key)) {
+                std::vector<uint8_t> idx_val;
+                if (DerivedDataCache::Get().Get(idx_key, idx_val)) {
+                    std::string s(reinterpret_cast<const char*>(idx_val.data()), idx_val.size());
+                    if (s == "NONE") continue; // Fast warm skip!
+                    // Parse newline-separated 64-hex ml_keys and verify each MLT4 header without full deserialization
+                    std::vector<std::string> keys;
+                    size_t pos = 0;
+                    while (pos < s.size()) {
+                        size_t nl = s.find('\n', pos);
+                        std::string k = (nl == std::string::npos) ? s.substr(pos) : s.substr(pos, nl - pos);
+                        if (k.size() == 64u) keys.push_back(std::move(k));
+                        if (nl == std::string::npos) break;
+                        pos = nl + 1;
+                    }
+                    if (!keys.empty()) {
+                        bool all_ok = true;
+                        std::vector<std::pair<std::string, std::vector<uint8_t>>> ready;
+                        ready.reserve(keys.size());
+                        for (const auto& ml_key : keys) {
+                            bool already_seen = false;
+                            {
+                                std::lock_guard<std::mutex> lk(out_mu);
+                                already_seen = (seen_keys.find(ml_key) != seen_keys.end());
+                            }
+                            if (already_seen) continue;
+                            std::vector<uint8_t> blob;
+                            if (DerivedDataCache::Get().Get(ml_key, blob) &&
+                                ValidateMeshletBlobHeader(blob.data(), blob.size())) {
+                                ready.emplace_back(ml_key, std::move(blob));
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if (all_ok) {
+                            for (auto& [mk, bl] : ready) {
+                                bool claimed = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(out_mu);
+                                    claimed = seen_keys.insert(mk).second;
+                                }
+                                if (claimed) emitSidecar(mk, std::move(bl));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if (cf.ext == ".uasset") {
+                ParsedUAsset hdr_only;
+                if (!LoadUAssetFile(cf.dpath, hdr_only, /*decode_payloads=*/false)) continue;
+                bool has_sm_export = false;
+                for (const auto& exp : hdr_only.exports) {
+                    if (exp.class_name == "StaticMesh") {
+                        has_sm_export = true;
+                        break;
+                    }
+                }
+                if (!has_sm_export) {
+                    if (!idx_key.empty()) {
+                        static constexpr char kNone[4] = {'N', 'O', 'N', 'E'};
+                        DerivedDataCache::Get().Put(idx_key, kNone, 4u);
+                    }
+                    continue;
+                }
+            }
+            local_cold.push_back({cf.dpath, cf.ext, std::move(idx_key)});
+        }
+        if (!local_cold.empty()) {
+            std::lock_guard<std::mutex> lk(cold_mu);
+            cold_items.insert(cold_items.end(),
+                              std::make_move_iterator(local_cold.begin()),
+                              std::make_move_iterator(local_cold.end()));
+        }
+    };
+
+    if (pre_threads <= 1u) {
+        prefilterWorker();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(pre_threads);
+        for (size_t t = 0; t < pre_threads; ++t) workers.emplace_back(prefilterWorker);
+        for (auto& w : workers) w.join();
+    }
+
+    // Pass 2: Parallel StaticMesh decode + meshlet LOD DAG build across hardware threads
+    std::mutex import_mu; // Guards UObject registration inside ImportObjFile / ImportGltfFile
     auto cookMeshStreams = [&](const FVector3f* pos, uint32_t nv,
                                const FVector3f* nrm, uint32_t nrm_cnt,
                                const FVector2f* uv, uint32_t uv_cnt,
                                const FColor* col, uint32_t col_cnt,
                                const uint32_t* idx, uint32_t ni,
-                               const std::vector<VioMeshletMaterialSection>& sections) {
+                               const std::vector<VioMeshletMaterialSection>& sections,
+                               std::vector<std::string>& produced_keys) {
         if (!pos || !idx || nv == 0u || (ni / 3u) < min_triangles) return;
         const bool is_multi = (sections.size() > 1u);
         const char* domain = is_multi ? "meshlet_multi_dag_v3" : "meshlet_dag_v3";
@@ -1883,13 +2063,17 @@ size_t CookDerivedMeshletsForContentFiles(
             is_multi ? sections.data() : nullptr,
             is_multi ? static_cast<uint32_t>(sections.size()) : 0u,
             settings);
-        if (ml_key.empty() || !seen_keys.insert(ml_key).second) return;
+        if (ml_key.empty()) return;
+        produced_keys.push_back(ml_key);
+        {
+            std::lock_guard<std::mutex> lk(out_mu);
+            if (!seen_keys.insert(ml_key).second) return;
+        }
 
         std::vector<uint8_t> blob;
         bool have_blob = false;
         if (ddc_on && DerivedDataCache::Get().Get(ml_key, blob)) {
-            FVioMeshletMesh check_mm;
-            if (DeserializeMeshletMesh(blob.data(), blob.size(), check_mm) && !check_mm.meshlets.empty()) {
+            if (ValidateMeshletBlobHeader(blob.data(), blob.size())) {
                 have_blob = true;
             } else {
                 blob.clear();
@@ -1925,81 +2109,122 @@ size_t CookDerivedMeshletsForContentFiles(
                 DerivedDataCache::Get().Put(ml_key, blob.data(), blob.size());
             }
         }
-
-        fs::create_directories(stage_root, ec);
-        if (ec) return;
-        fs::path staged_file = stage_root / (ml_key + ".mlt4");
-        {
-            std::ofstream ofs(staged_file, std::ios::binary | std::ios::trunc);
-            if (!ofs) return;
-            ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
-            ofs.flush();
-            if (!ofs.good()) return;
-        }
-        out_sidecars.push_back(FCookedMeshletSidecar{
-            "/Game/__DerivedMeshlets__/" + ml_key + ".mlt4",
-            staged_file.string(),
-            ml_key});
+        emitSidecar(ml_key, std::move(blob));
     };
 
-    for (const auto& [vpath, dpath] : content_virtual_and_disk_paths) {
-        (void)vpath;
-        const std::string ext = ToLowerAscii(fs::path(dpath).extension().string());
-        if (ext == ".uasset") {
-            ParsedUAsset parsed;
-            if (LoadUAssetFile(dpath, parsed, true) && parsed.has_static_mesh &&
-                !parsed.mesh.positions.empty() && (parsed.mesh.indices.size() / 3u) >= min_triangles) {
-                std::vector<VioMeshletMaterialSection> sections;
-                if (parsed.mesh.sections.size() > 1u) {
-                    for (size_t si = 0; si < parsed.mesh.sections.size(); ++si) {
-                        const auto& s = parsed.mesh.sections[si];
-                        if (s.index_count >= 3u) {
-                            sections.push_back({static_cast<uint32_t>(si), s.first_index, s.index_count});
+    if (!cold_items.empty()) {
+        const size_t n_cold = cold_items.size();
+        const size_t cook_threads = std::min<size_t>(
+            std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency())),
+            std::min<size_t>(n_cold, 16u));
+        std::atomic<size_t> cold_next{0u};
+
+        auto cookWorker = [&]() {
+            while (true) {
+                const size_t idx = cold_next.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= n_cold) break;
+                const auto& item = cold_items[idx];
+                std::vector<std::string> produced_keys;
+                if (item.ext == ".uasset") {
+                    ParsedUAsset parsed;
+                    if (LoadUAssetFile(item.dpath, parsed, true) && parsed.has_static_mesh &&
+                        !parsed.mesh.positions.empty() && (parsed.mesh.indices.size() / 3u) >= min_triangles) {
+                        std::vector<VioMeshletMaterialSection> sections;
+                        if (parsed.mesh.sections.size() > 1u) {
+                            for (size_t si = 0; si < parsed.mesh.sections.size(); ++si) {
+                                const auto& s = parsed.mesh.sections[si];
+                                if (s.index_count >= 3u) {
+                                    sections.push_back({static_cast<uint32_t>(si), s.first_index, s.index_count});
+                                }
+                            }
+                        }
+                        cookMeshStreams(
+                            parsed.mesh.positions.data(), static_cast<uint32_t>(parsed.mesh.positions.size()),
+                            parsed.mesh.normals.empty() ? nullptr : parsed.mesh.normals.data(), static_cast<uint32_t>(parsed.mesh.normals.size()),
+                            parsed.mesh.uvs.empty() ? nullptr : parsed.mesh.uvs.data(), static_cast<uint32_t>(parsed.mesh.uvs.size()),
+                            parsed.mesh.colors.empty() ? nullptr : parsed.mesh.colors.data(), static_cast<uint32_t>(parsed.mesh.colors.size()),
+                            parsed.mesh.indices.data(), static_cast<uint32_t>(parsed.mesh.indices.size()),
+                            sections, produced_keys);
+                    }
+                } else {
+                    struct ExtractedMesh {
+                        std::vector<FVector3f> pos, nrm;
+                        std::vector<FVector2f> uv;
+                        std::vector<FColor> col;
+                        std::vector<uint32_t> idx;
+                        std::vector<VioMeshletMaterialSection> sections;
+                    };
+                    std::vector<ExtractedMesh> extracted;
+                    {
+                        std::lock_guard<std::mutex> lk(import_mu);
+                        FImportedSceneResult imported;
+                        bool ok = (item.ext == ".obj") ? ImportObjFile(item.dpath, imported) : ImportGltfFile(item.dpath, imported);
+                        if (ok) {
+                            for (UStaticMesh* sm : imported.static_meshes) {
+                                if (!sm || !sm->GetRenderData() || sm->GetRenderData()->LODResources.IsEmpty()) continue;
+                                const auto& lod = sm->GetRenderData()->LODResources[0];
+                                if (!lod.HasCompleteRenderCpuBuffers() || static_cast<uint32_t>(lod.GetNumTriangles()) < min_triangles) continue;
+                                ExtractedMesh em;
+                                const uint32_t nv = static_cast<uint32_t>(lod.Positions.Num());
+                                em.pos.assign(lod.Positions.GetData(), lod.Positions.GetData() + nv);
+                                if (!lod.Normals.IsEmpty()) em.nrm.assign(lod.Normals.GetData(), lod.Normals.GetData() + lod.Normals.Num());
+                                if (!lod.UVs.IsEmpty()) em.uv.assign(lod.UVs.GetData(), lod.UVs.GetData() + lod.UVs.Num());
+                                const auto& cbuf = lod.VertexBuffers.ColorVertexBuffer;
+                                if (static_cast<uint32_t>(cbuf.GetNumVertices()) >= nv) {
+                                    em.col.resize(nv);
+                                    for (uint32_t ci = 0u; ci < nv; ++ci) em.col[ci] = cbuf.VertexColor(ci);
+                                }
+                                em.idx.assign(lod.Indices.GetData(), lod.Indices.GetData() + lod.Indices.Num());
+                                if (lod.Sections.Num() > 1) {
+                                    for (int32 si = 0; si < lod.Sections.Num(); ++si) {
+                                        const auto& s = lod.Sections[si];
+                                        if (s.IndexCount >= 3u) em.sections.push_back({static_cast<uint32_t>(si), s.FirstIndex, s.IndexCount});
+                                    }
+                                }
+                                extracted.push_back(std::move(em));
+                            }
                         }
                     }
-                }
-                cookMeshStreams(
-                    parsed.mesh.positions.data(), static_cast<uint32_t>(parsed.mesh.positions.size()),
-                    parsed.mesh.normals.empty() ? nullptr : parsed.mesh.normals.data(), static_cast<uint32_t>(parsed.mesh.normals.size()),
-                    parsed.mesh.uvs.empty() ? nullptr : parsed.mesh.uvs.data(), static_cast<uint32_t>(parsed.mesh.uvs.size()),
-                    parsed.mesh.colors.empty() ? nullptr : parsed.mesh.colors.data(), static_cast<uint32_t>(parsed.mesh.colors.size()),
-                    parsed.mesh.indices.data(), static_cast<uint32_t>(parsed.mesh.indices.size()),
-                    sections);
-            }
-        } else if (ext == ".gltf" || ext == ".glb" || ext == ".obj") {
-            FImportedSceneResult imported;
-            bool ok = (ext == ".obj") ? ImportObjFile(dpath, imported) : ImportGltfFile(dpath, imported);
-            if (!ok) continue;
-            for (UStaticMesh* sm : imported.static_meshes) {
-                if (!sm || !sm->GetRenderData() || sm->GetRenderData()->LODResources.IsEmpty()) continue;
-                const auto& lod = sm->GetRenderData()->LODResources[0];
-                if (!lod.HasCompleteRenderCpuBuffers() || static_cast<uint32_t>(lod.GetNumTriangles()) < min_triangles) continue;
-                const uint32_t nv = static_cast<uint32_t>(lod.Positions.Num());
-                std::vector<FColor> cols;
-                const auto& cbuf = lod.VertexBuffers.ColorVertexBuffer;
-                if (static_cast<uint32_t>(cbuf.GetNumVertices()) >= nv) {
-                    cols.resize(nv);
-                    for (uint32_t ci = 0u; ci < nv; ++ci) cols[ci] = cbuf.VertexColor(ci);
-                }
-                std::vector<VioMeshletMaterialSection> sections;
-                if (lod.Sections.Num() > 1) {
-                    for (int32 si = 0; si < lod.Sections.Num(); ++si) {
-                        const auto& s = lod.Sections[si];
-                        if (s.IndexCount >= 3u) {
-                            sections.push_back({static_cast<uint32_t>(si), s.FirstIndex, s.IndexCount});
-                        }
+                    for (const auto& em : extracted) {
+                        cookMeshStreams(
+                            em.pos.data(), static_cast<uint32_t>(em.pos.size()),
+                            em.nrm.empty() ? nullptr : em.nrm.data(), static_cast<uint32_t>(em.nrm.size()),
+                            em.uv.empty() ? nullptr : em.uv.data(), static_cast<uint32_t>(em.uv.size()),
+                            em.col.empty() ? nullptr : em.col.data(), static_cast<uint32_t>(em.col.size()),
+                            em.idx.data(), static_cast<uint32_t>(em.idx.size()),
+                            em.sections, produced_keys);
                     }
                 }
-                cookMeshStreams(
-                    lod.Positions.GetData(), nv,
-                    lod.Normals.IsEmpty() ? nullptr : lod.Normals.GetData(), static_cast<uint32_t>(lod.Normals.Num()),
-                    lod.UVs.IsEmpty() ? nullptr : lod.UVs.GetData(), static_cast<uint32_t>(lod.UVs.Num()),
-                    cols.empty() ? nullptr : cols.data(), static_cast<uint32_t>(cols.size()),
-                    lod.Indices.GetData(), static_cast<uint32_t>(lod.Indices.Num()),
-                    sections);
+                if (!item.idx_key.empty()) {
+                    if (produced_keys.empty()) {
+                        static constexpr char kNone[4] = {'N', 'O', 'N', 'E'};
+                        DerivedDataCache::Get().Put(item.idx_key, kNone, 4u);
+                    } else {
+                        std::string joined;
+                        for (size_t ki = 0; ki < produced_keys.size(); ++ki) {
+                            if (ki > 0) joined.push_back('\n');
+                            joined += produced_keys[ki];
+                        }
+                        DerivedDataCache::Get().Put(item.idx_key, joined.data(), joined.size());
+                    }
+                }
             }
+        };
+
+        if (cook_threads <= 1u) {
+            cookWorker();
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(cook_threads);
+            for (size_t t = 0; t < cook_threads; ++t) workers.emplace_back(cookWorker);
+            for (auto& w : workers) w.join();
         }
     }
+
+    std::sort(out_sidecars.begin(), out_sidecars.end(),
+              [](const FCookedMeshletSidecar& a, const FCookedMeshletSidecar& b) {
+                  return a.virtual_path < b.virtual_path;
+              });
     return out_sidecars.size();
 }
 

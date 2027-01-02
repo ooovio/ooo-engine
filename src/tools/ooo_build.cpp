@@ -2039,14 +2039,14 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
     std::unordered_set<std::string> recorded_paths;
     std::vector<std::string> required_manifest_paths;
 
-    auto recordFile = [&](const fs::path& dst) -> bool {
+    auto recordFile = [&](const fs::path& dst, const std::string& precomputed_blake3 = "") -> bool {
         std::error_code e2;
         if (!fs::is_regular_file(dst, e2)) return false;
         const std::string rel = fs::relative(dst, out_root, e2).generic_string();
         if (e2 || rel.empty()) return false;
         if (!recorded_paths.insert(rel).second) return true;
         const uint64_t sz = fs::file_size(dst, e2);
-        const std::string hash = FileBlake3Hex(dst);
+        const std::string hash = precomputed_blake3.empty() ? FileBlake3Hex(dst) : precomputed_blake3;
         if (hash.empty()) return false;
         manifest_entries.push_back({rel, sz, hash});
         res.total_output_bytes += sz;
@@ -2197,11 +2197,6 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
                 res.error = "Failed to read content file size '" + it->path().string() + "': " + stat_ec.message();
                 return res;
             }
-            std::ifstream probe(it->path(), std::ios::binary);
-            if (!probe) {
-                res.error = "Content file is unreadable: " + it->path().string();
-                return res;
-            }
             pending_files.push_back({"/Game/" + rel.generic_string(), it->path(), sz});
         }
 
@@ -2234,32 +2229,21 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
             std::vector<std::pair<std::string, std::string>> cook_inputs;
             cook_inputs.reserve(pending_files.size());
             for (const auto& pf : pending_files) {
-                io_inputs.push_back({pf.virtual_path, pf.disk_path.string()});
+                io_inputs.push_back({pf.virtual_path, pf.disk_path.string(), {}});
                 cook_inputs.emplace_back(pf.virtual_path, pf.disk_path.string());
             }
 
-            // Issue #103: Prebuild MLT4 meshlet hierarchies during content cook for dense static meshes
-            struct ScopedStageCleanup {
-                fs::path dir;
-                ~ScopedStageCleanup() {
-                    if (!dir.empty()) {
-                        std::error_code rm_ec;
-                        fs::remove_all(dir, rm_ec);
-                    }
-                }
-            };
-            std::error_code tmp_ec;
-            ScopedStageCleanup ml_stage{fs::temp_directory_path(tmp_ec) / ("ooo_pkg_ml_" + Uuid7::New().ToString())};
-            if (!tmp_ec) {
+            // Issue #103 / #146: Prebuild MLT4 meshlet hierarchies in memory (zero temp-file write/read churn)
+            {
                 uint32_t min_tris = 4096u;
                 if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.AutoThresholdTris"))) {
                     min_tris = static_cast<uint32_t>(std::max(1024, cv->GetInt()));
                 }
                 std::vector<FCookedMeshletSidecar> sidecars;
-                CookDerivedMeshletsForContentFiles(cook_inputs, ml_stage.dir.string(), sidecars, min_tris);
+                CookDerivedMeshletsForContentFiles(cook_inputs, "", sidecars, min_tris);
                 res.cooked_meshlets = sidecars.size();
-                for (const auto& sc : sidecars) {
-                    io_inputs.push_back({sc.virtual_path, sc.disk_path});
+                for (auto& sc : sidecars) {
+                    io_inputs.push_back(IoStoreFileInput{std::move(sc.virtual_path), "", std::move(sc.blob)});
                 }
                 if (!sidecars.empty()) {
                     std::sort(io_inputs.begin(), io_inputs.end(),
@@ -2272,8 +2256,10 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
             fs::path utoc_p = content_out / "Content.utoc";
             fs::path ucas_p = content_out / "Content.ucas";
             std::string io_err;
+            std::string utoc_blake3, ucas_blake3;
             if (!PakVFS::WriteIoStoreArchiveFromFiles(
-                    utoc_p.string(), io_inputs, opts.compress_iostore ? 1u : 0u, 65536u, nullptr, &io_err)) {
+                    utoc_p.string(), io_inputs, opts.compress_iostore ? 1u : 0u, 65536u, nullptr, &io_err,
+                    &utoc_blake3, &ucas_blake3)) {
                 res.error = "Failed to write IoStore content archive: " +
                             (io_err.empty() ? std::string("unknown archive error") : io_err);
                 return res;
@@ -2281,7 +2267,7 @@ FPackageResult PackageProject(const FPackageOptions& opts) {
             res.iostore_utoc_path = utoc_p.string();
             res.iostore_ucas_path = ucas_p.string();
             res.iostore_entries = io_inputs.size();
-            if (!recordFile(utoc_p) || !recordFile(ucas_p)) {
+            if (!recordFile(utoc_p, utoc_blake3) || !recordFile(ucas_p, ucas_blake3)) {
                 res.error = "Failed to record packaged IoStore archive (.utoc/.ucas) in manifest";
                 return res;
             }

@@ -2813,9 +2813,10 @@ static inline PbrMRTOut CustomShadeFullPbr(PbrVSOut in,
             sc_bounce = max(sh0.rgb + sh1.rgb * N.x + sh2.rgb * N.y + sh3.rgb * N.z, float3(0.0f));
         }
     }
-    float sky_i = clamp(frame.sun_color.w, 0.35f, 4.0f);
-    float sky_diff_scale = mix(0.32f, 0.50f, clamp((sky_i - 1.0f) / 3.0f, 0.0f, 1.0f));
-    float sky_spec_scale = mix(0.22f, 0.34f, clamp((sky_i - 1.0f) / 3.0f, 0.0f, 1.0f));
+    float sky_i = max(frame.sun_color.w, 0.0f);
+    float sky_norm = sky_i * (1.0f / 1.8f);
+    float sky_diff_scale = 0.368f * sky_norm;
+    float sky_spec_scale = 0.252f * sky_norm;
     float3 R_env = reflect(-V, N);
     float3 sky_irrad = sky_ibl_cubemap.sample(ibl_cube_samp, N, level(4.0f)).rgb;
     float3 spec_env = sky_ibl_cubemap.sample(ibl_cube_samp, R_env, level(rough * 4.0f)).rgb;
@@ -3176,9 +3177,10 @@ void main() {
         }
     }
 
-    float sky_i = clamp(u_frame.sun_color.w, 0.35, 4.0);
-    float sky_diff_scale = mix(0.32, 0.50, clamp((sky_i - 1.0) / 3.0, 0.0, 1.0));
-    float sky_spec_scale = mix(0.22, 0.34, clamp((sky_i - 1.0) / 3.0, 0.0, 1.0));
+    float sky_i = max(u_frame.sun_color.w, 0.0);
+    float sky_norm = sky_i * (1.0 / 1.8);
+    float sky_diff_scale = 0.368 * sky_norm;
+    float sky_spec_scale = 0.252 * sky_norm;
     vec3 sky_zen = VkMatEvalSky(vec3(0.0, 0.0, 0.85));
     vec3 sky_hor = VkMatEvalSky(normalize(vec3(L.xy, 0.14)));
     vec3 sky_gnd = VkMatEvalSky(vec3(0.0, 0.0, -0.5));
@@ -3439,9 +3441,10 @@ static CustomPbrMRTOut EvaluateCustomMaterialHDR(PbrVSOut input, bool is_front) 
         }
     }
 
-    float sky_i = clamp(g_frame.sun_color.w, 0.35, 4.0);
-    float sky_diff_scale = lerp(0.32, 0.50, saturate((sky_i - 1.0) / 3.0));
-    float sky_spec_scale = lerp(0.22, 0.34, saturate((sky_i - 1.0) / 3.0));
+    float sky_i = max(g_frame.sun_color.w, 0.0);
+    float sky_norm = sky_i * (1.0 / 1.8);
+    float sky_diff_scale = 0.368 * sky_norm;
+    float sky_spec_scale = 0.252 * sky_norm;
     float3 sky_zen = HlslMatEvalSky(float3(0.0, 0.0, 0.85));
     float3 sky_hor = HlslMatEvalSky(normalize(float3(L.xy, 0.14)));
     float3 sky_gnd = HlslMatEvalSky(float3(0.0, 0.0, -0.5));

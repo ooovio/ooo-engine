@@ -310,7 +310,7 @@ __device__ __forceinline__ float3_d eval_sky(float3_d dir, const GpuFrameConstan
     float3_d col = make_f3(sky_h.x + (sky_z.x - sky_h.x) * h,
                            sky_h.y + (sky_z.y - sky_h.y) * h,
                            sky_h.z + (sky_z.z - sky_h.z) * h);
-    float sky_int = fmaxf(fc.sun_color[3], 0.25f);
+    float sky_int = fmaxf(fc.sun_color[3], 0.0f);
     col = mul3(col, sky_int * (0.45f + 0.55f * up));
 
     float3_d sdir = normalize3(make_f3(fc.sun_dir[0], fc.sun_dir[1], fc.sun_dir[2]));
@@ -781,7 +781,7 @@ __global__ void cuda_pbr_shade_kernel(const GpuFrameConstants* __restrict__ fram
 
             // Hemisphere Sky IBL + L1 SH GI bounce
             float hemi = clampf(N.z * 0.5f + 0.5f, 0.0f, 1.0f);
-            float sky_int = fmaxf(fc.sun_color[3], 0.2f);
+            float sky_int = fmaxf(fc.sun_color[3], 0.0f);
             float3_d ground_amb = make_f3(fc.sky_color[0] * 0.22f, fc.sky_color[1] * 0.20f, fc.sky_color[2] * 0.18f);
             float3_d sky_amb = make_f3(fc.sky_color[0] * 0.72f, fc.sky_color[1] * 0.78f, fc.sky_color[2] * 0.90f);
             float3_d sh_gi = make_f3(

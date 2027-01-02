@@ -920,8 +920,8 @@ void CpuReferenceTraceSdfGIProbes(const FVioGlobalSDF& sdf,
     out_probes.assign(total, FVioSHIrradiance{});
 
     const FVector sun_dir = FVector(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]).GetSafeNormal();
-    const float sun_scale = std::clamp(frame.sun_dir[3] * 0.28f, 0.25f, 2.2f);
-    const float sky_scale = std::clamp(frame.sun_color[3] * 0.35f, 0.20f, 1.8f);
+    const float sun_scale = std::clamp(frame.sun_dir[3] * 0.28f, 0.0f, 2.2f);
+    const float sky_scale = std::max(frame.sun_color[3], 0.0f) * 0.35f;
     const float sun_rad[3] = {frame.sun_color[0] * sun_scale, frame.sun_color[1] * sun_scale, frame.sun_color[2] * sun_scale};
     const float sky_rad[3] = {frame.sky_color[0] * sky_scale, frame.sky_color[1] * sky_scale, frame.sky_color[2] * sky_scale};
     const uint32_t pl_cnt = std::min<uint32_t>(static_cast<uint32_t>(frame.post_params[3]), 16u);
@@ -1171,8 +1171,8 @@ bool CudaTraceSdfGIProbes(const FVioGlobalSDF& sdf,
         float bmax[3] = {(float)bounds_max.X, (float)bounds_max.Y, (float)bounds_max.Z};
         const FVector sdn = FVector(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]).GetSafeNormal();
         const float sun_dir_n[3] = {static_cast<float>(sdn.X), static_cast<float>(sdn.Y), static_cast<float>(sdn.Z)};
-        const float sun_scale = std::clamp(frame.sun_dir[3] * 0.28f, 0.25f, 2.2f);
-        const float sky_scale = std::clamp(frame.sun_color[3] * 0.35f, 0.20f, 1.8f);
+        const float sun_scale = std::clamp(frame.sun_dir[3] * 0.28f, 0.0f, 2.2f);
+        const float sky_scale = std::max(frame.sun_color[3], 0.0f) * 0.35f;
         const float sun_rad[3] = {frame.sun_color[0] * sun_scale, frame.sun_color[1] * sun_scale, frame.sun_color[2] * sun_scale};
         const float sky_rad[3] = {frame.sky_color[0] * sky_scale, frame.sky_color[1] * sky_scale, frame.sky_color[2] * sky_scale};
         int rc = ooo_cuda_sdf_gi_probe_trace_ex(d_sdf, sdf.ResX(), sdf.ResY(), sdf.ResZ(),
@@ -2850,8 +2850,8 @@ bool FVioCudaSimGraphChain::ExecuteFrame(const FVioCudaSimChainDesc& desc) {
                             static_cast<float>(sdn.Y),
                             static_cast<float>(sdn.Z)
                         };
-                        const float sun_scale = std::clamp(desc.gi_frame->sun_dir[3] * 0.28f, 0.25f, 2.2f);
-                        const float sky_scale = std::clamp(desc.gi_frame->sun_color[3] * 0.35f, 0.20f, 1.8f);
+                        const float sun_scale = std::clamp(desc.gi_frame->sun_dir[3] * 0.28f, 0.0f, 2.2f);
+                        const float sky_scale = std::max(desc.gi_frame->sun_color[3], 0.0f) * 0.35f;
                         const float sun_rad[3] = {
                             desc.gi_frame->sun_color[0] * sun_scale,
                             desc.gi_frame->sun_color[1] * sun_scale,

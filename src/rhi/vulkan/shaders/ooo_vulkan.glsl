@@ -155,6 +155,14 @@ float G_Smith_Vk(float ndv, float ndl, float rough) {
     return gv * gl;
 }
 
+vec2 VkEnvBRDFApprox(float ndv, float rough) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4( 1.0,  0.0425,  1.04, -0.04);
+    vec4 r = rough * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+    return max(vec2(-1.04, 1.04) * a004 + r.zw, vec2(0.0));
+}
+
 // ============================================================================
 // Stage 1: Compute Skinning & Morph Target Blending (skin_morph_cs)
 // ============================================================================
@@ -1348,13 +1356,16 @@ void main() {
         vec3 L_g = normalize(u_frame.sun_dir.xyz);
         float sun_el_g = clamp(L_g.z, 0.0, 1.0);
         vec3 s_trans_g = u_frame.sun_color.rgb * exp(-vec3(0.022, 0.135, 0.430) / max(sun_el_g, 0.22));
-        float g_sky_i = clamp(u_frame.sun_color.w, 0.35, 4.0);
-        float g_sky_spec_s = mix(0.14, 0.24, clamp((g_sky_i - 1.0) / 3.0, 0.0, 1.0));
-        vec3 glass_refl = min(VkEvalSkyRadiance(R_g), vec3(1.6)) * (g_sky_spec_s * 0.82);
+        float g_sky_i = max(u_frame.sun_color.w, 0.0);
+        float g_sky_norm = g_sky_i * (1.0 / 1.8);
+        float g_sky_spec_s = 0.16666667 * g_sky_norm;
+        vec3 g_env_ground = (s_trans_g * (0.68 * sun_el_g) + u_frame.sky_color.rgb * 0.10) * vec3(1.18, 0.99, 0.62);
+        vec3 g_sky_raw = min(VkEvalSkyRadiance(R_g), vec3(1.6));
+        vec3 glass_refl = mix(g_env_ground * 0.60, g_sky_raw, smoothstep(-0.15, 0.25, R_g.z)) * (g_sky_spec_s * 0.82);
         vec3 H_g = normalize(V + L_g);
         float g_ndl = max(dot(N, L_g), 0.0);
         float g_ndh = max(dot(N, H_g), 0.0);
-        vec3 glass_spec = min(s_trans_g * (u_frame.sun_dir.w * 2.35) * D_GGX_Vk(g_ndh, g_rough) * G_Smith_Vk(ndv_g, g_ndl, g_rough) * fresnel / max(4.0 * ndv_g * g_ndl, 0.001) * g_ndl, vec3(8.0));
+        vec3 glass_spec = min(s_trans_g * (max(u_frame.sun_dir.w, 0.0) * 2.35) * D_GGX_Vk(g_ndh, g_rough) * G_Smith_Vk(ndv_g, g_ndl, g_rough) * fresnel / max(4.0 * ndv_g * g_ndl, 0.001) * g_ndl, vec3(8.0));
         float eff_alpha = clamp(alpha + fresnel * (1.0 - alpha), 0.0, 1.0);
         vec3 glass_out = (glass_refl * fresnel + glass_spec + albedo * alpha * 0.14) / max(eff_alpha, 0.01);
         o_color = vec4(glass_out, eff_alpha);
@@ -1388,6 +1399,7 @@ void main() {
     } else if (u_push.g_draw.material_flags.y > 0.5) {
         base_rough = clamp(texture(u_mra_tex, v_uv).g, 0.16, 0.98);
     }
+    albedo *= mix(1.0, ao, 0.55);
     float rough = clamp(mix(base_rough, 0.14, is_water ? 0.92 : wet), 0.03, 0.98);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
@@ -1400,8 +1412,9 @@ void main() {
 
     vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
     vec3 spec = (D_GGX_Vk(ndh, rough) * G_Smith_Vk(ndv, ndl, rough) * F) / max(4.0 * ndv * ndl, 0.001);
-    float brdf_x = clamp(1.0 - rough * 0.55 - (1.0 - ndv) * 0.35, 0.15, 0.96);
-    float brdf_y = clamp(pow(1.0 - ndv, 4.0) * (1.0 - rough * 0.65), 0.0, 0.85);
+    vec2 env_brdf_ab = VkEnvBRDFApprox(ndv, rough);
+    float brdf_x = env_brdf_ab.x;
+    float brdf_y = env_brdf_ab.y;
     // Kulla-Conty Multi-Scattering GGX energy compensation (exact Metal 3 parity)
     float Ess = clamp(brdf_x + brdf_y, 0.05, 1.0);
     float Ems = max(1.0 - Ess, 0.0);
@@ -1412,9 +1425,9 @@ void main() {
     bool is_foliage_mat = (u_push.g_draw.material_flags.z > 2.5 && u_push.g_draw.material_flags.z < 3.5);
     float shadow = (ndl > 0.0001 || is_foliage_mat || is_hair) ? VkSampleCsmShadowPCF(v_world_pos, N, dist_cm, ndl) : 1.0;
     float sun_elev = clamp(L.z, 0.0, 1.0);
-    vec3 rayleigh_sun = exp(-vec3(0.022, 0.115, 0.340) / max(sun_elev, 0.22));
+    vec3 rayleigh_sun = exp(-vec3(0.022, 0.135, 0.430) / max(sun_elev, 0.22));
     vec3 sun_trans = u_frame.sun_color.rgb * rayleigh_sun;
-    vec3 sun_rad = sun_trans * (max(u_frame.sun_dir.w, 0.1) * 1.24);
+    vec3 sun_rad = sun_trans * (max(u_frame.sun_dir.w, 0.0) * 1.44);
     vec3 color;
     if (is_hair) {
         // Marschner + Dual-Scattering Physical Hair/Fur BSDF (keratin IOR=1.55, F0=0.046, R/TT/TRT cuticle lobes)
@@ -1584,35 +1597,34 @@ void main() {
         }
     }
 
-    // Photometric Sky IBL hemisphere + calibrated warm bounce shadow fill (matched to DX12)
-    float sky_i = clamp(u_frame.sun_color.w, 0.35, 4.0);
-    float sky_diff_scale = mix(0.28, 0.38, clamp((sky_i - 1.0) / 3.0, 0.0, 1.0));
-    float sky_spec_scale = mix(0.55, 0.75, clamp((sky_i - 1.0) / 3.0, 0.0, 1.0));
-    float sun_bounce_i = clamp(u_frame.sun_dir.w * 0.15, 0.22, 2.5);
+    // Photometric Sky IBL hemisphere + calibrated warm non-RT bounce shadow fill (linear sky_norm)
+    float sky_i = max(u_frame.sun_color.w, 0.0);
+    float sky_norm = sky_i * (1.0 / 1.8);
+    float sky_diff_scale = 0.312 * sky_norm;
+    float sky_spec_scale = 0.24 * sky_norm;
+    float sun_bounce_i = (u_frame.sun_dir.w > 1e-4) ? clamp(u_frame.sun_dir.w * 0.16, 0.25, 2.8) : 0.0;
     float hemi = N.z * 0.5 + 0.5;
-    vec3 sky_atmo_tint = mix(vec3(0.95, 0.97, 1.02), vec3(0.86, 0.94, 1.06), sun_elev);
-    vec3 sky_zenith = mix(u_frame.sky_color.rgb * sky_atmo_tint, sun_trans, mix(0.46, 0.30, sun_elev)) * mix(0.38, 0.85, sun_elev);
-    vec3 env_ground = (sun_trans * (0.66 * sun_elev) + u_frame.sky_color.rgb * 0.10) * vec3(1.14, 0.99, 0.68);
-    vec3 ground_bounce = (sun_trans * (0.66 * sun_elev * sun_bounce_i) + u_frame.sky_color.rgb * 0.08) * vec3(1.16, 0.99, 0.64);
+    vec3 sky_zenith = mix(u_frame.sky_color.rgb, sun_trans, mix(0.56, 0.42, sun_elev)) * mix(0.38, 0.85, sun_elev);
+    vec3 env_ground = (sun_trans * (0.68 * sun_elev) + u_frame.sky_color.rgb * 0.10) * vec3(1.18, 0.99, 0.62);
+    vec3 ground_bounce = (sun_trans * (0.68 * sun_elev * sun_bounce_i) + u_frame.sky_color.rgb * 0.08) * vec3(1.22, 0.99, 0.54);
     vec3 sky_irrad = mix(ground_bounce, sky_zenith, hemi);
     float bounce_w = clamp(dot(N, normalize(vec3(-L.x, -L.y, 0.30))), 0.0, 1.0) * sun_elev;
-    sky_irrad += sun_trans * vec3(1.10, 1.00, 0.74) * (bounce_w * 0.26 * sun_bounce_i);
+    sky_irrad += sun_trans * vec3(1.12, 1.00, 0.68) * (bounce_w * 0.28 * sun_bounce_i);
     vec3 R_env = reflect(-V, N);
-    vec3 r_raw = min(VkEvalSkyRadiance(R_env), vec3(1.25));
-    vec3 env_ground_neutral = mix(env_ground * 0.48, sky_irrad * 0.62, 0.55);
-    vec3 spec_env = mix(env_ground_neutral, r_raw, smoothstep(-0.20, 0.25, R_env.z));
-    spec_env = mix(spec_env, sky_irrad * 0.58, rough * rough * 0.45);
+    vec3 r_raw = min(VkEvalSkyRadiance(R_env), vec3(2.2));
+    vec3 spec_env = mix(env_ground * 0.60, r_raw, smoothstep(-0.15, 0.25, R_env.z));
+    spec_env = mix(spec_env, env_ground * 0.48, rough * rough * 0.72);
     vec3 F_ibl = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
     vec3 kD_ibl = (1.0 - F_ibl) * (1.0 - metallic);
-    float graze_occ = mix(0.18, 1.0, ndv);
-    vec3 F90_ibl = mix(vec3(clamp(50.0 * F0.g, 0.0, 1.0) * graze_occ), F0, metallic);
+    vec3 F90_ibl = mix(vec3(clamp(50.0 * F0.g, 0.0, 1.0)), F0, metallic);
     vec3 env_brdf = F0 * brdf_x + F90_ibl * brdf_y;
+    float rough_spec_occ = mix(1.0, 0.22, rough * rough);
     vec3 mb_a =  2.0404 * albedo - 0.3324;
     vec3 mb_b = -4.7951 * albedo + 0.6417;
     vec3 mb_c =  2.7552 * albedo + 0.6903;
     vec3 mb_ao = clamp(((ao * mb_a + mb_b) * ao + mb_c) * ao, vec3(0.0), vec3(1.0));
     vec3 amb_col = kD_ibl * albedo * sky_irrad * mb_ao * sky_diff_scale
-                 + spec_env * env_brdf * (sky_spec_scale * mix(1.0, ao, 0.75));
+                 + spec_env * env_brdf * (rough_spec_occ * sky_spec_scale * mix(1.0, ao, 0.75));
     if (u_frame.pp_fade_sss.z > 0.001) {
         vec3 sh_irrad = max(u_frame.gi_sh[0].rgb + u_frame.gi_sh[1].rgb * N.x + u_frame.gi_sh[2].rgb * N.y + u_frame.gi_sh[3].rgb * N.z, vec3(0.0));
         amb_col += kD_ibl * albedo * sh_irrad * mb_ao * (u_frame.pp_fade_sss.z * 0.60);
@@ -1621,7 +1633,7 @@ void main() {
     color = direct_col + amb_col;
     if (is_water) {
         float fresnel_w = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-        vec3 sky_refl_w = min(VkEvalSkyRadiance(R_env), vec3(2.6));
+        vec3 sky_refl_w = min(VkEvalSkyRadiance(R_env), vec3(2.6)) * sky_norm;
         float crest_sss = pow(clamp(dot(V, -L + N * 0.45), 0.0, 1.0), 4.0) * clamp(u_frame.sun_dir.w * 0.18, 0.0, 1.5);
         vec3 sss_col = vec3(0.05, 0.42, 0.38) * u_frame.sun_color.rgb * crest_sss;
         color = mix(color + sss_col, sky_refl_w * 0.92, clamp(fresnel_w * 0.85, 0.02, 0.92));
@@ -1629,9 +1641,9 @@ void main() {
 
     uint fog_flags = uint(u_frame.jitter_params.w);
     if ((fog_flags & 128u) != 0u) {
-        // Match DX12 volumetric_fog_inject_cs + viogi_composite_ps (0.62 composite, subtle warm-balanced aerial scatter)
+        // Calibrated warm volumetric fog aerial perspective (zero sky leak at sky_i == 0)
         float dist_m = clamp(dist_cm * 0.01, 0.0, 200.0);
-        float base_dens = (u_frame.fog_params.x > 1e-5) ? (u_frame.fog_params.x * 5.0) : 0.0009;
+        float base_dens = (u_frame.fog_params.x > 1e-5) ? (u_frame.fog_params.x * 16.0) : 0.0026;
         float start_m = max(u_frame.fog_params.w * 0.01, 0.0);
         float near_fade = smoothstep(max(start_m, 1.5), max(start_m + 4.5, 6.0), dist_m);
         float sigma_t = base_dens * exp(-max(v_world_pos.z, 0.0) * max(u_frame.fog_params.y, 0.0005)) * near_fade;
@@ -1640,7 +1652,8 @@ void main() {
         float g_fog = 0.65;
         float phase = (1.0 - g_fog * g_fog) / max(4.0 * 3.14159265 * pow(max(1.0 + g_fog * g_fog - 2.0 * g_fog * cos_t, 1e-3), 1.5), 1e-4);
         vec3 base_fog = (dot(u_frame.fog_color.rgb, u_frame.fog_color.rgb) > 1e-4) ? u_frame.fog_color.rgb : u_frame.sky_color.rgb;
-        vec3 in_scatter = (sun_trans * clamp(phase, 0.0, 2.5) * 0.42 + base_fog * 0.22) * (1.0 - trans);
+        float fog_sun_w = (u_frame.sun_dir.w > 1e-4) ? 1.0 : 0.0;
+        vec3 in_scatter = (sun_trans * (clamp(phase, 0.0, 2.5) * 0.52 * fog_sun_w) + base_fog * (0.40 * clamp(sky_norm, 0.0, 1.0))) * (1.0 - trans);
         color = color * mix(1.0, trans, 0.62) + in_scatter * 0.62;
     } else if ((fog_flags & 16u) != 0u) {
         float dist_m = dist_cm * 0.01;
@@ -1649,8 +1662,9 @@ void main() {
         float fog = 1.0 - exp(-dist_m * (fog_k + fog_k * 0.5 * height_falloff));
         float mie_phase = pow(max(dot(-V, L), 0.0), 8.0);
         vec3 base_fog = (dot(u_frame.fog_color.rgb, u_frame.fog_color.rgb) > 1e-4)
-            ? u_frame.fog_color.rgb : (u_frame.sky_color.rgb * 0.85);
-        vec3 fog_col = mix(base_fog, u_frame.sun_color.rgb * 0.95, mie_phase * 0.30);
+            ? u_frame.fog_color.rgb : (u_frame.sky_color.rgb * 0.85 * clamp(sky_norm, 0.0, 1.0));
+        float fog_sun_w = (u_frame.sun_dir.w > 1e-4) ? 1.0 : 0.0;
+        vec3 fog_col = mix(base_fog, u_frame.sun_color.rgb * (0.95 * fog_sun_w), mie_phase * 0.30);
         color = mix(color, fog_col, clamp(fog, 0.0, 0.26));
     }
     if (u_push.g_draw.material_flags.z > 3.5 && u_rvt.dims_enabled.w != 0u) {
@@ -1682,11 +1696,24 @@ void main() {
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec2 v_ndc;
 layout(location = 0) out vec4 o_color;
+layout(location = 1) out vec4 o_taa_hdr;
 
 layout(set = 0, binding = 2) uniform sampler2D u_hdr_tex;
 layout(set = 0, binding = 3) uniform sampler2D u_taa_hist_tex;
 layout(set = 0, binding = 4) uniform sampler2D u_scene_depth_tex;
 layout(std430, set = 0, binding = 11) readonly buffer LiveAutoExposureState { vec4 ae_state[]; } b_ae_state;
+
+vec3 VkPostKarisCompress(vec3 c) {
+    c = max(c, vec3(0.0));
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return c / (1.0 + luma);
+}
+
+vec3 VkPostKarisDecompress(vec3 k) {
+    k = max(k, vec3(0.0));
+    float luma = dot(k, vec3(0.2126, 0.7152, 0.0722));
+    return k / max(1.0 - luma, 1e-3);
+}
 
 vec3 VkPostSampleCatmullRom(sampler2D tex, vec2 uv, vec2 tex_size) {
     vec2 inv_size = 1.0 / max(tex_size, vec2(1.0));
@@ -1760,19 +1787,19 @@ vec3 VkPostGradeToSdr(vec3 lit_rgb, vec2 ndc) {
 void main() {
     vec2 tex_sz = max(vec2(textureSize(u_hdr_tex, 0)), vec2(1.0));
     vec2 inv_sz = 1.0 / tex_sz;
-    vec3 hdr = texture(u_hdr_tex, v_uv).rgb;
+    vec3 hdr = max(texture(u_hdr_tex, v_uv).rgb, vec3(0.0));
     uint flags = uint(u_frame.jitter_params.w);
-    float auto_exp = ((flags & 32u) != 0u) ? clamp(b_ae_state.ae_state[0].x, 0.40, 4.35) : 1.0;
-    float exp_mul = exp2(clamp(u_frame.sky_color.w, -2.0, 2.5) * 0.65) * auto_exp * 1.06;
+    float auto_exp = ((flags & 32u) != 0u) ? clamp(b_ae_state.ae_state[0].x, 0.45, 3.20) : 1.0;
+    float exp_mul = exp2(clamp(u_frame.sky_color.w, -2.0, 2.5) * 0.65) * auto_exp;
 
-    // 9-tap soft-threshold HDR bloom on exposed radiance (shared across center & TAA neighbors so CAS/AABB match)
+    // 9-tap soft-threshold HDR bloom on exposed radiance
     vec3 bloom_add = vec3(0.0);
     float bloom_str = clamp(u_frame.post_params.y, 0.0, 1.5);
     if (((flags & 4u) != 0u) && bloom_str > 0.001) {
         vec3 bsum = vec3(0.0);
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
-                vec3 s = texture(u_hdr_tex, clamp(v_uv + vec2(dx, dy) * inv_sz * 2.5, 0.0, 1.0)).rgb * exp_mul;
+                vec3 s = max(texture(u_hdr_tex, clamp(v_uv + vec2(dx, dy) * inv_sz * 2.5, 0.0, 1.0)).rgb, vec3(0.0)) * exp_mul;
                 float lum = dot(s, vec3(0.2126, 0.7152, 0.0722));
                 bsum += s * max(lum - 1.00, 0.0) / max(lum, 1e-4);
             }
@@ -1780,47 +1807,51 @@ void main() {
         bloom_add = (bsum / 9.0) * bloom_str * 0.28;
     }
 
-    vec3 sdr = VkPostGradeToSdr(hdr * exp_mul + bloom_add, v_ndc);
-
-    // Depth-reprojected 5-tap Catmull-Rom + YCoCg variance-clipped TAA + zero-halo CAS detail restore
-    if (((flags & 8u) != 0u) && u_frame.jitter_params.z > 0.01) {
+    // Depth-reprojected 5-tap Catmull-Rom + YCoCg variance-clipped TAA in Karis linear HDR space (1x ACES per pixel!)
+    vec3 resolved_hdr = hdr;
+    ivec2 hist_sz_i = textureSize(u_taa_hist_tex, 0);
+    if (((flags & 8u) != 0u) && ((flags & 262144u) == 0u) && u_frame.jitter_params.z > 0.01 && hist_sz_i.x > 1) {
         float d = texture(u_scene_depth_tex, v_uv).r;
         vec2 prev_uv = v_uv;
         if (d < 0.9998) {
-            vec4 wp = u_frame.inv_view_proj * vec4(v_ndc, d, 1.0);
+            vec2 ndc_pbr = vec2(v_uv.x * 2.0 - 1.0, 1.0 - v_uv.y * 2.0);
+            vec4 wp = u_frame.inv_view_proj * vec4(ndc_pbr, d, 1.0);
             vec4 pclip = u_frame.prev_view_proj * vec4(wp.xyz / max(abs(wp.w), 1e-5), 1.0);
-            prev_uv = (pclip.xy / max(abs(pclip.w), 1e-5)) * 0.5 + 0.5;
+            vec2 pndc = pclip.xy / max(abs(pclip.w), 1e-5);
+            prev_uv = vec2(pndc.x * 0.5 + 0.5, 0.5 - pndc.y * 0.5);
         }
         if (prev_uv.x >= 0.001 && prev_uv.x <= 0.999 && prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
-            vec3 cmin = sdr;
-            vec3 cmax = sdr;
+            vec3 cur_k = VkPostKarisCompress(hdr);
+            vec3 cmin = cur_k;
+            vec3 cmax = cur_k;
             vec3 cross_sum = vec3(0.0);
             vec3 m1 = vec3(0.0);
             vec3 m2 = vec3(0.0);
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
-                    vec3 n_sdr = (dx == 0 && dy == 0)
-                        ? sdr
-                        : VkPostGradeToSdr(texture(u_hdr_tex, clamp(v_uv + vec2(dx, dy) * inv_sz, 0.0, 1.0)).rgb * exp_mul + bloom_add, v_ndc);
-                    cmin = min(cmin, n_sdr);
-                    cmax = max(cmax, n_sdr);
-                    if ((abs(dx) + abs(dy)) == 1) cross_sum += n_sdr;
-                    vec3 sy = VkPostRgbToYCoCg(n_sdr);
+                    vec3 n_k = (dx == 0 && dy == 0)
+                        ? cur_k
+                        : VkPostKarisCompress(texture(u_hdr_tex, clamp(v_uv + vec2(dx, dy) * inv_sz, 0.0, 1.0)).rgb);
+                    cmin = min(cmin, n_k);
+                    cmax = max(cmax, n_k);
+                    if ((abs(dx) + abs(dy)) == 1) cross_sum += n_k;
+                    vec3 sy = VkPostRgbToYCoCg(n_k);
                     m1 += sy;
                     m2 += sy * sy;
                 }
             }
             vec3 mu = m1 * (1.0 / 9.0);
             vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)));
-            vec3 hist_rgb = VkPostSampleCatmullRom(u_taa_hist_tex, prev_uv, max(vec2(textureSize(u_taa_hist_tex, 0)), vec2(1.0)));
-            vec3 hist = VkPostYCoCgToRgb(VkPostClipToYCoCgAABB(mu - sigma * 1.05, mu + sigma * 1.05, mu, VkPostRgbToYCoCg(hist_rgb)));
-            vec3 cur_sharp = clamp(sdr + (sdr - cross_sum * 0.25) * 0.14, cmin, cmax);
+            vec3 hist_hdr = VkPostSampleCatmullRom(u_taa_hist_tex, prev_uv, max(vec2(hist_sz_i), vec2(1.0)));
+            vec3 hist_k = VkPostYCoCgToRgb(VkPostClipToYCoCgAABB(mu - sigma * 1.05, mu + sigma * 1.05, mu, VkPostRgbToYCoCg(VkPostKarisCompress(hist_hdr))));
+            vec3 cur_sharp_k = clamp(cur_k + (cur_k - cross_sum * 0.25) * 0.14, cmin, cmax);
             float eff_blend = min(u_frame.jitter_params.z, 0.65) * clamp(1.0 - length(v_uv - prev_uv) * 18.0, 0.12, 1.0);
-            sdr = mix(cur_sharp, hist, eff_blend);
+            resolved_hdr = VkPostKarisDecompress(mix(cur_sharp_k, hist_k, eff_blend));
         }
     }
 
-    o_color = vec4(sdr, 1.0);
+    o_taa_hdr = vec4(resolved_hdr, 1.0);
+    o_color = vec4(VkPostGradeToSdr(resolved_hdr * exp_mul + bloom_add, v_ndc), 1.0);
 }
 #endif
 
@@ -1898,9 +1929,11 @@ void main() {
                 accum += c;
             }
             float avg_luma = exp2((w_sum > 0.0) ? (l_sum / w_sum) : -1.5);
-            // Stevens psychophysical partial eye adaptation (0.72 exponent, synced across Metal 3 / DX12 / Vulkan 1.3)
-            float target_exp = clamp(pow((u_aea.params.y * 1.18) / max(avg_luma, 0.026), 0.72), u_aea.params.z, u_aea.params.w);
-            float adapted = (u_aea.params.x > 0.5) ? target_exp : mix(prev_exp, target_exp, 0.35);
+            // Stevens psychophysical partial eye adaptation (0.72 exponent, dt-invariant alpha synced across Metal 3 / DX12 / Vulkan 1.3)
+            float target_exp = clamp(pow(u_aea.params.y / max(avg_luma, 0.031), 0.72), u_aea.params.z, u_aea.params.w);
+            bool snap = (b_ae_state.state[0].w < 0.5) || (u_aea.params.x >= 0.999);
+            float alpha = snap ? 1.0 : clamp(u_aea.params.x, 0.0, 1.0);
+            float adapted = mix(prev_exp, target_exp, alpha);
             b_ae_state.state[0] = vec4(adapted, avg_luma, target_exp, float(total));
         }
     }
@@ -2074,9 +2107,9 @@ void main() {
             }
         }
     }
-    float near_ao = do_ao ? clamp(1.0 - (occ_near / 8.0) * 0.44, 0.68, 1.0) : 1.0;
-    float sky_occ = do_ao ? clamp(1.0 - (occ_far / 8.0) * 0.44, 0.68, 1.0) : 1.0;
-    float ao_comb = near_ao * sky_occ;
+    float near_ao = do_ao ? clamp(1.0 - (occ_near / 8.0) * 0.54, 0.46, 1.0) : 1.0;
+    float sky_occ = do_ao ? clamp(1.0 - (occ_far / 8.0) * 0.62, 0.38, 1.0) : 1.0;
+    float ao_comb = max(near_ao * sky_occ, 0.24);
     direct_part *= mix(0.92, 1.0, sky_occ);
 
     // 8-Step Screen-Space Contact Micro-Shadows (skip pixels already in shadow!)
@@ -2948,12 +2981,25 @@ void main() {
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec2 v_ndc;
 layout(location = 0) out vec4 o_color;
+layout(location = 1) out vec4 o_taa_hdr;
 layout(set = 0, binding = 2) uniform sampler2D u_hdr_low_tex;
 layout(set = 0, binding = 3) uniform sampler2D u_taa_hist_full_tex;
 layout(set = 0, binding = 4) uniform sampler2D u_vel_low_tex;
 layout(push_constant) uniform LiveTaauPush {
     vec4 scale_sharp; // x=render_scale, y=rcas_sharpness, z=history_weight, w=has_history
 } u_taau;
+
+vec3 VkTaauKarisCompress(vec3 c) {
+    c = max(c, vec3(0.0));
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return c / (1.0 + luma);
+}
+
+vec3 VkTaauKarisDecompress(vec3 k) {
+    k = max(k, vec3(0.0));
+    float luma = dot(k, vec3(0.2126, 0.7152, 0.0722));
+    return k / max(1.0 - luma, 1e-3);
+}
 
 vec3 VkTaauRgbToYCoCg(vec3 c) {
     float y  = 0.25 * c.r + 0.50 * c.g + 0.25 * c.b;
@@ -3020,28 +3066,20 @@ void main() {
     vec2 inv_sz = 1.0 / tex_sz;
 
     // 5-tap edge-aware Catmull-Rom-style sharpening spatial upsample from rendered sub-rect
-    vec3 c0 = texture(u_hdr_low_tex, low_uv).rgb;
-    vec3 n1 = texture(u_hdr_low_tex, clamp(low_uv + vec2(inv_sz.x, 0.0), vec2(0.0), vec2(rscale))).rgb;
-    vec3 n2 = texture(u_hdr_low_tex, clamp(low_uv - vec2(inv_sz.x, 0.0), vec2(0.0), vec2(rscale))).rgb;
-    vec3 n3 = texture(u_hdr_low_tex, clamp(low_uv + vec2(0.0, inv_sz.y), vec2(0.0), vec2(rscale))).rgb;
-    vec3 n4 = texture(u_hdr_low_tex, clamp(low_uv - vec2(0.0, inv_sz.y), vec2(0.0), vec2(rscale))).rgb;
+    vec3 c0 = max(texture(u_hdr_low_tex, low_uv).rgb, vec3(0.0));
+    vec3 n1 = max(texture(u_hdr_low_tex, clamp(low_uv + vec2(inv_sz.x, 0.0), vec2(0.0), vec2(rscale))).rgb, vec3(0.0));
+    vec3 n2 = max(texture(u_hdr_low_tex, clamp(low_uv - vec2(inv_sz.x, 0.0), vec2(0.0), vec2(rscale))).rgb, vec3(0.0));
+    vec3 n3 = max(texture(u_hdr_low_tex, clamp(low_uv + vec2(0.0, inv_sz.y), vec2(0.0), vec2(rscale))).rgb, vec3(0.0));
+    vec3 n4 = max(texture(u_hdr_low_tex, clamp(low_uv - vec2(0.0, inv_sz.y), vec2(0.0), vec2(rscale))).rgb, vec3(0.0));
 
     float sharp = clamp(u_taau.scale_sharp.y, 0.0, 0.45);
     vec3 blur = 0.25 * (n1 + n2 + n3 + n4);
     vec3 cur_hdr = max(c0 + (c0 - blur) * sharp, vec3(0.0));
 
-    // Optional Bloom
-    float bloom_str = clamp(u_frame.post_params.y, 0.0, 1.5);
-    if (bloom_str > 1e-3 && (uint(u_frame.jitter_params.w) & 4u) != 0u) {
-        float lum = dot(blur, vec3(0.2126, 0.7152, 0.0722));
-        cur_hdr += blur * (max(lum - 1.15, 0.0) / max(lum, 1e-4)) * (bloom_str * 0.30);
-    }
-
-    vec3 cur_sdr = VkTaauTonemap(cur_hdr, v_ndc);
-    vec3 resolved = cur_sdr;
-
-    // Velocity-reprojected temporal accumulation with YCoCg 3x3 variance clamp
-    if (u_taau.scale_sharp.w > 0.5) {
+    // Velocity-reprojected temporal accumulation in Karis linear HDR space (1x tonemap per pixel!)
+    vec3 resolved_hdr = cur_hdr;
+    ivec2 hist_sz_i = textureSize(u_taa_hist_full_tex, 0);
+    if (u_taau.scale_sharp.w > 0.5 && hist_sz_i.x > 1) {
         vec2 mv = texture(u_vel_low_tex, low_uv).rg;
         vec2 prev_uv = v_uv + mv;
         if (prev_uv.x >= 0.001 && prev_uv.x <= 0.999 && prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
@@ -3049,21 +3087,30 @@ void main() {
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     vec2 suv = clamp(low_uv + vec2(dx, dy) * inv_sz, vec2(0.0), vec2(rscale));
-                    vec3 s = VkTaauRgbToYCoCg(VkTaauTonemap(texture(u_hdr_low_tex, suv).rgb, v_ndc));
+                    vec3 s = VkTaauRgbToYCoCg(VkTaauKarisCompress(texture(u_hdr_low_tex, suv).rgb));
                     m1 += s;
                     m2 += s * s;
                 }
             }
             vec3 mu = m1 / 9.0;
             vec3 sig = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
-            vec3 hist_rgb = VkTaauSampleCatmullRom(u_taa_hist_full_tex, prev_uv, max(vec2(textureSize(u_taa_hist_full_tex, 0)), vec2(1.0)));
-            vec3 hist_ycc = VkTaauRgbToYCoCg(hist_rgb);
-            vec3 clamped = VkTaauYCoCgToRgb(VkTaauClipToYCoCgAABB(mu - sig * 1.05, mu + sig * 1.05, mu, hist_ycc));
+            vec3 hist_hdr = VkTaauSampleCatmullRom(u_taa_hist_full_tex, prev_uv, max(vec2(hist_sz_i), vec2(1.0)));
+            vec3 hist_ycc = VkTaauRgbToYCoCg(VkTaauKarisCompress(hist_hdr));
+            vec3 clamped_k = VkTaauYCoCgToRgb(VkTaauClipToYCoCgAABB(mu - sig * 1.05, mu + sig * 1.05, mu, hist_ycc));
             float w_hist = clamp(u_taau.scale_sharp.z, 0.0, 0.88) * clamp(1.0 - length(mv) * 14.0, 0.25, 1.0);
-            resolved = mix(cur_sdr, clamped, w_hist);
+            resolved_hdr = VkTaauKarisDecompress(mix(VkTaauKarisCompress(cur_hdr), clamped_k, w_hist));
         }
     }
-    o_color = vec4(resolved, 1.0);
+
+    o_taa_hdr = vec4(resolved_hdr, 1.0);
+    // Optional Bloom + single per-pixel tonemap
+    vec3 out_hdr = resolved_hdr;
+    float bloom_str = clamp(u_frame.post_params.y, 0.0, 1.5);
+    if (bloom_str > 1e-3 && (uint(u_frame.jitter_params.w) & 4u) != 0u) {
+        float lum = dot(blur, vec3(0.2126, 0.7152, 0.0722));
+        out_hdr += blur * (max(lum - 1.15, 0.0) / max(lum, 1e-4)) * (bloom_str * 0.30);
+    }
+    o_color = vec4(VkTaauTonemap(out_hdr, v_ndc), 1.0);
 }
 #endif
 
@@ -4038,7 +4085,9 @@ void main() {
     vec3 kD = (1.0 - F) * (1.0 - metallic);
     vec3 direct = (kD * albedo / 3.14159265 + spec) * u_vb.sun_col.rgb * u_vb.cam_pos_pad.w * ndl;
     float hemi = wn.z * 0.5 + 0.5;
-    vec3 amb = mix(vec3(0.14, 0.12, 0.10), u_vb.sky_col.rgb * u_vb.sun_dir_sky.w * 0.55, hemi) * albedo;
+    float vb_sky_i = max(u_vb.sun_dir_sky.w, 0.0);
+    float vb_sky_norm = vb_sky_i * (1.0 / 1.8);
+    vec3 amb = mix(vec3(0.14, 0.12, 0.10) * vb_sky_norm, u_vb.sky_col.rgb * (vb_sky_i * 0.55), hemi) * albedo;
     vec3 lit = direct + amb + albedo * d.mat_params.z;
 
     imageStore(u_hdr_out, ivec2(gid), vec4(lit, 1.0));
@@ -4182,7 +4231,7 @@ void main() {
     rayQueryInitializeEXT(rq, u_rt_tlas, gl_RayFlagsOpaqueEXT, 0x0Du, P + N * 2.0, 1.5, R, 12000.0);
     while (rayQueryProceedEXT(rq)) {}
 
-    vec3 refl_col = u_frame.sky_color.rgb * clamp(u_frame.sun_color.w * 0.35, 0.0, 2.0);
+    vec3 refl_col = u_frame.sky_color.rgb * (max(u_frame.sun_color.w, 0.0) * 0.35);
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
         uint iid = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
         uint pid = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));

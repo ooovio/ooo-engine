@@ -594,6 +594,7 @@ struct RendererCacheState {
     bool has_rendered_frame = false;
     Uuid7 uploaded_sdf_id;
     Uuid7 uploaded_probe_grid_id;
+    float uploaded_probe_scale = 1.0f;
     std::unordered_map<std::string, UTexture2D*> default_slot_tex_cache;
     std::vector<FVioSHIrradiance> dynamic_gi_probes;
     FVector gi_bmin = FVector::ZeroVector;
@@ -603,11 +604,15 @@ struct RendererCacheState {
     uint64_t last_gi_light_hash = 0;
     uint64_t frame_counter = 0;
     uint32_t prev_frame_tris = 0;
+    bool rt_blas_backlog = false;
     bool has_prev_vp = false;
+    bool has_prev_world_time = false;
+    double prev_world_time = 0.0;
     GpuMat4 prev_view_proj{};
     GpuMat4 prev_proj{};
     FVector prev_cam_pos{};
     FRotator prev_cam_rot{};
+    FQuat prev_cam_quat = FQuat::Identity;
     // Reusable scratch staging vectors (never retain per-mesh CPU vertex buffers!)
     std::vector<GpuVertex> tmp_verts;
     std::vector<GpuSkinVertex> tmp_skin_verts;
@@ -1274,12 +1279,19 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.streaming_pool.Clear();
     cs.uploaded_sdf_id = Uuid7::Nil();
     cs.uploaded_probe_grid_id = Uuid7::Nil();
+    cs.uploaded_probe_scale = 1.0f;
     cs.default_slot_tex_cache.clear();
     cs.dynamic_gi_probes.clear();
     cs.last_gi_frame = 0;
+    cs.last_gi_light_hash = 0;
     cs.frame_counter = 0;
     cs.prev_frame_tris = 0;
+    cs.rt_blas_backlog = false;
     cs.has_prev_vp = false;
+    cs.has_prev_world_time = false;
+    cs.prev_world_time = 0.0;
+    cs.prev_cam_quat = FQuat::Identity;
+    for (uint32_t s = 0; s < 4u; ++s) cs.pt_shadow_slot_used[s] = false;
     last_synced_ts_cvar_ = 1;
     last_synced_prof_cvar_ = 0;
 
@@ -1346,12 +1358,19 @@ void Renderer::Shutdown() {
     cs.streaming_pool.Clear();
     cs.uploaded_sdf_id = Uuid7::Nil();
     cs.uploaded_probe_grid_id = Uuid7::Nil();
+    cs.uploaded_probe_scale = 1.0f;
     cs.default_slot_tex_cache.clear();
     cs.dynamic_gi_probes.clear();
     cs.last_gi_frame = 0;
+    cs.last_gi_light_hash = 0;
     cs.frame_counter = 0;
     cs.prev_frame_tris = 0;
+    cs.rt_blas_backlog = false;
     cs.has_prev_vp = false;
+    cs.has_prev_world_time = false;
+    cs.prev_world_time = 0.0;
+    cs.prev_cam_quat = FQuat::Identity;
+    for (uint32_t s = 0; s < 4u; ++s) cs.pt_shadow_slot_used[s] = false;
     cs.tmp_verts.clear();
     cs.tmp_skin_verts.clear();
     cs.tmp_indices.clear();
@@ -2627,10 +2646,26 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         return cvarInt(name, 1) != 0;
     };
 
+    auto normalizeQuat = [](const FQuat& q) -> FQuat {
+        const double len2 = q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W;
+        if (len2 <= 1e-18) return FQuat::Identity;
+        const double inv = 1.0 / std::sqrt(len2);
+        return FQuat(q.X * inv, q.Y * inv, q.Z * inv, q.W * inv);
+    };
+    const FQuat cam_q_norm = normalizeQuat(cam_q);
+    const FQuat prev_q_norm = normalizeQuat(cs.prev_cam_quat);
+    const double qdot = std::clamp(
+        std::fabs(cam_q_norm.X * prev_q_norm.X + cam_q_norm.Y * prev_q_norm.Y +
+                  cam_q_norm.Z * prev_q_norm.Z + cam_q_norm.W * prev_q_norm.W),
+        0.0, 1.0);
+    // Shortest-arc rotation threshold: 2 * acos(qdot) > 25 deg <=> qdot < cos(12.5 deg)
+    static const double kCosHalfCutAngle = std::cos(12.5 * PI / 180.0);
     const bool camera_cut = !cs.has_prev_vp ||
         ((cam_pos - cs.prev_cam_pos).SizeSquared() > 250000.0) ||
-        (std::fabs(cam_rot.Yaw - cs.prev_cam_rot.Yaw) > 25.0) ||
-        (std::fabs(cam_rot.Pitch - cs.prev_cam_rot.Pitch) > 25.0);
+        (qdot < kCosHalfCutAngle);
+    const bool cam_moved_this_frame = !cs.has_prev_vp ||
+        ((cam_pos - cs.prev_cam_pos).SizeSquared() > 1.0) ||
+        (qdot < 0.999999);
     GpuMat4 prev_proj_for_frame = proj;
     FVector prev_cam_pos_for_frame = cam_pos;
     if (camera_cut) {
@@ -2732,6 +2767,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     if (enable_rt_now && rt_budget.restir_enabled)         aaa_flags |= 8192u;
     if (enable_rt_soft_shadows)                       aaa_flags |= kRhiAaaFlagRtSoftShadows;
     if (enable_rt_restir_di)                          aaa_flags |= kRhiAaaFlagRtRestirDI;
+    if (camera_cut)                                   aaa_flags |= kRhiAaaFlagCameraCut;
     if ((aaa_flags & 8u) == 0u) {
         frame.jitter_params[0] = 0.f;
         frame.jitter_params[1] = 0.f;
@@ -3070,29 +3106,69 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             const uint32_t nps = std::min<uint32_t>(static_cast<uint32_t>(point_shadow_cands.size()), 4u);
             active_pt_shadow_count = nps;
             ps_info.near_far_cnt[2] = static_cast<float>(nps);
-            // Preserve existing slot indices for lights already resident to avoid unnecessary cubemap re-renders
-            int cand_slot[4] = {-1, -1, -1, -1};
-            bool slot_taken[4] = {false, false, false, false};
-            for (uint32_t i = 0; i < nps; ++i) {
-                const auto& c = point_shadow_cands[i];
-                for (uint32_t s = 0; s < nps; ++s) {
-                    if (!slot_taken[s] && cs.pt_shadow_slot_used[s] &&
-                        (c.pos - cs.pt_shadow_slot_pos[s]).SizeSquared() < 1.0 &&
+            // Sticky PointShadow slot allocation with frustum/distance hysteresis:
+            // Keep resident lights pinned to their existing slots and evict at most 1 slot/frame
+            // during continuous camera motion so flythroughs do not storm all 4 cubemaps (24 faces).
+            int slot_to_cand[4] = {-1, -1, -1, -1};
+            std::vector<bool> cand_assigned(point_shadow_cands.size(), false);
+            for (uint32_t s = 0; s < nps; ++s) {
+                if (!cs.pt_shadow_slot_used[s]) continue;
+                for (size_t ci = 0; ci < point_shadow_cands.size(); ++ci) {
+                    if (cand_assigned[ci]) continue;
+                    const auto& c = point_shadow_cands[ci];
+                    if ((c.pos - cs.pt_shadow_slot_pos[s]).SizeSquared() < 1.0 &&
                         std::fabs(c.radius - cs.pt_shadow_slot_rad[s]) < 1.0f) {
-                        cand_slot[i] = static_cast<int>(s);
-                        slot_taken[s] = true;
+                        slot_to_cand[s] = static_cast<int>(ci);
+                        cand_assigned[ci] = true;
                         break;
                     }
                 }
             }
-            for (uint32_t i = 0; i < nps; ++i) {
-                if (cand_slot[i] >= 0) continue;
-                for (uint32_t s = 0; s < nps; ++s) {
-                    if (!slot_taken[s]) {
-                        cand_slot[i] = static_cast<int>(s);
-                        slot_taken[s] = true;
+            // Fill any empty slots first with the highest-priority unassigned candidates
+            for (uint32_t s = 0; s < nps; ++s) {
+                if (slot_to_cand[s] >= 0) continue;
+                for (size_t ci = 0; ci < point_shadow_cands.size(); ++ci) {
+                    if (!cand_assigned[ci]) {
+                        slot_to_cand[s] = static_cast<int>(ci);
+                        cand_assigned[ci] = true;
                         break;
                     }
+                }
+            }
+            // Consider evicting a resident slot only when a strictly better unassigned candidate clears hysteresis
+            const uint32_t max_evictions = (!camera_cut && cam_moved_this_frame) ? 1u : 4u;
+            uint32_t evictions_done = 0u;
+            for (size_t ci = 0; ci < point_shadow_cands.size() && evictions_done < max_evictions; ++ci) {
+                if (cand_assigned[ci]) continue;
+                const auto& cand = point_shadow_cands[ci];
+                int worst_slot = -1;
+                for (uint32_t s = 0; s < nps; ++s) {
+                    if (slot_to_cand[s] < 0) continue;
+                    const auto& res_c = point_shadow_cands[static_cast<size_t>(slot_to_cand[s])];
+                    bool better_with_hyst = false;
+                    if (cand.in_frustum && !res_c.in_frustum) {
+                        better_with_hyst = true;
+                    } else if (cand.in_frustum == res_c.in_frustum && cand.dist_sq < res_c.dist_sq * 0.64) {
+                        better_with_hyst = true;
+                    }
+                    if (better_with_hyst) {
+                        if (worst_slot < 0) {
+                            worst_slot = static_cast<int>(s);
+                        } else {
+                            const auto& ws_c = point_shadow_cands[static_cast<size_t>(slot_to_cand[worst_slot])];
+                            if (ws_c.in_frustum && !res_c.in_frustum) {
+                                worst_slot = static_cast<int>(s);
+                            } else if (ws_c.in_frustum == res_c.in_frustum && res_c.dist_sq > ws_c.dist_sq) {
+                                worst_slot = static_cast<int>(s);
+                            }
+                        }
+                    }
+                }
+                if (worst_slot >= 0) {
+                    cand_assigned[static_cast<size_t>(slot_to_cand[worst_slot])] = false;
+                    slot_to_cand[worst_slot] = static_cast<int>(ci);
+                    cand_assigned[ci] = true;
+                    evictions_done++;
                 }
             }
             for (uint32_t s = 0; s < 4u; ++s) {
@@ -3108,9 +3184,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             static const float kFaceFwd[6][3] = {
                 { 1, 0, 0}, {-1, 0, 0}, { 0, 1, 0}, { 0,-1, 0}, { 0, 0, 1}, { 0, 0,-1}
             };
-            for (uint32_t i = 0; i < nps; ++i) {
-                const uint32_t slot = static_cast<uint32_t>(cand_slot[i]);
-                const auto& c = point_shadow_cands[i];
+            for (uint32_t slot = 0; slot < nps; ++slot) {
+                if (slot_to_cand[slot] < 0) continue;
+                const auto& c = point_shadow_cands[static_cast<size_t>(slot_to_cand[slot])];
                 cs.pt_shadow_slot_used[slot] = true;
                 cs.pt_shadow_slot_pos[slot] = c.pos;
                 cs.pt_shadow_slot_rad[slot] = c.radius;
@@ -3189,8 +3265,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             for (uint32_t pi = 0u; pi < pl_cnt; ++pi) {
                 mixBytes(&frame.point_lights[pi], sizeof(frame.point_lights[pi]));
             }
-            if (cs.dynamic_gi_probes.empty() ||
-                (gi_hash != cs.last_gi_light_hash && cs.frame_counter - cs.last_gi_frame >= 4u)) {
+            if (cs.dynamic_gi_probes.empty() || gi_hash != cs.last_gi_light_hash) {
                 if (device_->UpdateDynamicGIProbes(frame, cs.gi_bmin, cs.gi_bmax,
                                                    cs.gi_nx, cs.gi_ny, cs.gi_nz, &cs.dynamic_gi_probes)) {
                     cs.last_gi_frame = cs.frame_counter;
@@ -3199,21 +3274,47 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             }
         }
     }
+    const float static_sky_norm = std::max(frame.sun_color[3], 0.0f) * (1.0f / 1.8f);
+    const float static_sun_norm = std::clamp(frame.sun_dir[3] / 3.45f, 0.0f, 1.0f);
+    const float static_gi_scale = (frame.sun_color[3] <= 0.0f && frame.sun_dir[3] <= 0.0f)
+        ? 0.0f
+        : ((frame.sun_dir[3] <= 0.0f) ? static_sky_norm : std::max(static_sky_norm, static_sun_norm));
     const bool surface_cache_on = cvarEnabled(TEXT("r.VioGI.SurfaceCache"));
     if (!surface_cache_on) {
         device_->UploadSurfaceCacheProbes(FVector::ZeroVector, FVector::ZeroVector, 0, 0, 0, {}, 0.0f);
         cs.uploaded_probe_grid_id = Uuid7::Nil();
     } else if (world->IrradianceGrid && world->IrradianceGrid->IsBuilt() &&
-               cs.dynamic_gi_probes.empty() &&
-               cs.uploaded_probe_grid_id != world->IrradianceGrid->GridId()) {
-        if (device_->UploadSurfaceCacheProbes(world->IrradianceGrid->BoundsMin(),
-                                              world->IrradianceGrid->BoundsMax(),
-                                              world->IrradianceGrid->DimX(),
-                                              world->IrradianceGrid->DimY(),
-                                              world->IrradianceGrid->DimZ(),
-                                              world->IrradianceGrid->Probes(),
-                                              0.85f)) {
-            cs.uploaded_probe_grid_id = world->IrradianceGrid->GridId();
+               cs.dynamic_gi_probes.empty()) {
+        if (static_gi_scale <= 1e-4f) {
+            if (cs.uploaded_probe_grid_id.IsValid()) {
+                device_->UploadSurfaceCacheProbes(FVector::ZeroVector, FVector::ZeroVector, 0, 0, 0, {}, 0.0f);
+                cs.uploaded_probe_grid_id = Uuid7::Nil();
+                cs.uploaded_probe_scale = 0.0f;
+            }
+        } else if (cs.uploaded_probe_grid_id != world->IrradianceGrid->GridId() ||
+                   std::fabs(cs.uploaded_probe_scale - static_gi_scale) > 1e-3f) {
+            const auto& raw_probes = world->IrradianceGrid->Probes();
+            std::vector<FVioSHIrradiance> scaled_probes;
+            const std::vector<FVioSHIrradiance>* upload_ptr = &raw_probes;
+            if (std::fabs(static_gi_scale - 1.0f) > 1e-3f) {
+                scaled_probes = raw_probes;
+                for (auto& pr : scaled_probes) {
+                    for (int b = 0; b < 4; ++b) {
+                        for (int c = 0; c < 3; ++c) pr.sh[b][c] *= static_gi_scale;
+                    }
+                }
+                upload_ptr = &scaled_probes;
+            }
+            if (device_->UploadSurfaceCacheProbes(world->IrradianceGrid->BoundsMin(),
+                                                  world->IrradianceGrid->BoundsMax(),
+                                                  world->IrradianceGrid->DimX(),
+                                                  world->IrradianceGrid->DimY(),
+                                                  world->IrradianceGrid->DimZ(),
+                                                  *upload_ptr,
+                                                  0.85f)) {
+                cs.uploaded_probe_grid_id = world->IrradianceGrid->GridId();
+                cs.uploaded_probe_scale = static_gi_scale;
+            }
         }
     }
 
@@ -3243,11 +3344,34 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
         if (frame.pp_fade_sss[2] <= 0.001f) frame.pp_fade_sss[2] = 0.22f;
     } else if (world->IrradianceGrid && world->IrradianceGrid->IsBuilt()) {
-        FVioSHIrradiance sh = world->IrradianceGrid->SampleSH(cam_pos);
-        for (int b = 0; b < 4; ++b) {
-            for (int c = 0; c < 4; ++c) frame.gi_sh[b][c] = sh.sh[b][c];
+        if (static_gi_scale > 1e-4f) {
+            FVioSHIrradiance sh = world->IrradianceGrid->SampleSH(cam_pos);
+            for (int b = 0; b < 4; ++b) {
+                for (int c = 0; c < 3; ++c) frame.gi_sh[b][c] = sh.sh[b][c] * static_gi_scale;
+                frame.gi_sh[b][3] = sh.sh[b][3];
+            }
+            if (frame.pp_fade_sss[2] <= 0.001f) frame.pp_fade_sss[2] = 0.22f;
+        } else {
+            for (int b = 0; b < 4; ++b) {
+                for (int c = 0; c < 4; ++c) frame.gi_sh[b][c] = 0.0f;
+            }
         }
-        if (frame.pp_fade_sss[2] <= 0.001f) frame.pp_fade_sss[2] = 0.22f;
+    }
+    // Issue #143: Frame-time-based exponential eye adaptation dt in unused frame.gi_sh[0][3]
+    // (placed strictly AFTER all frame.gi_sh[b][c] writes above).
+    {
+        const double cur_world_time = world->GetTimeSeconds();
+        double dt_d = 0.0;
+        if (cs.has_prev_world_time && cur_world_time > cs.prev_world_time) {
+            dt_d = cur_world_time - cs.prev_world_time;
+        } else if (world->GetDeltaSeconds() > 1e-4f) {
+            dt_d = static_cast<double>(world->GetDeltaSeconds());
+        } else {
+            dt_d = 1.0 / 60.0;
+        }
+        frame.gi_sh[0][3] = static_cast<float>(std::clamp(dt_d, 1.0 / 240.0, 0.25));
+        cs.prev_world_time = cur_world_time;
+        cs.has_prev_world_time = true;
     }
 
     // Texel-snapped 3-Cascade 2048x2048 Directional Sun Shadow Maps (near 22m, mid 95m, far 400m)
@@ -5693,15 +5817,17 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         const bool high_poly_scene = (cs.prev_frame_tris > 2000000u);
         const uint32_t cfg_max_new_blas = static_cast<uint32_t>(std::max(1, cvarInt(TEXT("r.RayTracing.MaxNewBlasPerFrame"), 8)));
         const bool throttle_rt_stream = (!profile_frame1 && draws.size() > 64u && skin_dispatches.empty() && rt_mode < 2);
+        const bool drain_blas_backlog = throttle_rt_stream && cs.rt_blas_backlog;
         const uint32_t max_new_blas = (rt_mode >= 2) ? 4096u
             : (profile_frame1 ? 1024u
+            : (drain_blas_backlog ? std::min<uint32_t>(cfg_max_new_blas, 16u)
             : (throttle_rt_stream ? (((cs.frame_counter % 45u) == 0u) ? 1u : 0u)
-            : (high_poly_scene ? std::min<uint32_t>(cfg_max_new_blas, 4u) : cfg_max_new_blas)));
+            : (high_poly_scene ? std::min<uint32_t>(cfg_max_new_blas, 4u) : cfg_max_new_blas))));
         const uint32_t max_new_blas_tris = (rt_mode >= 2) ? UINT32_MAX
             : (profile_frame1 ? 3000000u
             : static_cast<uint32_t>(std::max(10000, cvarInt(TEXT("r.RayTracing.MaxNewBlasTrisPerFrame"), 120000))));
         const double max_blas_ms = (rt_mode >= 2) ? 1000.0
-            : (profile_frame1 ? 250.0
+            : (profile_frame1 ? 50.0
             : (throttle_rt_stream ? 1.5
             : static_cast<double>(std::max(0.25f, cvarFloat(TEXT("r.RayTracing.MaxBlasBuildMs"), 4.0f)))));
         const uint32_t max_tlas_insts = (rt_mode >= 2) ? 4096u
@@ -5714,10 +5840,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             float dist_cm = 0.0f;
         };
         const bool skip_rt_rebuild = device_->HasRayTracingTLAS() && throttle_rt_stream &&
-                                     max_new_blas == 0u && skin_dispatches.empty() &&
+                                     !drain_blas_backlog && max_new_blas == 0u && skin_dispatches.empty() &&
                                      ((cs.frame_counter % 240u) != 0u);
         uint32_t new_blas_this_frame = 0u;
-        uint32_t new_blas_tris = 0u;
         if (skip_rt_rebuild) {
             cs.rt_stats.blas_built_total = static_cast<uint32_t>(cs.rt_blas_built.size());
             cs.rt_stats.blas_built_this_frame = 0u;
@@ -5740,25 +5865,46 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             std::stable_sort(rt_cands.begin(), rt_cands.end(),
                              [](const RtDrawCandidate& a, const RtDrawCandidate& b) { return a.dist_cm < b.dist_cm; });
 
+            // Collect unbuilt BLASes within budget and build as a single batch (eliminates per-BLAS GPU stalls on DX12/Metal)
+            bool unbuilt_remaining = false;
+            if (max_new_blas > 0u) {
+                std::vector<Uuid7> blas_batch;
+                std::unordered_set<Uuid7> batch_seen;
+                blas_batch.reserve(std::min<size_t>(rt_cands.size(), max_new_blas));
+                uint32_t planned_tris = 0u;
+                for (const auto& cand : rt_cands) {
+                    const RenderDrawItem& d = *cand.draw;
+                    if (cs.rt_blas_built.find(d.mesh_id) != cs.rt_blas_built.end()) continue;
+                    if (!batch_seen.insert(d.mesh_id).second) continue;
+                    if (!blas_batch.empty() &&
+                        (blas_batch.size() >= max_new_blas || planned_tris >= max_new_blas_tris)) {
+                        unbuilt_remaining = true;
+                        break;
+                    }
+                    blas_batch.push_back(d.mesh_id);
+                    planned_tris += d.index_count / 3u;
+                }
+                if (!blas_batch.empty()) {
+                    std::vector<Uuid7> built_ids;
+                    built_ids.reserve(blas_batch.size());
+                    device_->BuildRayTracingBLASBatch(blas_batch, max_blas_ms, &built_ids);
+                    for (const auto& bid : built_ids) {
+                        cs.rt_blas_built.insert(bid);
+                        new_blas_this_frame++;
+                    }
+                    if (built_ids.size() < blas_batch.size()) {
+                        unbuilt_remaining = true;
+                    }
+                }
+                cs.rt_blas_backlog = unbuilt_remaining && (new_blas_this_frame > 0u);
+            }
+
             std::vector<RtInstanceDesc> rt_instances;
             rt_instances.reserve(std::min<size_t>(rt_cands.size(), max_tlas_insts));
             uint64_t rt_hash = 14695981039346656037ULL;
             for (const auto& cand : rt_cands) {
                 const RenderDrawItem& d = *cand.draw;
                 if (rt_instances.size() >= max_tlas_insts) break;
-                if (cs.rt_blas_built.find(d.mesh_id) == cs.rt_blas_built.end()) {
-                    const double elapsed_ms = (FPlatformTime::Seconds() - t_bl0) * 1000.0;
-                    const bool within_budget = (max_new_blas > 0u) && (
-                        (new_blas_this_frame == 0u) ||
-                        (new_blas_this_frame < max_new_blas &&
-                         new_blas_tris < max_new_blas_tris &&
-                         elapsed_ms < max_blas_ms));
-                    if (within_budget && device_->BuildRayTracingBLAS(d.mesh_id)) {
-                        cs.rt_blas_built.insert(d.mesh_id);
-                        new_blas_this_frame++;
-                        new_blas_tris += d.index_count / 3u;
-                    }
-                }
                 if (cs.rt_blas_built.find(d.mesh_id) == cs.rt_blas_built.end()) continue;
                 const float tint_r = std::clamp(d.uniforms.base_color[0], 0.0f, 1.0f);
                 const float tint_g = std::clamp(d.uniforms.base_color[1], 0.0f, 1.0f);
@@ -6149,6 +6295,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     cs.prev_proj = proj;
     cs.prev_cam_pos = cam_pos;
     cs.prev_cam_rot = cam_rot;
+    cs.prev_cam_quat = cam_q_norm;
     cs.has_prev_vp = true;
 
     // 5b. Periodically evict private skinned output GPU buffers & enforce texture streaming VRAM budget

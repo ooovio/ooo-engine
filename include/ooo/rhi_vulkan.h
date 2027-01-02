@@ -39,6 +39,7 @@ using VioVkDescriptorSetLayout = uint64_t;
 using VioVkDescriptorPool = uint64_t;
 using VioVkDescriptorSet = uint64_t;
 using VioVkSampler = uint64_t;
+using VioVkQueryPool = uint64_t;
 using VioVkSurfaceKHR = uint64_t;
 using VioVkSwapchainKHR = uint64_t;
 using VioVkAccelerationStructureKHR = uint64_t;
@@ -67,6 +68,27 @@ struct VioVkInstanceCreateInfo {
     const char* const* ppEnabledExtensionNames = nullptr;
 };
 
+struct alignas(8) VioVkPhysicalDeviceLimits {
+    uint8_t raw_before_timestamps[420]{};
+    VioVkBool32 timestampComputeAndGraphics = 0;
+    float timestampPeriod = 0.0f;
+    uint8_t raw_after_timestamps[76]{};
+};
+static_assert(sizeof(VioVkPhysicalDeviceLimits) == 504, "VkPhysicalDeviceLimits must be 504 bytes");
+static_assert(offsetof(VioVkPhysicalDeviceLimits, timestampComputeAndGraphics) == 420,
+              "VkPhysicalDeviceLimits::timestampComputeAndGraphics offset must be 420");
+static_assert(offsetof(VioVkPhysicalDeviceLimits, timestampPeriod) == 424,
+              "VkPhysicalDeviceLimits::timestampPeriod offset must be 424");
+
+struct VioVkPhysicalDeviceSparseProperties {
+    VioVkBool32 residencyStandard2DBlockShape = 0;
+    VioVkBool32 residencyStandard2DMultisampleBlockShape = 0;
+    VioVkBool32 residencyStandard3DBlockShape = 0;
+    VioVkBool32 residencyAlignedMipSize = 0;
+    VioVkBool32 residencyNonResidentStrict = 0;
+};
+static_assert(sizeof(VioVkPhysicalDeviceSparseProperties) == 20, "VkPhysicalDeviceSparseProperties must be 20 bytes");
+
 struct VioVkPhysicalDeviceProperties {
     uint32_t apiVersion = 0;
     uint32_t driverVersion = 0;
@@ -75,8 +97,15 @@ struct VioVkPhysicalDeviceProperties {
     uint32_t deviceType = 0;
     char deviceName[256]{};
     uint8_t pipelineCacheUUID[16]{};
-    uint8_t limits_and_sparse[1024]{};
+    VioVkPhysicalDeviceLimits limits{};
+    VioVkPhysicalDeviceSparseProperties sparseProperties{};
 };
+static_assert(offsetof(VioVkPhysicalDeviceProperties, limits) == 296,
+              "VkPhysicalDeviceProperties::limits offset must be 296");
+static_assert(offsetof(VioVkPhysicalDeviceProperties, sparseProperties) == 800,
+              "VkPhysicalDeviceProperties::sparseProperties offset must be 800");
+static_assert(sizeof(VioVkPhysicalDeviceProperties) == 824,
+              "VkPhysicalDeviceProperties must be 824 bytes");
 
 struct VioVkMemoryType {
     VioVkFlags propertyFlags = 0;
@@ -168,6 +197,23 @@ struct VioVkFenceCreateInfo {
     VioVkStructureType sType = 8;
     const void* pNext = nullptr;
     VioVkFlags flags = 0;
+};
+
+struct VioVkQueryPoolCreateInfo {
+    VioVkStructureType sType = 11; // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+    const void* pNext = nullptr;
+    VioVkFlags flags = 0;
+    uint32_t queryType = 2;        // VK_QUERY_TYPE_TIMESTAMP
+    uint32_t queryCount = 0;
+    VioVkFlags pipelineStatistics = 0;
+};
+
+struct VioVkPipelineCacheCreateInfo {
+    VioVkStructureType sType = 17; // VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+    const void* pNext = nullptr;
+    VioVkFlags flags = 0;
+    size_t initialDataSize = 0;
+    const void* pInitialData = nullptr;
 };
 
 struct VioVkBufferCreateInfo {
@@ -813,6 +859,16 @@ struct FVulkanDispatchTable {
     void (*vkCmdDraw)(VioVkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
     void (*vkCmdDrawIndexed)(VioVkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) = nullptr;
     void (*vkCmdDrawIndexedIndirect)(VioVkCommandBuffer, VioVkBuffer, VioVkDeviceSize, uint32_t, uint32_t) = nullptr;
+
+    // Core 1.0 Query Pool (Hardware GPU Timestamps) & Pipeline Cache
+    VioVkResult (*vkCreateQueryPool)(VioVkDevice, const VioVkQueryPoolCreateInfo*, const void*, VioVkQueryPool*) = nullptr;
+    void        (*vkDestroyQueryPool)(VioVkDevice, VioVkQueryPool, const void*) = nullptr;
+    void        (*vkCmdResetQueryPool)(VioVkCommandBuffer, VioVkQueryPool, uint32_t, uint32_t) = nullptr;
+    void        (*vkCmdWriteTimestamp)(VioVkCommandBuffer, VioVkFlags, VioVkQueryPool, uint32_t) = nullptr;
+    VioVkResult (*vkGetQueryPoolResults)(VioVkDevice, VioVkQueryPool, uint32_t, uint32_t, size_t, void*, VioVkDeviceSize, VioVkFlags) = nullptr;
+    VioVkResult (*vkCreatePipelineCache)(VioVkDevice, const VioVkPipelineCacheCreateInfo*, const void*, VioVkPipelineCache*) = nullptr;
+    void        (*vkDestroyPipelineCache)(VioVkDevice, VioVkPipelineCache, const void*) = nullptr;
+    VioVkResult (*vkGetPipelineCacheData)(VioVkDevice, VioVkPipelineCache, size_t*, void*) = nullptr;
 
     // Optional VK_KHR_acceleration_structure
     VioVkResult (*vkCreateAccelerationStructureKHR)(VioVkDevice, const VioVkAccelerationStructureCreateInfoKHR*, const void*, VioVkAccelerationStructureKHR*) = nullptr;

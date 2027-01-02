@@ -1256,6 +1256,26 @@ bool SerializeMeshletMesh(const FVioMeshletMesh& in, std::vector<uint8_t>& out_b
     return off == total;
 }
 
+bool ValidateMeshletBlobHeader(const uint8_t* data, size_t size) {
+    if (!data || size < 14u * sizeof(uint32_t)) return false;
+    uint32_t hdr[14]{};
+    std::memcpy(hdr, data, sizeof(hdr));
+    if (hdr[0] != kVioMeshletFormatMagic || hdr[1] != kVioMeshletFormatVersion ||
+        hdr[6] == 0u || hdr[9] == 0u) {
+        return false;
+    }
+    const uint64_t expected64 = static_cast<uint64_t>(sizeof(hdr))
+        + static_cast<uint64_t>(hdr[6]) * sizeof(FVioMeshlet)
+        + static_cast<uint64_t>(hdr[7]) * sizeof(uint32_t)
+        + static_cast<uint64_t>(hdr[8]) * sizeof(uint8_t)
+        + static_cast<uint64_t>(hdr[9]) * sizeof(FVector3f)
+        + static_cast<uint64_t>(hdr[10]) * sizeof(FVector3f)
+        + static_cast<uint64_t>(hdr[11]) * sizeof(FVector2f)
+        + static_cast<uint64_t>(hdr[12]) * sizeof(FColor)
+        + static_cast<uint64_t>(hdr[13]) * sizeof(FVioMeshletGroup);
+    return expected64 == static_cast<uint64_t>(size);
+}
+
 bool DeserializeMeshletMesh(const uint8_t* data, size_t size, FVioMeshletMesh& out) {
     if (!data || size < 14u * sizeof(uint32_t)) return false;
     uint32_t hdr[14]{};

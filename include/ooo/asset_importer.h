@@ -70,8 +70,9 @@ bool CookDirectoryToPak(const std::string& src_dir,
 
 struct FCookedMeshletSidecar {
     std::string virtual_path; // "/Game/__DerivedMeshlets__/<64-hex-key>.mlt4"
-    std::string disk_path;    // staged file in temp_stage_dir
+    std::string disk_path;    // staged file in temp_stage_dir (empty if kept in memory via blob)
     std::string ddc_key;
+    std::vector<uint8_t> blob; // populated directly when temp_stage_dir is empty (zero temp-file churn)
 };
 
 // Prebuilds MLT4 meshlet LOD hierarchies during content cook for dense static meshes

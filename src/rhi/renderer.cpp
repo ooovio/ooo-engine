@@ -3830,6 +3830,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cs.streaming_pool.RegisterTexture(tex->GpuTextureId, gpu_bytes,
                                                   tex->SizeX, tex->SizeY, mip_count,
                                                   cs.frame_counter, is_compressed);
+                if (tex->DdcTexKey.empty() && chosen_ddc_v2_key.empty() && tex->SourceDiskPath.empty()) {
+                    cs.streaming_pool.MarkTexturePromotable(tex->GpuTextureId, false);
+                }
                 cs.tex_stream_assets[tex->GpuTextureId] = {
                     tex->ObjectId, tex->DdcTexKey, chosen_ddc_v2_key, tex->SourceDiskPath,
                     chosen_fmt, is_srgb, is_compressed, tex->SizeX, tex->SizeY, mip_count
@@ -6588,14 +6591,18 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
 
         // Smooth bounded mip promotions when trimmed textures move closer to camera and fit inside budget
-        if (mip_streaming_on && max_uploads > 0u) {
+        // (skipped on frames where trimming actively occurred to prevent same-frame trim<->promote thrash)
+        if (mip_streaming_on && max_uploads > 0u && trimmed_ids.empty()) {
             const auto st_now = cs.streaming_pool.GetStats();
             if (st_now.trimmed_texture_count > 0u) {
                 std::vector<FVioMipPromotionRequest> promos;
                 cs.streaming_pool.PlanMipPromotions(cs.frame_counter, max_uploads, promos);
                 for (const auto& req : promos) {
                     auto mit = cs.tex_stream_assets.find(req.texture_id);
-                    if (mit == cs.tex_stream_assets.end()) continue;
+                    if (mit == cs.tex_stream_assets.end()) {
+                        cs.streaming_pool.MarkTexturePromotable(req.texture_id, false);
+                        continue;
+                    }
                     const auto& meta = mit->second;
                     bool promoted = false;
                     uint64_t new_gpu_bytes = 0u;
@@ -6680,7 +6687,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         }
                     }
 
-                    // 3. Fallback: reload uncompressed source from disk if available
+                    // 3. Fallback: reload uncompressed source from disk if available (only when original wasn't compressed
+                    // or DDC is unavailable, preserving accurate mip-chain byte accounting)
                     if (!promoted && !meta.source_disk_path.empty()) {
                         ParsedUAsset reload_p;
                         if (LoadUAssetFile(meta.source_disk_path, reload_p, true, nullptr) &&
@@ -6689,11 +6697,13 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                                               reload_p.texture.height,
                                                               reload_p.texture.rgba8_pixels.data(),
                                                               meta.is_srgb)) {
-                                new_gpu_bytes = static_cast<uint64_t>(reload_p.texture.width) *
-                                                static_cast<uint64_t>(reload_p.texture.height) * 4ULL * 4ULL / 3ULL;
+                                const uint32_t res_m = std::max(1u, device_->GetTextureResidentMipCount(req.texture_id));
+                                const uint64_t base_b = static_cast<uint64_t>(reload_p.texture.width) *
+                                                        static_cast<uint64_t>(reload_p.texture.height) * 4ULL;
+                                new_gpu_bytes = (res_m > 1u) ? (base_b * 4ULL / 3ULL) : base_b;
                                 new_w = reload_p.texture.width;
                                 new_h = reload_p.texture.height;
-                                new_mips = static_cast<int>(std::max(1u, device_->GetTextureResidentMipCount(req.texture_id)));
+                                new_mips = static_cast<int>(res_m);
                                 if (req.target_top_mip > 0) {
                                     uint64_t trimmed_bytes = 0u;
                                     if (device_->TrimTextureTopMips(req.texture_id,
@@ -6714,6 +6724,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         cs.streaming_pool.NotifyTexturePromoted(
                             req.texture_id, req.target_top_mip, new_gpu_bytes,
                             new_w, new_h, new_mips, cs.frame_counter);
+                    } else {
+                        // Backing source unavailable/corrupt -> prevent infinite retry starvation of MaxUploadsPerFrame
+                        cs.streaming_pool.MarkTexturePromotable(req.texture_id, false);
                     }
                 }
             }

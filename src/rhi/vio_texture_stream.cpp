@@ -10,7 +10,14 @@ FVioTextureStreamingPool::FVioTextureStreamingPool(uint64_t budget_mb)
 
 void FVioTextureStreamingPool::SetBudgetMB(uint64_t budget_mb) {
     std::lock_guard<std::mutex> lk(mutex_);
-    budget_bytes_ = std::max<uint64_t>(budget_mb, 1u) * 1024ULL * 1024ULL;
+    const uint64_t new_budget = std::max<uint64_t>(budget_mb, 1u) * 1024ULL * 1024ULL;
+    if (new_budget > budget_bytes_) {
+        // Raising the budget unlocks immediate smooth promotions without waiting on old trim cooldowns
+        for (auto& [id, e] : entries_) {
+            e.last_trim_frame = 0u;
+        }
+    }
+    budget_bytes_ = new_budget;
 }
 
 uint64_t FVioTextureStreamingPool::BudgetBytes() const {
@@ -32,9 +39,25 @@ int FVioTextureStreamingPool::MaxTrimmableTopMip(int full_width, int full_height
 
 uint64_t FVioTextureStreamingPool::EstimateBytesForTopMip(const FVioTextureStreamEntry& e, int top_mip) {
     const int clamped = std::clamp(top_mip, 0, std::max(0, e.full_mip_count - 1));
-    if (clamped == 0) return e.full_gpu_bytes;
-    const uint64_t shift = static_cast<uint64_t>(std::min(clamped * 2, 30));
-    return std::max<uint64_t>(256u, e.full_gpu_bytes >> shift);
+    if (clamped == 0 || e.full_gpu_bytes == 0u) return e.full_gpu_bytes;
+    // Compute exact relative mip-chain area ratio (accounting for 4x4 block clamping on BCn formats)
+    const int bw = e.compressed ? 4 : 1;
+    uint64_t full_units = 0u;
+    uint64_t tail_units = 0u;
+    for (int m = 0; m < e.full_mip_count; ++m) {
+        const uint64_t mw = static_cast<uint64_t>(std::max(1, e.full_width >> m));
+        const uint64_t mh = static_cast<uint64_t>(std::max(1, e.full_height >> m));
+        const uint64_t units = ((mw + static_cast<uint64_t>(bw) - 1u) / static_cast<uint64_t>(bw)) *
+                               ((mh + static_cast<uint64_t>(bw) - 1u) / static_cast<uint64_t>(bw));
+        full_units += units;
+        if (m >= clamped) tail_units += units;
+    }
+    if (full_units == 0u) {
+        const uint64_t shift = static_cast<uint64_t>(std::min(clamped * 2, 30));
+        return std::max<uint64_t>(256u, e.full_gpu_bytes >> shift);
+    }
+    const double ratio = static_cast<double>(tail_units) / static_cast<double>(full_units);
+    return std::max<uint64_t>(16u, static_cast<uint64_t>(std::llround(static_cast<double>(e.full_gpu_bytes) * ratio)));
 }
 
 int FVioTextureStreamingPool::ComputeDesiredMipLevel(float distance_cm, float object_radius_cm, int max_mips) {
@@ -85,7 +108,9 @@ void FVioTextureStreamingPool::RegisterTexture(const Uuid7& texture_id, uint64_t
     e.hysteresis_counter = 0u;
     e.last_used_frame = current_frame;
     e.last_demand_frame = current_frame;
+    e.last_trim_frame = 0u;
     e.compressed = compressed;
+    e.promotable = true;
     entries_[texture_id] = e;
     resident_bytes_ += gpu_bytes;
 }
@@ -118,6 +143,15 @@ void FVioTextureStreamingPool::RecordTextureDemand(const Uuid7& texture_id, int 
         // Minimum desired top mip across all visible draws referencing this texture wins (sharpest view)
         e.desired_top_mip = std::min(e.desired_top_mip, clamped_mip);
         e.priority = std::max(e.priority, clamped_prio);
+    }
+}
+
+void FVioTextureStreamingPool::MarkTexturePromotable(const Uuid7& texture_id, bool promotable) {
+    if (!texture_id.IsValid()) return;
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = entries_.find(texture_id);
+    if (it != entries_.end()) {
+        it->second.promotable = promotable;
     }
 }
 
@@ -262,24 +296,52 @@ uint32_t FVioTextureStreamingPool::EnforceBudgetWithMipTrimming(IRHIDevice* devi
             });
 
             uint64_t projected_bytes = resident_bytes_;
-            for (const auto& c : cands) {
+            std::vector<int> planned_drop(cands.size(), 0);
+            std::vector<uint64_t> planned_bytes(cands.size(), 0u);
+            for (size_t i = 0; i < cands.size(); ++i) {
+                auto it = entries_.find(cands[i].id);
+                planned_bytes[i] = (it != entries_.end()) ? it->second.gpu_bytes : 0u;
+            }
+            // Pass 2a: Trim over-detailed textures to desired_top_mip (or step by 1 mip if forced by budget)
+            for (size_t i = 0; i < cands.size(); ++i) {
                 if (projected_bytes <= budget_bytes_) break;
+                const auto& c = cands[i];
                 auto it = entries_.find(c.id);
                 if (it == entries_.end()) continue;
                 const auto& e = it->second;
 
-                // Trim to desired_top_mip if over-detailed, otherwise step down by 1 mip level (cuts 75% VRAM per mip)
-                // or additional mips if far over budget.
-                int want_drop = (c.surplus > 0) ? std::min(c.surplus, c.max_drop) : 1;
-                uint64_t est_after = EstimateBytesForTopMip(e, e.resident_top_mip + want_drop);
-                while (projected_bytes - (e.gpu_bytes - std::min(e.gpu_bytes, est_after)) > budget_bytes_ &&
-                       want_drop < c.max_drop && c.surplus > want_drop) {
-                    want_drop++;
-                    est_after = EstimateBytesForTopMip(e, e.resident_top_mip + want_drop);
-                }
-                const uint64_t saved = (e.gpu_bytes > est_after) ? (e.gpu_bytes - est_after) : 0u;
+                const int want_drop = (c.surplus > 0) ? std::min(c.surplus, c.max_drop) : 1;
+                const uint64_t est_after = EstimateBytesForTopMip(e, e.resident_top_mip + want_drop);
+                const uint64_t saved = (planned_bytes[i] > est_after) ? (planned_bytes[i] - est_after) : 0u;
                 projected_bytes -= std::min(projected_bytes, saved);
-                trim_plans.push_back({c.id, static_cast<uint32_t>(want_drop)});
+                planned_drop[i] = want_drop;
+                planned_bytes[i] = est_after;
+            }
+            // Pass 2b: Under severe budget pressure (>4x over budget), step down additional mip levels
+            // evenly across candidates (lowest priority first) until projected_bytes converges under budget
+            bool stepped = true;
+            while (projected_bytes > budget_bytes_ && stepped) {
+                stepped = false;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    if (projected_bytes <= budget_bytes_) break;
+                    const auto& c = cands[i];
+                    if (planned_drop[i] >= c.max_drop) continue;
+                    auto it = entries_.find(c.id);
+                    if (it == entries_.end()) continue;
+                    const auto& e = it->second;
+                    const int next_drop = planned_drop[i] + 1;
+                    const uint64_t est_after = EstimateBytesForTopMip(e, e.resident_top_mip + next_drop);
+                    const uint64_t saved = (planned_bytes[i] > est_after) ? (planned_bytes[i] - est_after) : 0u;
+                    projected_bytes -= std::min(projected_bytes, saved);
+                    planned_drop[i] = next_drop;
+                    planned_bytes[i] = est_after;
+                    stepped = true;
+                }
+            }
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (planned_drop[i] > 0) {
+                    trim_plans.push_back({cands[i].id, static_cast<uint32_t>(planned_drop[i])});
+                }
             }
         }
     }
@@ -291,6 +353,11 @@ uint32_t FVioTextureStreamingPool::EnforceBudgetWithMipTrimming(IRHIDevice* devi
 
     uint32_t trimmed_now = 0u;
     for (const auto& tp : trim_plans) {
+        {
+            // Stop immediately once actual GPU resident_bytes_ has converged under budget (prevents over-trimming!)
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (resident_bytes_ <= budget_bytes_) break;
+        }
         uint64_t actual_new_bytes = 0u;
         bool ok = false;
         uint32_t res_mips_after = 0u;
@@ -324,6 +391,7 @@ uint32_t FVioTextureStreamingPool::EnforceBudgetWithMipTrimming(IRHIDevice* devi
         e.height = std::max(1, e.full_height >> new_top);
         e.mip_count = std::max(1, e.full_mip_count - new_top);
         e.hysteresis_counter = 0u;
+        e.last_trim_frame = current_frame;
         mip_trim_count_++;
         trimmed_now++;
         if (out_trimmed_ids) out_trimmed_ids->push_back(tp.id);
@@ -333,7 +401,8 @@ uint32_t FVioTextureStreamingPool::EnforceBudgetWithMipTrimming(IRHIDevice* devi
 }
 
 uint32_t FVioTextureStreamingPool::PlanMipPromotions(uint64_t current_frame, uint32_t max_uploads_per_frame,
-                                                     std::vector<FVioMipPromotionRequest>& out_promotions) const {
+                                                     std::vector<FVioMipPromotionRequest>& out_promotions,
+                                                     uint32_t cooldown_frames) const {
     out_promotions.clear();
     if (max_uploads_per_frame == 0u) return 0u;
 
@@ -342,9 +411,10 @@ uint32_t FVioTextureStreamingPool::PlanMipPromotions(uint64_t current_frame, uin
 
     std::vector<FVioMipPromotionRequest> cands;
     for (const auto& [id, e] : entries_) {
-        if (e.resident_top_mip <= 0) continue;
+        if (e.resident_top_mip <= 0 || !e.promotable) continue;
         if (e.last_demand_frame + 2u < current_frame) continue;
         if (e.desired_top_mip >= e.resident_top_mip) continue;
+        if (e.last_trim_frame > 0u && current_frame <= e.last_trim_frame + cooldown_frames) continue;
         const int target_top = std::clamp(e.desired_top_mip, 0, e.resident_top_mip - 1);
         const uint64_t est_bytes = EstimateBytesForTopMip(e, target_top);
         cands.push_back({id, target_top, e.resident_top_mip, e.priority, est_bytes});
@@ -397,6 +467,7 @@ void FVioTextureStreamingPool::NotifyTexturePromoted(const Uuid7& texture_id, in
     e.height = std::max(1, new_height);
     e.mip_count = std::max(1, new_mip_count);
     e.last_used_frame = current_frame;
+    e.last_trim_frame = 0u;
     e.hysteresis_counter = 0u;
     e.over_budget_frames = 0u;
     mip_promote_count_++;

@@ -217,6 +217,12 @@ struct VioVkFenceCreateInfo {
     VioVkFlags flags = 0;
 };
 
+struct VioVkSemaphoreCreateInfo {
+    VioVkStructureType sType = 9;
+    const void* pNext = nullptr;
+    VioVkFlags flags = 0;
+};
+
 struct VioVkQueryPoolCreateInfo {
     VioVkStructureType sType = 11; // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
     const void* pNext = nullptr;
@@ -836,6 +842,8 @@ struct FVulkanDispatchTable {
     void        (*vkDestroyFence)(VioVkDevice, VioVkFence, const void*) = nullptr;
     VioVkResult (*vkWaitForFences)(VioVkDevice, uint32_t, const VioVkFence*, VioVkBool32, uint64_t) = nullptr;
     VioVkResult (*vkResetFences)(VioVkDevice, uint32_t, const VioVkFence*) = nullptr;
+    VioVkResult (*vkCreateSemaphore)(VioVkDevice, const VioVkSemaphoreCreateInfo*, const void*, uint64_t*) = nullptr;
+    void        (*vkDestroySemaphore)(VioVkDevice, uint64_t, const void*) = nullptr;
 
     VioVkResult (*vkCreateBuffer)(VioVkDevice, const VioVkBufferCreateInfo*, const void*, VioVkBuffer*) = nullptr;
     void        (*vkDestroyBuffer)(VioVkDevice, VioVkBuffer, const void*) = nullptr;

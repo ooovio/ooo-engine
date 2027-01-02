@@ -27,7 +27,9 @@ struct FVioTextureStreamEntry {
     uint32_t hysteresis_counter = 0;
     uint64_t last_used_frame = 0;
     uint64_t last_demand_frame = 0;
+    uint64_t last_trim_frame = 0;
     bool compressed = false;
+    bool promotable = true;
 };
 
 struct FVioMipPromotionRequest {
@@ -79,6 +81,7 @@ public:
     void TouchTexture(const Uuid7& texture_id, uint64_t current_frame);
     void RecordTextureDemand(const Uuid7& texture_id, int desired_top_mip,
                              float priority, uint64_t current_frame);
+    void MarkTexturePromotable(const Uuid7& texture_id, bool promotable);
     void RemoveTexture(const Uuid7& texture_id);
     void Clear();
 
@@ -98,8 +101,11 @@ public:
 
     // Plans smooth per-frame mip promotions (up to `max_uploads_per_frame`) for trimmed textures
     // whose desired_top_mip moved closer to 0 and whose promotion fits within budget_bytes_.
+    // Enforces `cooldown_frames` after a texture was trimmed (reset automatically when budget grows)
+    // to eliminate trim<->promote oscillation under tight budgets.
     uint32_t PlanMipPromotions(uint64_t current_frame, uint32_t max_uploads_per_frame,
-                               std::vector<FVioMipPromotionRequest>& out_promotions) const;
+                               std::vector<FVioMipPromotionRequest>& out_promotions,
+                               uint32_t cooldown_frames = 8u) const;
 
     // Updates pool state after caller finishes re-uploading promoted mip levels to the GPU.
     void NotifyTexturePromoted(const Uuid7& texture_id, int new_top_mip, uint64_t new_gpu_bytes,

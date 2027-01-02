@@ -4389,7 +4389,12 @@ void main() {
 #endif
 
 #ifdef OOO_STAGE_LIVE_VISBUF_SHADE_CS
+#ifndef OOO_VK_VISBUF_UNIFORM_ONLY
 #extension GL_EXT_nonuniform_qualifier : require
+#define OOO_VK_NONUNIFORM(idx) nonuniformEXT(idx)
+#else
+#define OOO_VK_NONUNIFORM(idx) (idx)
+#endif
 #ifndef OOO_VK_VISBUF_MAX_TEX
 #define OOO_VK_VISBUF_MAX_TEX 1024
 #endif
@@ -4494,7 +4499,7 @@ void main() {
 
     uint norm_slot = d.tex_indices.y & 0xFFFFu;
     if (norm_slot > 0u && norm_slot < uint(OOO_VK_VISBUF_MAX_TEX)) {
-        vec3 raw_n = textureGrad(sampler2D(u_vb_textures[nonuniformEXT(norm_slot)], u_vb_samp), uv, duv_dx, duv_dy).xyz;
+        vec3 raw_n = textureGrad(sampler2D(u_vb_textures[OOO_VK_NONUNIFORM(norm_slot)], u_vb_samp), uv, duv_dx, duv_dy).xyz;
         vec3 map_n = raw_n * 2.0 - 1.0;
         if (raw_n.z < 0.05) map_n.z = sqrt(clamp(1.0 - dot(map_n.xy, map_n.xy), 0.0, 1.0));
         map_n.z = max(map_n.z, 0.15);
@@ -4513,7 +4518,7 @@ void main() {
     uint alb_slot = d.tex_indices.x & 0xFFFFu;
     bool alb_is_srgb = ((d.tex_indices.x & 0x10000u) != 0u);
     if (alb_slot > 0u && alb_slot < uint(OOO_VK_VISBUF_MAX_TEX)) {
-        vec3 ts = textureGrad(sampler2D(u_vb_textures[nonuniformEXT(alb_slot)], u_vb_samp), uv, duv_dx, duv_dy).rgb;
+        vec3 ts = textureGrad(sampler2D(u_vb_textures[OOO_VK_NONUNIFORM(alb_slot)], u_vb_samp), uv, duv_dx, duv_dy).rgb;
         tex_albedo = alb_is_srgb ? ts : pow(clamp(ts, 0.0, 1.0), vec3(2.2));
     }
 
@@ -4526,7 +4531,7 @@ void main() {
     uint rmode = (d.tex_indices.z >> 16u) & 7u;
     float mat_ao = 1.0;
     if (mra_slot > 0u && mra_slot < uint(OOO_VK_VISBUF_MAX_TEX) && rmode > 0u) {
-        vec4 ms = textureGrad(sampler2D(u_vb_textures[nonuniformEXT(mra_slot)], u_vb_samp), uv, duv_dx, duv_dy);
+        vec4 ms = textureGrad(sampler2D(u_vb_textures[OOO_VK_NONUNIFORM(mra_slot)], u_vb_samp), uv, duv_dx, duv_dy);
         if (rmode == 1u) { rough = clamp(ms.g, 0.04, 1.0); }
         else if (rmode == 2u) { metallic = clamp(ms.r, 0.0, 1.0); rough = clamp(ms.g, 0.04, 1.0); mat_ao = clamp(ms.b, 0.0, 1.0); }
         else if (rmode == 3u) { mat_ao = clamp(ms.r, 0.0, 1.0); rough = clamp(ms.g, 0.04, 1.0); metallic = clamp(ms.b, 0.0, 1.0); }

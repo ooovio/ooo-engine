@@ -5108,10 +5108,11 @@ void sparse_gi_atrous_cs(uint3 gid : SV_DispatchThreadID) {
 struct VisBufDrawDescHlsl {
     float4x4 model;
     float4   base_color;
-    float4   mat_params;    // x=metallic, y=roughness, z=wet/emissive, w=flags
-    uint4    mesh_offsets;  // x=vert_off, y=meshlet_off, z=mvert_off, w=mtri_off
-    uint4    tex_indices;   // x=albedo_srv, y=normal_srv, z=mra_srv, w=material_feature_bitmask
-    uint4    meshlet_range; // x=local_meshlet_count, y=prefix_meshlet_start, z=draw_idx, w=packed(bit0=srgb, bits1..3=rough_pack, bits8..15=lod_count)
+    float4   mat_params;          // x=metallic, y=roughness, z=wet/emissive, w=flags
+    float4   bound_center_radius; // xyz=world bound center, w=world bound radius (<=0 falls back to meshlet sphere)
+    uint4    mesh_offsets;        // x=vert_off, y=meshlet_off, z=mvert_off, w=mtri_off
+    uint4    tex_indices;         // x=albedo_srv, y=normal_srv, z=mra_srv, w=material_feature_bitmask
+    uint4    meshlet_range;       // x=local_meshlet_count, y=prefix_meshlet_start, z=draw_idx, w=packed(bit0=srgb, bits1..3=rough_pack, bits8..15=lod_count)
 };
 
 struct VisBufSwTaskHlsl {
@@ -5192,12 +5193,14 @@ void visbuf_build_tasks_cs(uint3 gid : SV_DispatchThreadID) {
     float max_s = max(0.001, max(sx, max(sy, sz)));
     float wr = max(m.bound_radius * max_s, 1.0);
 
-    // Phase 4A: Screen-space cluster LOD error selection (r.VioVisBuf.ClusterErrorPx)
+    // Phase 4A: Watertight draw-level screen-space cluster LOD error selection (r.VioVisBuf.ClusterErrorPx)
     uint lod_count = (d.meshlet_range.w >> 8u) & 0xFFu;
     uint ml_lod = m.lod_mat_packed & 0xFFFFu;
     bool lod_selected = true;
     if (lod_count > 1u && g_vb_lod_params.x > 0.0) {
-        float lod_dist = max(length(wc - g_vb_cam_pos.xyz) - wr, 1.0);
+        float lod_dist = (d.bound_center_radius.w > 0.0)
+            ? max(length(d.bound_center_radius.xyz - g_vb_cam_pos.xyz) - d.bound_center_radius.w, 1.0)
+            : max(length(wc - g_vb_cam_pos.xyz) - wr, 1.0);
         float err_px = (m.lod_error * max_s * g_vb_lod_params.x) / lod_dist;
         float parent_px = (m.parent_error >= 1e20) ? 1e30 : ((m.parent_error * max_s * g_vb_lod_params.x) / lod_dist);
         lod_selected = (err_px <= g_vb_lod_params.y && parent_px > g_vb_lod_params.y);

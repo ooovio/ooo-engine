@@ -4739,6 +4739,8 @@ public:
                     frame_gpu_driven_stats.async_compute_dispatches = async_dispatches;
                 }
             }
+            id<MTLBuffer> active_clustered_lights_buf = (ran_clustered_light_async && slot.clustered_lights_buf)
+                ? slot.clustered_lights_buf : clustered_lights_buf_;
             markPass("SkyIBL_Prefilter", tp);
 
             // Issue #65: Pre-pack hardware-instanced model matrices BEFORE shadow passes so all shadow passes support instancing!
@@ -5742,25 +5744,47 @@ public:
                 };
                 registerVisBufTex(white_tex_);
 
-                // Safe LRU pool reset-compaction when persistent pool nears capacity or accumulates stale releases
-                // (ARC keeps old pool buffers alive for any in-flight command buffers with zero CPU stall!)
+                // Safe LRU pool reset-compaction when persistent pool nears capacity or accumulates stale/LRU entries
+                // (ARC keeps old pool buffers alive for any in-flight command buffers with zero CPU stall, and
+                // checking live_recent vs total prevents per-frame thrashing on active >4M-vertex scenes!)
                 constexpr uint32_t kVisBufPoolMaxVerts    = 4u * 1024u * 1024u;
                 constexpr uint32_t kVisBufPoolMaxMeshlets = 512u * 1024u;
-                if (visbuf_enabled_ &&
-                    (visbuf_pool_verts_count_ > kVisBufPoolMaxVerts ||
-                     visbuf_pool_meshlets_count_ > kVisBufPoolMaxMeshlets ||
-                     (visbuf_pool_stale_erases_ >= 32u && visbuf_pool_verts_count_ > 262144u))) {
-                    visbuf_pool_map_.clear();
-                    visbuf_pool_verts_buf_ = nil;
-                    visbuf_pool_meshlets_buf_ = nil;
-                    visbuf_pool_mverts_buf_ = nil;
-                    visbuf_pool_mtris_buf_ = nil;
-                    visbuf_pool_verts_count_ = 0u;
-                    visbuf_pool_meshlets_count_ = 0u;
-                    visbuf_pool_mverts_count_ = 0u;
-                    visbuf_pool_mtris_count_ = 0u;
-                    visbuf_pool_stale_erases_ = 0u;
-                    visbuf_pool_compactions_++;
+                constexpr uint64_t kVisBufPoolLruAge      = 60u;
+                if (visbuf_enabled_ && (visbuf_pool_verts_count_ > 0u || visbuf_pool_meshlets_count_ > 0u)) {
+                    uint32_t live_recent_verts = 0u;
+                    uint32_t live_recent_meshlets = 0u;
+                    uint32_t expired_entries = 0u;
+                    for (const auto& [mid, alloc] : visbuf_pool_map_) {
+                        if (this_frame_seq <= alloc.last_used_frame + kVisBufPoolLruAge) {
+                            live_recent_verts += alloc.vert_count;
+                            live_recent_meshlets += alloc.meshlet_count;
+                        } else {
+                            expired_entries++;
+                        }
+                    }
+                    const uint32_t dead_verts = (visbuf_pool_verts_count_ > live_recent_verts)
+                        ? (visbuf_pool_verts_count_ - live_recent_verts) : 0u;
+                    const uint32_t dead_meshlets = (visbuf_pool_meshlets_count_ > live_recent_meshlets)
+                        ? (visbuf_pool_meshlets_count_ - live_recent_meshlets) : 0u;
+                    const bool over_cap_reclaimable =
+                        (visbuf_pool_verts_count_ > kVisBufPoolMaxVerts && dead_verts >= (visbuf_pool_verts_count_ / 8u)) ||
+                        (visbuf_pool_meshlets_count_ > kVisBufPoolMaxMeshlets && dead_meshlets >= (visbuf_pool_meshlets_count_ / 8u));
+                    const bool stale_churn_reclaimable =
+                        (visbuf_pool_stale_erases_ >= 32u && dead_verts > 0u) ||
+                        (expired_entries >= 32u && dead_verts >= 65536u);
+                    if (over_cap_reclaimable || stale_churn_reclaimable) {
+                        visbuf_pool_map_.clear();
+                        visbuf_pool_verts_buf_ = nil;
+                        visbuf_pool_meshlets_buf_ = nil;
+                        visbuf_pool_mverts_buf_ = nil;
+                        visbuf_pool_mtris_buf_ = nil;
+                        visbuf_pool_verts_count_ = 0u;
+                        visbuf_pool_meshlets_count_ = 0u;
+                        visbuf_pool_mverts_count_ = 0u;
+                        visbuf_pool_mtris_count_ = 0u;
+                        visbuf_pool_stale_erases_ = 0u;
+                        visbuf_pool_compactions_++;
+                    }
                 }
 
                 struct PendingVisBufPoolAppend {
@@ -5840,6 +5864,8 @@ public:
                             pa.meshlet_off = visbuf_pool_meshlets_count_;
                             pa.mvert_off = visbuf_pool_mverts_count_;
                             pa.mtri_off = visbuf_pool_mtris_count_;
+                            pa.vert_count = cm.vert_count;
+                            pa.meshlet_count = cm.meshlet_count;
                             pa.last_used_frame = this_frame_seq;
                             visbuf_pool_verts_count_ += cm.vert_count;
                             visbuf_pool_meshlets_count_ += cm.meshlet_count;
@@ -6208,7 +6234,7 @@ public:
                             id<MTLTexture> ind_sh3 = ind_sc_active ? probe_sh_tex_[3] : dummy_probe_sh_zero_tex_;
 
                             IndirectSceneArgsGpu sargs{};
-                            sargs.clustered_lights = clustered_lights_buf_ ? clustered_lights_buf_.gpuAddress : 0ULL;
+                            sargs.clustered_lights = active_clustered_lights_buf ? active_clustered_lights_buf.gpuAddress : 0ULL;
                             sargs.cluster_grid = cluster_grid_buf_ ? cluster_grid_buf_.gpuAddress : 0ULL;
                             sargs.cluster_indices = cluster_indices_buf_ ? cluster_indices_buf_.gpuAddress : 0ULL;
                             sargs.vsm_page_table = active_vsm_pt_buf ? active_vsm_pt_buf.gpuAddress : 0ULL;
@@ -6511,7 +6537,7 @@ public:
                     [enc setVertexBuffer:frame_cb offset:0 atIndex:1];
                     [enc setVertexBytes:&mpc_uniforms_ length:sizeof(mpc_uniforms_) atIndex:10];
                     [enc setFragmentBuffer:frame_cb offset:0 atIndex:0];
-                    [enc setFragmentBuffer:clustered_lights_buf_ offset:0 atIndex:2];
+                    [enc setFragmentBuffer:active_clustered_lights_buf offset:0 atIndex:2];
                     [enc setFragmentBuffer:cluster_grid_buf_ offset:0 atIndex:3];
                     [enc setFragmentBuffer:cluster_indices_buf_ offset:0 atIndex:4];
                     [enc setFragmentBytes:cluster_info_u length:sizeof(cluster_info_u) atIndex:5];
@@ -6567,7 +6593,7 @@ public:
                         [enc useResource:slot.indirect_tex_indices_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                         if (slot.indirect_custom_params_buf) [enc useResource:slot.indirect_custom_params_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                         if (slot.mpc_uniforms_buf) [enc useResource:slot.mpc_uniforms_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-                        if (clustered_lights_buf_) [enc useResource:clustered_lights_buf_ usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+                        if (active_clustered_lights_buf) [enc useResource:active_clustered_lights_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                         if (cluster_grid_buf_) [enc useResource:cluster_grid_buf_ usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                         if (cluster_indices_buf_) [enc useResource:cluster_indices_buf_ usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                         if (active_vsm_pt_buf) [enc useResource:active_vsm_pt_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
@@ -6594,7 +6620,7 @@ public:
                         [enc setVertexBuffer:frame_cb offset:0 atIndex:1];
                         [enc setVertexBytes:&mpc_uniforms_ length:sizeof(mpc_uniforms_) atIndex:10];
                         [enc setFragmentBuffer:frame_cb offset:0 atIndex:0];
-                        [enc setFragmentBuffer:clustered_lights_buf_ offset:0 atIndex:2];
+                        [enc setFragmentBuffer:active_clustered_lights_buf offset:0 atIndex:2];
                         [enc setFragmentBuffer:cluster_grid_buf_ offset:0 atIndex:3];
                         [enc setFragmentBuffer:cluster_indices_buf_ offset:0 atIndex:4];
                         [enc setFragmentBytes:cluster_info_u length:sizeof(cluster_info_u) atIndex:5];
@@ -7131,7 +7157,7 @@ public:
                         [ce setBuffer:visbuf_tile_masks_buf_ offset:0 atIndex:10];
                         [ce setBuffer:slot.visbuf_stats_buf offset:0 atIndex:11];
                         [ce setBuffer:slot.visbuf_tex_arg_buf offset:0 atIndex:12];
-                        [ce setBuffer:clustered_lights_buf_ offset:0 atIndex:13];
+                        [ce setBuffer:active_clustered_lights_buf offset:0 atIndex:13];
                         [ce setBuffer:cluster_grid_buf_ offset:0 atIndex:14];
                         [ce setBuffer:cluster_indices_buf_ offset:0 atIndex:15];
                         [ce setBuffer:active_vsm_pt_buf offset:0 atIndex:16];
@@ -7432,7 +7458,7 @@ public:
                 [p2enc useResource:slot.indirect_tex_indices_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                 if (slot.indirect_custom_params_buf) [p2enc useResource:slot.indirect_custom_params_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                 if (slot.mpc_uniforms_buf) [p2enc useResource:slot.mpc_uniforms_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-                if (clustered_lights_buf_) [p2enc useResource:clustered_lights_buf_ usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+                if (active_clustered_lights_buf) [p2enc useResource:active_clustered_lights_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                 if (cluster_grid_buf_) [p2enc useResource:cluster_grid_buf_ usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                 if (cluster_indices_buf_) [p2enc useResource:cluster_indices_buf_ usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                 if (active_vsm_pt_buf) [p2enc useResource:active_vsm_pt_buf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
@@ -8432,6 +8458,11 @@ public:
                 if (drawable) colorTarget = drawable.texture;
             }
             if (!colorTarget) {
+                if (frame_async_wait_val > 0u && last_async_cb_) {
+                    // Drain already-committed async_cb before releasing frame slot semaphore to prevent slot overwrite race
+                    [last_async_cb_ waitUntilCompleted];
+                    last_async_cb_ = nil;
+                }
                 if (in_flight_sem_) dispatch_semaphore_signal(in_flight_sem_);
                 return false;
             }
@@ -11001,6 +11032,8 @@ private:
         uint32_t meshlet_off = 0u;
         uint32_t mvert_off = 0u;
         uint32_t mtri_off = 0u;
+        uint32_t vert_count = 0u;
+        uint32_t meshlet_count = 0u;
         uint64_t last_used_frame = 0u;
     };
 

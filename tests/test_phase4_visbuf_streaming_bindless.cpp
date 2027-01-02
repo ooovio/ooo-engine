@@ -467,6 +467,42 @@ OOO_TEST(Phase4_VisBuf_LargeBindlessTableMaterialBinningAndExactParity_Metal) {
     CHECK(far_emitted < near_emitted);
     CHECK(far_s.culled_cluster_count > 0u);
 
+    // 4. Stress-test VisBuf Pool LRU compaction under MTL_DEBUG_LAYER=1:
+    //    upload & render 36 transient meshlet meshes, release them, then render the 48-quad scene again
+    //    and verify pool_compactions >= 1 with zero visual corruption or validation errors!
+    {
+        std::vector<Uuid7> churn_ids(36);
+        std::vector<RenderDrawItem> churn_draws;
+        churn_draws.reserve(36);
+        for (int ci = 0; ci < 36; ++ci) {
+            churn_ids[ci] = Uuid7::New();
+            CHECK(dev->UploadStaticMesh(churn_ids[ci], qverts.data(), static_cast<uint32_t>(qverts.size()),
+                                        qidx.data(), static_cast<uint32_t>(qidx.size()), 1u));
+            CHECK(dev->UploadMeshletMesh(churn_ids[ci], qmm));
+            RenderDrawItem cd = draws[ci % kCount];
+            cd.mesh_id = churn_ids[ci];
+            cd.meshlet_id = churn_ids[ci];
+            churn_draws.push_back(cd);
+        }
+        CHECK(dev->RenderFrame(frame, churn_draws, {}, nullptr));
+        for (const Uuid7& cid : churn_ids) {
+            dev->ReleaseMeshBuffer(cid);
+        }
+        CHECK(dev->RenderFrame(frame, draws, {}, nullptr));
+        std::vector<uint8_t> post_compact_fb;
+        CHECK(ReadbackFb(dev.get(), post_compact_fb));
+        const GpuVisBufStats compact_s = dev->LastVisBufStats();
+        const double compact_mad = ComputeRgbaMad(raster_fb, post_compact_fb);
+        std::printf("  [Phase4A PoolCompact Metal3] compactions=%u persistent_meshes=%u MAD=%.3f\n",
+                    compact_s.pool_compactions, compact_s.persistent_pool_meshes, compact_mad);
+        CHECK(compact_s.pool_compactions >= 1u);
+        CHECK(compact_mad < 1.5);
+
+        // Steady-state next frame must NOT thrash-compact again when no new stale releases exist!
+        CHECK(dev->RenderFrame(frame, draws, {}, nullptr));
+        CHECK_EQ(dev->LastVisBufStats().pool_compactions, compact_s.pool_compactions);
+    }
+
     dev->Shutdown();
 #endif
 }
@@ -640,22 +676,67 @@ OOO_TEST(Phase4_DemandDrivenMipStreaming_ActiveTrimAndPromote_Metal) {
     CHECK(trim_mad < 12.0);
     CHECK(mean_sat_diff > 15.0);
 
-    // Simulate moving the first trimmed texture close to camera -> smooth mip promotion restores full res!
+    // Verify non-power-of-two RGBA8 and BC7 GPU TrimTextureTopMips under MTL_DEBUG_LAYER=1
+    {
+        const Uuid7 npot_rgba_id = Uuid7::New();
+        auto npot_px = MakeDistinctPatternRGBA8(600, 400, 88);
+        CHECK(dev->UploadTextureRGBA8Ex(npot_rgba_id, 600, 400, npot_px.data(), true));
+        const uint32_t npot_mips0 = dev->GetTextureResidentMipCount(npot_rgba_id);
+        uint64_t npot_after = 0u;
+        CHECK(dev->TrimTextureTopMips(npot_rgba_id, 2u, &npot_after));
+        CHECK_EQ(dev->GetTextureResidentMipCount(npot_rgba_id), npot_mips0 - 2u);
+        CHECK(npot_after > 0u);
+        dev->ReleaseTexture(npot_rgba_id);
+
+        const Uuid7 npot_bc7_id = Uuid7::New();
+        std::vector<CompressedMipLevel> npot_bc7;
+        CHECK(BuildCompressedMipChain(ECompressedTexFormat::BC7, 600, 400, npot_px.data(), npot_bc7));
+        CHECK(dev->UploadTextureCompressedEx(npot_bc7_id, ECompressedTexFormat::BC7, 600, 400, npot_bc7, true));
+        const uint32_t bc7_npot_mips0 = dev->GetTextureResidentMipCount(npot_bc7_id);
+        uint64_t bc7_npot_after = 0u;
+        CHECK(dev->TrimTextureTopMips(npot_bc7_id, 1u, &bc7_npot_after)); // 600x400 -> 300x200 (4x4 aligned!)
+        CHECK_EQ(dev->GetTextureResidentMipCount(npot_bc7_id), bc7_npot_mips0 - 1u);
+        CHECK(bc7_npot_after > 0u);
+        dev->ReleaseTexture(npot_bc7_id);
+    }
+
+    // Verify anti-oscillation cooldown: immediately after trimming under the same 16 MB budget,
+    // PlanMipPromotions must NOT bounce freshly-trimmed textures back up on the same frame!
+    {
+        std::vector<FVioMipPromotionRequest> immediate_promos;
+        for (int i = 0; i < kTexCount; ++i) {
+            pool.RecordTextureDemand(tex_ids[i], 0, 500.0f, 16u);
+        }
+        const uint32_t osc_cnt = pool.PlanMipPromotions(16u, 8u, immediate_promos);
+        CHECK_EQ(osc_cnt, 0u);
+    }
+
+    // Simulate moving trimmed textures close to camera + raising budget -> verify unpromotable textures
+    // never starve promotable ones and smooth mip promotion restores full resolution!
     int promote_idx = -1;
+    int unpromotable_idx = -1;
     for (int i = 0; i < kTexCount; ++i) {
         FVioTextureStreamEntry e{};
         if (pool.GetEntry(tex_ids[i], e) && e.resident_top_mip > 0) {
-            promote_idx = i;
-            break;
+            if (unpromotable_idx < 0) unpromotable_idx = i;
+            else if (promote_idx < 0) { promote_idx = i; break; }
         }
     }
+    if (promote_idx < 0) { promote_idx = unpromotable_idx; unpromotable_idx = -1; }
     CHECK(promote_idx >= 0);
     if (promote_idx >= 0) {
-        pool.SetBudgetMB(32u); // Give promotion headroom
+        if (unpromotable_idx >= 0) {
+            pool.MarkTexturePromotable(tex_ids[unpromotable_idx], false);
+            pool.RecordTextureDemand(tex_ids[unpromotable_idx], 0, 9999.0f, 17u); // highest prio, must be skipped!
+        }
+        pool.SetBudgetMB(32u); // Raising budget clears trim cooldowns & gives promotion headroom
         pool.RecordTextureDemand(tex_ids[promote_idx], 0, 1000.0f, 17u);
         std::vector<FVioMipPromotionRequest> promos;
-        const uint32_t planned = pool.PlanMipPromotions(17u, 4u, promos);
-        CHECK(planned > 0u);
+        const uint32_t planned = pool.PlanMipPromotions(17u, 1u, promos);
+        CHECK_EQ(planned, 1u);
+        if (unpromotable_idx >= 0) {
+            CHECK(promos[0].texture_id != tex_ids[unpromotable_idx]);
+        }
 
         bool promoted_target = false;
         for (const auto& req : promos) {
@@ -778,7 +859,27 @@ OOO_TEST(Phase4_DemandDrivenMipStreaming_Vulkan13) {
     CHECK(std::max({r, g, b}) > 25.0);
     CHECK(std::min({r, g, b}) < 225.0);
 
-    // Also verify Vulkan 1.3 bindless VisBuf with >= 48 textures and tile binning
+    // Verify Vulkan 1.3 safe mip promotion re-upload (create-before-destroy) + BC7 compressed TrimTextureTopMips
+    {
+        auto promo_rgba = MakeDistinctPatternRGBA8(kTexSize, kTexSize, 70);
+        CHECK(dev->UploadTextureRGBA8Ex(tex_ids[0], kTexSize, kTexSize, promo_rgba.data(), true));
+        CHECK_EQ(dev->GetTextureResidentMipCount(tex_ids[0]), static_cast<uint32_t>(kFullMips));
+        CHECK(dev->RenderFrame(frame, draws, {}, nullptr));
+
+        const Uuid7 vk_bc7_id = Uuid7::New();
+        std::vector<CompressedMipLevel> vk_bc7_mips;
+        CHECK(BuildCompressedMipChain(ECompressedTexFormat::BC7, 512, 512,
+                                      MakeDistinctPatternRGBA8(512, 512, 177).data(), vk_bc7_mips));
+        CHECK(dev->UploadTextureCompressedEx(vk_bc7_id, ECompressedTexFormat::BC7, 512, 512, vk_bc7_mips, true));
+        const uint32_t bc7_m0 = dev->GetTextureResidentMipCount(vk_bc7_id);
+        uint64_t bc7_trimmed = 0u;
+        CHECK(dev->TrimTextureTopMips(vk_bc7_id, 2u, &bc7_trimmed));
+        CHECK_EQ(dev->GetTextureResidentMipCount(vk_bc7_id), bc7_m0 - 2u);
+        CHECK(bc7_trimmed > 0u);
+        dev->ReleaseTexture(vk_bc7_id);
+    }
+
+    // Also verify Vulkan 1.3 bindless VisBuf with >= 48 textures, tile binning, rendered color sanity, and Cluster LOD!
     const int kVkVbCount = 48;
     std::vector<Uuid7> vb_meshes(kVkVbCount), vb_texs(kVkVbCount);
     std::vector<RenderDrawItem> vb_draws;
@@ -805,14 +906,45 @@ OOO_TEST(Phase4_DemandDrivenMipStreaming_Vulkan13) {
     }
     dev->SetVisibilityBufferEnabled(true);
     CHECK(dev->RenderFrame(frame, vb_draws, {}, nullptr));
+    std::vector<uint8_t> vk_vb_fb;
+    CHECK(ReadbackFb(dev.get(), vk_vb_fb));
     const GpuVisBufStats vk_vbs = dev->LastVisBufStats();
-    std::printf("  [Phase4A VisBuf Vulkan13] bindless_tex=%u binned_tiles=%u empty_tiles=%u sw_tris=%u shaded_px=%u\n",
+    double vbr = 0, vbg = 0, vbb = 0;
+    SamplePatchMeanRgb(vk_vb_fb, W, H, W / 2 - 40, H / 2 - 20, W / 2 + 40, H / 2 + 20, vbr, vbg, vbb);
+    std::printf("  [Phase4A VisBuf Vulkan13] bindless_tex=%u binned_tiles=%u empty_tiles=%u sw_tris=%u shaded_px=%u center_rgb=(%.1f,%.1f,%.1f)\n",
                 vk_vbs.bindless_texture_count, vk_vbs.binned_tile_count, vk_vbs.empty_tile_count,
-                vk_vbs.sw_tris_rasterized, vk_vbs.visbuf_pixels_shaded);
+                vk_vbs.sw_tris_rasterized, vk_vbs.visbuf_pixels_shaded, vbr, vbg, vbb);
     CHECK(vk_vbs.bindless_texture_count >= 48u);
     CHECK(vk_vbs.binned_tile_count > 0u);
     CHECK(vk_vbs.empty_tile_count > 0u);
     CHECK(vk_vbs.visbuf_pixels_shaded > 0u);
+    CHECK(std::max({vbr, vbg, vbb}) > 25.0);
+
+    // Verify Vulkan 1.3 Cluster LOD selection (r.VioVisBuf.ClusterErrorPx)
+    {
+        std::vector<GpuVertex> lv; std::vector<uint32_t> li; FVioMeshletMesh lmm;
+        BuildSubdividedWavyMeshP4(lv, li, lmm, 36, 36, 50.0f, 50.0f);
+        const Uuid7 lmid = Uuid7::New();
+        CHECK(dev->UploadStaticMesh(lmid, lv.data(), static_cast<uint32_t>(lv.size()),
+                                    li.data(), static_cast<uint32_t>(li.size()), 1u));
+        CHECK(dev->UploadMeshletMesh(lmid, lmm));
+        RenderDrawItem ld{};
+        ld.mesh_id = lmid; ld.meshlet_id = lmid; ld.use_meshlet_shader = true;
+        ld.texture_id = vb_texs[0];
+        ld.uniforms.model = MakeModelMatrix(FTransform(FVector(220.0f, 0.0f, 0.0f)));
+        ld.prev_model = ld.uniforms.model;
+        ld.uniforms.base_color[0] = ld.uniforms.base_color[1] = ld.uniforms.base_color[2] = ld.uniforms.base_color[3] = 1.0f;
+        ld.uniforms.material_params[0] = 0.6f;
+        ld.bound_origin[0] = 220.0f; ld.bound_radius = 80.0f;
+        ScopedFloatCVar vk_err("r.VioVisBuf.ClusterErrorPx", 1.5f);
+        CHECK(dev->RenderFrame(MakeFrameP4(W, H, 0.0f, kRhiAaaFlagSpecularAA), {ld}, {}, nullptr));
+        const uint32_t vk_near_ml = dev->LastVisBufStats().lod_selected_cluster_count;
+        CHECK(dev->RenderFrame(MakeFrameP4(W, H, -4200.0f, kRhiAaaFlagSpecularAA), {ld}, {}, nullptr));
+        const uint32_t vk_far_ml = dev->LastVisBufStats().lod_selected_cluster_count;
+        CHECK(vk_near_ml > 0u);
+        CHECK(vk_far_ml > 0u);
+        CHECK(vk_far_ml < vk_near_ml);
+    }
 
     dev->Shutdown();
 }
@@ -914,8 +1046,9 @@ OOO_TEST(Phase4_AsyncComputeOverlapAndIndirectDrawParity_Metal_Vulkan) {
 
         const double mad_async = ComputeRgbaMad(fb_async1_ind1, fb_async0_ind1);
         const double mad_ind   = ComputeRgbaMad(fb_async1_ind1, fb_async1_ind0);
-        std::printf("  [Phase4C Metal3] async1(active=%d dispatches=%u ind=%u) async0(active=%d dispatches=%u) ind0(direct=%u) MAD_async=%.4f MAD_indirect=%.4f\n",
-                    st_a1_i1.async_compute_active ? 1 : 0, st_a1_i1.async_compute_dispatches, st_a1_i1.indirect_submitted,
+        std::printf("  [Phase4C Metal3] async1(active=%d dispatches=%u ind=%u vis=%u cull=%u) async0(active=%d dispatches=%u) ind0(direct=%u) MAD_async=%.4f MAD_indirect=%.4f\n",
+                    st_a1_i1.async_compute_active ? 1 : 0, st_a1_i1.async_compute_dispatches,
+                    st_a1_i1.indirect_submitted, st_a1_i1.indirect_visible, st_a1_i1.indirect_culled,
                     st_a0_i1.async_compute_active ? 1 : 0, st_a0_i1.async_compute_dispatches,
                     st_a1_i0.direct_submitted, mad_async, mad_ind);
 
@@ -923,7 +1056,9 @@ OOO_TEST(Phase4_AsyncComputeOverlapAndIndirectDrawParity_Metal_Vulkan) {
         CHECK(st_a1_i1.async_compute_dispatches > 0u);
         CHECK(!st_a0_i1.async_compute_active);
         CHECK_EQ(st_a0_i1.async_compute_dispatches, 0u);
-        CHECK(st_a1_i1.indirect_submitted > 0u);
+        CHECK_EQ(st_a1_i1.indirect_submitted, 16u);
+        CHECK_EQ(st_a1_i1.indirect_visible, 12u);
+        CHECK_EQ(st_a1_i1.indirect_culled, 4u);
         CHECK(st_a1_i0.direct_submitted > 0u);
         CHECK(mad_async < 0.5);
         CHECK(mad_ind < 0.5);
@@ -945,6 +1080,10 @@ OOO_TEST(Phase4_AsyncComputeOverlapAndIndirectDrawParity_Metal_Vulkan) {
 
         std::vector<RenderDrawItem> draws;
         populateScene(vdev.get(), draws);
+        // Add a shadow_only draw to verify indirect_submitted excludes shadow_only draws cleanly
+        RenderDrawItem shadow_only_d = draws[0];
+        shadow_only_d.shadow_only = true;
+        draws.push_back(shadow_only_d);
 
         std::vector<uint8_t> vk_ind1_a1, vk_ind1_a0, vk_ind0_a0;
         GpuIndirectStats vst_i1_a1{}, vst_i0_a0{};

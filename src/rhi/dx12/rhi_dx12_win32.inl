@@ -81,11 +81,12 @@ struct alignas(16) VisBufDrawDescData {
     GpuMat4 model;
     float base_color[4];
     float mat_params[4];
+    float bound_center_radius[4];
     uint32_t mesh_offsets[4];
     uint32_t tex_indices[4];
-    uint32_t meshlet_range[4]; // x=local_meshlet_count, y=prefix_meshlet_start, z=draw_idx, w=pad
+    uint32_t meshlet_range[4]; // x=local_meshlet_count, y=prefix_meshlet_start, z=draw_idx, w=packed meta
 };
-static_assert(sizeof(VisBufDrawDescData) == 144, "VisBufDrawDescData must match HLSL VisBufDrawDescHlsl");
+static_assert(sizeof(VisBufDrawDescData) == 160, "VisBufDrawDescData must match HLSL VisBufDrawDescHlsl");
 
 struct alignas(16) VisBufSwTaskData {
     uint32_t draw_idx;
@@ -1268,6 +1269,8 @@ public:
         vb_pool_mverts_.Reset(); vb_pool_mverts_cap_ = 0; vb_pool_mverts_count_ = 0;
         vb_pool_mtris_.Reset(); vb_pool_mtris_cap_ = 0; vb_pool_mtris_count_ = 0;
         vb_pool_compactions_ = 0u;
+        vb_pool_stale_erases_ = 0u;
+        vb_frame_seq_ = 0u;
         vb_mesh_pool_allocs_.clear();
         vb_draw_list_scratch_.clear();
         if (async_compute_queue_ && async_compute_fence_) {
@@ -1607,7 +1610,8 @@ public:
         if (!initialized_ || !texture_id.IsValid() || width <= 0 || height <= 0 || mips.empty()) return false;
         DXGI_FORMAT dxgi_fmt = MapCompressedFormatToDXGI(fmt);
         if (dxgi_fmt == DXGI_FORMAT_UNKNOWN) return false;
-        if (next_srv_index_ >= kSrvHeapCapacity) return false;
+        auto existing_it = texture_cache_.find(texture_id);
+        if (existing_it == texture_cache_.end() && next_srv_index_ >= kSrvHeapCapacity) return false;
 
         int bw = 4, bh = 4;
         size_t block_bytes = 8;
@@ -1676,10 +1680,7 @@ public:
         queue_->ExecuteCommandLists(1, lists);
         WaitForGpu();
 
-        uint32_t srv_slot = UINT_MAX;
-        auto existing_it = texture_cache_.find(texture_id);
-        if (existing_it != texture_cache_.end()) srv_slot = existing_it->second.srv_index;
-        else srv_slot = next_srv_index_++;
+        uint32_t srv_slot = (existing_it != texture_cache_.end()) ? existing_it->second.srv_index : next_srv_index_++;
         D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
         srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvd.Format = dxgi_fmt;
@@ -1966,7 +1967,9 @@ public:
             }
             mesh_cache_.erase(it);
         }
-        vb_mesh_pool_allocs_.erase(mesh_id);
+        if (vb_mesh_pool_allocs_.erase(mesh_id) > 0u) {
+            vb_pool_stale_erases_++;
+        }
         rt_blas_cache_.erase(mesh_id);
         for (auto sit = rt_submesh_blas_cache_.begin(); sit != rt_submesh_blas_cache_.end(); ) {
             if (sit->first.mesh_id == mesh_id) sit = rt_submesh_blas_cache_.erase(sit);
@@ -2589,17 +2592,42 @@ public:
         const bool use_visbuf_sm66 = (visbuf_sm66_supported_ && visbuf_sm66_enabled_ &&
                                       visbuf_sw_raster_sm66_pso_ && visbuf_shade_sm66_pso_);
         if (run_visbuf) {
-            // Safe LRU pool reset-compaction when persistent pool nears capacity (after WaitForGpu -> zero in-flight hazards)
+            ++vb_frame_seq_;
+            // Safe LRU pool reset-compaction when persistent pool nears capacity or accumulates stale/LRU entries
+            // (checking live_recent vs total prevents per-frame WaitForGpu + re-upload thrashing on >4M-vert scenes!)
             constexpr uint32_t kDx12VbMaxVerts    = 4u * 1024u * 1024u;
             constexpr uint32_t kDx12VbMaxMeshlets = 512u * 1024u;
-            if (vb_pool_verts_count_ > kDx12VbMaxVerts || vb_pool_meshlets_count_ > kDx12VbMaxMeshlets) {
-                WaitForGpu();
-                vb_mesh_pool_allocs_.clear();
-                vb_pool_verts_.Reset(); vb_pool_verts_cap_ = 0; vb_pool_verts_count_ = 0;
-                vb_pool_meshlets_.Reset(); vb_pool_meshlets_cap_ = 0; vb_pool_meshlets_count_ = 0;
-                vb_pool_mverts_.Reset(); vb_pool_mverts_cap_ = 0; vb_pool_mverts_count_ = 0;
-                vb_pool_mtris_.Reset(); vb_pool_mtris_cap_ = 0; vb_pool_mtris_count_ = 0;
-                vb_pool_compactions_++;
+            constexpr uint64_t kDx12VbLruAge      = 60u;
+            if (vb_pool_verts_count_ > 0u || vb_pool_meshlets_count_ > 0u) {
+                uint32_t live_recent_verts = 0u, live_recent_meshlets = 0u, expired_entries = 0u;
+                for (const auto& [mid, pa] : vb_mesh_pool_allocs_) {
+                    if (vb_frame_seq_ <= pa.last_used_frame + kDx12VbLruAge) {
+                        live_recent_verts += pa.vert_count;
+                        live_recent_meshlets += pa.meshlet_count;
+                    } else {
+                        expired_entries++;
+                    }
+                }
+                const uint32_t dead_verts = (vb_pool_verts_count_ > live_recent_verts)
+                    ? (vb_pool_verts_count_ - live_recent_verts) : 0u;
+                const uint32_t dead_meshlets = (vb_pool_meshlets_count_ > live_recent_meshlets)
+                    ? (vb_pool_meshlets_count_ - live_recent_meshlets) : 0u;
+                const bool over_cap_reclaimable =
+                    (vb_pool_verts_count_ > kDx12VbMaxVerts && dead_verts >= (vb_pool_verts_count_ / 8u)) ||
+                    (vb_pool_meshlets_count_ > kDx12VbMaxMeshlets && dead_meshlets >= (vb_pool_meshlets_count_ / 8u));
+                const bool stale_churn_reclaimable =
+                    (vb_pool_stale_erases_ >= 32u && dead_verts > 0u) ||
+                    (expired_entries >= 32u && dead_verts >= 65536u);
+                if (over_cap_reclaimable || stale_churn_reclaimable) {
+                    WaitForGpu();
+                    vb_mesh_pool_allocs_.clear();
+                    vb_pool_verts_.Reset(); vb_pool_verts_cap_ = 0; vb_pool_verts_count_ = 0;
+                    vb_pool_meshlets_.Reset(); vb_pool_meshlets_cap_ = 0; vb_pool_meshlets_count_ = 0;
+                    vb_pool_mverts_.Reset(); vb_pool_mverts_cap_ = 0; vb_pool_mverts_count_ = 0;
+                    vb_pool_mtris_.Reset(); vb_pool_mtris_cap_ = 0; vb_pool_mtris_count_ = 0;
+                    vb_pool_stale_erases_ = 0u;
+                    vb_pool_compactions_++;
+                }
             }
 
             std::unordered_set<uint32_t> vb_unique_srvs;
@@ -2659,6 +2687,17 @@ public:
                 dd.mat_params[1] = d.uniforms.material_params[0]; // roughness
                 dd.mat_params[2] = d.uniforms.extra_params[2];    // emissive strength
                 dd.mat_params[3] = d.uniforms.material_flags[2];
+                if (d.bound_radius > 0.0f) {
+                    dd.bound_center_radius[0] = d.bound_origin[0];
+                    dd.bound_center_radius[1] = d.bound_origin[1];
+                    dd.bound_center_radius[2] = d.bound_origin[2];
+                    dd.bound_center_radius[3] = d.bound_radius;
+                } else {
+                    dd.bound_center_radius[0] = d.uniforms.model.m[12];
+                    dd.bound_center_radius[1] = d.uniforms.model.m[13];
+                    dd.bound_center_radius[2] = d.uniforms.model.m[14];
+                    dd.bound_center_radius[3] = 0.0f;
+                }
                 dd.mesh_offsets[0] = alloc.vert_off;
                 dd.mesh_offsets[1] = alloc.meshlet_off;
                 dd.mesh_offsets[2] = alloc.mvert_off;
@@ -11060,6 +11099,7 @@ PSOut aux_skin_ps(VSOut i) {
         uint32_t mtri_off = 0;
         uint32_t meshlet_count = 0;
         uint32_t vert_count = 0;
+        uint64_t last_used_frame = 0;
     };
 
     void UpdateBufferSrvInPlace(UINT& slot, ID3D12Resource* buf, uint32_t num_elems, uint32_t stride) {
@@ -11121,6 +11161,7 @@ PSOut aux_skin_ps(VSOut i) {
                                 VisBufPoolAlloc& out_alloc, uint32_t& out_allocs) {
         auto it = vb_mesh_pool_allocs_.find(mesh_id);
         if (it != vb_mesh_pool_allocs_.end()) {
+            it->second.last_used_frame = vb_frame_seq_;
             out_alloc = it->second;
             return true;
         }
@@ -11200,6 +11241,7 @@ PSOut aux_skin_ps(VSOut i) {
         out_alloc.mtri_off = vb_pool_mtris_count_;
         out_alloc.meshlet_count = mc;
         out_alloc.vert_count = vc;
+        out_alloc.last_used_frame = vb_frame_seq_;
         vb_pool_verts_count_ += vc;
         vb_pool_meshlets_count_ += mc;
         vb_pool_mverts_count_ += mvc;
@@ -11268,6 +11310,8 @@ PSOut aux_skin_ps(VSOut i) {
     uint32_t vb_pool_mverts_cap_ = 0, vb_pool_mverts_count_ = 0;
     uint32_t vb_pool_mtris_cap_ = 0, vb_pool_mtris_count_ = 0;
     uint32_t vb_pool_compactions_ = 0u;
+    uint32_t vb_pool_stale_erases_ = 0u;
+    uint64_t vb_frame_seq_ = 0u;
     ComPtr<ID3D12CommandQueue> async_compute_queue_;
     ComPtr<ID3D12CommandAllocator> async_compute_alloc_;
     ComPtr<ID3D12GraphicsCommandList> async_compute_cmd_list_;

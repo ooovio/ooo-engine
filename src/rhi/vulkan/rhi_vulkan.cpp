@@ -299,6 +299,8 @@ bool LoadVulkanDispatch(LoadedVulkanLib& out) {
     VIO_LOAD_VK(vkDestroyFence);
     VIO_LOAD_VK(vkWaitForFences);
     VIO_LOAD_VK(vkResetFences);
+    VIO_LOAD_VK(vkCreateSemaphore);
+    VIO_LOAD_VK(vkDestroySemaphore);
     VIO_LOAD_VK(vkCreateBuffer);
     VIO_LOAD_VK(vkDestroyBuffer);
     VIO_LOAD_VK(vkGetBufferMemoryRequirements);
@@ -1084,9 +1086,6 @@ public:
 
     bool UploadTextureRGBA8Ex(const Uuid7& tex_id, int width, int height, const uint8_t* rgba8, bool is_srgb) override {
         if (!initialized_ || !tex_id.IsValid() || width <= 0 || height <= 0 || !rgba8) return false;
-        if (auto old = textures_.find(tex_id); old != textures_.end()) {
-            DestroyImage(old->second.gpu);
-        }
         const uint32_t vk_fmt = is_srgb ? kVkFormatR8G8B8A8Srgb : kVkFormatR8G8B8A8Unorm;
         TexRec tr;
         tr.w = width; tr.h = height;
@@ -1105,6 +1104,12 @@ public:
             tr.mip_levels = mips;
         }
         tr.bytes = ComputeVkTexMipChainBytes(tr.w, tr.h, tr.mip_levels, false, 1, 1, 4u);
+        if (auto old = textures_.find(tex_id); old != textures_.end()) {
+            if (stats_.hardware_active && queue_ && vk_.fn.vkQueueWaitIdle) {
+                vk_.fn.vkQueueWaitIdle(queue_);
+            }
+            DestroyImage(old->second.gpu);
+        }
         textures_[tex_id] = tr;
         return true;
     }
@@ -1293,9 +1298,6 @@ public:
                                    fmt == ECompressedTexFormat::ASTC_8x8);
         const bool use_srgb = is_srgb && fmt_has_srgb;
         const uint32_t vk_fmt = MapCompressedFormatToVkFormat(fmt, use_srgb);
-        if (auto old = textures_.find(tex_id); old != textures_.end()) {
-            DestroyImage(old->second.gpu);
-        }
         TexRec tr;
         tr.w = width; tr.h = height;
         tr.vk_fmt = vk_fmt;
@@ -1404,6 +1406,12 @@ public:
                 }
             }
             if (tr.gpu.image == VIO_VK_NULL_HANDLE) return false;
+        }
+        if (auto old = textures_.find(tex_id); old != textures_.end()) {
+            if (stats_.hardware_active && queue_ && vk_.fn.vkQueueWaitIdle) {
+                vk_.fn.vkQueueWaitIdle(queue_);
+            }
+            DestroyImage(old->second.gpu);
         }
         textures_[tex_id] = tr;
         return true;
@@ -1741,6 +1749,7 @@ public:
         uint32_t vsm_submitted = 0u;
         uint32_t vsm_culled = 0u;
         uint32_t cam_culled = 0u;
+        uint32_t non_shadow_draws = 0u;
 
         for (const auto& d : draws) {
             if (d.cast_shadow) {
@@ -1751,6 +1760,7 @@ public:
                 }
             }
             if (d.shadow_only) continue;
+            ++non_shadow_draws;
             if (d.bound_radius > 0.0f &&
                 !IsSphereInsideFrustumPlanes(cam_planes, d.bound_origin, d.bound_radius)) {
                 ++cam_culled;
@@ -1775,7 +1785,7 @@ public:
         }
 
         if (enable_vk_indirect) {
-            last_gpu_driven_stats_.indirect_submitted = static_cast<uint32_t>(draws.size());
+            last_gpu_driven_stats_.indirect_submitted = non_shadow_draws;
             last_gpu_driven_stats_.indirect_visible = static_cast<uint32_t>(visible_draws.size());
             last_gpu_driven_stats_.indirect_culled = cam_culled;
         } else {
@@ -1783,7 +1793,8 @@ public:
         }
         last_gpu_driven_stats_.vsm_draws_submitted = vsm_submitted;
         last_gpu_driven_stats_.vsm_draws_culled = vsm_culled;
-        last_gpu_driven_stats_.async_compute_active = (enable_vk_async_compute && has_dedicated_compute_queue_);
+        last_gpu_driven_stats_.async_compute_active = false;
+        last_gpu_driven_stats_.async_compute_dispatches = 0u;
         stats_.vsm_draws_culled += vsm_culled;
 
         // 2. Real Vulkan 1.3 hardware command buffer submission when ICD/dispatch is active
@@ -1874,11 +1885,13 @@ public:
                     if (vk_live_cull_recs_buf_.buffer == VIO_VK_NULL_HANDLE || vk_live_cull_recs_buf_.size < rec_bytes) {
                         DestroyBuffer(vk_live_cull_recs_buf_);
                         CreateBuffer(std::max<size_t>(rec_bytes, 4096u), kVkBufferUsageStorage,
-                                     kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, vk_live_cull_recs_buf_);
+                                     kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit,
+                                     vk_live_cull_recs_buf_, has_dedicated_compute_queue_);
                     }
                     if (vk_live_cull_cnt_buf_.buffer == VIO_VK_NULL_HANDLE) {
                         CreateBuffer(256u, kVkBufferUsageStorage,
-                                     kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, vk_live_cull_cnt_buf_);
+                                     kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit,
+                                     vk_live_cull_cnt_buf_, has_dedicated_compute_queue_);
                     }
                     if (vk_live_cull_recs_buf_.memory != VIO_VK_NULL_HANDLE &&
                         vk_live_cull_cnt_buf_.memory != VIO_VK_NULL_HANDLE &&
@@ -1925,6 +1938,7 @@ public:
                 stats_.indirect_draws_encoded += static_cast<uint32_t>(visible_draws.size());
             }
 
+            uint64_t async_wait_sem = VIO_VK_NULL_HANDLE;
             if (BeginSingleTimeCommands()) {
                 // === Issue #150: Hardware VkQueryPool GPU Pass Timestamps (strictly outside Begin/EndRendering) ===
                 struct VkTsPassRec {
@@ -2077,18 +2091,48 @@ public:
                                 } gcp{};
                                 std::memcpy(gcp.planes, cam_planes, sizeof(cam_planes));
                                 gcp.counts[0] = static_cast<uint32_t>(visible_draws.size());
-                                vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointCompute, live_cull_pipeline_);
-                                vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointCompute, compute_cull_layout_, 0u, 1u, &gc_set, 0u, nullptr);
-                                vk_.fn.vkCmdPushConstants(cmd_buf_, compute_cull_layout_, kVkStageComputeBit, 0u, sizeof(gcp), &gcp);
-                                vk_.fn.vkCmdDispatch(cmd_buf_, (gcp.counts[0] + 63u) / 64u, 1u, 1u);
-                                // Exact COMPUTE_SHADER -> DRAW_INDIRECT memory barrier (0 VK_LAYER_VALIDATE_SYNC hazards)
-                                if (vk_.fn.vkCmdPipelineBarrier) {
-                                    struct VkMemBar { VioVkStructureType sType = 46u; const void* pNext = nullptr; VioVkFlags src = 0x40u; VioVkFlags dst = 0x01u; };
-                                    VkMemBar imb{};
-                                    vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000800u, 0x00000002u, 0u, 1u, &imb, 0u, nullptr, 0u, nullptr);
+
+                                // True cross-queue async compute submission when a dedicated compute-only queue family exists
+                                bool submitted_on_async_q = false;
+                                if (enable_vk_async_compute && has_dedicated_compute_queue_ &&
+                                    compute_queue_ != nullptr && compute_cmd_buf_ != nullptr &&
+                                    compute_done_sem_ != VIO_VK_NULL_HANDLE && compute_fence_ != VIO_VK_NULL_HANDLE &&
+                                    vk_.fn.vkBeginCommandBuffer && vk_.fn.vkEndCommandBuffer && vk_.fn.vkQueueSubmit) {
+                                    if (vk_.fn.vkResetCommandBuffer) vk_.fn.vkResetCommandBuffer(compute_cmd_buf_, 0u);
+                                    VioVkCommandBufferBeginInfo cbi{};
+                                    cbi.flags = 0x00000001u; // ONE_TIME_SUBMIT_BIT
+                                    if (vk_.fn.vkBeginCommandBuffer(compute_cmd_buf_, &cbi) == VIO_VK_SUCCESS) {
+                                        vk_.fn.vkCmdBindPipeline(compute_cmd_buf_, kVkBindPointCompute, live_cull_pipeline_);
+                                        vk_.fn.vkCmdBindDescriptorSets(compute_cmd_buf_, kVkBindPointCompute, compute_cull_layout_, 0u, 1u, &gc_set, 0u, nullptr);
+                                        vk_.fn.vkCmdPushConstants(compute_cmd_buf_, compute_cull_layout_, kVkStageComputeBit, 0u, sizeof(gcp), &gcp);
+                                        vk_.fn.vkCmdDispatch(compute_cmd_buf_, (gcp.counts[0] + 63u) / 64u, 1u, 1u);
+                                        if (vk_.fn.vkEndCommandBuffer(compute_cmd_buf_) == VIO_VK_SUCCESS) {
+                                            if (vk_.fn.vkResetFences) vk_.fn.vkResetFences(device_, 1u, &compute_fence_);
+                                            VioVkSubmitInfo asi{};
+                                            asi.commandBufferCount = 1u;
+                                            asi.pCommandBuffers = &compute_cmd_buf_;
+                                            asi.signalSemaphoreCount = 1u;
+                                            asi.pSignalSemaphores = &compute_done_sem_;
+                                            if (vk_.fn.vkQueueSubmit(compute_queue_, 1u, &asi, compute_fence_) == VIO_VK_SUCCESS) {
+                                                async_wait_sem = compute_done_sem_;
+                                                submitted_on_async_q = true;
+                                                last_gpu_driven_stats_.async_compute_active = true;
+                                                last_gpu_driven_stats_.async_compute_dispatches++;
+                                            }
+                                        }
+                                    }
                                 }
-                                if (last_gpu_driven_stats_.async_compute_active) {
-                                    last_gpu_driven_stats_.async_compute_dispatches++;
+                                if (!submitted_on_async_q) {
+                                    vk_.fn.vkCmdBindPipeline(cmd_buf_, kVkBindPointCompute, live_cull_pipeline_);
+                                    vk_.fn.vkCmdBindDescriptorSets(cmd_buf_, kVkBindPointCompute, compute_cull_layout_, 0u, 1u, &gc_set, 0u, nullptr);
+                                    vk_.fn.vkCmdPushConstants(cmd_buf_, compute_cull_layout_, kVkStageComputeBit, 0u, sizeof(gcp), &gcp);
+                                    vk_.fn.vkCmdDispatch(cmd_buf_, (gcp.counts[0] + 63u) / 64u, 1u, 1u);
+                                    // Exact COMPUTE_SHADER -> DRAW_INDIRECT memory barrier (0 VK_LAYER_VALIDATE_SYNC hazards)
+                                    if (vk_.fn.vkCmdPipelineBarrier) {
+                                        struct VkMemBar { VioVkStructureType sType = 46u; const void* pNext = nullptr; VioVkFlags src = 0x40u; VioVkFlags dst = 0x01u; };
+                                        VkMemBar imb{};
+                                        vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000800u, 0x00000002u, 0u, 1u, &imb, 0u, nullptr, 0u, nullptr);
+                                    }
                                 }
                             }
                             endTsPass(ts_gcull);
@@ -3981,7 +4025,24 @@ public:
                     vk_.fn.vkCmdWriteTimestamp(cmd_buf_, 0x00002000u /*BOTTOM_OF_PIPE_BIT*/, ts_query_pool_, 1u);
                 }
 
-                const bool submit_ok = EndAndSubmitCommands();
+                const bool submit_ok = EndAndSubmitCommands(async_wait_sem, 0x00000002u /*DRAW_INDIRECT_BIT*/);
+                if (async_wait_sem != VIO_VK_NULL_HANDLE && compute_fence_ != VIO_VK_NULL_HANDLE && vk_.fn.vkWaitForFences) {
+                    vk_.fn.vkWaitForFences(device_, 1u, &compute_fence_, 1u, UINT64_MAX);
+                }
+
+                // Readback GPU indirect cull visible count so stats reflect actual compute cull shader output
+                if (submit_ok && run_vk_gpu_cull && vk_live_cull_cnt_buf_.memory != VIO_VK_NULL_HANDLE &&
+                    vk_.fn.vkMapMemory && vk_.fn.vkUnmapMemory) {
+                    void* cm = nullptr;
+                    if (vk_.fn.vkMapMemory(device_, vk_live_cull_cnt_buf_.memory, 0, 4u, 0, &cm) == VIO_VK_SUCCESS && cm) {
+                        uint32_t gpu_vis = 0u;
+                        std::memcpy(&gpu_vis, cm, sizeof(gpu_vis));
+                        vk_.fn.vkUnmapMemory(device_, vk_live_cull_cnt_buf_.memory);
+                        last_gpu_driven_stats_.indirect_visible = gpu_vis;
+                        last_gpu_driven_stats_.indirect_culled = (non_shadow_draws >= gpu_vis)
+                            ? (non_shadow_draws - gpu_vis) : 0u;
+                    }
+                }
 
                 // === Issue #150: Resolve Hardware VkQueryPool GPU Pass Timestamps (queryCount = next_ts_slot only!) ===
                 bool ts_resolved = false;
@@ -6189,7 +6250,34 @@ private:
         if (!queue_) return false;
         if (has_dedicated_compute_queue_ && compute_queue_family_ != queue_family_) {
             fn.vkGetDeviceQueue(device_, compute_queue_family_, 0u, &compute_queue_);
-            if (!compute_queue_) {
+            bool async_ok = (compute_queue_ != nullptr && fn.vkCreateSemaphore != nullptr);
+            if (async_ok) {
+                VioVkCommandPoolCreateInfo acpci{};
+                acpci.flags = 0x00000002u; // RESET_COMMAND_BUFFER_BIT
+                acpci.queueFamilyIndex = compute_queue_family_;
+                VioVkFenceCreateInfo afci{};
+                VioVkSemaphoreCreateInfo asci{};
+                if (fn.vkCreateCommandPool(device_, &acpci, nullptr, &compute_cmd_pool_) == VIO_VK_SUCCESS &&
+                    compute_cmd_pool_ != VIO_VK_NULL_HANDLE) {
+                    VioVkCommandBufferAllocateInfo acbai{};
+                    acbai.commandPool = compute_cmd_pool_;
+                    acbai.commandBufferCount = 1u;
+                    async_ok = (fn.vkAllocateCommandBuffers(device_, &acbai, &compute_cmd_buf_) == VIO_VK_SUCCESS &&
+                                compute_cmd_buf_ != nullptr &&
+                                fn.vkCreateFence(device_, &afci, nullptr, &compute_fence_) == VIO_VK_SUCCESS &&
+                                fn.vkCreateSemaphore(device_, &asci, nullptr, &compute_done_sem_) == VIO_VK_SUCCESS);
+                } else {
+                    async_ok = false;
+                }
+            }
+            if (!async_ok) {
+                if (compute_done_sem_ != VIO_VK_NULL_HANDLE && fn.vkDestroySemaphore) fn.vkDestroySemaphore(device_, compute_done_sem_, nullptr);
+                if (compute_fence_ != VIO_VK_NULL_HANDLE && fn.vkDestroyFence) fn.vkDestroyFence(device_, compute_fence_, nullptr);
+                if (compute_cmd_pool_ != VIO_VK_NULL_HANDLE && fn.vkDestroyCommandPool) fn.vkDestroyCommandPool(device_, compute_cmd_pool_, nullptr);
+                compute_done_sem_ = VIO_VK_NULL_HANDLE;
+                compute_fence_ = VIO_VK_NULL_HANDLE;
+                compute_cmd_pool_ = VIO_VK_NULL_HANDLE;
+                compute_cmd_buf_ = nullptr;
                 compute_queue_family_ = queue_family_;
                 compute_queue_ = queue_;
                 has_dedicated_compute_queue_ = false;
@@ -7097,9 +7185,13 @@ private:
         }
         if (live_visbuf_shade_pipeline_ == VIO_VK_NULL_HANDLE) {
             std::vector<uint32_t> spv_shd;
-            const std::string shd_macro = (visbuf_max_bindless_tex_ == 1024u)
-                ? std::string("OOO_STAGE_LIVE_VISBUF_SHADE_CS")
-                : ("OOO_STAGE_LIVE_VISBUF_SHADE_CS -DOOO_VK_VISBUF_MAX_TEX=" + std::to_string(visbuf_max_bindless_tex_));
+            std::string shd_macro = "OOO_STAGE_LIVE_VISBUF_SHADE_CS";
+            if (visbuf_max_bindless_tex_ != 1024u) {
+                shd_macro += " -DOOO_VK_VISBUF_MAX_TEX=" + std::to_string(visbuf_max_bindless_tex_);
+            }
+            if (!supports_nonuniform_sampled_img_) {
+                shd_macro += " -DOOO_VK_VISBUF_UNIFORM_ONLY";
+            }
             if (CompileGlslStageToSpirv("comp", shd_macro.c_str(), spv_shd) &&
                 CreateShaderModuleFromSpirv(spv_shd, live_visbuf_shade_cs_module_)) {
                 VioVkDescriptorSetLayoutBinding b[12]{};
@@ -7738,12 +7830,19 @@ private:
         return ds;
     }
 
-    bool CreateBuffer(size_t byte_size, VioVkFlags usage, VioVkFlags mem_flags, VkGpuBuf& out) {
+    bool CreateBuffer(size_t byte_size, VioVkFlags usage, VioVkFlags mem_flags, VkGpuBuf& out,
+                      bool share_with_compute_queue = false) {
         const auto& fn = vk_.fn;
         if (!device_ || byte_size == 0 || !fn.vkCreateBuffer || !fn.vkAllocateMemory || !fn.vkBindBufferMemory) return false;
         VioVkBufferCreateInfo bci{};
         bci.size = static_cast<VioVkDeviceSize>(byte_size);
         bci.usage = usage;
+        uint32_t qfams[2] = {queue_family_, compute_queue_family_};
+        if (share_with_compute_queue && has_dedicated_compute_queue_ && compute_queue_family_ != queue_family_) {
+            bci.sharingMode = 1u; // VK_SHARING_MODE_CONCURRENT
+            bci.queueFamilyIndexCount = 2u;
+            bci.pQueueFamilyIndices = qfams;
+        }
         if (fn.vkCreateBuffer(device_, &bci, nullptr, &out.buffer) != VIO_VK_SUCCESS) return false;
         VioVkMemoryRequirements req{};
         if (fn.vkGetBufferMemoryRequirements) fn.vkGetBufferMemoryRequirements(device_, out.buffer, &req);
@@ -8052,7 +8151,8 @@ private:
         DestroyBuffer(indirect_buf_);
         CreateBuffer(std::max<size_t>(need_bytes, 4096u),
                      kVkBufferUsageIndirect | kVkBufferUsageStorage | kVkBufferUsageTransferDst,
-                     kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, indirect_buf_);
+                     kVkMemoryPropHostVisibleBit | kVkMemoryPropHostCoherentBit, indirect_buf_,
+                     has_dedicated_compute_queue_);
     }
 
     bool BeginSingleTimeCommands() {
@@ -8063,7 +8163,7 @@ private:
         return vk_.fn.vkBeginCommandBuffer(cmd_buf_, &bi) == VIO_VK_SUCCESS;
     }
 
-    bool EndAndSubmitCommands() {
+    bool EndAndSubmitCommands(uint64_t wait_sem = VIO_VK_NULL_HANDLE, VioVkFlags wait_stage = 0x00000002u) {
         if (!cmd_buf_ || !queue_) return false;
         if (vk_.fn.vkEndCommandBuffer && vk_.fn.vkEndCommandBuffer(cmd_buf_) != VIO_VK_SUCCESS) {
             return false;
@@ -8073,6 +8173,11 @@ private:
         }
         if (vk_.fn.vkQueueSubmit) {
             VioVkSubmitInfo si{};
+            if (wait_sem != VIO_VK_NULL_HANDLE) {
+                si.waitSemaphoreCount = 1u;
+                si.pWaitSemaphores = &wait_sem;
+                si.pWaitDstStageMask = &wait_stage;
+            }
             si.commandBufferCount = 1u;
             si.pCommandBuffers = &cmd_buf_;
             if (vk_.fn.vkQueueSubmit(queue_, 1u, &si, fence_) != VIO_VK_SUCCESS) {
@@ -8493,6 +8598,9 @@ private:
                 fn.vkDestroyQueryPool(device_, ts_query_pool_, nullptr);
                 ts_query_pool_ = VIO_VK_NULL_HANDLE;
             }
+            if (compute_done_sem_ != VIO_VK_NULL_HANDLE && fn.vkDestroySemaphore) fn.vkDestroySemaphore(device_, compute_done_sem_, nullptr);
+            if (compute_fence_ != VIO_VK_NULL_HANDLE && fn.vkDestroyFence) fn.vkDestroyFence(device_, compute_fence_, nullptr);
+            if (compute_cmd_pool_ != VIO_VK_NULL_HANDLE && fn.vkDestroyCommandPool) fn.vkDestroyCommandPool(device_, compute_cmd_pool_, nullptr);
             if (fence_ != VIO_VK_NULL_HANDLE && fn.vkDestroyFence) fn.vkDestroyFence(device_, fence_, nullptr);
             if (cmd_pool_ != VIO_VK_NULL_HANDLE && fn.vkDestroyCommandPool) fn.vkDestroyCommandPool(device_, cmd_pool_, nullptr);
             if (fn.vkDestroyDevice) fn.vkDestroyDevice(device_, nullptr);
@@ -8557,6 +8665,9 @@ private:
         vel_readback_requested_ = false;
         last_pick_vel_draws_.clear();
         fence_ = cmd_pool_ = VIO_VK_NULL_HANDLE;
+        compute_done_sem_ = VIO_VK_NULL_HANDLE;
+        compute_fence_ = compute_cmd_pool_ = VIO_VK_NULL_HANDLE;
+        compute_cmd_buf_ = nullptr;
         cmd_buf_ = nullptr;
         queue_ = nullptr;
         compute_queue_ = nullptr;
@@ -8624,6 +8735,10 @@ private:
     VioVkCommandPool cmd_pool_ = VIO_VK_NULL_HANDLE;
     VioVkCommandBuffer cmd_buf_ = nullptr;
     VioVkFence fence_ = VIO_VK_NULL_HANDLE;
+    VioVkCommandPool compute_cmd_pool_ = VIO_VK_NULL_HANDLE;
+    VioVkCommandBuffer compute_cmd_buf_ = nullptr;
+    VioVkFence compute_fence_ = VIO_VK_NULL_HANDLE;
+    uint64_t compute_done_sem_ = VIO_VK_NULL_HANDLE;
     VioVkSampler linear_sampler_ = VIO_VK_NULL_HANDLE;
     VioVkSampler shadow_sampler_ = VIO_VK_NULL_HANDLE;
     VioVkSampler nearest_clamp_sampler_ = VIO_VK_NULL_HANDLE;

@@ -117,6 +117,7 @@ public:
     size_t BodyCount() const { return bodies_.size(); }
     size_t JointCount() const { return joints_.size(); }
     const std::unordered_map<Uuid7, FVioArticulatedBody>& Bodies() const { return bodies_; }
+    std::unordered_map<Uuid7, FVioArticulatedBody>& Bodies() { return bodies_; }
     void DisableCollisionPair(const Uuid7& a, const Uuid7& b);
     bool IsCollisionDisabled(const Uuid7& a, const Uuid7& b) const;
     size_t ActiveManifoldCount() const { return manifold_cache_.size(); }

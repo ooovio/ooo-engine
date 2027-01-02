@@ -7,11 +7,25 @@
 #include <cstdint>
 #include <vector>
 
+class UWorld;
+class UVioGroomComponent;
+
 namespace ooo {
+
+class CollisionWorld;
+class VioPhysicsWorld;
+class VioArticulatedWorld;
+class FVioClothSim;
 
 // ============================================================================
 // 1. 3D Eulerian Navier-Stokes Smoke & Fire Fluid Simulation
+//    (MAC Staggered Grid + V-Cycle Geometric Multigrid + Two-Way Coupling)
 // ============================================================================
+enum class EVioFluidPressureSolver : uint8_t {
+    MultigridVCycle = 0, // Pre-allocated V-Cycle Geometric Multigrid (RB-GS + full-weight restrict + trilinear prolongate)
+    RedBlackSor     = 1  // Baseline Red-Black Gauss-Seidel SOR (for benchmarking / comparison)
+};
+
 struct FVioFluidSim3DConfig {
     int nx = 32;
     int ny = 32;
@@ -25,7 +39,33 @@ struct FVioFluidSim3DConfig {
     float temp_dissipation = 0.965f;
     float velocity_dissipation = 0.992f;
     float fuel_burn_rate = 1.6f;
-    int jacobi_iterations = 14;
+    int jacobi_iterations = 14; // Used when pressure_solver == RedBlackSor
+    EVioFluidPressureSolver pressure_solver = EVioFluidPressureSolver::MultigridVCycle;
+    int multigrid_vcycles = 2;
+    int multigrid_pre_smooth = 3;
+    int multigrid_post_smooth = 3;
+    int multigrid_coarse_iters = 48;
+    float pressure_warm_start = 0.85f;
+    bool open_boundaries = true;
+    float fluid_density_kg_m3 = 1.225f;
+};
+
+struct FVioFluidCouplingConfig {
+    float solid_drag_coeff = 1.05f;
+    float solid_lift_coeff = 0.35f;
+    float pressure_force_scale = 1.0f;
+    float buoyancy_force_scale = 1.0f;
+    float wake_vorticity_scale = 1.25f;
+    float wake_velocity_blend = 0.55f;
+    float cloth_drag_scale = 1.0f;
+    float cloth_pressure_scale = 1.0f;
+    float cloth_feedback_scale = 0.85f;
+    float groom_drag_scale = 1.0f;
+    float groom_pressure_scale = 1.0f;
+    float groom_feedback_scale = 0.65f;
+    float max_rigid_accel_cm_s2 = 60000.0f;
+    float max_cloth_accel_cm_s2 = 45000.0f;
+    float max_groom_accel_cm_s2 = 35000.0f;
 };
 
 struct FVioFluidSim3DStats {
@@ -33,8 +73,15 @@ struct FVioFluidSim3DStats {
     float total_density = 0.0f;
     float peak_temperature = 0.0f;
     float max_divergence = 0.0f;
+    float l2_divergence = 0.0f;
+    float initial_max_divergence = 0.0f;
+    float initial_l2_divergence = 0.0f;
+    float divergence_reduction_ratio = 1.0f;
     float max_speed = 0.0f;
     float center_of_mass_z = 0.0f;
+    int multigrid_levels = 0;
+    uint32_t solid_voxel_count = 0;
+    double last_pressure_solve_ms = 0.0;
 };
 
 class FVioFluidSim3D {
@@ -43,6 +90,7 @@ public:
 
     const Uuid7& SimId() const { return sim_id_; }
     const FVioFluidSim3DConfig& Config() const { return cfg_; }
+    FVioFluidSim3DConfig& MutableConfig() { return cfg_; }
     const FVioFluidSim3DStats& Stats() const { return stats_; }
 
     void Reset();
@@ -57,8 +105,87 @@ public:
                          float blast_speed = 42.0f, float temp_add = 4.2f,
                          float fuel_add = 2.6f, float soot_add = 1.6f);
 
-    // Advance one Navier-Stokes timestep (buoyancy + vorticity confinement + advection + Jacobi projection)
+    // Inject world-space velocity & wake vorticity impulse into overlapping fluid voxels
+    void InjectWorldVelocityImpulse(const FVector& world_pos_cm, double radius_cm,
+                                    const FVector& world_dv_cm_s, float vorticity_boost = 0.0f);
+
+    // Solid obstacle occupancy & moving solid boundary velocity (enforces exact Neumann dp/dn = 0!)
+    void ClearObstacles(bool clear_persistent = false);
+    void SetSolidVoxel(int x, int y, int z, bool is_solid,
+                       float vx_grid = 0.0f, float vy_grid = 0.0f, float vz_grid = 0.0f,
+                       bool persistent = false);
+    bool IsSolidVoxel(int x, int y, int z) const;
+    void RasterizeSphereObstacle(const FVector& world_center, double radius_cm,
+                                 const FVector& world_vel_cm_s, bool persistent = false,
+                                 float wake_vorticity_scale = 1.0f, float wake_blend = 0.5f);
+    void RasterizeBoxObstacle(const FVector& world_center, const FVector& half_extents_cm,
+                              const FQuat& world_rot, const FVector& world_vel_cm_s,
+                              const FVector& world_ang_vel_rad_s = FVector::ZeroVector,
+                              bool persistent = false,
+                              float wake_vorticity_scale = 1.0f, float wake_blend = 0.5f);
+    void RasterizeCapsuleObstacle(const FVector& world_p0, const FVector& world_p1,
+                                  double radius_cm, const FVector& world_vel_cm_s,
+                                  bool persistent = false,
+                                  float wake_vorticity_scale = 1.0f, float wake_blend = 0.5f);
+
+    // Advance one Navier-Stokes timestep (buoyancy + vorticity + RK2/BFECC advection + Multigrid projection)
     void Step(float dt);
+
+    // Run standalone MAC pressure projection (Multigrid V-Cycle or Red-Black SOR) with zero heap allocations
+    void ProjectVelocity(bool warm_start = true);
+
+    // Compute exact MAC face-velocity divergence L2 and max norms across all fluid voxels
+    float ComputeDivergenceNorms(float& out_max_div) const;
+
+    // Max |u_face - u_solid| normal velocity residual on all fluid-solid obstacle interfaces (0 = exact Neumann)
+    float ComputeSolidBoundaryResidual() const;
+
+    // World-space coordinate & field queries (cm and cm/s)
+    bool WorldToGrid(const FVector& world_pos_cm, float& gx, float& gy, float& gz) const;
+    FVector GridToWorld(float gx, float gy, float gz) const;
+    FVector GridToWorldVelocity(float vx_g, float vy_g, float vz_g) const;
+    FVector WorldToGridVelocity(const FVector& vel_cm_s) const;
+    FVector SampleVelocityWorldCmS(const FVector& world_pos_cm) const;
+    FVector SamplePressureGradientWorld(const FVector& world_pos_cm) const;
+    FVector SampleVorticityWorld(const FVector& world_pos_cm) const;
+    float SamplePressureAtWorld(const FVector& world_pos_cm) const;
+    float SampleTemperatureAtWorld(const FVector& world_pos_cm) const;
+    float SampleDensityAtWorld(const FVector& world_pos_cm) const;
+
+    int MultigridLevelCount() const { return static_cast<int>(mg_levels_.size()); }
+
+    // True Two-Way Reciprocal Coupling (Solid/Cloth/Groom <-> Fluid)
+    void InjectRigidBodiesToFluid(const VioPhysicsWorld& world, const FVioFluidCouplingConfig& cfg = {});
+    void InjectRigidBodiesToFluid(const VioArticulatedWorld& world, const FVioFluidCouplingConfig& cfg = {});
+    void ApplyFluidForcesToRigidBodies(VioPhysicsWorld& world, float dt, const FVioFluidCouplingConfig& cfg = {}) const;
+    void ApplyFluidForcesToRigidBodies(VioArticulatedWorld& world, float dt, const FVioFluidCouplingConfig& cfg = {}) const;
+
+    void CoupleRigidBodies(VioPhysicsWorld& world, float dt, const FVioFluidCouplingConfig& cfg = {});
+    void CoupleRigidBodies(VioArticulatedWorld& world, float dt, const FVioFluidCouplingConfig& cfg = {});
+
+    void InjectClothToFluid(const FVioClothSim& cloth, float dt, const FVioFluidCouplingConfig& cfg = {});
+    void ApplyFluidForcesToCloth(FVioClothSim& cloth, float dt, const FVioFluidCouplingConfig& cfg = {}) const;
+    void CoupleCloth(FVioClothSim& cloth, float dt, const FVioFluidCouplingConfig& cfg = {});
+
+    void InjectGroomToFluid(const UVioGroomComponent& groom, float dt, const FVioFluidCouplingConfig& cfg = {});
+    void ApplyFluidForcesToGroom(UVioGroomComponent& groom, float dt, const FVioFluidCouplingConfig& cfg = {}) const;
+    void CoupleGroom(UVioGroomComponent& groom, float dt, const FVioFluidCouplingConfig& cfg = {});
+
+    // Unified two-way coupled timestep:
+    //   1. Rasterize rigid bodies + cloth + groom into fluid obstacles & wake vorticity
+    //   2. Step 3D Navier-Stokes with V-Cycle Multigrid pressure solve (exact solid Neumann BCs)
+    //   3. Apply aerodynamic drag, lift, shockwave pressure gradient, and thermal buoyancy to targets
+    //   4. Advance coupled rigid bodies, cloth, and groom by dt
+    void StepCoupled(float dt,
+                     VioPhysicsWorld* physics_world = nullptr,
+                     VioArticulatedWorld* articulated_world = nullptr,
+                     std::vector<FVioClothSim*> cloth_sims = {},
+                     std::vector<UVioGroomComponent*> groom_comps = {},
+                     const CollisionWorld* static_world = nullptr,
+                     const FVioFluidCouplingConfig& cfg = {});
+
+    // Convenience UWorld two-way coupled step (PhysicsSim + ArticulatedPhysics + UVioClothComponent + UVioGroomComponent)
+    void StepCoupledWorld(UWorld& world, float dt, const FVioFluidCouplingConfig& cfg = {});
 
     // Pack RGBA32F volume [density, temperature, fuel, speed] for GPU 3D texture upload
     void PackVolumeRGBA32F(std::vector<float>& out_rgba) const;
@@ -67,20 +194,66 @@ public:
     GpuFluidVolumeUniforms MakeGpuUniforms(float density_scale = 2.6f, float fire_intensity = 6.5f) const;
 
 private:
+    struct MultigridLevel {
+        int nx = 0;
+        int ny = 0;
+        int nz = 0;
+        bool has_solids = false;
+        std::vector<float> p;
+        std::vector<float> rhs;
+        std::vector<float> res;
+        std::vector<uint8_t> solid;
+        std::vector<float> diag;
+        std::vector<float> inv_diag;
+    };
+
     size_t Idx(int x, int y, int z) const;
+    size_t UIdx(int x, int y, int z) const;
+    size_t VIdx(int x, int y, int z) const;
+    size_t WIdx(int x, int y, int z) const;
+
     float SampleTrilinear(const std::vector<float>& field, float x, float y, float z) const;
+    float SampleUFace(float gx, float gy, float gz) const;
+    float SampleVFace(float gx, float gy, float gz) const;
+    float SampleWFace(float gx, float gy, float gz) const;
+    void SyncCellVelocityFromFaces();
+    void EnforceSolidFaceVelocities();
+    void BuildMultigridHierarchy();
+    void RebuildMultigridOperators();
+    void SmoothRedBlackGS(int level_idx, int iterations, float omega);
+    void ComputeResidual(int level_idx);
+    void RestrictResidual(int fine_idx, int coarse_idx);
+    void ProlongateAndAdd(int coarse_idx, int fine_idx);
+    void VCycle(int level_idx);
+    void InjectWakeShell(int x, int y, int z, const FVector& normal,
+                         const FVector& solid_vel_grid,
+                         float wake_vorticity_scale, float wake_blend);
 
     Uuid7 sim_id_;
     FVioFluidSim3DConfig cfg_;
     FVioFluidSim3DStats stats_{};
+    float last_dt_ = 1.0f / 60.0f;
 
+    // Staggered MAC face velocity buffers (pre-allocated, zero per-step heap allocations)
+    std::vector<float> u_face_, v_face_, w_face_;
+    std::vector<float> u_tmp_, v_tmp_, w_tmp_;
+
+    // Cell-centered velocity, scalars, vorticity, pressure
     std::vector<float> vx_, vy_, vz_;
-    std::vector<float> vx_tmp_, vy_tmp_, vz_tmp_;
     std::vector<float> density_, density_tmp_;
     std::vector<float> temp_, temp_tmp_;
     std::vector<float> fuel_, fuel_tmp_;
-    std::vector<float> div_, pressure_, pressure_tmp_;
+    std::vector<float> div_;
     std::vector<float> curl_x_, curl_y_, curl_z_, curl_mag_;
+
+    // Solid obstacle occupancy & moving solid boundary velocity (grid units)
+    std::vector<uint8_t> solid_;
+    std::vector<uint8_t> solid_persistent_;
+    std::vector<float> solid_vx_, solid_vy_, solid_vz_;
+    bool solid_dirty_ = true;
+
+    // Pre-allocated V-Cycle Geometric Multigrid hierarchy (zero per-step heap allocations)
+    std::vector<MultigridLevel> mg_levels_;
 };
 
 // ============================================================================

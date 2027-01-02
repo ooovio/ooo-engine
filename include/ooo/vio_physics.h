@@ -57,6 +57,8 @@ public:
 
     void Step(double dt, const CollisionWorld* static_world = nullptr, int substeps = 2);
     size_t BodyCount() const { return bodies_.size(); }
+    const std::unordered_map<Uuid7, VioRigidBody>& Bodies() const { return bodies_; }
+    std::unordered_map<Uuid7, VioRigidBody>& Bodies() { return bodies_; }
 
 private:
     std::unordered_map<Uuid7, VioRigidBody> bodies_;

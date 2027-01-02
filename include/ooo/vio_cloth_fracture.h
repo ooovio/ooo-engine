@@ -61,6 +61,9 @@ public:
     void SetWind(const FVector& wind);
     const FVector& GetWind() const { return wind_; }
     void ApplyRadialImpulse(const FVector& origin, double radius, double strength, bool linear_falloff = true);
+    void ApplyVertexImpulse(size_t idx, const FVector& impulse);
+    void AddExternalVertexForce(size_t idx, const FVector& force);
+    void ClearExternalVertexForces();
 
     Uuid7 AddSphereCollider(const FVector& center, double radius);
     void ClearSphereColliders() { sphere_colliders_.clear(); }
@@ -158,6 +161,7 @@ private:
     std::vector<FVioClothSphereCollider> sphere_colliders_;
     std::vector<FVioClothCapsuleCollider> capsule_colliders_;
     std::vector<FVector> forces_scratch_;
+    std::vector<FVector> external_forces_;
     std::vector<int32_t> self_col_head_;
     std::vector<int32_t> self_col_next_;
     double sim_time_ = 0.0;

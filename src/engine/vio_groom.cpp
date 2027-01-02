@@ -21,11 +21,124 @@ inline FVector3f Vec3fNormalize(const FVector3f& v, const FVector3f& fallback) {
     return FVector3f(v.X * inv, v.Y * inv, v.Z * inv);
 }
 
-inline FVector3f Vec3fCross(const FVector3f& a, const FVector3f& b) {
-    return FVector3f(
-        a.Y * b.Z - a.Z * b.Y,
-        a.Z * b.X - a.X * b.Z,
-        a.X * b.Y - a.Y * b.X);
+inline float SanitizeFiniteFloat(float v) {
+    return std::isfinite(v) ? v : 0.0f;
+}
+
+inline double SanitizeFiniteDouble(double v) {
+    return std::isfinite(v) ? v : 0.0;
+}
+
+inline float EvalStrandRadius(float root_radius, float tip_radius, float t) {
+    const float rr = SanitizeFiniteFloat(root_radius);
+    const float tr = SanitizeFiniteFloat(tip_radius);
+    const float r = rr + (tr - rr) * t;
+    return (std::isfinite(r) && r > 0.0f) ? r : 0.0f;
+}
+
+inline float EvalStrandMaxRadius(float root_radius, float tip_radius) {
+    const float rr = SanitizeFiniteFloat(root_radius);
+    const float tr = SanitizeFiniteFloat(tip_radius);
+    return std::max({0.0f, rr, tr});
+}
+
+inline FVector SanitizeScale3D(const FVector& sc) {
+    return FVector(SanitizeFiniteDouble(sc.X),
+                   SanitizeFiniteDouble(sc.Y),
+                   SanitizeFiniteDouble(sc.Z));
+}
+
+inline FTransform MakeSafeGroomTransform(const FTransform& comp_xf) {
+    const FQuat q = comp_xf.GetRotation();
+    const FQuat R_norm = (std::isfinite(q.X) && std::isfinite(q.Y) && std::isfinite(q.Z) && std::isfinite(q.W))
+        ? q.GetNormalized()
+        : FQuat::Identity;
+    const FVector t = comp_xf.GetTranslation();
+    const FVector T_clean(SanitizeFiniteDouble(t.X), SanitizeFiniteDouble(t.Y), SanitizeFiniteDouble(t.Z));
+    return FTransform(R_norm, T_clean, SanitizeScale3D(comp_xf.GetScale3D()));
+}
+
+inline FVector Vec3NormalizeDouble(const FVector& v, const FVector& fallback) {
+    const double len_sq = v.X * v.X + v.Y * v.Y + v.Z * v.Z;
+    if (!(len_sq > 1e-12) || !std::isfinite(len_sq)) return fallback;
+    const double inv = 1.0 / std::sqrt(len_sq);
+    return FVector(v.X * inv, v.Y * inv, v.Z * inv);
+}
+
+// Per-unit-radius world AABB half-extents (kx, ky, kz) for cross-section sphere:
+// - LocalSpace: ext_j = || S * R^T * e_j ||_2 for world coordinate axes e_x, e_y, e_z
+// - WorldSpace: (1, 1, 1)
+inline FVector ComputeWorldRadiusAxisScales(const FTransform& comp_xf, EVioGroomRadiusSpace radius_space) {
+    if (radius_space == EVioGroomRadiusSpace::WorldSpace) {
+        return FVector(1.0, 1.0, 1.0);
+    }
+    const FQuat R = comp_xf.GetRotation().GetNormalized();
+    const FVector S = SanitizeScale3D(comp_xf.GetScale3D());
+    auto axis_scale = [&](const FVector& world_axis) -> double {
+        const FVector local_axis = R.UnrotateVector(world_axis);
+        const double x = S.X * local_axis.X;
+        const double y = S.Y * local_axis.Y;
+        const double z = S.Z * local_axis.Z;
+        return std::sqrt(x * x + y * y + z * z);
+    };
+    return FVector(
+        axis_scale(FVector(1.0, 0.0, 0.0)),
+        axis_scale(FVector(0.0, 1.0, 0.0)),
+        axis_scale(FVector(0.0, 0.0, 1.0)));
+}
+
+// Exact silhouette support vector of cross-section sphere { R * S * u : ||u|| <= radius }
+// along unit world side vector `side_unit` (LocalSpace), or `side_unit * radius` (WorldSpace).
+inline FVector ComputeRibbonHalfWidthWorld(const FQuat& R_norm,
+                                           const FVector& S_clean,
+                                           EVioGroomRadiusSpace radius_space,
+                                           const FVector& side_unit,
+                                           double radius) {
+    if (!(radius > 0.0) || !std::isfinite(radius)) {
+        return FVector::ZeroVector;
+    }
+    if (radius_space == EVioGroomRadiusSpace::WorldSpace) {
+        return side_unit * radius;
+    }
+    const FVector s_local = R_norm.UnrotateVector(side_unit);
+    const FVector scaled(S_clean.X * s_local.X, S_clean.Y * s_local.Y, S_clean.Z * s_local.Z);
+    const double denom = std::sqrt(scaled.X * scaled.X + scaled.Y * scaled.Y + scaled.Z * scaled.Z);
+    if (denom < 1e-8) {
+        return FVector::ZeroVector;
+    }
+    const double inv_denom = radius / denom;
+    const FVector u_star(scaled.X * inv_denom, scaled.Y * inv_denom, scaled.Z * inv_denom);
+    const FVector su_star(S_clean.X * u_star.X, S_clean.Y * u_star.Y, S_clean.Z * u_star.Z);
+    return R_norm.RotateVector(su_star);
+}
+
+FBox ComputeStrandsWorldBox(const std::vector<FVioHairStrand>& strands,
+                            const FTransform& xf,
+                            EVioGroomRadiusSpace radius_space,
+                            float* out_max_radius = nullptr) {
+    FBox box;
+    const FVector rad_k = ComputeWorldRadiusAxisScales(xf, radius_space);
+    float max_rad = 0.0f;
+    for (const auto& st : strands) {
+        const size_t n = st.points.size();
+        if (n == 0) continue;
+        max_rad = std::max(max_rad, EvalStrandMaxRadius(st.root_radius, st.tip_radius));
+        const float inv_nm1 = (n >= 2) ? (1.0f / static_cast<float>(n - 1)) : 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            const FVector wp = xf.TransformPosition(FVector(st.points[i].X, st.points[i].Y, st.points[i].Z));
+            const double radius = static_cast<double>(
+                (n == 1)
+                    ? EvalStrandMaxRadius(st.root_radius, st.tip_radius)
+                    : EvalStrandRadius(st.root_radius, st.tip_radius, static_cast<float>(i) * inv_nm1));
+            const FVector ext(radius * rad_k.X, radius * rad_k.Y, radius * rad_k.Z);
+            box += (wp - ext);
+            box += (wp + ext);
+        }
+    }
+    if (out_max_radius) {
+        *out_max_radius = max_rad;
+    }
+    return box;
 }
 
 } // namespace
@@ -98,8 +211,18 @@ void UVioGroomAsset::GenerateProceduralGroom(int strand_count, int points_per_st
 FBox UVioGroomAsset::ComputeBounds() const {
     FBox b;
     for (const auto& st : Strands) {
-        for (const auto& pt : st.points) {
-            b += FVector(pt.X, pt.Y, pt.Z);
+        const size_t n = st.points.size();
+        if (n == 0) continue;
+        const float inv_nm1 = (n >= 2) ? (1.0f / static_cast<float>(n - 1)) : 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            const double radius = static_cast<double>(
+                (n == 1)
+                    ? EvalStrandMaxRadius(st.root_radius, st.tip_radius)
+                    : EvalStrandRadius(st.root_radius, st.tip_radius, static_cast<float>(i) * inv_nm1));
+            const FVector p(st.points[i].X, st.points[i].Y, st.points[i].Z);
+            const FVector ext(radius, radius, radius);
+            b += (p - ext);
+            b += (p + ext);
         }
     }
     return b;
@@ -121,6 +244,7 @@ void UVioGroomComponent::SetGroomAsset(UVioGroomAsset* InAsset) {
     RestSegmentLengths_.clear();
     RestRootLocalBox_ = FBox();
     MaxStrandLengthCm_ = 0.0f;
+    MaxStrandRadiusCm_ = 0.0f;
     SimTime_ = 0.0f;
 
     if (GroomAsset) {
@@ -136,6 +260,7 @@ void UVioGroomComponent::SetGroomAsset(UVioGroomAsset* InAsset) {
             const size_t n = st.points.size();
             if (n >= 1) {
                 RestRootLocalBox_ += FVector(st.points[0].X, st.points[0].Y, st.points[0].Z);
+                MaxStrandRadiusCm_ = std::max(MaxStrandRadiusCm_, EvalStrandMaxRadius(st.root_radius, st.tip_radius));
             }
             if (n >= 2) {
                 RestSegmentLengths_[s].resize(n - 1);
@@ -326,20 +451,18 @@ void UVioGroomComponent::BuildStrandRibbonGeometry(const FVector& cam_pos,
     out_col.reserve(total_verts);
     out_idx.reserve(total_indices);
 
-    const FTransform comp_xf = GetComponentTransform();
-    const FVector3f cam_f(static_cast<float>(cam_pos.X),
-                          static_cast<float>(cam_pos.Y),
-                          static_cast<float>(cam_pos.Z));
+    const FTransform comp_xf = MakeSafeGroomTransform(GetComponentTransform());
+    const FQuat R_norm = comp_xf.GetRotation();
+    const FVector S_clean = comp_xf.GetScale3D();
 
-    std::vector<FVector3f> world_pts;
+    std::vector<FVector> world_pts;
     for (const auto& st : SimStrands) {
         const size_t n = st.points.size();
         if (n < 2) continue;
 
         world_pts.resize(n);
         for (size_t i = 0; i < n; ++i) {
-            const FVector wp = comp_xf.TransformPosition(FVector(st.points[i].X, st.points[i].Y, st.points[i].Z));
-            world_pts[i] = FVector3f(static_cast<float>(wp.X), static_cast<float>(wp.Y), static_cast<float>(wp.Z));
+            world_pts[i] = comp_xf.TransformPosition(FVector(st.points[i].X, st.points[i].Y, st.points[i].Z));
         }
 
         const uint32 strand_base = static_cast<uint32>(out_pos.size());
@@ -349,35 +472,30 @@ void UVioGroomComponent::BuildStrandRibbonGeometry(const FVector& cam_pos,
             const float t = static_cast<float>(i) * inv_nm1;
 
             // Compute smooth unit tangent along strand
-            FVector3f raw_tan;
+            FVector raw_tan;
             if (i == 0) {
-                raw_tan = FVector3f(world_pts[1].X - world_pts[0].X,
-                                    world_pts[1].Y - world_pts[0].Y,
-                                    world_pts[1].Z - world_pts[0].Z);
+                raw_tan = world_pts[1] - world_pts[0];
             } else if (i + 1 == n) {
-                raw_tan = FVector3f(world_pts[i].X - world_pts[i - 1].X,
-                                    world_pts[i].Y - world_pts[i - 1].Y,
-                                    world_pts[i].Z - world_pts[i - 1].Z);
+                raw_tan = world_pts[i] - world_pts[i - 1];
             } else {
-                raw_tan = FVector3f(world_pts[i + 1].X - world_pts[i - 1].X,
-                                    world_pts[i + 1].Y - world_pts[i - 1].Y,
-                                    world_pts[i + 1].Z - world_pts[i - 1].Z);
+                raw_tan = world_pts[i + 1] - world_pts[i - 1];
             }
-            const FVector3f tan = Vec3fNormalize(raw_tan, FVector3f(0.0f, 0.0f, -1.0f));
+            const FVector tan_d = Vec3NormalizeDouble(raw_tan, FVector(0.0, 0.0, -1.0));
+            const FVector3f tan(static_cast<float>(tan_d.X), static_cast<float>(tan_d.Y), static_cast<float>(tan_d.Z));
 
             // Camera-facing ribbon width axis perpendicular to strand tangent
-            const FVector3f to_cam = Vec3fNormalize(
-                FVector3f(cam_f.X - world_pts[i].X, cam_f.Y - world_pts[i].Y, cam_f.Z - world_pts[i].Z),
-                FVector3f(1.0f, 0.0f, 0.0f));
-            FVector3f side = Vec3fCross(tan, to_cam);
-            if (Vec3fLen(side) < 1e-4f) {
-                const FVector3f alt = (std::fabs(tan.Z) < 0.9f) ? FVector3f(0.0f, 0.0f, 1.0f) : FVector3f(1.0f, 0.0f, 0.0f);
-                side = Vec3fCross(tan, alt);
+            const FVector& p = world_pts[i];
+            const FVector to_cam = Vec3NormalizeDouble(cam_pos - p, FVector(1.0, 0.0, 0.0));
+            FVector side = FVector::CrossProduct(tan_d, to_cam);
+            if (side.SizeSquared() < 1e-8) {
+                const FVector alt = (std::fabs(tan_d.Z) < 0.9) ? FVector(0.0, 0.0, 1.0) : FVector(1.0, 0.0, 0.0);
+                side = FVector::CrossProduct(tan_d, alt);
             }
-            side = Vec3fNormalize(side, FVector3f(1.0f, 0.0f, 0.0f));
+            side = Vec3NormalizeDouble(side, FVector(1.0, 0.0, 0.0));
 
-            const float radius = st.root_radius + (st.tip_radius - st.root_radius) * t;
-            const FVector3f& p = world_pts[i];
+            const float radius = EvalStrandRadius(st.root_radius, st.tip_radius, t);
+            const FVector half_width = ComputeRibbonHalfWidthWorld(
+                R_norm, S_clean, RadiusSpace, side, static_cast<double>(radius));
 
             const float r = st.root_color.R + (st.tip_color.R - st.root_color.R) * t;
             const float g = st.root_color.G + (st.tip_color.G - st.root_color.G) * t;
@@ -385,8 +503,10 @@ void UVioGroomComponent::BuildStrandRibbonGeometry(const FVector& cam_pos,
             const float a = st.root_color.A + (st.tip_color.A - st.root_color.A) * t;
             const FColor col(FloatToColorByte(r), FloatToColorByte(g), FloatToColorByte(b), FloatToColorByte(a));
 
-            out_pos.emplace_back(p.X - side.X * radius, p.Y - side.Y * radius, p.Z - side.Z * radius);
-            out_pos.emplace_back(p.X + side.X * radius, p.Y + side.Y * radius, p.Z + side.Z * radius);
+            const FVector p_left = p - half_width;
+            const FVector p_right = p + half_width;
+            out_pos.emplace_back(static_cast<float>(p_left.X), static_cast<float>(p_left.Y), static_cast<float>(p_left.Z));
+            out_pos.emplace_back(static_cast<float>(p_right.X), static_cast<float>(p_right.Y), static_cast<float>(p_right.Z));
 
             out_tan.push_back(tan);
             out_tan.push_back(tan);
@@ -415,13 +535,11 @@ void UVioGroomComponent::BuildStrandRibbonGeometry(const FVector& cam_pos,
 
 void UVioGroomComponent::UpdateBounds() {
     SyncFromGpuIfNeeded();
-    FBox box;
-    const FTransform xf = GetComponentTransform();
-    for (const auto& st : SimStrands) {
-        for (const auto& pt : st.points) {
-            box += xf.TransformPosition(FVector(pt.X, pt.Y, pt.Z));
-        }
-    }
+    const FTransform xf = MakeSafeGroomTransform(GetComponentTransform());
+    float observed_max_rad = 0.0f;
+    const FBox box = ComputeStrandsWorldBox(SimStrands, xf, RadiusSpace, &observed_max_rad);
+    MaxStrandRadiusCm_ = observed_max_rad;
+    LastBoundsRadiusSpace_ = RadiusSpace;
     if (box.IsValid) {
         Bounds = FBoxSphereBounds(box);
         bBoundsValid = true;
@@ -431,8 +549,23 @@ void UVioGroomComponent::UpdateBounds() {
 }
 
 FBoxSphereBounds UVioGroomComponent::GetConservativeBoundsNoGpuSync() const {
+    const FTransform xf = MakeSafeGroomTransform(GetComponentTransform());
+
+    // Strand cross-section radii live on CPU metadata and are never modified by GPU simulation,
+    // so scanning them requires zero GPU->CPU readbacks even when bGpuStatePendingSync == true.
+    float max_rad = std::max(0.0f, SanitizeFiniteFloat(MaxStrandRadiusCm_));
+    if (!SimStrands.empty()) {
+        float sim_max_rad = 0.0f;
+        for (const auto& st : SimStrands) {
+            if (!st.points.empty()) {
+                sim_max_rad = std::max(sim_max_rad, EvalStrandMaxRadius(st.root_radius, st.tip_radius));
+            }
+        }
+        max_rad = sim_max_rad;
+    }
+
+    FBox world_box;
     if (RestRootLocalBox_.IsValid) {
-        const FTransform xf = GetComponentTransform();
         const FVector corners[8] = {
             FVector(RestRootLocalBox_.Min.X, RestRootLocalBox_.Min.Y, RestRootLocalBox_.Min.Z),
             FVector(RestRootLocalBox_.Max.X, RestRootLocalBox_.Min.Y, RestRootLocalBox_.Min.Z),
@@ -443,15 +576,31 @@ FBoxSphereBounds UVioGroomComponent::GetConservativeBoundsNoGpuSync() const {
             FVector(RestRootLocalBox_.Min.X, RestRootLocalBox_.Max.Y, RestRootLocalBox_.Max.Z),
             FVector(RestRootLocalBox_.Max.X, RestRootLocalBox_.Max.Y, RestRootLocalBox_.Max.Z),
         };
-        FBox world_box;
         for (const FVector& c : corners) {
             world_box += xf.TransformPosition(c);
         }
-        const FVector sc = xf.GetScale3D();
-        const double max_scale = std::max({std::fabs(sc.X), std::fabs(sc.Y), std::fabs(sc.Z), 1.0});
-        const double pad = static_cast<double>(MaxStrandLengthCm_) * max_scale + 4.0;
-        world_box.Min -= FVector(pad, pad, pad);
-        world_box.Max += FVector(pad, pad, pad);
+        const FVector sc = SanitizeScale3D(xf.GetScale3D());
+        const double max_scale = std::max({std::fabs(sc.X), std::fabs(sc.Y), std::fabs(sc.Z)});
+        const double len_pad = static_cast<double>(std::max(0.0f, SanitizeFiniteFloat(MaxStrandLengthCm_))) * max_scale + 4.0;
+        const FVector rad_k = ComputeWorldRadiusAxisScales(xf, RadiusSpace);
+        const FVector total_pad(
+            len_pad + static_cast<double>(max_rad) * rad_k.X,
+            len_pad + static_cast<double>(max_rad) * rad_k.Y,
+            len_pad + static_cast<double>(max_rad) * rad_k.Z);
+        world_box.Min -= total_pad;
+        world_box.Max += total_pad;
+    }
+
+    // When CPU strand state is authoritative, union with exact strand+radius bounds so directly
+    // edited/animated endpoints beyond rest length are enclosed with zero GPU readback.
+    if (!bGpuStatePendingSync && !SimStrands.empty()) {
+        const FBox cur_box = ComputeStrandsWorldBox(SimStrands, xf, RadiusSpace);
+        if (cur_box.IsValid) {
+            world_box += cur_box;
+        }
+    }
+
+    if (world_box.IsValid) {
         return FBoxSphereBounds(world_box);
     }
     if (bBoundsValid && Bounds.SphereRadius > 0.0) {

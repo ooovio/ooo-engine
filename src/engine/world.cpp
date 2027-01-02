@@ -322,7 +322,11 @@ FTransform USceneComponent::GetComponentTransform() const {
 
 static void PropagateTransformChanged(USceneComponent* Comp) {
     Comp->bWorldTransformDirty = true;
-    Comp->UpdateBounds();
+    if (const auto* groom_nb = Cast<UVioGroomComponent>(Comp); groom_nb && groom_nb->bGpuStatePendingSync) {
+        Comp->bBoundsValid = false;
+    } else {
+        Comp->UpdateBounds();
+    }
     Comp->OnTransformChanged();
     for (USceneComponent* Child : Comp->AttachChildren) {
         if (Child) PropagateTransformChanged(Child);

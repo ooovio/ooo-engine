@@ -4039,10 +4039,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
         if (!IsSceneComponentEffectivelyVisible(pc)) continue;
 
-        if (!pc->bBoundsValid) {
+        const auto* groom_nb = (pc->PrimitiveKind == EPrimitiveKind::Groom) ? static_cast<const UVioGroomComponent*>(pc) : nullptr;
+        if (!pc->bBoundsValid || (groom_nb && groom_nb->AreBoundsStaleForRadiusSpace())) {
             // Issue #141: Avoid triggering GPU->CPU readback via UpdateBounds() before conservative frustum/shadow culling.
             const auto* cloth_nb = (pc->PrimitiveKind == EPrimitiveKind::ProceduralMesh) ? Cast<UVioClothComponent>(pc) : nullptr;
-            const auto* groom_nb = (pc->PrimitiveKind == EPrimitiveKind::Groom) ? static_cast<const UVioGroomComponent*>(pc) : nullptr;
             if (!(cloth_nb && cloth_nb->bGpuStatePendingSync) && !(groom_nb && groom_nb->bGpuStatePendingSync)) {
                 pc->UpdateBounds();
             }
@@ -5280,14 +5280,14 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 // Issue #136 & #141: Test conservative root+length bounds WITHOUT GPU->CPU readback before syncing.
                 const FBoxSphereBounds test_bounds = gc->bGpuStatePendingSync
                     ? gc->GetConservativeBoundsNoGpuSync()
-                    : (pc->bBoundsValid ? pc->Bounds : gc->GetConservativeBoundsNoGpuSync());
+                    : ((pc->bBoundsValid && !gc->AreBoundsStaleForRadiusSpace()) ? pc->Bounds : gc->GetConservativeBoundsNoGpuSync());
                 const bool in_view_cons = !(test_bounds.SphereRadius > 0.0 && !IsBoundsInFrustum(frustum, test_bounds));
                 const bool need_offscreen = !in_view_cons && isOffscreenSimCasterNeeded(test_bounds, pc->bCastShadow);
                 if (!in_view_cons && !need_offscreen) {
                     draws_culled++;
                     break;
                 }
-                if (gc->bGpuStatePendingSync || gc->SimStepRevision != gc->LastMeshSyncRevision) {
+                if (gc->bGpuStatePendingSync || gc->SimStepRevision != gc->LastMeshSyncRevision || gc->AreBoundsStaleForRadiusSpace()) {
                     gc->SyncFromGpuIfNeeded();
                     gc->UpdateBounds();
                     gc->LastMeshSyncRevision = gc->SimStepRevision;

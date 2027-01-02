@@ -979,6 +979,9 @@ struct VulkanRuntimeStats {
     uint32_t sparse_sdf_uploads = 0;
     uint32_t cloth_gpu_dispatches = 0;
     uint32_t hair_gpu_dispatches = 0;
+    uint32_t frames_in_flight_slots = 1;
+    uint32_t pipelined_submissions = 0;
+    uint32_t descriptor_set_updates = 0;
 };
 
 // Install/clear a custom Vulkan dispatch table for deterministic hardware-path unit tests (pass nullptr to clear)

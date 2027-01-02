@@ -1,13 +1,38 @@
 #include "test_framework.h"
+#include "test_platform_helpers.h"
 
+#include "ooo/renderer.h"
 #include "ooo/vio_groom.h"
+#include "ooo/vio_sim_ext.h"
+#include "ue/Camera/CameraActor.h"
 #include "ue/Engine/World.h"
+#include "ue/GameFramework/PlayerController.h"
 
 #include <cmath>
 #include <limits>
 #include <vector>
 
 namespace {
+
+struct ScopedCvarInt151 {
+    const char* name = nullptr;
+    int prev = 0;
+    bool had = false;
+    ScopedCvarInt151(const char* n, int val) : name(n) {
+        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(name)) {
+            prev = cv->GetInt();
+            had = true;
+            cv->Set(val, ECVF_SetByCode);
+        }
+    }
+    ~ScopedCvarInt151() {
+        if (had) {
+            if (auto* cv = IConsoleManager::Get().FindConsoleVariable(name)) {
+                cv->Set(prev, ECVF_SetByCode);
+            }
+        }
+    }
+};
 
 constexpr double kBoundsTolCm = 1e-4;
 
@@ -349,6 +374,9 @@ OOO_TEST(Issue151_DegenerateZeroAndNegativeScalesAndRadii) {
             FVector(2.0, 2.0, 0.0),
             FVector(0.0, 0.0, 3.0),
             FVector(1e-10, 1e-10, 1e-10),
+            FVector(1e-4, 1e3, 1.0),
+            FVector(1e3, -1e-4, -0.5),
+            FVector(std::numeric_limits<double>::quiet_NaN(), 2.0, std::numeric_limits<double>::infinity()),
         };
         const FVector cams[] = {
             FVector(1000.0, 0.0, 5.0),
@@ -438,6 +466,37 @@ OOO_TEST(Issue151_DegenerateZeroAndNegativeScalesAndRadii) {
             CHECK(MaxOutsideBounds151(pos, cons, &out_cons) <= kBoundsTolCm);
             CHECK_EQ(out_cons, 0);
         }
+    }
+
+    // 3. Non-finite strand point coordinates and SetGroomAsset(nullptr) safety
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        auto* asset = MakeStraightVerticalStrandAsset151(0.25f, 0.075f);
+        FVioHairStrand bad;
+        bad.points = {FVector3f(qnan, 0.0f, 0.0f), FVector3f(0.0f, 0.0f, 5.0f)};
+        bad.root_radius = 0.25f;
+        bad.tip_radius = 0.1f;
+        asset->Strands.push_back(bad);
+
+        const FBox ab = asset->ComputeBounds();
+        CHECK(ab.IsValid != 0);
+        CHECK(std::isfinite(ab.Min.X) && std::isfinite(ab.Max.X));
+
+        auto* comp = NewObject<UVioGroomComponent>(nullptr, TEXT("Issue151NanPtComp"));
+        comp->SetGroomAsset(asset);
+        CHECK(IsFiniteBounds151(comp->Bounds));
+        CHECK(IsFiniteBounds151(comp->GetConservativeBoundsNoGpuSync()));
+        comp->BuildStrandRibbonGeometry(FVector(1000.0, 0.0, 5.0), pos, tan, uv, col, idx);
+        CHECK_EQ(pos.size(), 6u); // malformed NaN strand skipped; valid strand emitted
+        for (const FVector3f& p : pos) CHECK(IsFiniteVec3f151(p));
+        int out_exact = -1;
+        CHECK(MaxOutsideBounds151(pos, comp->Bounds, &out_exact) <= kBoundsTolCm);
+        CHECK_EQ(out_exact, 0);
+
+        comp->SetGroomAsset(nullptr);
+        CHECK(!comp->bBoundsValid);
+        CHECK(comp->SimStrands.empty());
+        CHECK(IsFiniteBounds151(comp->GetConservativeBoundsNoGpuSync()));
     }
 }
 
@@ -667,4 +726,316 @@ OOO_TEST(Issue151_OffscreenZeroReadbackConservativeBoundsIncludesLargeRadius) {
         CHECK_NEAR(single_cons.BoxExtent.Y, 3.6, 1e-4);
         CHECK_NEAR(single_cons.BoxExtent.Z, 4.8, 1e-4);
     }
+}
+
+OOO_TEST(Issue151_SetupAttachmentAfterSetGroomAssetPropagatesParentTransformAndZeroReadback) {
+    auto* asset = MakeStraightVerticalStrandAsset151(0.25f, 0.075f);
+
+    // 1. SetGroomAsset BEFORE SetupAttachment caches Identity on comp (bWorldTransformDirty=false).
+    //    Attaching to an already-scaled/translated parent MUST invalidate the cached world transform and update bounds!
+    auto* parent = NewObject<USceneComponent>(nullptr, TEXT("Issue151AttachParent"));
+    parent->SetWorldTransform(FTransform(FRotator(0.0, 0.0, 0.0), FVector(100.0, -50.0, 20.0), FVector(4.0, 4.0, 4.0)));
+
+    auto* comp = NewObject<UVioGroomComponent>(nullptr, TEXT("Issue151AttachChild"));
+    comp->SetGroomAsset(asset);
+    CHECK_NEAR(comp->Bounds.BoxExtent.X, 0.25, 1e-4);
+
+    comp->SetupAttachment(parent);
+    const FTransform xf = comp->GetComponentTransform();
+    CHECK_NEAR(xf.GetScale3D().X, 4.0, 1e-5);
+    CHECK_NEAR(xf.GetScale3D().Y, 4.0, 1e-5);
+    CHECK_NEAR(xf.GetScale3D().Z, 4.0, 1e-5);
+    CHECK_NEAR(xf.GetTranslation().X, 100.0, 1e-4);
+    CHECK(comp->bBoundsValid);
+    CHECK_NEAR(comp->Bounds.BoxExtent.X, 1.0, 1e-4);
+    CHECK_NEAR(comp->Bounds.BoxExtent.Y, 1.0, 1e-4);
+
+    std::vector<FVector3f> pos, tan;
+    std::vector<FVector2f> uv;
+    std::vector<FColor> col;
+    std::vector<uint32> idx;
+    comp->BuildStrandRibbonGeometry(FVector(1000.0, -50.0, 40.0), pos, tan, uv, col, idx);
+    CHECK_EQ(pos.size(), 6u);
+    CHECK_NEAR(Dist3f151(pos[0], pos[1]), 2.0, 1e-4);
+    int out_exact = -1;
+    CHECK(MaxOutsideBounds151(pos, comp->Bounds, &out_exact) <= kBoundsTolCm);
+    CHECK_EQ(out_exact, 0);
+
+    // 2. SetupAttachment while bGpuStatePendingSync == true must NOT trigger GPU->CPU readback
+    auto* parent2 = NewObject<USceneComponent>(nullptr, TEXT("Issue151AttachParent2"));
+    parent2->SetWorldTransform(FTransform(FRotator::ZeroRotator, FVector(500.0, 0.0, 0.0), FVector(2.0, 2.0, 2.0)));
+    int readbacks = 0;
+    comp->bGpuStatePendingSync = true;
+    comp->PendingGpuSyncFn = [&readbacks]() { ++readbacks; };
+    comp->SetupAttachment(parent2);
+    CHECK_EQ(readbacks, 0);
+    CHECK(comp->bGpuStatePendingSync);
+    CHECK_NEAR(comp->GetComponentTransform().GetTranslation().X, 500.0, 1e-4);
+    const FBoxSphereBounds cons2 = comp->GetConservativeBoundsNoGpuSync();
+    CHECK_EQ(readbacks, 0);
+    CHECK_NEAR(cons2.Origin.X, 500.0, 1e-3);
+}
+
+OOO_TEST(Issue151_LargeWorldCoordinatesFloat32Containment) {
+    auto* asset = MakeStraightVerticalStrandAsset151(0.25f, 0.075f);
+    auto* comp = NewObject<UVioGroomComponent>(nullptr, TEXT("Issue151LargeWorldComp"));
+    comp->SetGroomAsset(asset);
+
+    const FVector world_origins[] = {
+        FVector(8000.3, -12000.7, 5000.1),       // 80-120 m from origin
+        FVector(100000.3, -250000.7, 50000.1),   // 1-2.5 km from origin
+        FVector(1000000.3, -1000000.7, 500000.1), // 10 km from origin
+    };
+    const FVector scales[] = {
+        FVector(1.0, 1.0, 1.0),
+        FVector(0.5, 2.5, 4.0),
+        FVector(-2.0, 3.0, -1.5),
+        FVector(0.0, 0.0, 0.0),
+    };
+    const FRotator rots[] = {
+        FRotator::ZeroRotator,
+        FRotator(25.0, 40.0, -30.0),
+    };
+
+    std::vector<FVector3f> pos, tan;
+    std::vector<FVector2f> uv;
+    std::vector<FColor> col;
+    std::vector<uint32> idx;
+
+    for (EVioGroomRadiusSpace mode : {EVioGroomRadiusSpace::LocalSpace, EVioGroomRadiusSpace::WorldSpace}) {
+        comp->SetRadiusSpace(mode);
+        for (const FVector& origin : world_origins) {
+            const FVector cams[] = {
+                origin + FVector(1000.0, 0.0, 5.0),
+                origin + FVector(0.0, 1000.0, 5.0),
+                origin + FVector(500.0, -600.0, 400.0),
+            };
+            for (const FVector& sc : scales) {
+                for (const FRotator& rot : rots) {
+                    comp->SetWorldTransform(FTransform(rot, origin, sc));
+                    const FBoxSphereBounds cons = comp->GetConservativeBoundsNoGpuSync();
+                    for (const FVector& cam : cams) {
+                        comp->BuildStrandRibbonGeometry(cam, pos, tan, uv, col, idx);
+                        CHECK_EQ(pos.size(), 6u);
+                        int out_exact = -1;
+                        const double ex_exact = MaxOutsideBounds151(pos, comp->Bounds, &out_exact);
+                        CHECK_EQ(out_exact, 0);
+                        CHECK(ex_exact <= kBoundsTolCm);
+                        int out_cons = -1;
+                        const double ex_cons = MaxOutsideBounds151(pos, cons, &out_cons);
+                        CHECK_EQ(out_cons, 0);
+                        CHECK(ex_cons <= kBoundsTolCm);
+                    }
+                }
+            }
+        }
+    }
+}
+
+OOO_TEST(Issue151_LiveRendererOffscreenTransformAndRadiusSpaceZeroReadback_Metal) {
+    if (!ooo_test::HasLivePlatformGpu()) {
+        if (ooo_test::RequireLiveGpu()) CHECK(false);
+        return;
+    }
+
+    ScopedCvarInt151 cv_gpu("r.Physics.GpuClothHair", 1);
+    ScopedCvarInt151 cv_sh("r.Shadow.Enable", 0);
+    ScopedCvarInt151 cv_rt("r.RayTracing", 0);
+    ScopedCvarInt151 cv_taa("r.VioTAA", 0);
+
+    ooo::Renderer renderer;
+#if defined(__APPLE__)
+    CHECK(renderer.Initialize(256, 144, /*headless=*/true, nullptr, ooo::RHIBackendPreference::Metal3));
+#else
+    CHECK(renderer.Initialize(256, 144, /*headless=*/true, nullptr, ooo::RHIBackendPreference::Auto));
+#endif
+
+    auto* world = NewObject<UWorld>(nullptr, TEXT("Issue151ZeroReadbackWorld"));
+    renderer.AttachWorld(world);
+
+    // Camera at origin looking toward -Y (180 deg away from grooms at +Y=500)
+    auto* pc = world->SpawnActor<APlayerController>(FVector::ZeroVector, FRotator::ZeroRotator);
+    auto* cam_actor = world->SpawnActor<ACameraActor>(FVector(0.0, 0.0, 150.0), FRotator(0.0, -90.0, 0.0));
+    cam_actor->GetCameraComponent()->FieldOfView = 60.0f;
+    pc->SetViewTarget(cam_actor);
+    world->FirstPlayerController = pc;
+
+    auto* asset = NewObject<UVioGroomAsset>(world, TEXT("Issue151OffscreenAsset"));
+    asset->GenerateProceduralGroom(64, 8, 40.0f, 12.0f);
+
+    // 1. Standalone groom
+    AActor* g1_actor = world->SpawnActor<AActor>(FVector(-120.0, 500.0, 140.0), FRotator::ZeroRotator);
+    auto* g1 = NewObject<UVioGroomComponent>(g1_actor, TEXT("Issue151StandaloneGroom"));
+    g1_actor->SetRootComponent(g1);
+    g1_actor->SetActorLocation(FVector(-120.0, 500.0, 140.0));
+    g1->bSimulateInWorldTick = true;
+    g1->bCastShadow = false;
+    g1->SetGroomAsset(asset);
+    g1->RegisterComponent();
+
+    // 2. Child groom attached to a parent actor
+    AActor* g2_actor = world->SpawnActor<AActor>(FVector(120.0, 500.0, 140.0), FRotator::ZeroRotator);
+    auto* g2_root = NewObject<USceneComponent>(g2_actor, TEXT("Issue151ParentRoot"));
+    g2_actor->SetRootComponent(g2_root);
+    g2_actor->SetActorLocation(FVector(120.0, 500.0, 140.0));
+    auto* g2 = NewObject<UVioGroomComponent>(g2_actor, TEXT("Issue151ChildGroom"));
+    g2->SetupAttachment(g2_root);
+    g2->bSimulateInWorldTick = true;
+    g2->bCastShadow = false;
+    g2->SetGroomAsset(asset);
+    g2->RegisterComponent();
+
+    // 3. Offscreen GPU cloth moved while bGpuStatePendingSync == true must also keep zero readback
+    AActor* cloth_actor = world->SpawnActor<AActor>(FVector(0.0, 550.0, 140.0), FRotator::ZeroRotator);
+    auto* cloth = NewObject<UVioClothComponent>(cloth_actor, TEXT("Issue151OffscreenCloth"));
+    cloth_actor->SetRootComponent(cloth);
+    cloth_actor->SetActorLocation(FVector(0.0, 550.0, 140.0));
+    cloth->InitClothGrid(10, 10, 8.0, /*bPinTopRow=*/true);
+    cloth->bCastShadow = false;
+    cloth->RegisterComponent();
+
+    // Step world 3 ticks on GPU -> grooms & cloth have bGpuStatePendingSync == true
+    for (int i = 0; i < 3; ++i) {
+        world->Tick(1.0f / 60.0f);
+    }
+    CHECK(g1->bGpuStatePendingSync);
+    CHECK(g2->bGpuStatePendingSync);
+    CHECK(cloth->bGpuStatePendingSync);
+    const uint64_t bytes_before = renderer.GetGpuClothHairDiagnostics().total_bytes_downloaded;
+
+    // Mutate scale, transform, parent transform, SetRadiusSpace, and direct RadiusSpace while offscreen!
+    g1->SetWorldScale3D(FVector(3.0, 3.0, 3.0));
+    g1->SetRadiusSpace(EVioGroomRadiusSpace::WorldSpace);
+    g2_actor->SetActorScale3D(FVector(2.0, 2.0, 2.0));
+    g2_actor->SetActorLocation(FVector(140.0, 520.0, 140.0));
+    g2->RadiusSpace = EVioGroomRadiusSpace::WorldSpace;
+    cloth_actor->SetActorLocation(FVector(10.0, 560.0, 140.0));
+
+    CHECK(g1->bGpuStatePendingSync);
+    CHECK(g2->bGpuStatePendingSync);
+    CHECK(cloth->bGpuStatePendingSync);
+    CHECK_EQ(renderer.GetGpuClothHairDiagnostics().total_bytes_downloaded, bytes_before);
+
+    // Render while looking AWAY: MUST trigger ZERO GPU->CPU readback (including inside GpuSceneBuffer::SyncFromWorld)!
+    ooo::FrameMetrics fm{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+    const uint64_t bytes_after_offscreen = renderer.GetGpuClothHairDiagnostics().total_bytes_downloaded;
+    CHECK_EQ(bytes_after_offscreen, bytes_before);
+    CHECK(g1->bGpuStatePendingSync);
+    CHECK(g2->bGpuStatePendingSync);
+    CHECK(cloth->bGpuStatePendingSync);
+    CHECK_EQ(fm.draw_calls, 0u);
+
+    // Now aim camera directly at +Y=500 -> BOTH grooms + cloth enter view, sync immediately, and draw!
+    cam_actor->SetActorLocation(FVector(0.0, -250.0, 150.0));
+    cam_actor->SetActorRotation(FRotator(0.0, 90.0, 0.0));
+    ooo::FrameMetrics fm_vis{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm_vis));
+    const uint64_t bytes_after_visible = renderer.GetGpuClothHairDiagnostics().total_bytes_downloaded;
+    CHECK(bytes_after_visible > bytes_before);
+    CHECK(!g1->bGpuStatePendingSync);
+    CHECK(!g2->bGpuStatePendingSync);
+    CHECK(!cloth->bGpuStatePendingSync);
+    CHECK(fm_vis.draw_calls >= 3u);
+
+    renderer.Shutdown();
+}
+
+OOO_TEST(Issue151_LiveRendererFrustumBoundaryAndDirectRadiusSpaceMutation_Metal) {
+    if (!ooo_test::HasLivePlatformGpu()) {
+        if (ooo_test::RequireLiveGpu()) CHECK(false);
+        return;
+    }
+
+    ScopedCvarInt151 cv_gpu("r.Physics.GpuClothHair", 1);
+    ScopedCvarInt151 cv_sh("r.Shadow.Enable", 0);
+    ScopedCvarInt151 cv_rt("r.RayTracing", 0);
+    ScopedCvarInt151 cv_taa("r.VioTAA", 0);
+
+    ooo::Renderer renderer;
+#if defined(__APPLE__)
+    CHECK(renderer.Initialize(256, 144, /*headless=*/true, nullptr, ooo::RHIBackendPreference::Metal3));
+#else
+    CHECK(renderer.Initialize(256, 144, /*headless=*/true, nullptr, ooo::RHIBackendPreference::Auto));
+#endif
+
+    auto* world = NewObject<UWorld>(nullptr, TEXT("Issue151FrustumWorld"));
+    renderer.AttachWorld(world);
+
+    // Camera at origin looking along +X with 90 deg horizontal FOV:
+    // right frustum boundary plane is Y = X (so at X=200, frustum edge is Y=200).
+    // An AABB centered at (200, 212, 0) intersects the plane iff (BoxExtent.X + BoxExtent.Y) >= 12.
+    auto* pc = world->SpawnActor<APlayerController>(FVector::ZeroVector, FRotator::ZeroRotator);
+    auto* cam_actor = world->SpawnActor<ACameraActor>(FVector(0.0, 0.0, 0.0), FRotator(0.0, 0.0, 0.0));
+    cam_actor->GetCameraComponent()->FieldOfView = 90.0f;
+    pc->SetViewTarget(cam_actor);
+    world->FirstPlayerController = pc;
+
+    auto* asset = MakeStraightVerticalStrandAsset151(10.0f, 10.0f);
+    AActor* g_actor = world->SpawnActor<AActor>(FVector(200.0, 212.0, -5.0), FRotator::ZeroRotator);
+    auto* gc = NewObject<UVioGroomComponent>(g_actor, TEXT("Issue151FrustumGroom"));
+    g_actor->SetRootComponent(gc);
+    g_actor->SetActorLocation(FVector(200.0, 212.0, -5.0));
+    gc->bSimulateInWorldTick = false;
+    gc->bCastShadow = false;
+    gc->SetGroomAsset(asset);
+    gc->SetWorldScale3D(FVector(0.25, 0.25, 1.0)); // LocalSpace lateral extent = 2.5 cm -> 2.5+2.5=5 < 12 -> OUTSIDE
+    gc->RegisterComponent();
+
+    ooo::FrameMetrics fm0{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm0));
+    CHECK_EQ(fm0.draw_calls, 0u);
+    CHECK(fm0.draws_culled >= 1u);
+
+    // Directly mutate gc->RadiusSpace = WorldSpace WITHOUT calling SetRadiusSpace/UpdateBounds:
+    // WorldSpace lateral extent = 10 cm -> 10+10=20 >= 12 -> ribbon crosses INSIDE frustum -> MUST draw!
+    gc->RadiusSpace = EVioGroomRadiusSpace::WorldSpace;
+    CHECK(gc->AreBoundsStaleForRadiusSpace());
+    ooo::FrameMetrics fm1{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm1));
+    CHECK(!gc->AreBoundsStaleForRadiusSpace());
+    CHECK_EQ(fm1.draw_calls, 1u);
+    CHECK_EQ(fm1.triangles, 4u);
+
+    // Switch back directly to LocalSpace -> culled again!
+    gc->RadiusSpace = EVioGroomRadiusSpace::LocalSpace;
+    ooo::FrameMetrics fm2{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm2));
+    CHECK_EQ(fm2.draw_calls, 0u);
+
+    // Scale up in LocalSpace to 1.0 -> lateral extent = 10 cm -> crosses INSIDE frustum -> MUST draw!
+    gc->SetWorldScale3D(FVector(1.0, 1.0, 1.0));
+    ooo::FrameMetrics fm3{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm3));
+    CHECK_EQ(fm3.draw_calls, 1u);
+    CHECK_EQ(fm3.triangles, 4u);
+
+    // Repeat direct RadiusSpace mutation with GPU sim pending sync (bGpuStatePendingSync == true):
+    // Move to Y=240 (40 cm outside edge). With scale 0.25, len_pad = 10*0.25 + 4 = 6.5, rad = 10*0.25 = 2.5 -> cons extent = 9.0 (18 < 40 -> OUTSIDE!)
+    // Use a larger root_radius=30 so in WorldSpace rad=30 -> cons extent=36.5 (73 >= 40 -> INSIDE!).
+    gc->SimStrands[0].root_radius = 30.0f;
+    gc->SimStrands[0].tip_radius = 30.0f;
+    gc->bSimulateInWorldTick = true;
+    gc->SetWorldLocation(FVector(200.0, 240.0, -5.0));
+    gc->SetWorldScale3D(FVector(0.25, 0.25, 0.25)); // LocalSpace: len_pad=6.5, rad=7.5 -> extent=14 (28 < 40 -> OUTSIDE)
+    world->Tick(1.0f / 60.0f);
+    CHECK(gc->bGpuStatePendingSync);
+    const uint64_t bytes_pre = renderer.GetGpuClothHairDiagnostics().total_bytes_downloaded;
+
+    ooo::FrameMetrics fm4{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm4));
+    CHECK_EQ(fm4.draw_calls, 0u);
+    CHECK_EQ(renderer.GetGpuClothHairDiagnostics().total_bytes_downloaded, bytes_pre);
+    CHECK(gc->bGpuStatePendingSync);
+
+    // Direct RadiusSpace mutation to WorldSpace while bGpuStatePendingSync == true:
+    // WorldSpace extent = 30 cm -> 30+30=60 >= 40 -> crosses frustum -> syncs and draws!
+    gc->RadiusSpace = EVioGroomRadiusSpace::WorldSpace;
+    ooo::FrameMetrics fm5{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm5));
+    CHECK(!gc->bGpuStatePendingSync);
+    CHECK(renderer.GetGpuClothHairDiagnostics().total_bytes_downloaded > bytes_pre);
+    CHECK_EQ(fm5.draw_calls, 1u);
+
+    renderer.Shutdown();
 }

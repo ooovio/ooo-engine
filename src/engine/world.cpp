@@ -296,15 +296,32 @@ void UActorComponent::UnregisterComponent() {
     bRegistered = false;
 }
 
+static void PropagateTransformChanged(USceneComponent* Comp) {
+    Comp->bWorldTransformDirty = true;
+    const auto* groom_nb = Cast<UVioGroomComponent>(Comp);
+    const auto* cloth_nb = Cast<UVioClothComponent>(Comp);
+    if ((groom_nb && groom_nb->bGpuStatePendingSync) || (cloth_nb && cloth_nb->bGpuStatePendingSync)) {
+        Comp->bBoundsValid = false;
+    } else {
+        Comp->UpdateBounds();
+    }
+    Comp->OnTransformChanged();
+    for (USceneComponent* Child : Comp->AttachChildren) {
+        if (Child) PropagateTransformChanged(Child);
+    }
+}
+
 void USceneComponent::SetupAttachment(USceneComponent* InParent, FName) {
-    if (AttachParent == InParent) return;
+    if (AttachParent == InParent || InParent == this) return;
+    if (AttachParent) {
+        AttachParent->AttachChildren.Remove(this);
+    }
     AttachParent = InParent;
     if (InParent && !InParent->AttachChildren.Contains(this)) {
         InParent->AttachChildren.Add(this);
     }
     if (!OwnerPrivate && InParent) OwnerPrivate = InParent->OwnerPrivate;
-    UpdateBounds();
-    OnTransformChanged();
+    PropagateTransformChanged(this);
 }
 
 void USceneComponent::UpdateBounds() {
@@ -318,19 +335,6 @@ FTransform USceneComponent::GetComponentTransform() const {
         bWorldTransformDirty = false;
     }
     return CachedWorldTransform;
-}
-
-static void PropagateTransformChanged(USceneComponent* Comp) {
-    Comp->bWorldTransformDirty = true;
-    if (const auto* groom_nb = Cast<UVioGroomComponent>(Comp); groom_nb && groom_nb->bGpuStatePendingSync) {
-        Comp->bBoundsValid = false;
-    } else {
-        Comp->UpdateBounds();
-    }
-    Comp->OnTransformChanged();
-    for (USceneComponent* Child : Comp->AttachChildren) {
-        if (Child) PropagateTransformChanged(Child);
-    }
 }
 
 void USceneComponent::SetRelativeLocation(const FVector& NewLocation) {

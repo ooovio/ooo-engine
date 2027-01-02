@@ -29,6 +29,27 @@ inline double SanitizeFiniteDouble(double v) {
     return std::isfinite(v) ? v : 0.0;
 }
 
+inline bool IsFiniteVec3f(const FVector3f& v) {
+    return std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z);
+}
+
+// Emitted ribbon positions are stored in 32-bit FVector3f; widen world AABB faces outward
+// by at most half a float32 ULP so IEEE-754 double->float rounding never pushes an emitted
+// vertex outside double-precision Bounds even at large world coordinates.
+inline double WidenMinForFloat32(double v) {
+    if (!std::isfinite(v) || std::fabs(v) <= 1e-6) return v;
+    const double eps = std::fabs(v) * 1e-12;
+    const float f = static_cast<float>(v - eps);
+    return std::isfinite(f) ? std::min(v, static_cast<double>(f)) : v;
+}
+
+inline double WidenMaxForFloat32(double v) {
+    if (!std::isfinite(v) || std::fabs(v) <= 1e-6) return v;
+    const double eps = std::fabs(v) * 1e-12;
+    const float f = static_cast<float>(v + eps);
+    return std::isfinite(f) ? std::max(v, static_cast<double>(f)) : v;
+}
+
 inline float EvalStrandRadius(float root_radius, float tip_radius, float t) {
     const float rr = SanitizeFiniteFloat(root_radius);
     const float tr = SanitizeFiniteFloat(tip_radius);
@@ -125,14 +146,17 @@ FBox ComputeStrandsWorldBox(const std::vector<FVioHairStrand>& strands,
         max_rad = std::max(max_rad, EvalStrandMaxRadius(st.root_radius, st.tip_radius));
         const float inv_nm1 = (n >= 2) ? (1.0f / static_cast<float>(n - 1)) : 0.0f;
         for (size_t i = 0; i < n; ++i) {
+            if (!IsFiniteVec3f(st.points[i])) continue;
             const FVector wp = xf.TransformPosition(FVector(st.points[i].X, st.points[i].Y, st.points[i].Z));
             const double radius = static_cast<double>(
                 (n == 1)
                     ? EvalStrandMaxRadius(st.root_radius, st.tip_radius)
                     : EvalStrandRadius(st.root_radius, st.tip_radius, static_cast<float>(i) * inv_nm1));
             const FVector ext(radius * rad_k.X, radius * rad_k.Y, radius * rad_k.Z);
-            box += (wp - ext);
-            box += (wp + ext);
+            const FVector lo = wp - ext;
+            const FVector hi = wp + ext;
+            box += FVector(WidenMinForFloat32(lo.X), WidenMinForFloat32(lo.Y), WidenMinForFloat32(lo.Z));
+            box += FVector(WidenMaxForFloat32(hi.X), WidenMaxForFloat32(hi.Y), WidenMaxForFloat32(hi.Z));
         }
     }
     if (out_max_radius) {
@@ -215,6 +239,7 @@ FBox UVioGroomAsset::ComputeBounds() const {
         if (n == 0) continue;
         const float inv_nm1 = (n >= 2) ? (1.0f / static_cast<float>(n - 1)) : 0.0f;
         for (size_t i = 0; i < n; ++i) {
+            if (!IsFiniteVec3f(st.points[i])) continue;
             const double radius = static_cast<double>(
                 (n == 1)
                     ? EvalStrandMaxRadius(st.root_radius, st.tip_radius)
@@ -259,7 +284,9 @@ void UVioGroomComponent::SetGroomAsset(UVioGroomAsset* InAsset) {
             RestPositions_[s] = st.points;
             const size_t n = st.points.size();
             if (n >= 1) {
-                RestRootLocalBox_ += FVector(st.points[0].X, st.points[0].Y, st.points[0].Z);
+                if (IsFiniteVec3f(st.points[0])) {
+                    RestRootLocalBox_ += FVector(st.points[0].X, st.points[0].Y, st.points[0].Z);
+                }
                 MaxStrandRadiusCm_ = std::max(MaxStrandRadiusCm_, EvalStrandMaxRadius(st.root_radius, st.tip_radius));
             }
             if (n >= 2) {
@@ -267,7 +294,8 @@ void UVioGroomComponent::SetGroomAsset(UVioGroomAsset* InAsset) {
                 float total_len = 0.0f;
                 for (size_t i = 0; i + 1 < n; ++i) {
                     const FVector3f d = st.points[i + 1] - st.points[i];
-                    const float seg = std::max(Vec3fLen(d), 1e-3f);
+                    const float raw_len = Vec3fLen(d);
+                    const float seg = (std::isfinite(raw_len) && raw_len > 1e-3f) ? raw_len : 1e-3f;
                     RestSegmentLengths_[s][i] = seg;
                     total_len += seg;
                 }
@@ -461,9 +489,15 @@ void UVioGroomComponent::BuildStrandRibbonGeometry(const FVector& cam_pos,
         if (n < 2) continue;
 
         world_pts.resize(n);
+        bool all_finite = true;
         for (size_t i = 0; i < n; ++i) {
+            if (!IsFiniteVec3f(st.points[i])) {
+                all_finite = false;
+                break;
+            }
             world_pts[i] = comp_xf.TransformPosition(FVector(st.points[i].X, st.points[i].Y, st.points[i].Z));
         }
+        if (!all_finite) continue;
 
         const uint32 strand_base = static_cast<uint32>(out_pos.size());
         const float inv_nm1 = 1.0f / static_cast<float>(n - 1);
@@ -581,7 +615,8 @@ FBoxSphereBounds UVioGroomComponent::GetConservativeBoundsNoGpuSync() const {
         }
         const FVector sc = SanitizeScale3D(xf.GetScale3D());
         const double max_scale = std::max({std::fabs(sc.X), std::fabs(sc.Y), std::fabs(sc.Z)});
-        const double len_pad = static_cast<double>(std::max(0.0f, SanitizeFiniteFloat(MaxStrandLengthCm_))) * max_scale + 4.0;
+        const double len_pad = static_cast<double>(std::max(0.0f, SanitizeFiniteFloat(MaxStrandLengthCm_))) * max_scale
+                             + 4.0 * std::max(1.0, max_scale);
         const FVector rad_k = ComputeWorldRadiusAxisScales(xf, RadiusSpace);
         const FVector total_pad(
             len_pad + static_cast<double>(max_rad) * rad_k.X,
@@ -589,6 +624,14 @@ FBoxSphereBounds UVioGroomComponent::GetConservativeBoundsNoGpuSync() const {
             len_pad + static_cast<double>(max_rad) * rad_k.Z);
         world_box.Min -= total_pad;
         world_box.Max += total_pad;
+        world_box.Min = FVector(
+            WidenMinForFloat32(world_box.Min.X),
+            WidenMinForFloat32(world_box.Min.Y),
+            WidenMinForFloat32(world_box.Min.Z));
+        world_box.Max = FVector(
+            WidenMaxForFloat32(world_box.Max.X),
+            WidenMaxForFloat32(world_box.Max.Y),
+            WidenMaxForFloat32(world_box.Max.Z));
     }
 
     // When CPU strand state is authoritative, union with exact strand+radius bounds so directly
@@ -603,7 +646,7 @@ FBoxSphereBounds UVioGroomComponent::GetConservativeBoundsNoGpuSync() const {
     if (world_box.IsValid) {
         return FBoxSphereBounds(world_box);
     }
-    if (bBoundsValid && Bounds.SphereRadius > 0.0) {
+    if (bBoundsValid && !AreBoundsStaleForRadiusSpace() && Bounds.SphereRadius > 0.0) {
         return Bounds;
     }
     return FBoxSphereBounds(GetComponentLocation(), FVector(50.0, 50.0, 50.0), 87.0);

@@ -1025,8 +1025,10 @@ static float3 EvaluatePhysicalSkyRadiance(float3 dir, bool include_sun_disk) {
         sky += sun_radiance * tau_sun * aureole * smoothstep(-0.04, 0.04, dir.z);
     }
     if (dir.z < 0.0) {
-        float3 warm_ground = float3(0.26, 0.26, 0.22) + sun_radiance * (max(sun_elev, 0.0) * 0.16);
-        float3 deep_ground = float3(0.11, 0.13, 0.12);
+        float env_energy = saturate(max(max(g_frame.sky_color.r, max(g_frame.sky_color.g, g_frame.sky_color.b)),
+                                        max(sun_radiance.r, max(sun_radiance.g, sun_radiance.b))) * 4.0);
+        float3 warm_ground = float3(0.26, 0.26, 0.22) * env_energy + sun_radiance * (max(sun_elev, 0.0) * 0.16);
+        float3 deep_ground = float3(0.11, 0.13, 0.12) * env_energy;
         float3 ground_col = lerp(warm_ground, deep_ground, saturate(-dir.z * 2.5));
         sky = lerp(sky, ground_col, smoothstep(0.0, -0.14, dir.z));
     }
@@ -1085,8 +1087,10 @@ static float3 EvaluatePhysicalSkyRadianceLut(float3 dir, bool include_sun_disk) 
     }
     float3 sun_radiance = g_frame.sun_color.rgb * lerp(float3(1.15, 0.65, 0.35), float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.35, sun_elev));
     if (dir.z < 0.0) {
-        float3 warm_ground = float3(0.26, 0.26, 0.22) + sun_radiance * (max(sun_elev, 0.0) * 0.16);
-        float3 deep_ground = float3(0.11, 0.13, 0.12);
+        float env_energy = saturate(max(max(g_frame.sky_color.r, max(g_frame.sky_color.g, g_frame.sky_color.b)),
+                                        max(sun_radiance.r, max(sun_radiance.g, sun_radiance.b))) * 4.0);
+        float3 warm_ground = float3(0.26, 0.26, 0.22) * env_energy + sun_radiance * (max(sun_elev, 0.0) * 0.16);
+        float3 deep_ground = float3(0.11, 0.13, 0.12) * env_energy;
         float3 ground_col = lerp(warm_ground, deep_ground, saturate(-dir.z * 2.5));
         sky = lerp(sky, ground_col, smoothstep(0.0, -0.14, dir.z));
     }
@@ -2058,7 +2062,8 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
                     if (hc.w > 0.1 && huv.x > 0.005 && huv.x < 0.995 && huv.y > 0.005 && huv.y < 0.995) {
                         float sd = g_depth_tex.SampleLevel(g_nearest_samp, huv, 0);
                         if (abs(hndc_z - sd) < 0.015) {
-                            bg_refr = min(g_hdr_tex.SampleLevel(g_clamp_linear_samp, huv, 0).rgb + hit_emissive * 0.65, float3(8.0, 8.0, 8.0));
+                            // g_hdr_tex already contains the underwater surface's emissive radiance
+                            bg_refr = min(g_hdr_tex.SampleLevel(g_clamp_linear_samp, huv, 0).rgb, float3(8.0, 8.0, 8.0));
                             used_sc = true;
                         }
                     }
@@ -3615,7 +3620,8 @@ PbrMRTOut pbr_substrate_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
         ? SampleVirtualTexture(input.uv, 0.0)
         : float4(1.0, 1.0, 1.0, 1.0);
     float3 albedo = SRGBToLinear(tex_c.rgb) * clamp(g_draw.base_color.rgb, 0.0, 3.5);
-    float base_rough = clamp(g_draw.material_params.x, 0.04, 0.98);
+    bool sub_spec_aa = ((((uint)g_frame.jitter_params.w) & 524288u) != 0u);
+    float base_rough = ApplyGeometricSpecularAA(N, clamp(g_draw.material_params.x, 0.04, 0.98), sub_spec_aa);
     float metallic = saturate(g_draw.material_params.y);
     float3 L = normalize(g_frame.sun_dir.xyz);
     float3 H = normalize(V + L);
@@ -3703,7 +3709,7 @@ PbrMRTOut pbr_substrate_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
         float3 slab_base = (kD_base * albedo / 3.14159265 + spec_base);
 
         float coat_w = saturate(g_substrate_coat.x);
-        float coat_rough = clamp((g_substrate_coat.y > 1e-4) ? g_substrate_coat.y : 0.08, 0.03, 0.65);
+        float coat_rough = ApplyGeometricSpecularAA(N, clamp((g_substrate_coat.y > 1e-4) ? g_substrate_coat.y : 0.08, 0.03, 0.65), sub_spec_aa);
         float coat_ior = max(g_substrate_coat.z, 1.35);
         float coat_thick = max(g_substrate_coat.w, 0.0);
         float f0_c = (coat_ior - 1.0) / (coat_ior + 1.0);
@@ -5404,18 +5410,21 @@ static void VisBufShadeImpl(uint3 gid,
     float3 wn = wn_raw / wn_len;
     float3 dwn_dx = float3(0.0, 0.0, 0.0);
     float3 dwn_dy = float3(0.0, 0.0, 0.0);
-    if (abs(area) > 1e-5) {
+    const bool vb_spec_aa = ((g_vb_tile_flags.w & 2u) != 0u);
+    if (abs(area) > 1e-5 && vb_spec_aa) {
         float inv_a = 1.0 / area;
         float2 px = p + float2(1.0, 0.0);
         float2 py = p + float2(0.0, 1.0);
-        float ix0 = saturate(VisEdgeFn(s1, s2, px) * inv_a) / max(c0.w, 1e-4);
-        float ix1 = saturate(VisEdgeFn(s2, s0, px) * inv_a) / max(c1.w, 1e-4);
-        float ix2 = saturate(VisEdgeFn(s0, s1, px) * inv_a) / max(c2.w, 1e-4);
-        float3 bx = float3(ix0, ix1, ix2) / max(ix0 + ix1 + ix2, 1e-6);
-        float iy0 = saturate(VisEdgeFn(s1, s2, py) * inv_a) / max(c0.w, 1e-4);
-        float iy1 = saturate(VisEdgeFn(s2, s0, py) * inv_a) / max(c1.w, 1e-4);
-        float iy2 = saturate(VisEdgeFn(s0, s1, py) * inv_a) / max(c2.w, 1e-4);
-        float3 by = float3(iy0, iy1, iy2) / max(iy0 + iy1 + iy2, 1e-6);
+        float ix0 = (VisEdgeFn(s1, s2, px) * inv_a) / max(c0.w, 1e-4);
+        float ix1 = (VisEdgeFn(s2, s0, px) * inv_a) / max(c1.w, 1e-4);
+        float ix2 = (VisEdgeFn(s0, s1, px) * inv_a) / max(c2.w, 1e-4);
+        float sx = ix0 + ix1 + ix2;
+        float3 bx = (abs(sx) > 1e-6) ? (float3(ix0, ix1, ix2) / sx) : bary;
+        float iy0 = (VisEdgeFn(s1, s2, py) * inv_a) / max(c0.w, 1e-4);
+        float iy1 = (VisEdgeFn(s2, s0, py) * inv_a) / max(c1.w, 1e-4);
+        float iy2 = (VisEdgeFn(s0, s1, py) * inv_a) / max(c2.w, 1e-4);
+        float sy = iy0 + iy1 + iy2;
+        float3 by = (abs(sy) > 1e-6) ? (float3(iy0, iy1, iy2) / sy) : bary;
         float3 wnx = normalize(mul((float3x3)d.model, normalize(gv0.norm_v.xyz * bx.x + gv1.norm_v.xyz * bx.y + gv2.norm_v.xyz * bx.z + float3(0, 0, 1e-5))) + float3(0, 0, 1e-5));
         float3 wny = normalize(mul((float3x3)d.model, normalize(gv0.norm_v.xyz * by.x + gv1.norm_v.xyz * by.y + gv2.norm_v.xyz * by.z + float3(0, 0, 1e-5))) + float3(0, 0, 1e-5));
         dwn_dx = wnx - wn;
@@ -5435,7 +5444,7 @@ static void VisBufShadeImpl(uint3 gid,
     (void)use_bindless_albedo;
 #endif
     float metallic = saturate(d.mat_params.x);
-    float rough = ApplyGeometricSpecularAAAnalytic(dwn_dx, dwn_dy, clamp(d.mat_params.y, 0.05, 1.0), true);
+    float rough = ApplyGeometricSpecularAAAnalytic(dwn_dx, dwn_dy, clamp(d.mat_params.y, 0.05, 1.0), vb_spec_aa);
     float3 V = normalize(-rel_p);
     float3 L = normalize(g_vb_sun_dir.xyz);
     float3 H = normalize(V + L);

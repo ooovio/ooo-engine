@@ -3047,10 +3047,10 @@ layout(location = 4) in vec2 v_ndc;
 layout(location = 0) out vec4 o_color;
 
 float VkMatD_GGX(float ndh, float rough) {
-    float a = max(rough * rough, 0.002);
+    float a = max(rough * rough, 0.005);
     float a2 = a * a;
     float d = ndh * ndh * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159265 * d * d, 1e-5);
+    return a2 / max(3.14159265 * d * d, 1e-12);
 }
 
 float VkMatG_Smith(float ndv, float ndl, float rough) {
@@ -3307,10 +3307,10 @@ struct PbrVSOut {
 };
 
 static float HlslMatD_GGX(float ndh, float rough) {
-    float a = max(rough * rough, 0.002);
+    float a = max(rough * rough, 0.005);
     float a2 = a * a;
     float d = ndh * ndh * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159265 * d * d, 1e-5);
+    return a2 / max(3.14159265 * d * d, 1e-12);
 }
 static float HlslMatG_Smith(float ndv, float ndl, float rough) {
     float k = (rough + 1.0) * (rough + 1.0) * 0.125;

@@ -1262,6 +1262,10 @@ public:
         sky_ibl_valid_ = false;
         sky_atmo_static_luts_baked_ = false;
         sky_aerial_lut_valid_ = false;
+        sky_atmo_srv_base_ = 0u;
+        sky_atmo_uav_base_ = 0u;
+        scene_color_copy_srv_ = 0u;
+        scene_depth_copy_srv_ = 0u;
         taa_history_valid_ = false;
         taa_hist_idx_ = 0;
         last_use_hdr_post_ = false;
@@ -2369,7 +2373,9 @@ public:
                     vcb.dims_counts[3] = vb_draw_count;
                     vcb.tile_flags[0] = (static_cast<uint32_t>(width_) + 15u) / 16u;
                     vcb.tile_flags[1] = (static_cast<uint32_t>(height_) + 15u) / 16u;
-                    vcb.tile_flags[3] = (visbuf_depth_resolve_ ? 1u : 0u);
+                    const uint32_t vb_aaa_flags = static_cast<uint32_t>(frame.jitter_params[3]);
+                    vcb.tile_flags[3] = (visbuf_depth_resolve_ ? 1u : 0u) |
+                                        (((vb_aaa_flags & kRhiAaaFlagSpecularAA) != 0u) ? 2u : 0u);
                     std::memcpy(vcb.cam_pos, frame.camera_pos, 12); vcb.cam_pos[3] = frame.sun_dir[3];
                     std::memcpy(vcb.sun_dir, frame.sun_dir, 12); vcb.sun_dir[3] = frame.sun_color[3];
                     std::memcpy(vcb.sun_col, frame.sun_color, 16);
@@ -2448,26 +2454,23 @@ public:
                 if (std::fabs(cur_ibl_sun[k] - last_ibl_sun_[k]) > 1e-4f) { ibl_dirty = true; break; }
             }
         }
-        const float cur_aerial_key[16] = {
-            frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2], frame.sun_dir[3],
-            frame.sun_color[0], frame.sun_color[1], frame.sun_color[2], frame.sun_color[3],
-            frame.sky_color[0], frame.sky_color[1], frame.sky_color[2],
-            frame.camera_pos[0], frame.camera_pos[1], frame.camera_pos[2],
-            frame.view_proj.m[0] + frame.view_proj.m[5] + frame.view_proj.m[10],
-            frame.view_proj.m[2] + frame.view_proj.m[6] + frame.view_proj.m[8]
-        };
         bool aerial_dirty = !sky_aerial_lut_valid_ || ibl_dirty;
         if (!aerial_dirty) {
-            for (int k = 0; k < 11; ++k) {
-                if (std::fabs(cur_aerial_key[k] - last_aerial_key_[k]) > 1e-3f) { aerial_dirty = true; break; }
+            for (int k = 0; k < 4; ++k) {
+                if (std::fabs(frame.sun_dir[k] - last_aerial_sun_dir_[k]) > 1e-4f ||
+                    std::fabs(frame.sun_color[k] - last_aerial_sun_color_[k]) > 1e-4f) {
+                    aerial_dirty = true;
+                    break;
+                }
             }
-            if (!aerial_dirty) {
-                const float dx = cur_aerial_key[11] - last_aerial_key_[11];
-                const float dy = cur_aerial_key[12] - last_aerial_key_[12];
-                const float dz = cur_aerial_key[13] - last_aerial_key_[13];
-                if (dx * dx + dy * dy + dz * dz > 2500.0f ||
-                    std::fabs(cur_aerial_key[14] - last_aerial_key_[14]) > 2e-3f ||
-                    std::fabs(cur_aerial_key[15] - last_aerial_key_[15]) > 2e-3f) {
+            for (int k = 0; k < 3 && !aerial_dirty; ++k) {
+                if (std::fabs(frame.sky_color[k] - last_aerial_sky_color_[k]) > 1e-4f ||
+                    std::fabs(frame.camera_pos[k] - last_aerial_cam_pos_[k]) > 1e-2f) {
+                    aerial_dirty = true;
+                }
+            }
+            for (int k = 0; k < 16 && !aerial_dirty; ++k) {
+                if (std::fabs(frame.inv_view_proj.m[k] - last_aerial_inv_vp_[k]) > 1e-5f) {
                     aerial_dirty = true;
                 }
             }
@@ -2494,12 +2497,13 @@ public:
             constexpr D3D12_RESOURCE_STATES kAtmoSrvState =
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (need_static_atmo) {
+                // Individual 1-descriptor tables (1=t71, 2=t72, 3=u44, 4=u45, 5=u46) prevent any SRV/UAV state conflict!
                 cmd_list_->SetComputeRootSignature(sky_atmo_rs_.Get());
                 cmd_list_->SetComputeRootConstantBufferView(0, frame_cb_->GetGPUVirtualAddress());
                 auto trUav = MakeTransition(sky_trans_lut_tex_.Get(), kAtmoSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 cmd_list_->ResourceBarrier(1, &trUav);
                 cmd_list_->SetPipelineState(sky_trans_pso_.Get());
-                cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(sky_atmo_uav_base_));
+                cmd_list_->SetComputeRootDescriptorTable(3, srvGpuHandle(sky_atmo_uav_base_ + 0u));
                 cmd_list_->Dispatch(32u, 8u, 1u);
                 D3D12_RESOURCE_BARRIER trToMs[2] = {
                     MakeTransition(sky_trans_lut_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kAtmoSrvState),
@@ -2507,8 +2511,8 @@ public:
                 };
                 cmd_list_->ResourceBarrier(2, trToMs);
                 cmd_list_->SetPipelineState(sky_ms_pso_.Get());
-                cmd_list_->SetComputeRootDescriptorTable(1, srvGpuHandle(sky_atmo_srv_base_));
-                cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(sky_atmo_uav_base_));
+                cmd_list_->SetComputeRootDescriptorTable(1, srvGpuHandle(sky_atmo_srv_base_ + 0u));
+                cmd_list_->SetComputeRootDescriptorTable(4, srvGpuHandle(sky_atmo_uav_base_ + 1u));
                 cmd_list_->Dispatch(4u, 4u, 1u);
                 auto msSrv = MakeTransition(sky_ms_lut_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kAtmoSrvState);
                 cmd_list_->ResourceBarrier(1, &msSrv);
@@ -2521,12 +2525,17 @@ public:
                 auto arUav = MakeTransition(sky_aerial_lut_tex_.Get(), kAtmoSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 cmd_list_->ResourceBarrier(1, &arUav);
                 cmd_list_->SetPipelineState(sky_aerial_pso_.Get());
-                cmd_list_->SetComputeRootDescriptorTable(1, srvGpuHandle(sky_atmo_srv_base_));
-                cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(sky_atmo_uav_base_));
+                cmd_list_->SetComputeRootDescriptorTable(1, srvGpuHandle(sky_atmo_srv_base_ + 0u));
+                cmd_list_->SetComputeRootDescriptorTable(2, srvGpuHandle(sky_atmo_srv_base_ + 1u));
+                cmd_list_->SetComputeRootDescriptorTable(5, srvGpuHandle(sky_atmo_uav_base_ + 2u));
                 cmd_list_->Dispatch(8u, 8u, 8u);
                 auto arSrv = MakeTransition(sky_aerial_lut_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kAtmoSrvState);
                 cmd_list_->ResourceBarrier(1, &arSrv);
-                std::memcpy(last_aerial_key_, cur_aerial_key, sizeof(cur_aerial_key));
+                std::memcpy(last_aerial_sun_dir_, frame.sun_dir, sizeof(last_aerial_sun_dir_));
+                std::memcpy(last_aerial_sun_color_, frame.sun_color, sizeof(last_aerial_sun_color_));
+                std::memcpy(last_aerial_sky_color_, frame.sky_color, sizeof(last_aerial_sky_color_));
+                std::memcpy(last_aerial_cam_pos_, frame.camera_pos, sizeof(last_aerial_cam_pos_));
+                std::memcpy(last_aerial_inv_vp_, frame.inv_view_proj.m, sizeof(last_aerial_inv_vp_));
                 sky_aerial_lut_valid_ = true;
             }
             if (ibl_dirty && sky_bake_pso_ && sky_prefilter_pso_ && sky_ibl_rs_ && sky_ibl_cube_tex_ && sky_ibl_src_cube_ && ibl_cb_) {
@@ -5437,6 +5446,93 @@ public:
     }
 
     GpuSceneRingStats LastGpuSceneRingStats() const override { return last_gpu_scene_stats_; }
+
+    bool ReadbackSkyAtmosphereLuts(GpuSkyAtmosphereLutSnapshot& out_luts) override {
+        out_luts = {};
+        if (!initialized_ || !device_ || !queue_ || !cmd_alloc_ || !cmd_list_ ||
+            !sky_trans_lut_tex_ || !sky_ms_lut_tex_ || !sky_aerial_lut_tex_ ||
+            !sky_atmo_static_luts_baked_ || !sky_aerial_lut_valid_) {
+            return false;
+        }
+        auto halfToFloat = [](uint16_t h) -> float {
+            const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16u;
+            const uint32_t exp  = (h >> 10u) & 0x1Fu;
+            const uint32_t mant = h & 0x03FFu;
+            uint32_t fbits = 0u;
+            if (exp == 0u) {
+                if (mant == 0u) {
+                    fbits = sign;
+                } else {
+                    float v = std::ldexp(static_cast<float>(mant), -24);
+                    return (sign != 0u) ? -v : v;
+                }
+            } else if (exp == 31u) {
+                fbits = sign | 0x7F800000u | (mant << 13u);
+            } else {
+                fbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+            }
+            float f = 0.0f;
+            std::memcpy(&f, &fbits, sizeof(f));
+            return f;
+        };
+        constexpr D3D12_RESOURCE_STATES kAtmoSrvState =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        auto rb_hp = MakeHeapProps(D3D12_HEAP_TYPE_READBACK);
+        auto readTex = [&](ID3D12Resource* res, uint32_t w, uint32_t h, uint32_t d, std::vector<float>& dst) -> bool {
+            if (!res) return false;
+            D3D12_RESOURCE_DESC rd = res->GetDesc();
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT num_rows = 0; UINT64 row_bytes = 0, total_bytes = 0;
+            device_->GetCopyableFootprints(&rd, 0, 1, 0, &fp, &num_rows, &row_bytes, &total_bytes);
+            auto rb_desc = MakeBufferDesc(total_bytes);
+            ComPtr<ID3D12Resource> rb;
+            if (FAILED(device_->CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &rb_desc,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) {
+                return false;
+            }
+            cmd_alloc_->Reset();
+            cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+            auto toSrc = MakeTransition(res, kAtmoSrvState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd_list_->ResourceBarrier(1, &toSrc);
+            D3D12_TEXTURE_COPY_LOCATION src_loc{res, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            D3D12_TEXTURE_COPY_LOCATION dst_loc{rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            dst_loc.PlacedFootprint = fp;
+            cmd_list_->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+            auto toSrv = MakeTransition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, kAtmoSrvState);
+            cmd_list_->ResourceBarrier(1, &toSrv);
+            cmd_list_->Close();
+            ID3D12CommandList* lists[] = {cmd_list_.Get()};
+            queue_->ExecuteCommandLists(1, lists);
+            WaitForGpu();
+
+            const uint8_t* mapped = nullptr;
+            D3D12_RANGE rr{0, static_cast<SIZE_T>(total_bytes)};
+            if (FAILED(rb->Map(0, &rr, reinterpret_cast<void**>(const_cast<uint8_t**>(&mapped)))) || !mapped) {
+                return false;
+            }
+            dst.resize(static_cast<size_t>(w) * h * d * 4u);
+            const size_t slice_pitch = static_cast<size_t>(fp.Footprint.RowPitch) * static_cast<size_t>(h);
+            for (uint32_t z = 0u; z < d; ++z) {
+                for (uint32_t y = 0u; y < h; ++y) {
+                    const uint16_t* row = reinterpret_cast<const uint16_t*>(
+                        mapped + static_cast<size_t>(z) * slice_pitch + static_cast<size_t>(y) * fp.Footprint.RowPitch);
+                    float* out_row = dst.data() + ((static_cast<size_t>(z) * h + y) * w) * 4u;
+                    for (uint32_t x = 0u; x < w * 4u; ++x) out_row[x] = halfToFloat(row[x]);
+                }
+            }
+            D3D12_RANGE wr{0, 0};
+            rb->Unmap(0, &wr);
+            return true;
+        };
+        WaitForGpu();
+        out_luts.trans_w = 256u; out_luts.trans_h = 64u;
+        out_luts.ms_w = 32u; out_luts.ms_h = 32u;
+        out_luts.aerial_w = 32u; out_luts.aerial_h = 32u; out_luts.aerial_d = 32u;
+        out_luts.valid = readTex(sky_trans_lut_tex_.Get(), 256u, 64u, 1u, out_luts.transmittance_rgba) &&
+                         readTex(sky_ms_lut_tex_.Get(), 32u, 32u, 1u, out_luts.multiscatter_rgba) &&
+                         readTex(sky_aerial_lut_tex_.Get(), 32u, 32u, 32u, out_luts.aerial_rgba);
+        return out_luts.valid;
+    }
 
     // ---- Global SDF, Surface Cache & Sparse Brick SDF GI ----
     bool UploadGlobalSDF(const FVioGlobalSDF& sdf) override {
@@ -9042,19 +9138,26 @@ PSOut aux_skin_ps(VSOut i) {
                     std::fprintf(stderr, "[DX12] sky_prefilter_pso failed\n");
             }
         }
-        // Phase 2: Precomputed Hillaire 2020 Sky Atmosphere LUT compute RS & PSOs (b0, t71..t73, u44..u46, s2)
+        // Phase 2: Precomputed Hillaire 2020 Sky Atmosphere LUT compute RS & PSOs
+        // Individual 1-descriptor ranges (b0, t71, t72, u44, u45, u46, s2) -> zero SRV/UAV state conflicts!
         {
-            D3D12_DESCRIPTOR_RANGE sr{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 71, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_DESCRIPTOR_RANGE ur{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 44, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-            D3D12_ROOT_PARAMETER p[3]{};
+            D3D12_DESCRIPTOR_RANGE r_t71{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 71, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_DESCRIPTOR_RANGE r_t72{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 72, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_DESCRIPTOR_RANGE r_u44{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 44, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_DESCRIPTOR_RANGE r_u45{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 45, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_DESCRIPTOR_RANGE r_u46{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 46, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            D3D12_ROOT_PARAMETER p[6]{};
             p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor = {0, 0};
-            p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[1].DescriptorTable = {1, &sr};
-            p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[2].DescriptorTable = {1, &ur};
+            p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[1].DescriptorTable = {1, &r_t71};
+            p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[2].DescriptorTable = {1, &r_t72};
+            p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[3].DescriptorTable = {1, &r_u44};
+            p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[4].DescriptorTable = {1, &r_u45};
+            p[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[5].DescriptorTable = {1, &r_u46};
             D3D12_STATIC_SAMPLER_DESC samp{};
             samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
             samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
             samp.ShaderRegister = 2; samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            D3D12_ROOT_SIGNATURE_DESC rs{3, p, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            D3D12_ROOT_SIGNATURE_DESC rs{6, p, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
             if (SerializeRootSig(rs, sky_atmo_rs_)) {
                 if (!CreateComputePSO("sky_transmittance_lut_cs", sky_atmo_rs_.Get(), sky_trans_pso_))
                     std::fprintf(stderr, "[DX12] sky_trans_pso failed\n");
@@ -10401,7 +10504,11 @@ PSOut aux_skin_ps(VSOut i) {
     bool brdf_lut_baked_ = false;
     bool sky_atmo_static_luts_baked_ = false;
     bool sky_aerial_lut_valid_ = false;
-    float last_aerial_key_[16] = {};
+    float last_aerial_sun_dir_[4] = {};
+    float last_aerial_sun_color_[4] = {};
+    float last_aerial_sky_color_[3] = {};
+    float last_aerial_cam_pos_[3] = {};
+    float last_aerial_inv_vp_[16] = {};
     bool sky_ibl_valid_ = false;
     bool last_ibl_sun_valid_ = false;
     float last_ibl_sun_[10] = {};

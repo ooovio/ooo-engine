@@ -1080,8 +1080,10 @@ vec3 VkEvalSkyRadiance(vec3 dir) {
     float aureole = pow(sun_cos, 16.0) * 0.18 + pow(sun_cos, 512.0) * 3.8;
     sky += sun_rad * tau_sun * aureole * smoothstep(-0.04, 0.04, dir.z);
     if (dir.z < 0.0) {
-        vec3 warm_g = vec3(0.26, 0.26, 0.22) + sun_rad * (max(sun_elev, 0.0) * 0.16);
-        vec3 deep_g = vec3(0.11, 0.13, 0.12);
+        float env_energy = clamp(max(max(u_frame.sky_color.r, max(u_frame.sky_color.g, u_frame.sky_color.b)),
+                                     max(sun_rad.r, max(sun_rad.g, sun_rad.b))) * 4.0, 0.0, 1.0);
+        vec3 warm_g = vec3(0.26, 0.26, 0.22) * env_energy + sun_rad * (max(sun_elev, 0.0) * 0.16);
+        vec3 deep_g = vec3(0.11, 0.13, 0.12) * env_energy;
         vec3 gcol = mix(warm_g, deep_g, clamp(-dir.z * 2.5, 0.0, 1.0));
         sky = mix(sky, gcol, smoothstep(0.0, -0.14, dir.z));
     }
@@ -1137,8 +1139,10 @@ vec3 VkEvalSkyRadianceLut(vec3 dir, sampler2D trans_lut, sampler2D ms_lut) {
     sky += u_frame.sun_color.rgb * T_sun_cam * aureole * smoothstep(-0.04, 0.04, dir.z);
     vec3 sun_rad = u_frame.sun_color.rgb * mix(vec3(1.15, 0.65, 0.35), vec3(1.0), smoothstep(0.0, 0.35, sun_elev));
     if (dir.z < 0.0) {
-        vec3 warm_g = vec3(0.26, 0.26, 0.22) + sun_rad * (max(sun_elev, 0.0) * 0.16);
-        vec3 deep_g = vec3(0.11, 0.13, 0.12);
+        float env_energy = clamp(max(max(u_frame.sky_color.r, max(u_frame.sky_color.g, u_frame.sky_color.b)),
+                                     max(sun_rad.r, max(sun_rad.g, sun_rad.b))) * 4.0, 0.0, 1.0);
+        vec3 warm_g = vec3(0.26, 0.26, 0.22) * env_energy + sun_rad * (max(sun_elev, 0.0) * 0.16);
+        vec3 deep_g = vec3(0.11, 0.13, 0.12) * env_energy;
         vec3 gcol = mix(warm_g, deep_g, clamp(-dir.z * 2.5, 0.0, 1.0));
         sky = mix(sky, gcol, smoothstep(0.0, -0.14, dir.z));
     }
@@ -1880,7 +1884,8 @@ void main() {
         float F_phys = tir ? 1.0 : (F0_diel + (1.0 - F0_diel) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0));
         vec3 refl_col = min(VkEvalSkyRadianceLut(R_env, u_sky_trans_lut, u_sky_ms_lut), vec3(2.6)) * sky_norm;
 
-        vec2 suv = clamp(vec2(v_ndc.x * 0.5 + 0.5, 0.5 - v_ndc.y * 0.5), vec2(0.001), vec2(0.999));
+        // Exact fragment screen UV from gl_FragCoord (immune to near-plane clipped vertex v_ndc distortion!)
+        vec2 suv = clamp(gl_FragCoord.xy / max(vec2(sc_sz), vec2(1.0)), vec2(0.001), vec2(0.999));
         float base_d = textureLod(u_scene_depth_copy, suv, 0.0).r;
         float est_dist_cm = is_water ? 60.0 : 15.0;
         if (base_d < 0.9998) {
@@ -1982,7 +1987,8 @@ void main() {
         color = mix(color, fog_col, clamp(fog, 0.0, 0.26));
         ivec3 asz = textureSize(u_sky_aerial_lut, 0);
         if (asz.z > 1 && (fog_sun_w > 0.0 || fog_sky_w > 0.0)) {
-            vec2 screen_uv = clamp(vec2(v_ndc.x * 0.5 + 0.5, 0.5 - v_ndc.y * 0.5), vec2(0.001), vec2(0.999));
+            vec4 ac = u_frame.view_proj * vec4(v_world_pos, 1.0);
+            vec2 screen_uv = clamp(ac.xy / max(abs(ac.w), 1e-4) * vec2(0.5, -0.5) + 0.5, vec2(0.001), vec2(0.999));
             float z_slice = sqrt(clamp((dist_m * 0.001) / kAtmoAerialMaxDistKmVk, 0.0, 1.0));
             vec4 aerial = textureLod(u_sky_aerial_lut, vec3(screen_uv, z_slice), 0.0);
             float aerial_w = smoothstep(120.0, 450.0, dist_m);
@@ -4445,18 +4451,20 @@ void main() {
     vec3 wn = normalize((d.model * vec4(ln, 0.0)).xyz + vec3(0.0, 0.0, 1e-5));
     vec3 dwn_dx = vec3(0.0);
     vec3 dwn_dy = vec3(0.0);
-    if (abs(area) > 1e-5) {
+    if (abs(area) > 1e-5 && ((u_vb.tile_flags.w & 2u) != 0u)) {
         float inv_a = 1.0 / area;
         vec2 px = p + vec2(1.0, 0.0);
         vec2 py = p + vec2(0.0, 1.0);
-        float ix0 = clamp(VkVisEdgeFn(s1, s2, px) * inv_a, 0.0, 1.0) / max(c0.w, 1e-4);
-        float ix1 = clamp(VkVisEdgeFn(s2, s0, px) * inv_a, 0.0, 1.0) / max(c1.w, 1e-4);
-        float ix2 = clamp(VkVisEdgeFn(s0, s1, px) * inv_a, 0.0, 1.0) / max(c2.w, 1e-4);
-        vec3 bx = vec3(ix0, ix1, ix2) / max(ix0 + ix1 + ix2, 1e-6);
-        float iy0 = clamp(VkVisEdgeFn(s1, s2, py) * inv_a, 0.0, 1.0) / max(c0.w, 1e-4);
-        float iy1 = clamp(VkVisEdgeFn(s2, s0, py) * inv_a, 0.0, 1.0) / max(c1.w, 1e-4);
-        float iy2 = clamp(VkVisEdgeFn(s0, s1, py) * inv_a, 0.0, 1.0) / max(c2.w, 1e-4);
-        vec3 by = vec3(iy0, iy1, iy2) / max(iy0 + iy1 + iy2, 1e-6);
+        float ix0 = (VkVisEdgeFn(s1, s2, px) * inv_a) / max(c0.w, 1e-4);
+        float ix1 = (VkVisEdgeFn(s2, s0, px) * inv_a) / max(c1.w, 1e-4);
+        float ix2 = (VkVisEdgeFn(s0, s1, px) * inv_a) / max(c2.w, 1e-4);
+        float sx = ix0 + ix1 + ix2;
+        vec3 bx = (abs(sx) > 1e-6) ? (vec3(ix0, ix1, ix2) / sx) : bary;
+        float iy0 = (VkVisEdgeFn(s1, s2, py) * inv_a) / max(c0.w, 1e-4);
+        float iy1 = (VkVisEdgeFn(s2, s0, py) * inv_a) / max(c1.w, 1e-4);
+        float iy2 = (VkVisEdgeFn(s0, s1, py) * inv_a) / max(c2.w, 1e-4);
+        float sy = iy0 + iy1 + iy2;
+        vec3 by = (abs(sy) > 1e-6) ? (vec3(iy0, iy1, iy2) / sy) : bary;
         vec3 wnx = normalize((d.model * vec4(normalize(gv0.norm_v.xyz * bx.x + gv1.norm_v.xyz * bx.y + gv2.norm_v.xyz * bx.z + vec3(0.0, 0.0, 1e-5)), 0.0)).xyz + vec3(0.0, 0.0, 1e-5));
         vec3 wny = normalize((d.model * vec4(normalize(gv0.norm_v.xyz * by.x + gv1.norm_v.xyz * by.y + gv2.norm_v.xyz * by.z + vec3(0.0, 0.0, 1e-5)), 0.0)).xyz + vec3(0.0, 0.0, 1e-5));
         dwn_dx = wnx - wn;
@@ -4467,9 +4475,11 @@ void main() {
 
     float metallic = clamp(d.mat_params.x, 0.0, 1.0);
     float rough = clamp(d.mat_params.y, 0.05, 1.0);
-    float vb_kappa = max(dot(dwn_dx, dwn_dx), dot(dwn_dy, dwn_dy));
-    float vb_var = min(0.18, vb_kappa * 0.25);
-    if (vb_var > 1e-7) rough = max(rough, sqrt(clamp(rough * rough + vb_var, 0.0009, 0.96)));
+    if ((u_vb.tile_flags.w & 2u) != 0u) {
+        float vb_kappa = max(dot(dwn_dx, dwn_dx), dot(dwn_dy, dwn_dy));
+        float vb_var = min(0.18, vb_kappa * 0.25);
+        if (vb_var > 1e-7) rough = max(rough, sqrt(clamp(rough * rough + vb_var, 0.0009, 0.96)));
+    }
     vec3 V = normalize(u_vb.cam_pos_pad.xyz - wp);
     vec3 L = normalize(u_vb.sun_dir_sky.xyz);
     vec3 H = normalize(V + L);

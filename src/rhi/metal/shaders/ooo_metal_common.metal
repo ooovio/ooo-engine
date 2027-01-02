@@ -198,7 +198,6 @@ struct IndirectSceneArgs {
     texture2d<uint>                      rvt_page_table_tex;
     texture2d<float>                     rvt_physical_atlas_tex;
     texture3d<float>                     sky_aerial_lut;
-    texture2d<float>                     sky_trans_lut;
     uint4                                cluster_info;
     VsmGpuUniforms                       vsm_u;
     PointShadowGpuUniforms               point_shadow_u;

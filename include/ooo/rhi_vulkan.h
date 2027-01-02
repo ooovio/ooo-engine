@@ -460,6 +460,18 @@ struct VioVkPhysicalDeviceDynamicRenderingFeatures {
     VioVkBool32 dynamicRendering = 1;
 };
 
+struct VioVkPhysicalDeviceShaderDemoteToHelperInvocationFeatures {
+    VioVkStructureType sType = 1000276000;
+    void* pNext = nullptr;
+    VioVkBool32 shaderDemoteToHelperInvocation = 0;
+};
+
+struct VioVkPhysicalDeviceFeatures2 {
+    VioVkStructureType sType = 1000059000;
+    void* pNext = nullptr;
+    VioVkBool32 features[55]{};
+};
+
 struct VioVkPipelineRenderingCreateInfo {
     VioVkStructureType sType = 1000044002;
     const void* pNext = nullptr;

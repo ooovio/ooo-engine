@@ -344,14 +344,32 @@ static bool VerifyHillaireSkyLutsOnDevice(IRHIDevice* dev, const char* tag) {
     const float sun_low[3] = {0.998f, 0.0f, 0.045f};
     GpuFrameConstants fc_sun = MakeBasicFrameP2(W, H, eye, at_sun, sun_low, 3.0f, 1.8f, kRhiAaaFlagSpecularAA);
     CHECK(dev->RenderFrameAAA(fc_sun, no_skin, no_draws, no_decals, no_hud, nullptr));
+    GpuSkyAtmosphereLutSnapshot luts_toward{};
+    CHECK(dev->ReadbackSkyAtmosphereLuts(luts_toward));
     std::vector<uint8_t> rgba_sun;
     CHECK(dev->ReadbackColorRGBA8(rgba_sun, rw, rh));
     double sr, sg, sb, sl, ss;
     PatchStatsP2(rgba_sun, rw, rh, 130, 70, 190, 110, sr, sg, sb, sl, ss);
     CHECK(sr > sb + 8.0);
 
-    // 3. Issue #147 Invariant: sky_intensity == 0 && sun_intensity == 0 => exact 0.00 aerial in-scattering!
-    GpuFrameConstants fc_zero = MakeBasicFrameP2(W, H, eye, at_mid, sun_mid, 0.0f, 0.0f, kRhiAaaFlagSpecularAA);
+    // 2b. Pure camera yaw rotation (180 deg away from sun) must immediately invalidate & recompute Aerial 3D LUT!
+    const float at_anti[3] = {-1000.0f, 0.0f, 260.0f};
+    GpuFrameConstants fc_anti = MakeBasicFrameP2(W, H, eye, at_anti, sun_low, 3.0f, 1.8f, kRhiAaaFlagSpecularAA);
+    CHECK(dev->RenderFrameAAA(fc_anti, no_skin, no_draws, no_decals, no_hud, nullptr));
+    GpuSkyAtmosphereLutSnapshot luts_away{};
+    CHECK(dev->ReadbackSkyAtmosphereLuts(luts_away));
+    const size_t mid_ae_idx = ((static_cast<size_t>(24u) * 32u + 16u) * 32u + 16u) * 4u;
+    const float ae_toward_l = luts_toward.aerial_rgba[mid_ae_idx + 0] + luts_toward.aerial_rgba[mid_ae_idx + 1] + luts_toward.aerial_rgba[mid_ae_idx + 2];
+    const float ae_away_l   = luts_away.aerial_rgba[mid_ae_idx + 0] + luts_away.aerial_rgba[mid_ae_idx + 1] + luts_away.aerial_rgba[mid_ae_idx + 2];
+    // Mie forward scattering looking toward low sun MUST exceed looking 180 deg away!
+    CHECK(ae_toward_l > ae_away_l * 1.4f);
+
+    // 3. Issue #147 Invariant: sky_intensity == 0 && sun_intensity == 0 => exact 0.00 aerial in-scattering
+    //    AND below-horizon sky dome must render exact 0.00 (no residual warm/deep ground glow)!
+    const float at_down[3] = {1000.0f, 0.0f, -400.0f};
+    GpuFrameConstants fc_zero = MakeBasicFrameP2(W, H, eye, at_down, sun_mid, 0.0f, 0.0f, kRhiAaaFlagSpecularAA);
+    fc_zero.sun_color[0] = 0.0f; fc_zero.sun_color[1] = 0.0f; fc_zero.sun_color[2] = 0.0f;
+    fc_zero.sky_color[0] = 0.0f; fc_zero.sky_color[1] = 0.0f; fc_zero.sky_color[2] = 0.0f;
     CHECK(dev->RenderFrameAAA(fc_zero, no_skin, no_draws, no_decals, no_hud, nullptr));
     GpuSkyAtmosphereLutSnapshot luts_zero{};
     CHECK(dev->ReadbackSkyAtmosphereLuts(luts_zero));
@@ -363,10 +381,15 @@ static bool VerifyHillaireSkyLutsOnDevice(IRHIDevice* dev, const char* tag) {
         }
     }
     CHECK(max_zero_rgb <= 1e-5f);
+    std::vector<uint8_t> rgba_zero;
+    CHECK(dev->ReadbackColorRGBA8(rgba_zero, rw, rh));
+    double zr, zg, zb, zl, zs;
+    PatchStatsP2(rgba_zero, rw, rh, 80, 90, 240, 170, zr, zg, zb, zl, zs);
+    CHECK(zl <= 1.0);
 
-    std::printf("  [Phase2 SkyLUT %s] T(hor=%.3f,zen=%.3f) sunsetT=(%.3f,%.3f,%.3f) ms_max=%.4f aerialT=(%.3f->%.3f->%.3f) zeroMax=%.6f midSky=(%.1f,%.1f,%.1f) sunSky=(%.1f,%.1f,%.1f)\n",
+    std::printf("  [Phase2 SkyLUT %s] T(hor=%.3f,zen=%.3f) sunsetT=(%.3f,%.3f,%.3f) ms_max=%.4f aerialT=(%.3f->%.3f->%.3f) zeroMax=%.6f zeroGndLuma=%.2f midSky=(%.1f,%.1f,%.1f) sunSky=(%.1f,%.1f,%.1f)\n",
                 tag, t_hor[2], t_zen[2], t_sunset[0], t_sunset[1], t_sunset[2],
-                max_ms, ae0[3], ae15[3], ae31[3], max_zero_rgb, mr, mg, mb, sr, sg, sb);
+                max_ms, ae0[3], ae15[3], ae31[3], max_zero_rgb, zl, mr, mg, mb, sr, sg, sb);
     return true;
 }
 
@@ -804,6 +827,45 @@ OOO_TEST(Phase2_MetalFXNativeAA_And_UpgradedVioTAA) {
     CHECK(baseline_jitter_mad > 20.0);
     runTaaMode(false, "UpgradedVioTAA", 15.0);
     runTaaMode(true,  "MetalFX_NativeAA_1.0x", 4.0);
+
+    // Mid-session TAA disable -> re-enable while NativeAA=1 (without CameraCut flag!):
+    // MetalFX must cleanly reset history rather than ghosting the pre-disable bright cyan frame!
+    {
+        const float eye_a[3] = {-240.0f, 0.0f, 150.0f};
+        const float at_a[3]  = {  60.0f, 0.0f,   0.0f};
+        const float sun[3]   = {  0.3f,  0.2f, 0.93f};
+        RenderDrawItem d_cyan{};
+        d_cyan.mesh_id = mesh_id; d_cyan.index_count = static_cast<uint32_t>(idx.size()); d_cyan.vertex_count = static_cast<uint32_t>(verts.size());
+        d_cyan.uniforms.model = MakeIdentityP2();
+        d_cyan.uniforms.base_color[0] = 0.05f; d_cyan.uniforms.base_color[1] = 0.90f; d_cyan.uniforms.base_color[2] = 0.95f; d_cyan.uniforms.base_color[3] = 1.0f;
+        d_cyan.uniforms.material_params[0] = 0.50f;
+        for (int f = 0; f < 4; ++f) {
+            GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye_a, at_a, sun, 2.8f, 1.4f, 8u | kRhiAaaFlagSpecularAA | (f == 0 ? kRhiAaaFlagCameraCut : 0u), 0.0f, 0.0f, 0.85f);
+            CHECK(dev->RenderFrameAAA(fc, no_skin, {d_cyan}, no_decals, no_hud, nullptr));
+        }
+        // 1 frame with TAA disabled (bit 8 off) on a red surface
+        RenderDrawItem d_red = d_cyan;
+        d_red.uniforms.base_color[0] = 0.92f; d_red.uniforms.base_color[1] = 0.08f; d_red.uniforms.base_color[2] = 0.06f;
+        GpuFrameConstants fc_off = MakeBasicFrameP2(W, H, eye_a, at_a, sun, 2.8f, 1.4f, kRhiAaaFlagSpecularAA, 0.0f, 0.0f, 0.0f);
+        CHECK(dev->RenderFrameAAA(fc_off, no_skin, {d_red}, no_decals, no_hud, nullptr));
+        // Re-enable TAA WITHOUT CameraCut flag -> must reset MetalFX (no cyan ghost!)
+        GpuFrameConstants fc_on = MakeBasicFrameP2(W, H, eye_a, at_a, sun, 2.8f, 1.4f, 8u | kRhiAaaFlagSpecularAA, 0.0f, 0.0f, 0.85f);
+        CHECK(dev->RenderFrameAAA(fc_on, no_skin, {d_red}, no_decals, no_hud, nullptr));
+        std::vector<uint8_t> re_rgba; int rw = 0, rh = 0;
+        CHECK(dev->ReadbackColorRGBA8(re_rgba, rw, rh));
+        double rr, rg, rb, rl, rs;
+        PatchStatsP2(re_rgba, rw, rh, 80, 100, 240, 160, rr, rg, rb, rl, rs);
+        CHECK(rr > rb + 80.0 && rr > rg + 60.0);
+
+        // Dynamic Resize + RenderScale toggle while NativeAA=1 (must stay validation-clean!)
+        dev->Resize(400, 224);
+        dev->SetRenderScale(0.75f);
+        GpuFrameConstants fc_rs = MakeBasicFrameP2(400, 224, eye_a, at_a, sun, 2.8f, 1.4f, 8u | kRhiAaaFlagSpecularAA, 0.0f, 0.0f, 0.85f);
+        CHECK(dev->RenderFrameAAA(fc_rs, no_skin, {d_red}, no_decals, no_hud, nullptr));
+        dev->SetRenderScale(1.0f);
+        CHECK(dev->RenderFrameAAA(fc_rs, no_skin, {d_red}, no_decals, no_hud, nullptr));
+    }
+
     dev->SetNativeTemporalAAEnabled(false);
     dev->Shutdown();
 #endif
@@ -883,10 +945,17 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
                 dev->BuildRayTracingTLAS({});
             }
         }
-        const uint32_t flags = kRhiAaaFlagSpecularAA | (use_rt && hw_rt ? 16u : 0u);
+        // Bit 6 (64u) enables Hardware RT TLAS (NOT bit 4 / 16u which is fog!)
+        const uint32_t flags = kRhiAaaFlagSpecularAA | (use_rt && hw_rt ? 64u : 0u);
         GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye, at, sun, 3.2f, 1.4f, flags);
         std::vector<RenderDrawItem> draws = {fl, wa};
         CHECK(dev->RenderFrameAAA(fc, no_skin, draws, no_decals, no_hud, nullptr));
+        std::vector<float> hdr;
+        int hw = 0, hh = 0;
+        CHECK(dev->ReadbackHdrColorRGBA16F(hdr, hw, hh));
+        for (float v : hdr) {
+            CHECK(std::isfinite(v));
+        }
         std::vector<uint8_t> rgba;
         int rw = 0, rh = 0;
         CHECK(dev->ReadbackColorRGBA8(rgba, rw, rh));
@@ -910,6 +979,106 @@ OOO_TEST(Phase2_RTWaterGlassBeerLambertRefraction) {
         CHECK(dr < sr - 20.0);
         CHECK(deep_br > shallow_br + 12.0);
         CHECK(deep_ratio > shallow_ratio * 1.35);
+    }
+
+    // Physical Snell IOR 1.333 refraction shift + Phase 1 bindless textured underwater floor:
+    // A bright white bar at z=0 viewed obliquely through water at z=120cm MUST shift upward on screen
+    // (smaller screen Y -> shallower apparent depth, exact Snell sin(theta2) = sin(theta1) / 1.333)!
+    {
+        const int TW = 64, TH = 64;
+        std::vector<uint8_t> stripe_tex(static_cast<size_t>(TW) * TH * 4u, 255u);
+        for (int y = 0; y < TH; ++y) {
+            for (int x = 0; x < TW; ++x) {
+                // Bright vertical stripe in U around u=0.50 (maps to x around 0 on the -600..600 floor)
+                const bool bright = (x >= 28 && x <= 35);
+                const size_t i = (static_cast<size_t>(y) * TW + x) * 4u;
+                const uint8_t c = bright ? 250u : 22u;
+                stripe_tex[i + 0] = c; stripe_tex[i + 1] = c; stripe_tex[i + 2] = c; stripe_tex[i + 3] = 255u;
+            }
+        }
+        const Uuid7 stripe_id = Uuid7::New();
+        CHECK(dev->UploadTextureRGBA8Ex(stripe_id, TW, TH, stripe_tex.data(), true));
+
+        auto measureStripeCentroidY = [&](bool with_water, bool use_rt) -> double {
+            const float eye[3] = {-240.0f, 0.0f, 290.0f};
+            const float at[3]  = {  60.0f, 0.0f,  40.0f};
+            const float sun[3] = {  0.10f, 0.05f, 0.99f};
+
+            RenderDrawItem fl{};
+            fl.mesh_id = floor_id;
+            fl.texture_id = stripe_id;
+            fl.index_count = static_cast<uint32_t>(floor_i.size());
+            fl.vertex_count = static_cast<uint32_t>(floor_v.size());
+            fl.uniforms.model = MakeIdentityP2();
+            fl.uniforms.base_color[0] = 1.0f; fl.uniforms.base_color[1] = 1.0f;
+            fl.uniforms.base_color[2] = 1.0f; fl.uniforms.base_color[3] = 1.0f;
+            fl.uniforms.material_params[0] = 0.85f;
+            fl.uniforms.material_params[3] = 2.0f;
+
+            std::vector<RenderDrawItem> draws = {fl};
+            if (with_water) {
+                RenderDrawItem wa{};
+                wa.mesh_id = water_id;
+                wa.translucent = true;
+                wa.index_count = static_cast<uint32_t>(water_i.size());
+                wa.vertex_count = static_cast<uint32_t>(water_v.size());
+                wa.uniforms.model = MakeTranslationP2(0.0f, 0.0f, 110.0f);
+                wa.uniforms.base_color[0] = 0.05f; wa.uniforms.base_color[1] = 0.25f;
+                wa.uniforms.base_color[2] = 0.32f; wa.uniforms.base_color[3] = 0.65f;
+                wa.uniforms.material_params[0] = 0.05f;
+                wa.uniforms.material_flags[2] = 1.0f;
+                draws.push_back(wa);
+            }
+            if (hw_rt) {
+                if (use_rt) {
+                    RtInstanceDesc inst{};
+                    inst.mesh_id = floor_id;
+                    inst.transform = MakeIdentityP2();
+                    inst.albedo[0] = 1.0f; inst.albedo[1] = 1.0f; inst.albedo[2] = 1.0f;
+                    inst.texture_id = stripe_id;
+                    inst.tex_is_srgb = true;
+                    inst.roughness = 0.85f;
+                    inst.index_count = static_cast<uint32_t>(floor_i.size());
+                    CHECK(dev->BuildRayTracingTLAS({inst}));
+                } else {
+                    dev->BuildRayTracingTLAS({});
+                }
+            }
+            const uint32_t flags = kRhiAaaFlagSpecularAA | (use_rt && hw_rt ? 64u : 0u);
+            GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye, at, sun, 3.2f, 1.0f, flags);
+            CHECK(dev->RenderFrameAAA(fc, no_skin, draws, no_decals, no_hud, nullptr));
+            std::vector<uint8_t> rgba; int rw = 0, rh = 0;
+            CHECK(dev->ReadbackColorRGBA8(rgba, rw, rh));
+            // Compute vertical centroid of bright band in central column strip [130..190], rows [35..170]
+            double wsum = 0.0, ysum = 0.0;
+            double min_g = 255.0;
+            for (int y = 35; y < 170; ++y) {
+                double row_g = 0.0;
+                for (int x = 130; x < 190; ++x) row_g += rgba[(static_cast<size_t>(y) * rw + x) * 4u + 1u];
+                min_g = std::min(min_g, row_g / 60.0);
+            }
+            for (int y = 35; y < 170; ++y) {
+                double row_g = 0.0;
+                for (int x = 130; x < 190; ++x) row_g += rgba[(static_cast<size_t>(y) * rw + x) * 4u + 1u];
+                row_g /= 60.0;
+                const double excess = std::max(0.0, row_g - (min_g + 25.0));
+                ysum += excess * static_cast<double>(y);
+                wsum += excess;
+            }
+            CHECK(wsum > 100.0);
+            return ysum / std::max(wsum, 1e-6);
+        };
+
+        const double y_air = measureStripeCentroidY(false, false);
+        const double y_ss  = measureStripeCentroidY(true,  false);
+        const double y_rt  = hw_rt ? measureStripeCentroidY(true, true) : y_ss;
+        std::printf("  [Phase2 Snell IOR 1.333 Shift Metal3] airY=%.2f -> ssWaterY=%.2f (dY=%.2f) rtWaterY=%.2f (dY=%.2f)\n",
+                    y_air, y_ss, y_ss - y_air, y_rt, y_rt - y_air);
+        // Snell's law makes submerged objects appear shallower (higher on screen = smaller Y)!
+        CHECK(y_ss < y_air - 2.0);
+        if (hw_rt) {
+            CHECK(y_rt < y_air - 2.0);
+        }
     }
 
     // Also verify Thin Clear Window Glass (alpha < 0.30) vs Thick Tinted Glass (alpha >= 0.30)
@@ -1075,4 +1244,217 @@ OOO_TEST(Phase2_Vulkan13_Anisotropy16x_And_Rgba8Mipmaps) {
     CHECK(nl > 40.0 && nl < 230.0);
 
     vdev->Shutdown();
+}
+
+// ============================================================================
+// Phase 2 Review Adversarial Test 1: Metal 3 Custom Material + Standard PBR &
+// Translucent RT Binding Isolation (Slot 22 texture3d vs texture2d<uint>, Buffer 11/12 RT TLAS)
+// ============================================================================
+OOO_TEST(Phase2_Metal3_CustomMaterialAndTranslucentRtBindingSafety) {
+#if !defined(__APPLE__)
+    OOO_SKIP_TEST("Phase2_Metal3_CustomMaterialAndTranslucentRtBindingSafety: requires Apple Metal 3");
+#else
+    const auto cap = ProbeMetalDeviceCapabilities();
+    if (!cap.available || cap.is_paravirtual) {
+        OOO_SKIP_TEST("Phase2_Metal3_CustomMaterialAndTranslucentRtBindingSafety: no bare-metal GPU");
+    }
+    auto dev = CreateMetalRHIDevice();
+    const int W = 320, H = 180;
+    CHECK(dev && dev->Initialize(W, H, true, nullptr));
+
+    std::vector<GpuVertex> verts;
+    std::vector<uint32_t> idx;
+    BuildHorizontalQuadP2(verts, idx, 300.0f, 300.0f, 0.0f, 2.0f);
+    const Uuid7 mesh_id = Uuid7::New();
+    CHECK(dev->UploadStaticMesh(mesh_id, verts.data(), static_cast<uint32_t>(verts.size()), idx.data(), static_cast<uint32_t>(idx.size()), 1u));
+
+    const bool hw_rt = dev->GetRayTracingCapabilities().api_supported;
+    if (hw_rt) {
+        CHECK(dev->BuildRayTracingBLAS(mesh_id));
+        RtInstanceDesc inst{};
+        inst.mesh_id = mesh_id;
+        inst.transform = MakeIdentityP2();
+        inst.albedo[0] = 0.8f; inst.albedo[1] = 0.8f; inst.albedo[2] = 0.8f;
+        inst.roughness = 0.6f;
+        inst.index_count = static_cast<uint32_t>(idx.size());
+        CHECK(dev->BuildRayTracingTLAS({inst}));
+    }
+
+    // Compile a real custom material shader via MaterialCompiler
+    UMaterialGraph g{};
+    g.name = "Phase2SlotSafetyCustomMat";
+    FMaterialExprNode col{};
+    col.kind = EMaterialExprKind::Constant3;
+    col.vec3_value[0] = 0.85f; col.vec3_value[1] = 0.35f; col.vec3_value[2] = 0.15f;
+    g.BaseColor = g.AddNode(col);
+    FMaterialExprNode rgh{};
+    rgh.kind = EMaterialExprKind::Constant;
+    rgh.scalar_value = 0.25f;
+    g.Roughness = g.AddNode(rgh);
+    auto compiled = CompileMaterialGraphFullPbrMsl(g);
+    CHECK(compiled.ok);
+    const Uuid7 custom_id = Uuid7::New();
+    CHECK(dev->CompileCustomMaterialShader(custom_id, compiled.source));
+
+    const float eye[3] = {-240.0f, 0.0f, 180.0f};
+    const float at[3]  = {  60.0f, 0.0f,  20.0f};
+    const float sun[3] = {  0.3f,  0.2f, 0.93f};
+    // Enable fog (16u) + HW RT (64u) + SpecularAA so both sky_aerial_lut and pbr_translucent_rt_pso_ are active!
+    GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye, at, sun, 3.0f, 1.4f, 16u | 64u | kRhiAaaFlagSpecularAA);
+
+    // Draw 0: Opaque custom material; Draw 1: Standard opaque PBR (must NOT collide on sky_aerial_lut slot!)
+    RenderDrawItem d_custom_op{};
+    d_custom_op.mesh_id = mesh_id;
+    d_custom_op.custom_shader_id = custom_id;
+    d_custom_op.index_count = static_cast<uint32_t>(idx.size());
+    d_custom_op.vertex_count = static_cast<uint32_t>(verts.size());
+    d_custom_op.uniforms.model = MakeTranslationP2(-120.0f, 0.0f, 0.0f);
+    d_custom_op.uniforms.base_color[0] = 1.0f; d_custom_op.uniforms.base_color[1] = 1.0f;
+    d_custom_op.uniforms.base_color[2] = 1.0f; d_custom_op.uniforms.base_color[3] = 1.0f;
+    d_custom_op.uniforms.material_params[0] = 0.25f;
+
+    RenderDrawItem d_std_op = d_custom_op;
+    d_std_op.custom_shader_id = Uuid7{};
+    d_std_op.uniforms.model = MakeTranslationP2(120.0f, 0.0f, 0.0f);
+    d_std_op.uniforms.base_color[0] = 0.9f; d_std_op.uniforms.base_color[1] = 0.9f;
+    d_std_op.uniforms.base_color[2] = 0.9f; d_std_op.uniforms.base_color[3] = 1.0f;
+
+    // Draw 2: Translucent custom material; Draw 3: Translucent water using pbr_translucent_rt_pso_ (must NOT collide on RT buffers!)
+    RenderDrawItem d_custom_tr = d_custom_op;
+    d_custom_tr.translucent = true;
+    d_custom_tr.uniforms.model = MakeTranslationP2(-120.0f, 0.0f, 40.0f);
+    d_custom_tr.uniforms.base_color[3] = 0.55f;
+
+    RenderDrawItem d_water_rt = d_std_op;
+    d_water_rt.translucent = true;
+    d_water_rt.uniforms.model = MakeTranslationP2(120.0f, 0.0f, 55.0f);
+    d_water_rt.uniforms.base_color[0] = 0.08f; d_water_rt.uniforms.base_color[1] = 0.32f;
+    d_water_rt.uniforms.base_color[2] = 0.40f; d_water_rt.uniforms.base_color[3] = 0.72f;
+    d_water_rt.uniforms.material_params[0] = 0.06f;
+    d_water_rt.uniforms.material_flags[2] = 1.0f;
+
+    std::vector<GpuSkinDispatchItem> no_skin;
+    std::vector<RenderDrawItem> draws = {d_custom_op, d_std_op, d_custom_tr, d_water_rt};
+    std::vector<GpuDecalItem> no_decals;
+    std::vector<GpuHudQuad> no_hud;
+    CHECK(dev->RenderFrameAAA(fc, no_skin, draws, no_decals, no_hud, nullptr));
+    std::vector<uint8_t> rgba;
+    int rw = 0, rh = 0;
+    CHECK(dev->ReadbackColorRGBA8(rgba, rw, rh));
+    CHECK(rw == W && rh == H && rgba.size() == static_cast<size_t>(W) * H * 4u);
+    dev->Shutdown();
+#endif
+}
+
+// ============================================================================
+// Phase 2 Review Adversarial Test 2: Vulkan 1.3 Live Water/Glass Beer-Lambert
+// Refraction (including large near-clipped water plane!) under Validation Layers
+// ============================================================================
+OOO_TEST(Phase2_Vulkan13_WaterGlassBeerLambertRefraction) {
+    const auto vk_info = QueryVulkanDeviceInfo();
+    if (!vk_info.available) {
+        OOO_SKIP_TEST("Phase2_Vulkan13_WaterGlassBeerLambertRefraction: no live Vulkan ICD");
+    }
+    const int W = 320, H = 180;
+    auto dev = CreateVulkanRHIDevice();
+    if (!dev || !dev->Initialize(W, H, true, nullptr) ||
+        GetVulkanRuntimeStats(dev.get()).spirv_modules_compiled == 0u) {
+        if (dev) dev->Shutdown();
+        OOO_SKIP_TEST("Phase2_Vulkan13_WaterGlassBeerLambertRefraction: live Vulkan 1.3 unavailable");
+    }
+
+    std::vector<GpuVertex> floor_v, water_v;
+    std::vector<uint32_t> floor_i, water_i;
+    BuildHorizontalQuadP2(floor_v, floor_i, 600.0f, 600.0f, 0.0f, 1.0f);
+    // Large quad extending BEHIND the camera at x=-180 so near vertices have clip.w < 0 (catches v_ndc post-divide bugs!)
+    BuildHorizontalQuadP2(water_v, water_i, 500.0f, 500.0f, 0.0f, 4.0f);
+    const Uuid7 floor_id = Uuid7::New();
+    const Uuid7 water_id = Uuid7::New();
+    CHECK(dev->UploadStaticMesh(floor_id, floor_v.data(), static_cast<uint32_t>(floor_v.size()), floor_i.data(), static_cast<uint32_t>(floor_i.size()), 1u));
+    CHECK(dev->UploadStaticMesh(water_id, water_v.data(), static_cast<uint32_t>(water_v.size()), water_i.data(), static_cast<uint32_t>(water_i.size()), 1u));
+
+    std::vector<GpuSkinDispatchItem> no_skin;
+    std::vector<GpuDecalItem> no_decals;
+    std::vector<GpuHudQuad> no_hud;
+
+    auto renderWaterVk = [&](float water_z_cm, double& out_r, double& out_g, double& out_b) {
+        const float eye[3] = {-180.0f, 0.0f, water_z_cm + 220.0f};
+        const float at[3]  = {  60.0f, 0.0f, water_z_cm - 20.0f};
+        const float sun[3] = {  0.15f, 0.10f, 0.98f};
+
+        RenderDrawItem fl{};
+        fl.mesh_id = floor_id;
+        fl.index_count = static_cast<uint32_t>(floor_i.size());
+        fl.vertex_count = static_cast<uint32_t>(floor_v.size());
+        fl.uniforms.model = MakeIdentityP2();
+        fl.uniforms.base_color[0] = 0.95f; fl.uniforms.base_color[1] = 0.95f;
+        fl.uniforms.base_color[2] = 0.95f; fl.uniforms.base_color[3] = 1.0f;
+        fl.uniforms.material_params[0] = 0.80f;
+
+        RenderDrawItem wa{};
+        wa.mesh_id = water_id;
+        wa.translucent = true;
+        wa.index_count = static_cast<uint32_t>(water_i.size());
+        wa.vertex_count = static_cast<uint32_t>(water_v.size());
+        wa.uniforms.model = MakeTranslationP2(0.0f, 0.0f, water_z_cm);
+        wa.uniforms.base_color[0] = 0.06f; wa.uniforms.base_color[1] = 0.30f;
+        wa.uniforms.base_color[2] = 0.38f; wa.uniforms.base_color[3] = 0.72f;
+        wa.uniforms.material_params[0] = 0.06f;
+        wa.uniforms.material_flags[2] = 1.0f;
+
+        GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye, at, sun, 3.2f, 1.4f, kRhiAaaFlagSpecularAA);
+        std::vector<RenderDrawItem> draws = {fl, wa};
+        CHECK(dev->RenderFrameAAA(fc, no_skin, draws, no_decals, no_hud, nullptr));
+        std::vector<uint8_t> rgba;
+        int rw = 0, rh = 0;
+        CHECK(dev->ReadbackColorRGBA8(rgba, rw, rh));
+        double lm, ls;
+        PatchStatsP2(rgba, rw, rh, 110, 75, 210, 135, out_r, out_g, out_b, lm, ls);
+    };
+
+    double sr, sg, sb, dr, dg, db;
+    renderWaterVk(15.0f,  sr, sg, sb);
+    renderWaterVk(420.0f, dr, dg, db);
+    const double s_ratio = sb / std::max(sr, 1.0);
+    const double d_ratio = db / std::max(dr, 1.0);
+    std::printf("  [Phase2 Water Vulkan13] shallow(0.15m)=(%.1f,%.1f,%.1f) deep(4.20m)=(%.1f,%.1f,%.1f) B/R: %.2f -> %.2f\n",
+                sr, sg, sb, dr, dg, db, s_ratio, d_ratio);
+    CHECK(dr < sr - 20.0);
+    CHECK((db - dr) > (sb - sr) + 12.0);
+    CHECK(d_ratio > s_ratio * 1.35);
+
+    // Also verify thin clear vs thick emerald glass Beer-Lambert on Vulkan 1.3
+    auto renderGlassVk = [&](float tr, float tg, float tb, float alpha, double& out_r, double& out_g, double& out_b) {
+        const float eye[3] = {-180.0f, 0.0f, 240.0f};
+        const float at[3]  = {  60.0f, 0.0f,  20.0f};
+        const float sun[3] = {  0.15f, 0.10f, 0.98f};
+        RenderDrawItem fl{};
+        fl.mesh_id = floor_id; fl.index_count = static_cast<uint32_t>(floor_i.size()); fl.vertex_count = static_cast<uint32_t>(floor_v.size());
+        fl.uniforms.model = MakeIdentityP2();
+        fl.uniforms.base_color[0] = 0.92f; fl.uniforms.base_color[1] = 0.92f; fl.uniforms.base_color[2] = 0.92f; fl.uniforms.base_color[3] = 1.0f;
+        fl.uniforms.material_params[0] = 0.80f;
+
+        RenderDrawItem gl{};
+        gl.mesh_id = water_id; gl.translucent = true;
+        gl.index_count = static_cast<uint32_t>(water_i.size()); gl.vertex_count = static_cast<uint32_t>(water_v.size());
+        gl.uniforms.model = MakeTranslationP2(0.0f, 0.0f, 120.0f);
+        gl.uniforms.base_color[0] = tr; gl.uniforms.base_color[1] = tg; gl.uniforms.base_color[2] = tb; gl.uniforms.base_color[3] = alpha;
+        gl.uniforms.material_params[0] = 0.05f; gl.uniforms.material_flags[2] = 0.0f;
+
+        GpuFrameConstants fc = MakeBasicFrameP2(W, H, eye, at, sun, 3.0f, 1.4f, kRhiAaaFlagSpecularAA);
+        CHECK(dev->RenderFrameAAA(fc, no_skin, {fl, gl}, no_decals, no_hud, nullptr));
+        std::vector<uint8_t> rgba; int rw = 0, rh = 0;
+        CHECK(dev->ReadbackColorRGBA8(rgba, rw, rh));
+        double lm, ls;
+        PatchStatsP2(rgba, rw, rh, 110, 75, 210, 135, out_r, out_g, out_b, lm, ls);
+    };
+    double cr, cg, cb, er, eg, eb;
+    renderGlassVk(0.95f, 0.97f, 1.0f, 0.14f, cr, cg, cb);
+    renderGlassVk(0.12f, 0.85f, 0.25f, 0.60f, er, eg, eb);
+    std::printf("  [Phase2 Glass Vulkan13] thinClear=(%.1f,%.1f,%.1f) thickEmerald=(%.1f,%.1f,%.1f)\n",
+                cr, cg, cb, er, eg, eb);
+    CHECK(cr > 160.0 && cg > 160.0 && cb > 160.0);
+    CHECK(eg > er + 25.0 && eg > eb + 20.0);
+
+    dev->Shutdown();
 }

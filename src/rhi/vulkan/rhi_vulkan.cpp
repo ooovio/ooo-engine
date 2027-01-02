@@ -171,6 +171,7 @@ struct LoadedVulkanLib {
     void* handle = nullptr;
     FVulkanDispatchTable fn{};
     void (*vkGetPhysicalDeviceFeatures)(VioVkPhysicalDevice, VioVkPhysicalDeviceFeatures*) = nullptr;
+    void (*vkGetPhysicalDeviceFeatures2)(VioVkPhysicalDevice, VioVkPhysicalDeviceFeatures2*) = nullptr;
     void (*vkGetPhysicalDeviceFormatProperties)(VioVkPhysicalDevice, uint32_t, VioVkFormatProperties*) = nullptr;
     bool from_custom_test = false;
 
@@ -186,6 +187,7 @@ struct LoadedVulkanLib {
         from_custom_test = false;
         fn = {};
         vkGetPhysicalDeviceFeatures = nullptr;
+        vkGetPhysicalDeviceFeatures2 = nullptr;
         vkGetPhysicalDeviceFormatProperties = nullptr;
     }
 };
@@ -340,6 +342,7 @@ bool LoadVulkanDispatch(LoadedVulkanLib& out) {
     VIO_LOAD_VK(vkQueuePresentKHR);
 #undef VIO_LOAD_VK
     LoadVkSym(lib, "vkGetPhysicalDeviceFeatures", out.vkGetPhysicalDeviceFeatures);
+    LoadVkSym(lib, "vkGetPhysicalDeviceFeatures2", out.vkGetPhysicalDeviceFeatures2);
     LoadVkSym(lib, "vkGetPhysicalDeviceFormatProperties", out.vkGetPhysicalDeviceFormatProperties);
 
     if (!out.fn.vkCreateInstance || !out.fn.vkDestroyInstance || !out.fn.vkEnumeratePhysicalDevices) {
@@ -2642,7 +2645,8 @@ public:
                             pre_b[3].srcAccessMask = 0u; pre_b[3].dstAccessMask = 0x00001000u;
                             pre_b[3].oldLayout = 0u; pre_b[3].newLayout = 7u; pre_b[3].image = scene_depth_copy_.image;
                             pre_b[3].subresourceRange.aspectMask = 2u;
-                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000600u, 0x00001000u, 0u, 0u, nullptr, 0u, nullptr, 4u, pre_b);
+                            // 0x700 = EARLY_FRAGMENT_TESTS | LATE_FRAGMENT_TESTS | COLOR_ATTACHMENT_OUTPUT
+                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00000700u, 0x00001000u, 0u, 0u, nullptr, 0u, nullptr, 4u, pre_b);
                         }
                         VioVkImageCopy c_copy{};
                         c_copy.srcSubresource.aspectMask = 1u; c_copy.srcSubresource.layerCount = 1u;
@@ -2673,7 +2677,8 @@ public:
                             post_b[3].srcAccessMask = 0x00001000u; post_b[3].dstAccessMask = 0x00000020u;
                             post_b[3].oldLayout = 7u; post_b[3].newLayout = 5u; post_b[3].image = scene_depth_copy_.image;
                             post_b[3].subresourceRange.aspectMask = 2u;
-                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00001000u, 0x00000680u, 0u, 0u, nullptr, 0u, nullptr, 4u, post_b);
+                            // 0x780 = FRAGMENT_SHADER | EARLY_FRAGMENT_TESTS | LATE_FRAGMENT_TESTS | COLOR_ATTACHMENT_OUTPUT
+                            vk_.fn.vkCmdPipelineBarrier(cmd_buf_, 0x00001000u, 0x00000780u, 0u, 0u, nullptr, 0u, nullptr, 4u, post_b);
                         }
 
                         VioVkRenderingAttachmentInfo hdr_load = hdr_att;
@@ -2821,7 +2826,8 @@ public:
                                 vbp.dims_counts[3] = static_cast<uint32_t>(vb_draws.size());
                                 vbp.tile_flags[0] = tiles_x; vbp.tile_flags[1] = tiles_y;
                                 vbp.tile_flags[2] = clustered_light_count_;
-                                vbp.tile_flags[3] = (visbuf_tile_classify_enabled_ ? 1u : 0u);
+                                vbp.tile_flags[3] = (visbuf_tile_classify_enabled_ ? 1u : 0u) |
+                                                    (((aaa_flags_vk & kRhiAaaFlagSpecularAA) != 0u) ? 2u : 0u);
                                 vbp.cam_pos_pad[0] = frame.camera_pos[0]; vbp.cam_pos_pad[1] = frame.camera_pos[1];
                                 vbp.cam_pos_pad[2] = frame.camera_pos[2]; vbp.cam_pos_pad[3] = frame.sun_dir[3];
                                 vbp.sun_dir_sky[0] = frame.sun_dir[0]; vbp.sun_dir_sky[1] = frame.sun_dir[1];
@@ -5567,6 +5573,7 @@ private:
         std::vector<const char*> dev_exts;
         VioVkPhysicalDeviceDynamicRenderingFeatures dyn_feat{};
         dyn_feat.dynamicRendering = 1u;
+        VioVkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote_feat{};
         VioVkPhysicalDeviceFeatures enabled_feats{};
         supports_bc_ = false;
         supports_astc_ = false;
@@ -5591,6 +5598,7 @@ private:
             }
             bool has_port_subset = false;
             bool has_dyn_ext = false;
+            bool has_demote_ext = false;
             bool has_swapchain = false;
             if (fn.vkEnumerateDeviceExtensionProperties) {
                 uint32_t ecnt = 0;
@@ -5600,13 +5608,28 @@ private:
                         for (const auto& e : exts) {
                             if (std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) has_port_subset = true;
                             if (std::strcmp(e.extensionName, "VK_KHR_dynamic_rendering") == 0) has_dyn_ext = true;
+                            if (std::strcmp(e.extensionName, "VK_EXT_shader_demote_to_helper_invocation") == 0) has_demote_ext = true;
                             if (std::strcmp(e.extensionName, "VK_KHR_swapchain") == 0) has_swapchain = true;
                         }
                     }
                 }
             }
+            const bool is_vk13_plus = (info_.api_version_major > 1 || (info_.api_version_major == 1 && info_.api_version_minor >= 3));
+            if ((is_vk13_plus || has_demote_ext) && vk_.vkGetPhysicalDeviceFeatures2) {
+                VioVkPhysicalDeviceShaderDemoteToHelperInvocationFeatures q_demote{};
+                VioVkPhysicalDeviceFeatures2 q_feats2{};
+                q_feats2.pNext = &q_demote;
+                vk_.vkGetPhysicalDeviceFeatures2(phys_device_, &q_feats2);
+                if (q_demote.shaderDemoteToHelperInvocation != 0u) {
+                    demote_feat.shaderDemoteToHelperInvocation = 1u;
+                    dyn_feat.pNext = &demote_feat;
+                    if (!is_vk13_plus && has_demote_ext) {
+                        dev_exts.push_back("VK_EXT_shader_demote_to_helper_invocation");
+                    }
+                }
+            }
             if (has_port_subset) dev_exts.push_back("VK_KHR_portability_subset");
-            if (has_dyn_ext && (info_.api_version_major < 1 || (info_.api_version_major == 1 && info_.api_version_minor < 3))) {
+            if (has_dyn_ext && !is_vk13_plus) {
                 dev_exts.push_back("VK_KHR_dynamic_rendering");
             }
             if (!headless_ && native_layer_ && has_swapchain) {
@@ -5740,6 +5763,11 @@ private:
                 ssci.magFilter = 1u; ssci.minFilter = 1u; ssci.mipmapMode = 0u;
                 ssci.addressModeU = 2u; ssci.addressModeV = 2u; ssci.addressModeW = 2u; // CLAMP_TO_EDGE
                 fn.vkCreateSampler(device_, &ssci, nullptr, &shadow_sampler_);
+
+                VioVkSamplerCreateInfo nsci{};
+                nsci.magFilter = 0u; nsci.minFilter = 0u; nsci.mipmapMode = 0u;
+                nsci.addressModeU = 2u; nsci.addressModeV = 2u; nsci.addressModeW = 2u; // NEAREST + CLAMP_TO_EDGE (for D32_SFLOAT depth)
+                fn.vkCreateSampler(device_, &nsci, nullptr, &nearest_clamp_sampler_);
             }
             const uint8_t white_px[4] = {255u, 255u, 255u, 255u};
             const uint8_t flat_nrm[4] = {128u, 128u, 255u, 255u};
@@ -7121,10 +7149,12 @@ private:
         VioVkImageView sky_ae_v = (sky_aerial_lut_tex_.view != VIO_VK_NULL_HANDLE && sky_aerial_lut_valid_) ? sky_aerial_lut_tex_.view : dummy_3d_tex_.view;
         VioVkImageView sc_col_v = (use_scene_copy && scene_color_copy_.view != VIO_VK_NULL_HANDLE) ? scene_color_copy_.view : default_white_tex_.view;
         VioVkImageView sc_dep_v = (use_scene_copy && scene_depth_copy_.view != VIO_VK_NULL_HANDLE) ? scene_depth_copy_.view : default_white_tex_.view;
+        VioVkSampler depth_s = (nearest_clamp_sampler_ != VIO_VK_NULL_HANDLE) ? nearest_clamp_sampler_ : clamp_s;
+        const bool mra_is_depth = (offscreen_depth_.view != VIO_VK_NULL_HANDLE && mra_v == offscreen_depth_.view);
         VioVkDescriptorImageInfo imgs[16] = {
             {clamp_tex3 ? clamp_s : linear_sampler_, alb_v, 5u},
             {clamp_tex3 ? clamp_s : linear_sampler_, nrm_v, 5u},
-            {linear_sampler_, mra_v, 5u},
+            {mra_is_depth ? depth_s : linear_sampler_, mra_v, 5u},
             {clamp_s, csm_v, 5u},
             {clamp_s, rvt_pt_v, 5u},
             {linear_sampler_, rvt_at_v, 5u},
@@ -7137,7 +7167,7 @@ private:
             {clamp_s, sky_ms_v, 5u},
             {clamp_s, sky_ae_v, 5u},
             {clamp_s, sc_col_v, 5u},
-            {clamp_s, sc_dep_v, 5u}
+            {depth_s, sc_dep_v, 5u}
         };
         VioVkWriteDescriptorSet writes[23]{};
         writes[0].dstSet = ds; writes[0].dstBinding = 1u; writes[0].descriptorCount = 1u;
@@ -7806,6 +7836,7 @@ private:
 
             if (linear_sampler_ != VIO_VK_NULL_HANDLE && fn.vkDestroySampler) fn.vkDestroySampler(device_, linear_sampler_, nullptr);
             if (shadow_sampler_ != VIO_VK_NULL_HANDLE && fn.vkDestroySampler) fn.vkDestroySampler(device_, shadow_sampler_, nullptr);
+            if (nearest_clamp_sampler_ != VIO_VK_NULL_HANDLE && fn.vkDestroySampler) fn.vkDestroySampler(device_, nearest_clamp_sampler_, nullptr);
             if (compute_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, compute_pipeline_, nullptr);
             if (graphics_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, graphics_pipeline_, nullptr);
             if (graphics_opaque_pipeline_ != VIO_VK_NULL_HANDLE && fn.vkDestroyPipeline) fn.vkDestroyPipeline(device_, graphics_opaque_pipeline_, nullptr);
@@ -7969,7 +8000,7 @@ private:
             if (fn.vkDestroyInstance) fn.vkDestroyInstance(instance_, nullptr);
         }
         surface_ = VIO_VK_NULL_HANDLE;
-        linear_sampler_ = shadow_sampler_ = VIO_VK_NULL_HANDLE;
+        linear_sampler_ = shadow_sampler_ = nearest_clamp_sampler_ = VIO_VK_NULL_HANDLE;
         compute_pipeline_ = graphics_pipeline_ = graphics_opaque_pipeline_ = translucent_pipeline_ = sky_pipeline_ = VIO_VK_NULL_HANDLE;
         shadow_pipeline_ = shadow_masked_pipeline_ = decal_pipeline_ = gtao_gi_pipeline_ = post_pipeline_ = hud_pipeline_ = VIO_VK_NULL_HANDLE;
         live_skin_pipeline_ = live_cull_pipeline_ = live_particle_pipeline_ = live_ocean_pipeline_ = pick_pipeline_ = vel_pipeline_ = VIO_VK_NULL_HANDLE;
@@ -8069,6 +8100,7 @@ private:
     VioVkFence fence_ = VIO_VK_NULL_HANDLE;
     VioVkSampler linear_sampler_ = VIO_VK_NULL_HANDLE;
     VioVkSampler shadow_sampler_ = VIO_VK_NULL_HANDLE;
+    VioVkSampler nearest_clamp_sampler_ = VIO_VK_NULL_HANDLE;
     VioVkSurfaceKHR surface_ = VIO_VK_NULL_HANDLE;
     VioVkSwapchainKHR swapchain_ = VIO_VK_NULL_HANDLE;
     std::vector<VioVkImage> swapchain_images_;

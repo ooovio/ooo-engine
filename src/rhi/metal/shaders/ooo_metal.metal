@@ -1430,7 +1430,8 @@ static inline bool TraceRefractedRayMsl(
         if (hclip.w > 0.1f && huv.x > 0.005f && huv.x < 0.995f && huv.y > 0.005f && huv.y < 0.995f) {
             float scene_d = scene_depth_tex.sample(kDepthNearestSamp, huv);
             if (abs(hit_ndc_z - scene_d) < 0.015f) {
-                out_radiance = min(scene_color_tex.sample(linear_samp, huv).rgb + hit_emissive * 0.65f, float3(8.0f));
+                // scene_color_tex already includes the underwater surface's emissive radiance
+                out_radiance = min(scene_color_tex.sample(linear_samp, huv).rgb, float3(8.0f));
                 return true;
             }
         }
@@ -2532,7 +2533,7 @@ fragment PbrMRTOut pbr_opaque_fs(PbrVSOut in [[stage_in]],
                                  texture3d<float> probe_sh1_tex [[texture(19)]],
                                  texture3d<float> probe_sh2_tex [[texture(20)]],
                                  texture3d<float> probe_sh3_tex [[texture(21)]],
-                                 texture3d<float> sky_aerial_lut [[texture(22)]],
+                                 texture3d<float> sky_aerial_lut [[texture(24)]],
                                  sampler linear_samp [[sampler(0)]]) {
     return EvaluateOpaqueOnlyPbrShading(
         in, frame, draw, clustered_lights, cluster_grid, cluster_indices, cluster_info,
@@ -2568,7 +2569,7 @@ fragment PbrMRTOut pbr_fs(PbrVSOut in [[stage_in]],
                           texture3d<float> probe_sh1_tex [[texture(19)]],
                           texture3d<float> probe_sh2_tex [[texture(20)]],
                           texture3d<float> probe_sh3_tex [[texture(21)]],
-                          texture3d<float> sky_aerial_lut [[texture(22)]],
+                          texture3d<float> sky_aerial_lut [[texture(24)]],
                           sampler linear_samp [[sampler(0)]]) {
     return EvaluatePbrShading(
         in, frame, draw, clustered_lights, cluster_grid, cluster_indices, cluster_info,
@@ -2592,10 +2593,10 @@ fragment PbrMRTOut pbr_translucent_rt_fs(
     constant VsmGpuUniforms& vsm_u [[buffer(7)]],
     constant PointShadowGpuUniforms& point_shadow_u [[buffer(8)]],
     constant SurfaceCacheGpuUniforms& surface_cache_u [[buffer(9)]],
-    raytracing::instance_acceleration_structure rt_tlas [[buffer(11)]],
-    device const GpuRtInstanceMeta* rt_inst_meta [[buffer(12)]],
-    device const GpuRtInstanceGeom* rt_inst_geom [[buffer(13)]],
-    constant uint4& rt_trans_info [[buffer(14)]],
+    raytracing::instance_acceleration_structure rt_tlas [[buffer(13)]],
+    device const GpuRtInstanceMeta* rt_inst_meta [[buffer(14)]],
+    device const GpuRtInstanceGeom* rt_inst_geom [[buffer(15)]],
+    constant uint4& rt_trans_info [[buffer(16)]],
     texture2d<float> albedo_tex [[texture(0)]],
     depth2d_array<float> shadow_arr [[texture(1)]],
     texture2d<float> normal_tex [[texture(2)]],
@@ -2611,7 +2612,7 @@ fragment PbrMRTOut pbr_translucent_rt_fs(
     texture3d<float> probe_sh1_tex [[texture(19)]],
     texture3d<float> probe_sh2_tex [[texture(20)]],
     texture3d<float> probe_sh3_tex [[texture(21)]],
-    texture3d<float> sky_aerial_lut [[texture(22)]],
+    texture3d<float> sky_aerial_lut [[texture(24)]],
     sampler linear_samp [[sampler(0)]])
 {
     bool is_particle = (draw.material_flags.z > 3.5f);

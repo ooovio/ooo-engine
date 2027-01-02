@@ -1641,6 +1641,7 @@ public:
             target_gpu_bytes_ = 0;
             allocated_gpu_bytes_ = 0;
             taa_initialized_ = false;
+            metalfx_history_valid_ = false;
             initialized_ = false;
         }
     }
@@ -2020,7 +2021,7 @@ public:
     bool ReadbackSkyAtmosphereLuts(GpuSkyAtmosphereLutSnapshot& out_luts) override {
         out_luts = {};
         if (!initialized_ || !device_ || !queue_ || !sky_trans_lut_tex_ || !sky_ms_lut_tex_ || !sky_aerial_lut_tex_ ||
-            !sky_atmo_static_luts_baked_) {
+            !sky_atmo_static_luts_baked_ || !sky_aerial_lut_valid_) {
             return false;
         }
         auto halfToFloat = [](uint16_t h) -> float {
@@ -4252,26 +4253,23 @@ public:
                         if (std::fabs(cur_sun[k] - last_ibl_sun_[k]) > 1e-3f) { sun_changed = true; break; }
                     }
                 }
-                const float cur_aerial_key[16] = {
-                    frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2], frame.sun_dir[3],
-                    frame.sun_color[0], frame.sun_color[1], frame.sun_color[2], frame.sun_color[3],
-                    frame.sky_color[0], frame.sky_color[1], frame.sky_color[2],
-                    frame.camera_pos[0], frame.camera_pos[1], frame.camera_pos[2],
-                    frame.view_proj.m[0] + frame.view_proj.m[5] + frame.view_proj.m[10],
-                    frame.view_proj.m[2] + frame.view_proj.m[6] + frame.view_proj.m[8]
-                };
                 bool aerial_dirty = !sky_aerial_lut_valid_ || sun_changed;
                 if (!aerial_dirty) {
-                    for (int k = 0; k < 11; ++k) {
-                        if (std::fabs(cur_aerial_key[k] - last_aerial_key_[k]) > 1e-3f) { aerial_dirty = true; break; }
+                    for (int k = 0; k < 4; ++k) {
+                        if (std::fabs(frame.sun_dir[k] - last_aerial_sun_dir_[k]) > 1e-4f ||
+                            std::fabs(frame.sun_color[k] - last_aerial_sun_color_[k]) > 1e-4f) {
+                            aerial_dirty = true;
+                            break;
+                        }
                     }
-                    if (!aerial_dirty) {
-                        const float dx = cur_aerial_key[11] - last_aerial_key_[11];
-                        const float dy = cur_aerial_key[12] - last_aerial_key_[12];
-                        const float dz = cur_aerial_key[13] - last_aerial_key_[13];
-                        if (dx * dx + dy * dy + dz * dz > 2500.0f ||
-                            std::fabs(cur_aerial_key[14] - last_aerial_key_[14]) > 2e-3f ||
-                            std::fabs(cur_aerial_key[15] - last_aerial_key_[15]) > 2e-3f) {
+                    for (int k = 0; k < 3 && !aerial_dirty; ++k) {
+                        if (std::fabs(frame.sky_color[k] - last_aerial_sky_color_[k]) > 1e-4f ||
+                            std::fabs(frame.camera_pos[k] - last_aerial_cam_pos_[k]) > 1e-2f) {
+                            aerial_dirty = true;
+                        }
+                    }
+                    for (int k = 0; k < 16 && !aerial_dirty; ++k) {
+                        if (std::fabs(frame.inv_view_proj.m[k] - last_aerial_inv_vp_[k]) > 1e-5f) {
                             aerial_dirty = true;
                         }
                     }
@@ -4310,7 +4308,11 @@ public:
                         [ienc setTexture:sky_aerial_lut_tex_ atIndex:2];
                         [ienc dispatchThreadgroups:MTLSizeMake(8, 8, 8) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
                         [ienc memoryBarrierWithScope:MTLBarrierScopeTextures];
-                        std::memcpy(last_aerial_key_, cur_aerial_key, sizeof(cur_aerial_key));
+                        std::memcpy(last_aerial_sun_dir_, frame.sun_dir, sizeof(last_aerial_sun_dir_));
+                        std::memcpy(last_aerial_sun_color_, frame.sun_color, sizeof(last_aerial_sun_color_));
+                        std::memcpy(last_aerial_sky_color_, frame.sky_color, sizeof(last_aerial_sky_color_));
+                        std::memcpy(last_aerial_cam_pos_, frame.camera_pos, sizeof(last_aerial_cam_pos_));
+                        std::memcpy(last_aerial_inv_vp_, frame.inv_view_proj.m, sizeof(last_aerial_inv_vp_));
                         sky_aerial_lut_valid_ = true;
                     }
                     if (refresh_sky && sky_ibl_cubemap_ && sky_ibl_mip_views_[0]) {
@@ -5689,13 +5691,14 @@ public:
                                 uint64_t rvt_page_table_tex;
                                 uint64_t rvt_physical_atlas_tex;
                                 uint64_t sky_aerial_lut;
-                                uint64_t sky_trans_lut;
-                                uint32_t cluster_info[4];
+                                alignas(16) uint32_t cluster_info[4]; // Matches MSL uint4 (16-byte aligned!)
                                 VsmGpuUniformsGpu vsm_u;
                                 GpuPointShadowInfo point_shadow_u;
                                 SurfaceCacheGpuUniformsGpu surface_cache_u;
                                 GpuRvtUniforms rvt_u;
                             };
+                            static_assert(offsetof(IndirectSceneArgsGpu, cluster_info) % 16 == 0,
+                                          "IndirectSceneArgsGpu::cluster_info must match 16-byte MSL uint4 alignment");
                             ensureSlotBuf(slot.indirect_scene_args_buf, sizeof(IndirectSceneArgsGpu));
 
                             std::memcpy([slot.indirect_records_buf contents], indirect_records_scratch_.data(),
@@ -5752,9 +5755,7 @@ public:
                             sargs.rvt_page_table_tex = active_rvt_pt.gpuResourceID._impl;
                             sargs.rvt_physical_atlas_tex = active_rvt_atlas.gpuResourceID._impl;
                             id<MTLTexture> ind_aerial = sky_aerial_lut_tex_ ? sky_aerial_lut_tex_ : dummy_probe_sh_zero_tex_;
-                            id<MTLTexture> ind_trans = sky_trans_lut_tex_ ? sky_trans_lut_tex_ : white_tex_;
                             sargs.sky_aerial_lut = ind_aerial.gpuResourceID._impl;
-                            sargs.sky_trans_lut = ind_trans.gpuResourceID._impl;
                             std::memcpy(sargs.cluster_info, cluster_info_u, sizeof(cluster_info_u));
                             sargs.vsm_u = vsm_u;
                             sargs.point_shadow_u = point_shadow_info_;
@@ -5765,7 +5766,7 @@ public:
                             for (id<MTLTexture> stex : {shadow_depth_tex_, local_shadow_depth_tex_, white_tex_,
                                                         dummy_vsm_atlas_tex_, active_vsm_atlas, ind_ibl, ind_brdf,
                                                         ind_point_shadow, ind_sh0, ind_sh1, ind_sh2, ind_sh3,
-                                                        active_rvt_pt, active_rvt_atlas, ind_aerial, ind_trans}) {
+                                                        active_rvt_pt, active_rvt_atlas, ind_aerial}) {
                                 if (stex) indirect_fs_resources.push_back(stex);
                             }
 
@@ -6045,10 +6046,11 @@ public:
                     [enc setFragmentBytes:&mpc_uniforms_ length:sizeof(mpc_uniforms_) atIndex:10];
                     if (use_trans_rt) {
                         uint32_t rt_trans_u[4] = {rt_instance_meta_count_, 1u, 0u, 0u};
-                        [enc setFragmentAccelerationStructure:rt_tlas_ atBufferIndex:11];
-                        [enc setFragmentBuffer:rt_instance_meta_buf_ offset:0 atIndex:12];
-                        [enc setFragmentBuffer:rt_instance_geom_buf_ offset:0 atIndex:13];
-                        [enc setFragmentBytes:rt_trans_u length:sizeof(rt_trans_u) atIndex:14];
+                        // Buffer slots 13..16 stay strictly disjoint from custom_pbr_fs slots 11..12!
+                        [enc setFragmentAccelerationStructure:rt_tlas_ atBufferIndex:13];
+                        [enc setFragmentBuffer:rt_instance_meta_buf_ offset:0 atIndex:14];
+                        [enc setFragmentBuffer:rt_instance_geom_buf_ offset:0 atIndex:15];
+                        [enc setFragmentBytes:rt_trans_u length:sizeof(rt_trans_u) atIndex:16];
                         if (!rt_blas_res.empty()) {
                             [enc useResources:rt_blas_res.data() count:rt_blas_res.size()
                                         usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
@@ -6075,7 +6077,8 @@ public:
                     [enc setFragmentTexture:(sc_active ? probe_sh_tex_[1] : dummy_probe_sh_zero_tex_) atIndex:19];
                     [enc setFragmentTexture:(sc_active ? probe_sh_tex_[2] : dummy_probe_sh_zero_tex_) atIndex:20];
                     [enc setFragmentTexture:(sc_active ? probe_sh_tex_[3] : dummy_probe_sh_zero_tex_) atIndex:21];
-                    [enc setFragmentTexture:(sky_aerial_lut_tex_ ? sky_aerial_lut_tex_ : dummy_probe_sh_zero_tex_) atIndex:22];
+                    // Texture slot 24 stays strictly disjoint from custom_pbr_fs RVT slots 22..23!
+                    [enc setFragmentTexture:(sky_aerial_lut_tex_ ? sky_aerial_lut_tex_ : dummy_probe_sh_zero_tex_) atIndex:24];
                     [enc setFragmentSamplerState:linear_sampler_ atIndex:0];
 
                     // Execute GPU-Driven PSO-Bucketed Indirect Command Buffer batches for standard & custom opaque materials
@@ -7766,12 +7769,13 @@ public:
                     metalfx_scaler_.jitterOffsetY = -frame.jitter_params[1] * static_cast<float>(render_h_) * 0.5f;
                     metalfx_scaler_.motionVectorScaleX = 1.0f;
                     metalfx_scaler_.motionVectorScaleY = 1.0f;
-                    metalfx_scaler_.reset = (!taa_initialized_ || camera_cut || frame.jitter_params[2] <= 0.01f) ? YES : NO;
+                    metalfx_scaler_.reset = (!metalfx_history_valid_ || !taa_initialized_ || camera_cut || frame.jitter_params[2] <= 0.01f) ? YES : NO;
                     [metalfx_scaler_ encodeToCommandBuffer:cb];
                     resolved_hdr_for_post = upscaled_hdr_tex_;
                     used_metalfx = true;
                 }
             }
+            metalfx_history_valid_ = used_metalfx;
             if (used_metalfx) markPass("MetalFX_Upscale", tp);
 
             // Pass 4b: GPU Luminance Histogram Auto-Exposure (Eye Adaptation)
@@ -10027,6 +10031,7 @@ private:
 
         allocated_gpu_bytes_ += target_gpu_bytes_;
         taa_initialized_ = false;
+        metalfx_history_valid_ = false;
         taa_hist_idx_ = 0;
     }
 
@@ -10688,7 +10693,11 @@ private:
     id<MTLTexture> sky_aerial_lut_tex_ = nil;
     bool sky_atmo_static_luts_baked_ = false;
     bool sky_aerial_lut_valid_ = false;
-    float last_aerial_key_[16]{};
+    float last_aerial_sun_dir_[4]{};
+    float last_aerial_sun_color_[4]{};
+    float last_aerial_sky_color_[3]{};
+    float last_aerial_cam_pos_[3]{};
+    float last_aerial_inv_vp_[16]{};
     bool sky_ibl_valid_ = false;
     float last_ibl_sun_[12] = {};
     uint32_t sky_ibl_frame_ = 0;
@@ -10819,6 +10828,7 @@ private:
     uint64_t allocated_gpu_bytes_ = 0;
     uint32_t taa_hist_idx_ = 0;
     bool taa_initialized_ = false;
+    bool metalfx_history_valid_ = false;
     int width_ = 1280;
     int height_ = 720;
     bool headless_ = true;

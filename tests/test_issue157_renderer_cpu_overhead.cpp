@@ -15,14 +15,18 @@
 #include "ue/Components/StaticMeshComponent.h"
 #include "ue/Engine/Engine.h"
 #include "ue/Engine/StaticMesh.h"
+#include "ue/GameFramework/GameModeBase.h"
+#include "ue/GameFramework/HUD.h"
 #include "ue/GameFramework/PlayerController.h"
 #include "ue/Materials/MaterialInterface.h"
+#include "ooo/material_compiler.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ooo;
@@ -604,4 +608,476 @@ OOO_TEST(Issue157_VsmOccupiedSlotPageRequestsAndScrollParity) {
     vsm_flat.ProcessPageRequests(flat_req, 200u, dirty_flat, 0u);
     CHECK_EQ(dirty_flat.size(), 320u);
     CHECK_EQ(vsm_flat.GetStats().cached_clean_pages, 320u);
+}
+
+// ============================================================================
+// 5. FVioGpuSceneBuffer adversarial regressions: Step 2 bounds fallback radius,
+//    cross-thread out-of-band UpdateTransform invalidation, RemoveInstance loop
+//    stability, and concurrent framework-actor classification
+// ============================================================================
+OOO_TEST(Issue157_GpuSceneBoundsFallbackCrossThreadAndTrackedIds) {
+    // Subtest A: Step 2 (no-primitive actor) fast-path must detect bBoundsValid true -> false fallback radius change
+    {
+        UWorld* world = NewObject<UWorld>();
+        AActor* a = world->SpawnActor<AActor>(FVector(100.0, 20.0, 30.0), FRotator::ZeroRotator);
+        auto* root = a->CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+        a->SetRootComponent(root);
+        a->SetActorLocation(FVector(100.0, 20.0, 30.0));
+        root->Bounds = FBoxSphereBounds(FVector(100.0, 20.0, 30.0), FVector(300.0, 300.0, 300.0), 300.0);
+        root->bBoundsValid = true;
+
+        FVioGpuSceneBuffer buf;
+        CHECK_EQ(buf.SyncFromWorld(world), 1u);
+        CHECK_EQ(buf.SyncFromWorld(world), 0u); // primes ThreadFastCache
+        const uint32_t slot = buf.FindSlot(a->ObjectId);
+        CHECK(slot != UINT32_MAX);
+        CHECK(std::fabs(buf.Instances()[slot].bounds_sphere[3] - 300.0f) < 1e-2f);
+
+        // Invalidate bounds -> radius MUST fall back from 300.0f to 50.0f!
+        root->bBoundsValid = false;
+        const uint32_t changed = buf.SyncFromWorld(world);
+        CHECK(changed >= 1u);
+        CHECK(std::fabs(buf.Instances()[slot].bounds_sphere[3] - 50.0f) < 1e-2f);
+    }
+
+    // Subtest B: Cross-thread out-of-band UpdateTransform MUST invalidate another thread's fast cache
+    {
+        UWorld* world = NewObject<UWorld>();
+        UStaticMesh* cube = MakeUnitCubeMesh157(40.0f);
+        AActor* a = world->SpawnActor<AActor>(FVector(120.0, 0.0, 40.0), FRotator::ZeroRotator);
+        auto* smc = a->CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Cube"));
+        a->SetRootComponent(smc);
+        a->SetActorLocation(FVector(120.0, 0.0, 40.0));
+        smc->SetStaticMesh(cube);
+        smc->UpdateBounds();
+        smc->RegisterComponent();
+
+        FVioGpuSceneBuffer buf;
+        CHECK_EQ(buf.SyncFromWorld(world), 1u);
+        CHECK_EQ(buf.SyncFromWorld(world), 0u); // primes main thread's fast cache
+
+        // Mutate buffer from a DIFFERENT thread
+        std::thread worker([&]() {
+            FTransform shifted = FTransform::Identity;
+            shifted.SetLocation(FVector(999.0, 0.0, 40.0));
+            buf.UpdateTransform(smc->ObjectId, shifted);
+        });
+        worker.join();
+
+        const uint32_t slot = buf.FindSlot(smc->ObjectId);
+        CHECK(slot != UINT32_MAX);
+        CHECK(std::fabs(buf.Instances()[slot].world_matrix[3] - 999.0f) < 1e-2f);
+
+        // Main thread SyncFromWorld MUST notice out-of-band mutation and restore world transform (120.0)!
+        const uint32_t changed = buf.SyncFromWorld(world);
+        CHECK(changed >= 1u);
+        CHECK(std::fabs(buf.Instances()[slot].world_matrix[3] - 120.0f) < 1e-2f);
+    }
+
+    // Subtest C: Repeated external RemoveInstance + SyncFromWorld must not leak or duplicate tracked state
+    {
+        UWorld* world = NewObject<UWorld>();
+        UStaticMesh* cube = MakeUnitCubeMesh157(40.0f);
+        AActor* a = world->SpawnActor<AActor>(FVector(50.0, 0.0, 40.0), FRotator::ZeroRotator);
+        auto* smc = a->CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Cube"));
+        a->SetRootComponent(smc);
+        a->SetActorLocation(FVector(50.0, 0.0, 40.0));
+        smc->SetStaticMesh(cube);
+        smc->UpdateBounds();
+        smc->RegisterComponent();
+
+        FVioGpuSceneBuffer buf;
+        for (int iter = 0; iter < 300; ++iter) {
+            CHECK(buf.SyncFromWorld(world) >= 1u);
+            CHECK_EQ(buf.GetStats().active_instances, 1u);
+            CHECK(buf.RemoveInstance(smc->ObjectId));
+            CHECK_EQ(buf.GetStats().active_instances, 0u);
+        }
+        CHECK(buf.SyncFromWorld(world) >= 1u);
+        CHECK_EQ(buf.GetStats().active_instances, 1u);
+        CHECK_EQ(buf.SyncFromWorld(world), 0u);
+    }
+
+    // Subtest D: Concurrent SyncFromWorld on two independent worlds/buffers (exercises framework-actor cache thread safety)
+    {
+        auto makeWorld = []() {
+            UWorld* w = NewObject<UWorld>();
+            w->SpawnActor<ACameraActor>(FVector(0.0, 0.0, 100.0), FRotator::ZeroRotator);
+            w->SpawnActor<APlayerController>();
+            w->SpawnActor<AGameModeBase>();
+            w->SpawnActor<AHUD>();
+            AActor* a = w->SpawnActor<AActor>(FVector(200.0, 0.0, 0.0), FRotator::ZeroRotator);
+            auto* root = a->CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+            a->SetRootComponent(root);
+            return w;
+        };
+        UWorld* w1 = makeWorld();
+        UWorld* w2 = makeWorld();
+        FVioGpuSceneBuffer b1, b2;
+        std::thread t1([&]() {
+            for (int i = 0; i < 60; ++i) b1.SyncFromWorld(w1);
+        });
+        std::thread t2([&]() {
+            for (int i = 0; i < 60; ++i) b2.SyncFromWorld(w2);
+        });
+        t1.join();
+        t2.join();
+        CHECK_EQ(b1.GetStats().active_instances, 1u);
+        CHECK_EQ(b2.GetStats().active_instances, 1u);
+    }
+}
+
+// ============================================================================
+// 6. Grandparent material inheritance mutation + offscreen shadow-only
+//    emissive cache non-leakage across frames
+// ============================================================================
+OOO_TEST(Issue157_GrandparentMaterialMutationAndOffscreenEmissiveNoLeak) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Issue157_GrandparentMaterialMutationAndOffscreenEmissiveNoLeak");
+
+    ScopedCvarInt157 cv_taa("r.VioTAA", 0);
+    ScopedCvarInt157 cv_rt("r.RayTracing", 0);
+    ScopedCvarInt157 cv_vsm("r.Shadow.Virtual", 0);
+    ScopedCvarInt157 cv_autoexp("r.AutoExposure", 0);
+    ScopedCvarInt157 cv_async("r.ShaderPrewarmAsync", 0);
+
+    // Subtest A: 3-level material chain (MI_Child -> MI_Parent -> M_GrandParent)
+    // Reparenting MI_Parent->ParentMaterial from neutral to water master MUST invalidate getMatNameFlags immediately!
+    {
+        UWorld* world = NewObject<UWorld>();
+        UStaticMesh* cube_mesh = MakeUnitCubeMesh157(90.0f);
+
+        auto* m_neutral = NewObject<UMaterial>(nullptr, FName(TEXT("M_NeutralGrandParent")));
+        m_neutral->UseVertexColorOverride = 0;
+        m_neutral->BlendMode = BLEND_Opaque;
+        m_neutral->VectorParameters.Add(FName(TEXT("BaseColor")), FLinearColor(0.25f, 0.25f, 0.25f, 1.0f));
+        m_neutral->ScalarParameters.Add(FName(TEXT("Roughness")), 0.85f);
+
+        auto* m_water = NewObject<UMaterial>(nullptr, FName(TEXT("M_WaterGrandParent")));
+        m_water->UseVertexColorOverride = 0;
+        m_water->BlendMode = BLEND_Opaque;
+        m_water->VectorParameters.Add(FName(TEXT("BaseColor")), FLinearColor(0.25f, 0.25f, 0.25f, 1.0f));
+        m_water->ScalarParameters.Add(FName(TEXT("Roughness")), 0.85f);
+
+        auto* mi_parent = NewObject<UMaterialInstanceConstant>(nullptr, FName(TEXT("MI_MidLayer")));
+        mi_parent->ParentMaterial = m_neutral;
+        auto* mi_child = NewObject<UMaterialInstanceConstant>(nullptr, FName(TEXT("MI_LeafSurface")));
+        mi_child->ParentMaterial = mi_parent;
+
+        AActor* hero = world->SpawnActor<AActor>(FVector(240.0, 0.0, 90.0), FRotator::ZeroRotator);
+        auto* smc = hero->CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Surface"));
+        hero->SetRootComponent(smc);
+        hero->SetActorLocation(FVector(240.0, 0.0, 90.0));
+        smc->SetStaticMesh(cube_mesh);
+        smc->SetMaterial(0, mi_child);
+        smc->UpdateBounds();
+        smc->RegisterComponent();
+
+        AActor* sun_a = world->SpawnActor<AActor>(FVector::ZeroVector, FRotator(-35.0, 20.0, 0.0));
+        auto* dl = sun_a->CreateDefaultSubobject<UDirectionalLightComponent>(TEXT("Sun"));
+        sun_a->SetRootComponent(dl);
+        sun_a->SetActorRotation(FRotator(-35.0, 20.0, 0.0));
+        dl->Intensity = 3.5f;
+        dl->RegisterComponent();
+
+        AActor* sky_a = world->SpawnActor<AActor>(FVector::ZeroVector, FRotator::ZeroRotator);
+        auto* sl = sky_a->CreateDefaultSubobject<USkyLightComponent>(TEXT("Sky"));
+        sky_a->SetRootComponent(sl);
+        sl->Intensity = 1.8f;
+        sl->RegisterComponent();
+
+        ACameraActor* cam = world->SpawnActor<ACameraActor>(FVector(-40.0, 0.0, 120.0), FRotator(-10.0, 0.0, 0.0));
+        cam->SetActorLocationAndRotation(FVector(-40.0, 0.0, 120.0), FRotator(-10.0, 0.0, 0.0));
+        cam->GetCameraComponent()->FieldOfView = 60.0f;
+        APlayerController* pc = world->SpawnActor<APlayerController>();
+        world->FirstPlayerController = pc;
+        pc->SetViewTarget(cam);
+
+        Renderer renderer;
+        CHECK(renderer.Initialize(256, 256, true, nullptr, ooo_test::PlatformTestBackendPref()));
+
+        FrameMetrics fm{};
+        CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+        std::vector<uint8_t> rgba_neutral;
+        int w = 0, h = 0;
+        CHECK(renderer.ReadbackRGBA8(rgba_neutral, w, h));
+
+        // Reparent grandparent (2 hops up from mi_child!) to M_WaterGrandParent:
+        // water shader sets material_flags[2] = 1.f (animated water normal + Fresnel sky reflection)
+        mi_parent->ParentMaterial = m_water;
+        CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+        std::vector<uint8_t> rgba_water;
+        CHECK(renderer.ReadbackRGBA8(rgba_water, w, h));
+
+        // Must NOT match the cached neutral frame!
+        CHECK(std::memcmp(rgba_neutral.data(), rgba_water.data(), rgba_neutral.size()) != 0);
+
+        renderer.Shutdown();
+    }
+
+    // Subtest B: Offscreen bindShadowOnlyMaterial stale sh_extra_params[2..3] emissive leak across frames
+    // With RT reflections enabled (r.RayTracing=2), a mirror facing an offscreen cube behind the camera
+    // reflects that offscreen cube's RT TLAS emissive radiance!
+    {
+        ScopedCvarInt157 cv_rt2("r.RayTracing", 2);
+        ScopedCvarInt157 cv_rtq("r.RayTracing.Quality", 2);
+
+        UWorld* world = NewObject<UWorld>();
+        UStaticMesh* cube_mesh = MakeUnitCubeMesh157(90.0f);
+        // Multi-section cube (2 sections) so offscreen multi-section mesh hits bindShadowOnlyMaterial(..., false)
+        UStaticMesh* multi_mesh = MakeUnitCubeMesh157(90.0f);
+        {
+            auto& lod = multi_mesh->GetRenderData()->LODResources[0];
+            FMeshSectionRange s0; s0.MaterialIndex = 0; s0.FirstIndex = 0; s0.IndexCount = 18;
+            FMeshSectionRange s1; s1.MaterialIndex = 1; s1.FirstIndex = 18; s1.IndexCount = 18;
+            lod.Sections.Add(s0);
+            lod.Sections.Add(s1);
+        }
+
+        auto* m_mirror = NewObject<UMaterial>();
+        m_mirror->UseVertexColorOverride = 0;
+        m_mirror->VectorParameters.Add(FName(TEXT("BaseColor")), FLinearColor(0.95f, 0.95f, 0.95f, 1.0f));
+        m_mirror->ScalarParameters.Add(FName(TEXT("Roughness")), 0.02f);
+        m_mirror->ScalarParameters.Add(FName(TEXT("Metalness")), 1.0f);
+
+        auto* m_masked = NewObject<UMaterial>();
+        m_masked->UseVertexColorOverride = 0;
+        m_masked->BlendMode = BLEND_Masked;
+        m_masked->VectorParameters.Add(FName(TEXT("BaseColor")), FLinearColor(0.2f, 0.2f, 0.2f, 1.0f));
+
+        auto* m_off = NewObject<UMaterial>();
+        m_off->UseVertexColorOverride = 0;
+        m_off->VectorParameters.Add(FName(TEXT("BaseColor")), FLinearColor(0.02f, 0.02f, 0.02f, 1.0f));
+        m_off->ScalarParameters.Add(FName(TEXT("Roughness")), 0.9f);
+        m_off->VectorParameters.Add(FName(TEXT("EmissiveColor")), FLinearColor(1.0f, 0.05f, 0.02f, 1.0f));
+        m_off->ScalarParameters.Add(FName(TEXT("EmissiveStrength")), 10.0f);
+
+        // Mirror directly in front of camera
+        AActor* mir_a = world->SpawnActor<AActor>(FVector(240.0, 0.0, 90.0), FRotator::ZeroRotator);
+        auto* mir_smc = mir_a->CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Mirror"));
+        mir_a->SetRootComponent(mir_smc);
+        mir_a->SetActorLocation(FVector(240.0, 0.0, 90.0));
+        mir_smc->SetStaticMesh(cube_mesh);
+        mir_smc->SetMaterial(0, m_mirror);
+        mir_smc->UpdateBounds();
+        mir_smc->RegisterComponent();
+
+        // Tiny in-view corner helper using m_off (hidden on Frame 1, visible on Frame 2 -> sets mb.has_full = true)
+        AActor* inview_a = world->SpawnActor<AActor>(FVector(600.0, 220.0, 220.0), FRotator::ZeroRotator);
+        auto* inview_smc = inview_a->CreateDefaultSubobject<UStaticMeshComponent>(TEXT("InViewHelper"));
+        inview_a->SetRootComponent(inview_smc);
+        inview_a->SetActorLocation(FVector(600.0, 220.0, 220.0));
+        inview_smc->SetRelativeScale3D(FVector(0.15, 0.15, 0.15));
+        inview_smc->SetStaticMesh(cube_mesh);
+        inview_smc->SetMaterial(0, m_off);
+        inview_smc->SetVisibility(false);
+        inview_smc->UpdateBounds();
+        inview_smc->RegisterComponent();
+
+        // Offscreen multi-section helper behind camera (hidden on Frame 1, visible on Frame 2 -> calls bindShadowOnlyMaterial(m_off, item, false))
+        AActor* multi_off_a = world->SpawnActor<AActor>(FVector(-900.0, 400.0, 90.0), FRotator::ZeroRotator);
+        auto* multi_off_smc = multi_off_a->CreateDefaultSubobject<UStaticMeshComponent>(TEXT("MultiOff"));
+        multi_off_a->SetRootComponent(multi_off_smc);
+        multi_off_a->SetActorLocation(FVector(-900.0, 400.0, 90.0));
+        multi_off_smc->SetStaticMesh(multi_mesh);
+        multi_off_smc->SetMaterial(0, m_off);
+        multi_off_smc->SetMaterial(1, m_masked);
+        multi_off_smc->SetVisibility(false);
+        multi_off_smc->UpdateBounds();
+        multi_off_smc->RegisterComponent();
+
+        // Large offscreen single-section cube directly behind camera (reflected squarely by the mirror!)
+        AActor* back_a = world->SpawnActor<AActor>(FVector(-340.0, 0.0, 90.0), FRotator::ZeroRotator);
+        auto* back_smc = back_a->CreateDefaultSubobject<UStaticMeshComponent>(TEXT("BackCube"));
+        back_a->SetRootComponent(back_smc);
+        back_a->SetActorLocation(FVector(-340.0, 0.0, 90.0));
+        back_smc->SetRelativeScale3D(FVector(1.0, 3.0, 3.0));
+        back_smc->SetStaticMesh(cube_mesh);
+        back_smc->SetMaterial(0, m_off);
+        back_smc->UpdateBounds();
+        back_smc->RegisterComponent();
+
+        // Dim ambient so mirror reflection is dominated by back_a's emissive state
+        AActor* sun_a = world->SpawnActor<AActor>(FVector::ZeroVector, FRotator(-60.0, 0.0, 0.0));
+        auto* dl = sun_a->CreateDefaultSubobject<UDirectionalLightComponent>(TEXT("Sun"));
+        sun_a->SetRootComponent(dl);
+        dl->Intensity = 0.05f;
+        dl->RegisterComponent();
+
+        AActor* sky_a = world->SpawnActor<AActor>(FVector::ZeroVector, FRotator::ZeroRotator);
+        auto* sl = sky_a->CreateDefaultSubobject<USkyLightComponent>(TEXT("Sky"));
+        sky_a->SetRootComponent(sl);
+        sl->Intensity = 0.02f;
+        sl->RegisterComponent();
+
+        ACameraActor* cam = world->SpawnActor<ACameraActor>(FVector(0.0, 0.0, 90.0), FRotator(0.0, 0.0, 0.0));
+        cam->SetActorLocationAndRotation(FVector(0.0, 0.0, 90.0), FRotator(0.0, 0.0, 0.0));
+        cam->GetCameraComponent()->FieldOfView = 55.0f;
+        APlayerController* pc = world->SpawnActor<APlayerController>();
+        world->FirstPlayerController = pc;
+        pc->SetViewTarget(cam);
+
+        Renderer renderer;
+        CHECK(renderer.Initialize(256, 256, true, nullptr, ooo_test::PlatformTestBackendPref()));
+        if (renderer.Device() && renderer.Device()->SupportsRayTracingApi()) {
+            FrameMetrics fm{};
+            // Frame 1: m_off is bright red emissive -> caches sh_extra_params[2..3] on m_off's slot!
+            CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+            std::vector<uint8_t> rgba_emissive;
+            int w = 0, h = 0;
+            CHECK(renderer.ReadbackRGBA8(rgba_emissive, w, h));
+            double r_on = 0.0, g_on = 0.0, b_on = 0.0;
+            ComputeCenterMeanRgb157(rgba_emissive, w, h, r_on, g_on, b_on);
+
+            // Frame 2: Turn OFF m_off emissive, AND enable inview_smc (sets mb.has_full=true)
+            // + multi_off_smc (sets mb.has_shadow_no_em=true) BEFORE back_smc calls bindShadowOnlyMaterial(m_off, item, true)!
+            m_off->VectorParameters.Add(FName(TEXT("EmissiveColor")), FLinearColor(0.0f, 0.0f, 0.0f, 1.0f));
+            inview_smc->SetVisibility(true);
+            multi_off_smc->SetVisibility(true);
+            CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+            std::vector<uint8_t> rgba_dark;
+            CHECK(renderer.ReadbackRGBA8(rgba_dark, w, h));
+            double r_off = 0.0, g_off = 0.0, b_off = 0.0;
+            ComputeCenterMeanRgb157(rgba_dark, w, h, r_off, g_off, b_off);
+
+            // If RT reflection picked up back_a on Frame 1, turning emissive OFF must drop red reflection dramatically!
+            if (r_on > g_on + 20.0) {
+                CHECK(r_off < r_on * 0.45);
+                CHECK((r_off - g_off) < 15.0);
+            }
+        }
+        renderer.Shutdown();
+    }
+}
+
+// ============================================================================
+// 7. Custom-shader draw reuse in FastDrawVector / CopyDrawItemFast +
+//    null material transition + CVar re-registration across Renderer restart
+// ============================================================================
+OOO_TEST(Issue157_CustomShaderSlotReuseAndNullMaterialReset) {
+    OOO_SKIP_IF_NO_PLATFORM_GPU("Issue157_CustomShaderSlotReuseAndNullMaterialReset");
+
+    ScopedCvarInt157 cv_taa("r.VioTAA", 0);
+    ScopedCvarInt157 cv_rt("r.RayTracing", 0);
+    ScopedCvarInt157 cv_vsm("r.Shadow.Virtual", 0);
+    ScopedCvarInt157 cv_autoexp("r.AutoExposure", 0);
+    ScopedCvarInt157 cv_async("r.ShaderPrewarmAsync", 0);
+
+    UWorld* world = NewObject<UWorld>();
+    UStaticMesh* cube_mesh = MakeUnitCubeMesh157(85.0f);
+
+    // Custom material graph with vector param + texture + Fresnel -> forces custom shader PSO + custom_mat_params + custom_texture_ids!
+    auto* mat_custom = NewObject<UMaterial>(nullptr, FName(TEXT("M_CustomGreenTest")));
+    mat_custom->UseVertexColorOverride = 0;
+    mat_custom->BaseColorTexture = MakeCheckerTexture157(64, 10, 235, 20, 20, 245, 30);
+    mat_custom->VectorParameters.Add(FName(TEXT("TintParam")), FLinearColor(0.05f, 0.98f, 0.08f, 1.0f));
+    {
+        auto graph = std::make_shared<UMaterialGraph>();
+        graph->name = "Issue157CustomGreen";
+        FMaterialExprNode vp;
+        vp.kind = EMaterialExprKind::VectorParam;
+        vp.param_name = "TintParam";
+        vp.vec3_value[0] = 0.05f; vp.vec3_value[1] = 0.98f; vp.vec3_value[2] = 0.08f;
+        auto n_vp = graph->AddNode(vp);
+
+        FMaterialExprNode n_r;
+        n_r.kind = EMaterialExprKind::Constant;
+        n_r.scalar_value = 0.45f;
+        auto r_id = graph->AddNode(n_r);
+
+        FMaterialExprNode n_fr;
+        n_fr.kind = EMaterialExprKind::Fresnel;
+        n_fr.scalar_value = 2.0f;
+        auto fr_id = graph->AddNode(n_fr);
+
+        FMaterialExprNode n_em;
+        n_em.kind = EMaterialExprKind::Multiply;
+        n_em.input_a = n_vp;
+        n_em.input_b = fr_id;
+        auto em_id = graph->AddNode(n_em);
+
+        graph->BaseColor = n_vp;
+        graph->Roughness = r_id;
+        graph->Emissive = em_id;
+        mat_custom->ExpressionGraph = graph;
+    }
+
+    auto* mat_std_blue = NewObject<UMaterial>(nullptr, FName(TEXT("M_StdBlueTest")));
+    mat_std_blue->UseVertexColorOverride = 0;
+    mat_std_blue->VectorParameters.Add(FName(TEXT("BaseColor")), FLinearColor(0.04f, 0.08f, 0.95f, 1.0f));
+    mat_std_blue->ScalarParameters.Add(FName(TEXT("Roughness")), 0.55f);
+
+    AActor* hero = world->SpawnActor<AActor>(FVector(250.0, 0.0, 85.0), FRotator::ZeroRotator);
+    auto* hero_smc = hero->CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Hero"));
+    hero->SetRootComponent(hero_smc);
+    hero->SetActorLocation(FVector(250.0, 0.0, 85.0));
+    hero_smc->SetStaticMesh(cube_mesh);
+    hero_smc->SetMaterial(0, mat_custom);
+    hero_smc->UpdateBounds();
+    hero_smc->RegisterComponent();
+
+    AActor* sun_a = world->SpawnActor<AActor>(FVector::ZeroVector, FRotator(-35.0, 20.0, 0.0));
+    auto* dl = sun_a->CreateDefaultSubobject<UDirectionalLightComponent>(TEXT("Sun"));
+    sun_a->SetRootComponent(dl);
+    sun_a->SetActorRotation(FRotator(-35.0, 20.0, 0.0));
+    dl->Intensity = 3.5f;
+    dl->RegisterComponent();
+
+    ACameraActor* cam = world->SpawnActor<ACameraActor>(FVector(-40.0, 0.0, 85.0), FRotator(0.0, 0.0, 0.0));
+    cam->SetActorLocationAndRotation(FVector(-40.0, 0.0, 85.0), FRotator(0.0, 0.0, 0.0));
+    cam->GetCameraComponent()->FieldOfView = 60.0f;
+    APlayerController* pc = world->SpawnActor<APlayerController>();
+    world->FirstPlayerController = pc;
+    pc->SetViewTarget(cam);
+
+    Renderer renderer;
+    CHECK(renderer.Initialize(256, 256, true, nullptr, ooo_test::PlatformTestBackendPref()));
+
+    // Frame 1: Custom shader green cube on slot 0 of both FastDrawVector and sorted_draws
+    FrameMetrics fm{};
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+    CHECK(mat_custom->GetEffectiveCustomShaderId().IsValid());
+    std::vector<uint8_t> rgba1;
+    int w = 0, h = 0;
+    CHECK(renderer.ReadbackRGBA8(rgba1, w, h));
+    double r1 = 0, g1 = 0, b1 = 0;
+    ComputeCenterMeanRgb157(rgba1, w, h, r1, g1, b1);
+    CHECK(g1 > b1 + 30.0);
+
+    // Frame 2: Reuse EXACT slot 0 with standard blue material (tests CopyDrawItemFast custom->standard zeroing!)
+    hero_smc->SetMaterial(0, mat_std_blue);
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+    std::vector<uint8_t> rgba2;
+    CHECK(renderer.ReadbackRGBA8(rgba2, w, h));
+    double r2 = 0, g2 = 0, b2 = 0;
+    ComputeCenterMeanRgb157(rgba2, w, h, r2, g2, b2);
+    CHECK(b2 > g2 + 30.0);
+
+    // Frame 3: Reuse EXACT slot 0 with nullptr material (white default, zero custom shader/params leak!)
+    hero_smc->SetMaterial(0, nullptr);
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+    std::vector<uint8_t> rgba3;
+    CHECK(renderer.ReadbackRGBA8(rgba3, w, h));
+    double r3 = 0, g3 = 0, b3 = 0;
+    ComputeCenterMeanRgb157(rgba3, w, h, r3, g3, b3);
+    CHECK(r3 > 80.0 && g3 > 80.0 && b3 > 80.0);
+    CHECK(std::fabs(r3 - g3) < 25.0 && std::fabs(g3 - b3) < 25.0);
+
+    // Frame 4: Swap back to custom shader green and confirm custom params still bind cleanly!
+    hero_smc->SetMaterial(0, mat_custom);
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+    std::vector<uint8_t> rgba4;
+    CHECK(renderer.ReadbackRGBA8(rgba4, w, h));
+    double r4 = 0, g4 = 0, b4 = 0;
+    ComputeCenterMeanRgb157(rgba4, w, h, r4, g4, b4);
+    CHECK(g4 > b4 + 30.0);
+
+    renderer.Shutdown();
+
+    // Re-registering a CVar between Renderer Shutdown and Initialize MUST NOT cause UAF via stale CachedCVarSlot!
+    const int prev_taa = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioTAA"))->GetInt();
+    IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioTAA"), 0);
+    CHECK(renderer.Initialize(128, 128, true, nullptr, ooo_test::PlatformTestBackendPref()));
+    CHECK(renderer.RenderWorld(world, nullptr, nullptr, fm));
+    renderer.Shutdown();
+    IConsoleManager::Get().RegisterConsoleVariable(TEXT("r.VioTAA"), prev_taa);
 }

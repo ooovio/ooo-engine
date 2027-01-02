@@ -855,13 +855,8 @@ static constexpr uint8_t kMatFlagFoliage      = 1u << 1u;
 static constexpr uint8_t kMatFlagEmissiveName = 1u << 2u;
 
 struct CachedMatNameFlags {
-    Uuid7 obj_id;
-    const UMaterialInterface* parent = nullptr;
-    Uuid7 parent_obj_id;
-    FName name;
-    FName parent_name;
-    int shading_model = -1;
-    int parent_shading_model = -1;
+    uint64_t chain_sig = 0u;
+    uint32_t chain_depth = 0u;
     uint8_t flags = 0u;
 };
 
@@ -1064,13 +1059,13 @@ static inline uint16_t ClassifySceneCompClass(const UClass* cls) {
     if (!cls || cls == kSmcCls || cls == kScCls) return kScRoleNone;
 
     struct Entry { const UClass* cls; uint16_t mask; };
-    static Entry kLinearCache[32]{};
-    static uint32_t kLinearCount = 0u;
+    thread_local Entry kLinearCache[32]{};
+    thread_local uint32_t kLinearCount = 0u;
     for (uint32_t i = 0u; i < kLinearCount; ++i) {
         if (kLinearCache[i].cls == cls) return kLinearCache[i].mask;
     }
 
-    static std::unordered_map<const UClass*, uint16_t> kOverflowCache;
+    thread_local std::unordered_map<const UClass*, uint16_t> kOverflowCache;
     if (kLinearCount >= 32u) {
         auto it = kOverflowCache.find(cls);
         if (it != kOverflowCache.end()) return it->second;
@@ -1102,13 +1097,13 @@ static inline bool IsPostProcessVolumeClass(const UClass* cls) {
     if (cls == kPpCls) return true;
 
     struct Entry { const UClass* cls; bool is_pp; };
-    static Entry kLinearCache[32]{};
-    static uint32_t kLinearCount = 0u;
+    thread_local Entry kLinearCache[32]{};
+    thread_local uint32_t kLinearCount = 0u;
     for (uint32_t i = 0u; i < kLinearCount; ++i) {
         if (kLinearCache[i].cls == cls) return kLinearCache[i].is_pp;
     }
 
-    static std::unordered_map<const UClass*, bool> kOverflowCache;
+    thread_local std::unordered_map<const UClass*, bool> kOverflowCache;
     if (kLinearCount >= 32u) {
         auto it = kOverflowCache.find(cls);
         if (it != kOverflowCache.end()) return it->second;
@@ -1178,9 +1173,10 @@ struct RtDrawCandidate {
 // Issue #157: Fast offset-span copy/reset for RenderDrawItem (1040 B total; skips 640 B of unused
 // custom_texture_ids + custom_mat_params on standard materials while remaining 100% bit-exact).
 static_assert(std::is_trivially_copyable_v<RenderDrawItem>, "RenderDrawItem must be trivially copyable");
-static_assert(offsetof(RenderDrawItem, custom_texture_ids) + sizeof(RenderDrawItem::custom_texture_ids) <=
+static_assert(std::is_standard_layout_v<RenderDrawItem>, "RenderDrawItem must be standard-layout for portable offsetof");
+static_assert(offsetof(RenderDrawItem, custom_texture_ids) + sizeof(RenderDrawItem::custom_texture_ids) ==
               offsetof(RenderDrawItem, vertices), "Unexpected RenderDrawItem layout around custom_texture_ids");
-static_assert(offsetof(RenderDrawItem, custom_mat_params) + sizeof(RenderDrawItem::custom_mat_params) <=
+static_assert(offsetof(RenderDrawItem, custom_mat_params) + sizeof(RenderDrawItem::custom_mat_params) ==
               offsetof(RenderDrawItem, has_custom_mat_params), "Unexpected RenderDrawItem layout around custom_mat_params");
 
 static inline void CopyDrawItemFast(RenderDrawItem& dst, const RenderDrawItem& src) {
@@ -2066,6 +2062,7 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.frame_mat_cache.Reset();
     cs.frame_sm_cache.Reset();
     cs.frame_tex_demands.Reset();
+    cs.cvars = RendererCachedCVars{};
     cs.last_synced_pool_mb = -1;
     cs.cached_rss_mb = 0.0;
     cs.cached_gpu_mb = 0.0;
@@ -2159,6 +2156,7 @@ void Renderer::Shutdown() {
     cs.frame_mat_cache.Reset();
     cs.frame_sm_cache.Reset();
     cs.frame_tex_demands.Reset();
+    cs.cvars = RendererCachedCVars{};
     cs.last_synced_pool_mb = -1;
     cs.cached_rss_mb = 0.0;
     cs.cached_gpu_mb = 0.0;
@@ -4661,17 +4659,23 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
 
     auto getMatNameFlags = [&](const UMaterialInterface* mat) -> uint8_t {
         if (cs.mat_name_flags.size() > 16384u) cs.mat_name_flags.clear();
-        const UMaterialInterface* parent = mat->ParentMaterial;
-        const int cur_sm = mat->ExpressionGraph ? static_cast<int>(mat->ExpressionGraph->shading_model) : -1;
-        const int par_sm = (parent && parent->ExpressionGraph) ? static_cast<int>(parent->ExpressionGraph->shading_model) : -1;
+        // Fingerprint the ENTIRE ParentMaterial chain (catches parent/grandparent reparenting, rename, or shading-model mutation)
+        uint64_t sig = 14695981039346656037ULL;
+        uint32_t depth = 0u;
+        for (const UMaterialInterface* cur = mat; cur && depth < 16u; cur = cur->ParentMaterial, ++depth) {
+            const uint64_t sm = static_cast<uint64_t>(
+                cur->ExpressionGraph ? static_cast<int>(cur->ExpressionGraph->shading_model) + 2 : 0);
+            const uint64_t name_idx = static_cast<uint64_t>(static_cast<uint32_t>(cur->GetFName().GetComparisonIndex()));
+            sig ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cur));
+            sig *= 1099511628211ULL;
+            sig ^= cur->ObjectId.Hash();
+            sig *= 1099511628211ULL;
+            sig ^= (name_idx | (sm << 32));
+            sig *= 1099511628211ULL;
+        }
         auto it = cs.mat_name_flags.find(mat);
-        if (it != cs.mat_name_flags.end()) {
-            const auto& e = it->second;
-            if (e.obj_id == mat->ObjectId && e.parent == parent && e.name == mat->GetFName() &&
-                e.shading_model == cur_sm && e.parent_shading_model == par_sm &&
-                (!parent || (e.parent_obj_id == parent->ObjectId && e.parent_name == parent->GetFName()))) {
-                return e.flags;
-            }
+        if (it != cs.mat_name_flags.end() && it->second.chain_sig == sig && it->second.chain_depth == depth) {
+            return it->second.flags;
         }
         uint8_t flags = 0u;
         if (IsWaterMaterial(mat)) flags |= kMatFlagWater;
@@ -4683,20 +4687,12 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                       (mat_name_low.find("cable") == std::string::npos) &&
                                       (mat_name_low.find("cord") == std::string::npos);
         if (is_emissive_name) flags |= kMatFlagEmissiveName;
-        CachedMatNameFlags cached{};
-        cached.obj_id = mat->ObjectId;
-        cached.parent = parent;
-        cached.parent_obj_id = parent ? parent->ObjectId : Uuid7::Nil();
-        cached.name = mat->GetFName();
-        cached.parent_name = parent ? parent->GetFName() : FName();
-        cached.shading_model = cur_sm;
-        cached.parent_shading_model = par_sm;
-        cached.flags = flags;
-        cs.mat_name_flags[mat] = cached;
+        cs.mat_name_flags[mat] = CachedMatNameFlags{sig, depth, flags};
         return flags;
     };
 
     auto applyResolvedMaterial = [&](const ResolvedMaterialBind& mb, RenderDrawItem& item) {
+        const bool prev_custom = item.custom_shader_id.IsValid();
         std::memcpy(item.uniforms.base_color, mb.base_color, sizeof(mb.base_color));
         std::memcpy(item.uniforms.material_params, mb.material_params, sizeof(mb.material_params));
         std::memcpy(item.uniforms.material_flags, mb.material_flags, sizeof(mb.material_flags));
@@ -4717,11 +4713,16 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             if (mb.has_custom_mat_params) {
                 item.custom_mat_params = mb.custom_mat_params;
             }
+        } else if (prev_custom) {
+            for (uint32_t s = 0; s < RenderDrawItem::kMaxCustomMaterialTextures; ++s) {
+                item.custom_texture_ids[s] = Uuid7::Nil();
+            }
         }
     };
 
     auto bindMaterial = [&](UMaterialInterface* mat, RenderDrawItem& item) {
         if (!mat) {
+            const bool prev_custom = item.custom_shader_id.IsValid();
             item.uniforms.base_color[0] = 1.f;
             item.uniforms.base_color[1] = 1.f;
             item.uniforms.base_color[2] = 1.f;
@@ -4742,6 +4743,12 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             item.normal_texture_id = Uuid7::Nil();
             item.roughness_texture_id = Uuid7::Nil();
             item.custom_shader_id = Uuid7::Nil();
+            item.has_custom_mat_params = false;
+            if (prev_custom) {
+                for (uint32_t s = 0; s < RenderDrawItem::kMaxCustomMaterialTextures; ++s) {
+                    item.custom_texture_ids[s] = Uuid7::Nil();
+                }
+            }
             item.translucent = false;
             item.masked = false;
             item.opacity_mask_clip = 0.3333f;
@@ -4950,8 +4957,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         if (!mat) return;
 
         ResolvedMaterialBind& mb = cs.frame_mat_cache.GetOrCreate(mat);
-        if (include_emissive ? !mb.has_shadow_with_em : !mb.has_shadow_no_em) {
-            if (mb.has_full && !include_emissive) {
+        if (!mb.has_shadow_no_em) {
+            if (mb.has_full) {
                 std::memcpy(mb.sh_base_color, mb.base_color, sizeof(mb.sh_base_color));
                 mb.sh_roughness = mb.material_params[0];
                 mb.sh_texture_id = mb.texture_id;
@@ -4959,58 +4966,47 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 mb.sh_masked = mb.masked;
                 mb.sh_opacity_mask_clip = mb.opacity_mask_clip;
                 mb.sh_extra_params[0] = mb.extra_params[0];
-                mb.has_shadow_no_em = true;
             } else {
-                if (!mb.has_shadow_no_em) {
-                    if (mb.has_full) {
-                        std::memcpy(mb.sh_base_color, mb.base_color, sizeof(mb.sh_base_color));
-                        mb.sh_roughness = mb.material_params[0];
-                        mb.sh_texture_id = mb.texture_id;
-                        mb.sh_translucent = mb.translucent;
-                        mb.sh_masked = mb.masked;
-                        mb.sh_opacity_mask_clip = mb.opacity_mask_clip;
-                        mb.sh_extra_params[0] = mb.extra_params[0];
-                    } else {
-                        FLinearColor tint = mat->GetEffectiveBaseColorTint();
-                        float warm_bal = std::clamp(mat->GetEffectiveScalar(kWarmBalance, 1.0f), 0.2f, 3.0f);
-                        mb.sh_base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
-                        mb.sh_base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
-                        mb.sh_base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
-                        mb.sh_base_color[3] = 1.f;
-                        mb.sh_roughness = mat->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
-                        mb.sh_texture_id = uploadTexWithFormat(mat->GetEffectiveBaseColorTexture(), true);
-                        const EBlendMode bm = mat->GetEffectiveBlendMode();
-                        mb.sh_translucent = (bm == BLEND_Translucent);
-                        mb.sh_masked = (bm == BLEND_Masked);
-                        mb.sh_opacity_mask_clip = mat->GetEffectiveOpacityMaskClipValue();
-                        mb.sh_extra_params[0] = mb.sh_masked ? std::max(mb.sh_opacity_mask_clip, 0.01f) : 0.0f;
-                        if (mb.sh_masked) mb.sh_base_color[3] = std::clamp(tint.A, 0.f, 1.f);
-                    }
-                    mb.sh_extra_params[1] = 0.0f;
-                    mb.sh_extra_params[2] = 0.0f;
-                    mb.sh_extra_params[3] = 0.0f;
-                    mb.has_shadow_no_em = true;
-                }
-                if (include_emissive) {
-                    FLinearColor em(0.f, 0.f, 0.f, 0.f);
-                    for (int ei = 0; ei < 3; ++ei) {
-                        FLinearColor cand = mat->GetEffectiveVector(kEmissiveNames[ei], FLinearColor(0.f, 0.f, 0.f, 0.f));
-                        if ((cand.R + cand.G + cand.B) > 0.02f) { em = cand; break; }
-                    }
-                    if ((em.R + em.G + em.B) > 0.02f) {
-                        const float em_str = std::clamp(mat->GetEffectiveScalar(kEmissiveStrength, 1.0f), 0.25f, 12.0f);
-                        const float max_c = std::max({em.R, em.G, em.B, 1e-4f});
-                        const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                        const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                        const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                        const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
-                        std::memcpy(&mb.sh_extra_params[3], &packed, 4);
-                        const float em_scale = (max_c >= 0.85f) ? 1.55f : 0.55f;
-                        mb.sh_extra_params[2] = std::min(max_c * em_str * em_scale, 4.5f);
-                    }
-                    mb.has_shadow_with_em = true;
-                }
+                FLinearColor tint = mat->GetEffectiveBaseColorTint();
+                float warm_bal = std::clamp(mat->GetEffectiveScalar(kWarmBalance, 1.0f), 0.2f, 3.0f);
+                mb.sh_base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
+                mb.sh_base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
+                mb.sh_base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
+                mb.sh_base_color[3] = 1.f;
+                mb.sh_roughness = mat->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
+                mb.sh_texture_id = uploadTexWithFormat(mat->GetEffectiveBaseColorTexture(), true);
+                const EBlendMode bm = mat->GetEffectiveBlendMode();
+                mb.sh_translucent = (bm == BLEND_Translucent);
+                mb.sh_masked = (bm == BLEND_Masked);
+                mb.sh_opacity_mask_clip = mat->GetEffectiveOpacityMaskClipValue();
+                mb.sh_extra_params[0] = mb.sh_masked ? std::max(mb.sh_opacity_mask_clip, 0.01f) : 0.0f;
+                if (mb.sh_masked) mb.sh_base_color[3] = std::clamp(tint.A, 0.f, 1.f);
             }
+            mb.sh_extra_params[1] = 0.0f;
+            mb.sh_extra_params[2] = 0.0f;
+            mb.sh_extra_params[3] = 0.0f;
+            mb.has_shadow_no_em = true;
+        }
+        if (include_emissive && !mb.has_shadow_with_em) {
+            mb.sh_extra_params[2] = 0.0f;
+            mb.sh_extra_params[3] = 0.0f;
+            FLinearColor em(0.f, 0.f, 0.f, 0.f);
+            for (int ei = 0; ei < 3; ++ei) {
+                FLinearColor cand = mat->GetEffectiveVector(kEmissiveNames[ei], FLinearColor(0.f, 0.f, 0.f, 0.f));
+                if ((cand.R + cand.G + cand.B) > 0.02f) { em = cand; break; }
+            }
+            if ((em.R + em.G + em.B) > 0.02f) {
+                const float em_str = std::clamp(mat->GetEffectiveScalar(kEmissiveStrength, 1.0f), 0.25f, 12.0f);
+                const float max_c = std::max({em.R, em.G, em.B, 1e-4f});
+                const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
+                std::memcpy(&mb.sh_extra_params[3], &packed, 4);
+                const float em_scale = (max_c >= 0.85f) ? 1.55f : 0.55f;
+                mb.sh_extra_params[2] = std::min(max_c * em_str * em_scale, 4.5f);
+            }
+            mb.has_shadow_with_em = true;
         }
         std::memcpy(item.uniforms.base_color, mb.sh_base_color, sizeof(mb.sh_base_color));
         item.uniforms.material_params[0] = mb.sh_roughness;
@@ -5117,17 +5113,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             }
         }
         const size_t draw_start_idx = draws.size();
-        const Uuid7 owner_actor_id = pc->GetOwner() ? pc->GetOwner()->ObjectId : pc->ObjectId;
-        uint32_t actor_pick = 0u;
-        if (owner_actor_id.IsValid()) {
-            if (const uint32_t* existing_pid = cs.actor_to_pick_id.Find(owner_actor_id)) {
-                actor_pick = *existing_pid;
-            } else {
-                actor_pick = static_cast<uint32_t>(cs.pick_id_to_actor_vec.size());
-                cs.pick_id_to_actor_vec.push_back(owner_actor_id);
-                cs.actor_to_pick_id.Upsert(owner_actor_id, actor_pick);
-            }
-        }
 
         switch (pc->PrimitiveKind) {
             case EPrimitiveKind::ProceduralMesh: {
@@ -5798,9 +5783,14 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             } else {
                                 packStaticRange(0u, static_cast<size_t>(nv));
                             }
-                            if (device_->UploadStaticMesh(key, cs.tmp_verts.data(), static_cast<uint32_t>(nv),
-                                                          lod.Indices.GetData(), static_cast<uint32_t>(lod.Indices.Num()), rev) &&
-                                !has_override_col && nv >= 256 &&
+                            const bool uploaded = device_->UploadStaticMesh(
+                                key, cs.tmp_verts.data(), static_cast<uint32_t>(nv),
+                                lod.Indices.GetData(), static_cast<uint32_t>(lod.Indices.Num()), rev);
+                            if (!uploaded) {
+                                if (sm_cache) sm_cache->static_state = 2u;
+                                break;
+                            }
+                            if (!has_override_col && nv >= 256 &&
                                 (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty())) {
                                 lod.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
                             }
@@ -6628,12 +6618,25 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         // a deforming mesh, so large static scenes avoid rasterizing static geometry into the
         // per-object motion-vector pass (TAA/upscalers reproject static depth analytically).
         if (draws.size() > draw_start_idx) {
+            const Uuid7 owner_actor_id = pc->GetOwner() ? pc->GetOwner()->ObjectId : pc->ObjectId;
+            uint32_t actor_pick = 0u;
+            if (owner_actor_id.IsValid()) {
+                if (const uint32_t* existing_pid = cs.actor_to_pick_id.Find(owner_actor_id)) {
+                    actor_pick = *existing_pid;
+                } else {
+                    actor_pick = static_cast<uint32_t>(cs.pick_id_to_actor_vec.size());
+                    cs.pick_id_to_actor_vec.push_back(owner_actor_id);
+                    cs.actor_to_pick_id.Upsert(owner_actor_id, actor_pick);
+                }
+            }
             GpuMat4* prev_ptr = cs.prev_comp_models.Find(pc->ObjectId);
             const bool had_prev = (prev_ptr != nullptr);
             const GpuMat4& cur_m = draws[draw_start_idx].uniforms.model;
             const GpuMat4 prev_m = had_prev ? *prev_ptr : cur_m;
             bool transform_moved = false;
-            if (had_prev) {
+            bool matrix_bits_differ = false;
+            if (had_prev && std::memcmp(prev_ptr, &cur_m, sizeof(GpuMat4)) != 0) {
+                matrix_bits_differ = true;
                 for (int k = 0; k < 16; ++k) {
                     if (std::fabs(prev_m.m[k] - cur_m.m[k]) > 1e-6f) {
                         transform_moved = true;
@@ -6651,7 +6654,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 draws[di].has_prev_model = has_object_motion || draws[di].has_skinned_prev_pos;
             }
             if (had_prev) {
-                if (transform_moved) *prev_ptr = cur_m;
+                if (matrix_bits_differ) *prev_ptr = cur_m;
             } else {
                 cs.prev_comp_models.Upsert(pc->ObjectId, cur_m);
             }

@@ -13,6 +13,7 @@
 #include "ue/Materials/MaterialInterface.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -162,8 +163,8 @@ inline bool IsNonRenderableFrameworkActorClass(const UClass* cls) {
     if (!cls || cls == kActorCls) return false;
     if (cls == kCamCls || cls == kCtrlCls || cls == kHudCls || cls == kGmCls) return true;
     struct Entry { const UClass* cls; bool skip; };
-    static Entry kCache[32]{};
-    static uint32_t kCount = 0u;
+    thread_local Entry kCache[32]{};
+    thread_local uint32_t kCount = 0u;
     for (uint32_t i = 0u; i < kCount; ++i) {
         if (kCache[i].cls == cls) return kCache[i].skip;
     }
@@ -173,10 +174,19 @@ inline bool IsNonRenderableFrameworkActorClass(const UClass* cls) {
     return skip;
 }
 
+// Cross-thread atomic invalidation counter bumped by any direct mutator (Clear/Upsert/Update/Remove)
+// so a thread_local SyncFromWorld fast cache can never serve stale state after another thread mutates the buffer.
+static std::atomic<uint64_t> g_gpu_scene_mutation_seq{1u};
+
+inline void BumpGpuSceneMutationSeq() {
+    g_gpu_scene_mutation_seq.fetch_add(1u, std::memory_order_acq_rel);
+}
+
 // Per-slot unchanged-static fast-path cache for SyncFromWorld (invalidated on any direct API mutation or scene switch).
 struct GpuScenePrimFastCache {
     Uuid7 scene_id{};
     uint64_t expected_prev_epoch = 0u;
+    uint64_t expected_mutation_seq = 0u;
     struct Entry {
         Uuid7 entity_id{};
         Uuid7 pick_key{};
@@ -299,6 +309,7 @@ void FVioGpuSceneBuffer::Clear() {
     dirty_count_ = 0u;
     dirty_uploaded_last_frame_ = 0u;
     last_sync_ms_ = 0.0;
+    BumpGpuSceneMutationSeq();
     auto& fc = ThreadFastCache();
     if (fc.scene_id == scene_id_) fc.scene_id = Uuid7::Nil();
 }
@@ -359,6 +370,7 @@ uint32_t FVioGpuSceneBuffer::UpsertInstance(const Uuid7& entity_id,
     if (!entity_id.IsValid()) {
         return UINT32_MAX;
     }
+    BumpGpuSceneMutationSeq();
     if (auto& fc = ThreadFastCache(); fc.scene_id == scene_id_) fc.scene_id = Uuid7::Nil();
 
     const uint32_t effective_flags = flags | kFlagActive;
@@ -425,6 +437,7 @@ uint32_t FVioGpuSceneBuffer::UpsertInstance(const Uuid7& entity_id,
 }
 
 bool FVioGpuSceneBuffer::UpdateTransform(const Uuid7& entity_id, const FTransform& world_xf) {
+    BumpGpuSceneMutationSeq();
     if (auto& fc = ThreadFastCache(); fc.scene_id == scene_id_) fc.scene_id = Uuid7::Nil();
     auto it = entity_to_slot_.find(entity_id);
     if (it == entity_to_slot_.end()) {
@@ -458,6 +471,7 @@ bool FVioGpuSceneBuffer::UpdateTransform(const Uuid7& entity_id, const FTransfor
 }
 
 bool FVioGpuSceneBuffer::RemoveInstance(const Uuid7& entity_id) {
+    BumpGpuSceneMutationSeq();
     if (auto& fc = ThreadFastCache(); fc.scene_id == scene_id_) fc.scene_id = Uuid7::Nil();
     auto it = entity_to_slot_.find(entity_id);
     if (it == entity_to_slot_.end()) {
@@ -683,7 +697,10 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
     actors_with_primitives.Reset(static_cast<size_t>(world->PrimitiveComponents.Num()));
 
     auto& fc = ThreadFastCache();
-    const bool fc_valid = (fc.scene_id == scene_id_ && fc.expected_prev_epoch == (epoch - 1u));
+    const uint64_t cur_mut_seq = g_gpu_scene_mutation_seq.load(std::memory_order_acquire);
+    const bool fc_valid = (fc.scene_id == scene_id_ &&
+                           fc.expected_prev_epoch == (epoch - 1u) &&
+                           fc.expected_mutation_seq == cur_mut_seq);
     const size_t num_prims = static_cast<size_t>(world->PrimitiveComponents.Num());
     const size_t num_actors = static_cast<size_t>(world->Actors.Num());
     if (!fc_valid) {
@@ -846,14 +863,14 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
             const float bx_c = has_rb ? static_cast<float>(actor->RootComponent->Bounds.Origin.X) : static_cast<float>(actor->RootComponent->CachedWorldTransform.Translation.X);
             const float by_c = has_rb ? static_cast<float>(actor->RootComponent->Bounds.Origin.Y) : static_cast<float>(actor->RootComponent->CachedWorldTransform.Translation.Y);
             const float bz_c = has_rb ? static_cast<float>(actor->RootComponent->Bounds.Origin.Z) : static_cast<float>(actor->RootComponent->CachedWorldTransform.Translation.Z);
+            const float br_c = has_rb ? static_cast<float>(actor->RootComponent->Bounds.SphereRadius) : ComputeFallbackRadius(actor->RootComponent->CachedWorldTransform);
             if (ce.slot < slot_entity_ids_.size() &&
                 ce.entity_id == actor->ObjectId &&
                 slot_entity_ids_[ce.slot] == actor->ObjectId &&
                 slot_world_epoch_[ce.slot] == (epoch - 1u) &&
                 ce.flags == flags &&
                 TransformsBitEqual(actor->RootComponent->CachedWorldTransform, ce.rel_xf) &&
-                bx_c == ce.bx && by_c == ce.by && bz_c == ce.bz &&
-                (!has_rb || static_cast<float>(actor->RootComponent->Bounds.SphereRadius) == ce.br)) {
+                bx_c == ce.bx && by_c == ce.by && bz_c == ce.bz && br_c == ce.br) {
                 slot_world_epoch_[ce.slot] = epoch;
                 continue;
             }
@@ -900,15 +917,11 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
                 any_removed_for_fc = true;
             }
         }
-        if (any_removed_for_fc) {
-            size_t i = 0;
-            while (i < world_tracked_ids_.size()) {
-                auto it = entity_to_slot_.find(world_tracked_ids_[i]);
-                if (it == entity_to_slot_.end() || slot_world_epoch_[it->second] != epoch) {
-                    world_tracked_ids_[i] = world_tracked_ids_.back();
-                    world_tracked_ids_.pop_back();
-                } else {
-                    ++i;
+        if (any_removed_for_fc || !fc_valid || world_tracked_ids_.size() > active_instances_) {
+            world_tracked_ids_.clear();
+            for (size_t slot = 0; slot < n_slots; ++slot) {
+                if (epochs[slot] == epoch) {
+                    world_tracked_ids_.push_back(slot_entity_ids_[slot]);
                 }
             }
         }
@@ -937,6 +950,7 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
     if (!any_removed_for_fc) {
         fc.scene_id = scene_id_;
         fc.expected_prev_epoch = epoch;
+        fc.expected_mutation_seq = g_gpu_scene_mutation_seq.load(std::memory_order_acquire);
     } else {
         fc.scene_id = Uuid7::Nil();
     }
@@ -1033,6 +1047,7 @@ uint32_t FVioGpuSceneBuffer::SyncFromMassManager(const FVioMassEntityManager& ma
                     mass_tracked_ids_.push_back(eid);
                     ++active_instances_;
                     MarkDirty(slot);
+                    if (slot_world_epoch_[slot] != 0u) BumpGpuSceneMutationSeq();
                     ++changed_count;
                     continue;
                 }
@@ -1068,6 +1083,7 @@ uint32_t FVioGpuSceneBuffer::SyncFromMassManager(const FVioMassEntityManager& ma
                     bounds_sphere_r_[slot] = radius;
 
                     MarkDirty(slot);
+                    if (slot_world_epoch_[slot] != 0u) BumpGpuSceneMutationSeq();
                     ++changed_count;
                 }
             }

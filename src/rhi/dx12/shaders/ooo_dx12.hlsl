@@ -2282,7 +2282,8 @@ float4 decal_ps(SkyVSOut input) : SV_Target {
     float edge_fade = saturate(1.0 - abs(lp.z) * 0.35);
     float alpha = saturate(tc.a * g_decal.color_tint.a * edge_fade);
     if (alpha < 0.01) discard;
-    float3 col = ACESFilm(SRGBToLinear(tc.rgb) * g_decal.color_tint.rgb * exp2(clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.65));
+    float3 tc_lin = (g_decal.params.z > 1.5) ? tc.rgb : SRGBToLinear(tc.rgb);
+    float3 col = ACESFilm(tc_lin * g_decal.color_tint.rgb * exp2(clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.65));
     return float4(LinearToSRGB(col), alpha);
 }
 
@@ -3236,8 +3237,8 @@ void meshlet_ms(uint mg_id : SV_GroupID, uint tid : SV_GroupIndex,
         o.position = clip;
         o.position.xy += g_frame.jitter_params.xy * clip.w;
         o.world_pos = wp.xyz;
-        o.world_normal = normalize(mul((float3x3)g_draw.model, ln));
-        o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(mul((float3x3)g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
+        o.world_normal = normalize(TransformNormalCofactor(g_draw.model, ln));
+        o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(TransformNormalCofactor(g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
         o.uv = float2(v.u, v.v);
         o.color = float4((v.color_rgba8 & 255u) / 255.0, ((v.color_rgba8 >> 8) & 255u) / 255.0,
                          ((v.color_rgba8 >> 16) & 255u) / 255.0, ((v.color_rgba8 >> 24) & 255u) / 255.0);
@@ -3536,7 +3537,7 @@ PbrVSOut pbr_wpo_vs(PbrVSIn input) {
     float3 ln = normalize(input.normal.xyz);
     uint pt = (uint)((int)round(input.normal.w * 32767.0) & 0xFFFF);
     float4 lt = UnpackTangentFromNormal(ln, pt);
-    float3 base_n = normalize(mul((float3x3)g_draw.model, ln));
+    float3 base_n = normalize(TransformNormalCofactor(g_draw.model, ln));
     float3 perturbed_n = normalize(base_n + float3(wpo_cur.x, wpo_cur.y, 0.0) * 0.015);
 
     PbrVSOut o;
@@ -3544,7 +3545,7 @@ PbrVSOut pbr_wpo_vs(PbrVSIn input) {
     o.position.xy += g_frame.jitter_params.xy * clip.w;
     o.world_pos = wp.xyz;
     o.world_normal = perturbed_n;
-    o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(mul((float3x3)g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
+    o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(TransformNormalCofactor(g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
     o.uv = float2(input.u, input.v);
     o.color = input.color;
     o.cur_clip = clip;
@@ -5681,11 +5682,11 @@ static void VisBufShadeImpl(uint3 gid,
     float2 duv_dy = uv0 * dbary_dy.x + uv1 * dbary_dy.y + uv2 * dbary_dy.z;
 
     float3 ln = normalize(gv0.norm_v.xyz * bary.x + gv1.norm_v.xyz * bary.y + gv2.norm_v.xyz * bary.z + float3(0, 0, 1e-5));
-    float3 wn_raw = mul((float3x3)d.model, ln) + float3(0, 0, 1e-5);
+    float3 wn_raw = TransformNormalCofactor(d.model, ln) + float3(0, 0, 1e-5);
     float wn_len = max(length(wn_raw), 1e-5);
     float3 wn = wn_raw / wn_len;
-    float3 dwn_dx = mul((float3x3)d.model, gv0.norm_v.xyz * dbary_dx.x + gv1.norm_v.xyz * dbary_dx.y + gv2.norm_v.xyz * dbary_dx.z) / wn_len;
-    float3 dwn_dy = mul((float3x3)d.model, gv0.norm_v.xyz * dbary_dy.x + gv1.norm_v.xyz * dbary_dy.y + gv2.norm_v.xyz * dbary_dy.z) / wn_len;
+    float3 dwn_dx = TransformNormalCofactor(d.model, gv0.norm_v.xyz * dbary_dx.x + gv1.norm_v.xyz * dbary_dx.y + gv2.norm_v.xyz * dbary_dx.z) / wn_len;
+    float3 dwn_dy = TransformNormalCofactor(d.model, gv0.norm_v.xyz * dbary_dy.x + gv1.norm_v.xyz * dbary_dy.y + gv2.norm_v.xyz * dbary_dy.z) / wn_len;
     dwn_dx -= wn * dot(dwn_dx, wn);
     dwn_dy -= wn * dot(dwn_dy, wn);
 

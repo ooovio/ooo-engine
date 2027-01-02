@@ -146,6 +146,24 @@ OOO_TEST(Dx12Issue145_VisualParityShaderAndHostContracts) {
     CHECK(!viogi_body.empty());
     CHECK(viogi_body.find("SampleGlobalSdfHlsl(") != std::string::npos);
     CHECK(viogi_body.find("g_sdf_bmin") != std::string::npos);
+
+    // 5. Cofactor normal transform MUST cover meshlet_ms, pbr_wpo_vs, and VisBufShadeImpl (not just pbr_vs!)
+    const std::string meshlet_ms_body = ExtractFunctionBody(hlsl_code, "void meshlet_ms(");
+    const std::string wpo_vs_body = ExtractFunctionBody(hlsl_code, "PbrVSOut pbr_wpo_vs(");
+    const std::string visbuf_shade_body = ExtractFunctionBody(hlsl_code, "static void VisBufShadeImpl(");
+    CHECK(!meshlet_ms_body.empty() && meshlet_ms_body.find("TransformNormalCofactor(") != std::string::npos);
+    CHECK(!wpo_vs_body.empty() && wpo_vs_body.find("TransformNormalCofactor(") != std::string::npos);
+    CHECK(!visbuf_shade_body.empty() && visbuf_shade_body.find("TransformNormalCofactor(") != std::string::npos);
+
+    // 6. Deferred decals skip double SRGBToLinear on hardware _SRGB textures; static samplers avoid double -0.5 mip bias
+    const std::string decal_body = ExtractFunctionBody(hlsl_code, "float4 decal_ps(");
+    CHECK(!decal_body.empty() && decal_body.find("g_decal.params.z > 1.5") != std::string::npos);
+    CHECK(inl_code.find("MipLODBias = -0.5f") == std::string::npos);
+
+    // 7. Texture2D<uint> g_vsm_page_table fallback binds R32_UINT dummy SRV (never R8G8B8A8_UNORM white_srv_index_)
+    CHECK(inl_code.find("DXGI_FORMAT_R32_UINT") != std::string::npos);
+    CHECK(inl_code.find("vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : default_r32u_srv_index_") != std::string::npos);
+    CHECK(inl_code.find("vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : white_srv_index_") == std::string::npos);
 }
 
 OOO_TEST(Dx12Issue146_ColdStartupBatchingAndParallelPsoContracts) {
@@ -164,11 +182,18 @@ OOO_TEST(Dx12Issue146_ColdStartupBatchingAndParallelPsoContracts) {
     CHECK(tex_bc_body.find("pending_tex_uploads_.push_back") != std::string::npos);
     CHECK(flush_body.find("pending_tex_uploads_") != std::string::npos);
 
-    // 2. Parallel core PSO creation with mutex-guarded pipeline library access
+    // 2. Parallel core PSO creation with mutex-guarded pipeline library access + versioned state-hashed PSO cache keys
     const std::string pipe_body = ExtractFunctionBody(code, "bool CreatePipelines()");
     CHECK(!pipe_body.empty());
     CHECK(pipe_body.find("std::thread") != std::string::npos);
+    CHECK(pipe_body.find("std::addressof(out)") != std::string::npos);
     CHECK(code.find("std::lock_guard<std::mutex> lk(pso_lib_mtx_)") != std::string::npos);
+    CHECK(code.find("kPsoLibrarySchemaVersion = 2u") != std::string::npos);
+    const std::string gfx_key_body = ExtractFunctionBody(code, "std::wstring MakeGraphicsPsoCacheKey(");
+    CHECK(!gfx_key_body.empty());
+    CHECK(gfx_key_body.find("RTVFormats") != std::string::npos);
+    CHECK(gfx_key_body.find("DSVFormat") != std::string::npos);
+    CHECK(code.find("std::addressof(rt_soft_sun_pso_)") != std::string::npos);
 
     // 3. Non-core PSOs deferred to lazy helpers instead of synchronous startup compile
     CHECK(code.find("void EnsureLdrFallbackPipelines()") != std::string::npos);
@@ -207,7 +232,24 @@ OOO_TEST(Dx12Issue156_PeakVramCapsLazyTargetsAndBudgetMath) {
     CHECK(code.find("void EnsureSparseGiTargets()") != std::string::npos);
     CHECK(code.find("void EnsureFroxelResources()") != std::string::npos);
     CHECK(code.find("void EnsureVsmResources()") != std::string::npos);
+    CHECK(code.find("bool EnsurePointShadowResources()") != std::string::npos);
     CHECK(code.find("bool EnsureRtDirectTargets(bool need_sun, bool need_di, bool need_resolve_tmp)") != std::string::npos);
+
+    const std::string def_tex_body = ExtractFunctionBody(code, "bool CreateDefaultTextures()");
+    CHECK(!def_tex_body.empty());
+    CHECK(def_tex_body.find("point_shadow_allocated_512_ = false") != std::string::npos);
+    CHECK(def_tex_body.find("psdesc.Width = 1;") != std::string::npos);
+
+    const std::string gpu_scene_body = ExtractFunctionBody(code, "bool SyncGpuSceneBuffer(");
+    CHECK(!gpu_scene_body.empty());
+    CHECK(gpu_scene_body.find("2ULL * 1024ULL * 1024ULL") != std::string::npos);
+    CHECK(gpu_scene_body.find("if (gpu_scene_buf_) WaitForGpu();") != std::string::npos);
+
+    // Lazy Aux readbacks match Metal 3 contract (zero-filled true when Aux MRT was skipped)
+    const std::string vel_rb_body = ExtractFunctionBody(code, "bool ReadbackVelocityBufferRG16F(");
+    const std::string pick_rb_body = ExtractFunctionBody(code, "bool ReadbackActorPickIds(");
+    CHECK(!vel_rb_body.empty() && vel_rb_body.find("if (!velocity_rt_)") != std::string::npos);
+    CHECK(!pick_rb_body.empty() && pick_rb_body.find("if (!actor_pick_rt_)") != std::string::npos);
 
     const std::string sun_body = ExtractFunctionBody(code, "void EnsureSunDirectTarget()");
     CHECK(!sun_body.empty());
@@ -242,15 +284,17 @@ OOO_TEST(Dx12Issue156_PeakVramCapsLazyTargetsAndBudgetMath) {
     const uint64_t froxels_saved        = 128ull * 72ull * 48ull * 8ull * 2ull;
     const uint64_t sparse_gi_saved      = hw * hh * 8ull * 2ull;
     const uint64_t restir_gi_saved      = qw * qh * 8ull * 3ull;
+    const uint64_t point_shadow_saved   = 512ull * 512ull * 24ull * 4ull; // lazy 512x512x24 D32 point shadow cube array
+    const uint64_t gpu_scene_ring_saved = 14ull * 1024ull * 1024ull;      // 16 MB -> 2 MB default upload ring
     const uint64_t prev_gbuf_added      = hw * hh * (4ull + 8ull); // +6.2 MB for #145 prev depth/normal
 
     const uint64_t net_saved_bytes =
         rt_scratch_saved + staging_saved + vsm_atlas_saved + aux_mrt_saved +
         sync_rb_saved + contact_sheet_saved + visbuf_saved + sun_dir_fmt_saved +
         resolve_tmp_saved + restir_di_lazy_saved + froxels_saved + sparse_gi_saved +
-        restir_gi_saved - prev_gbuf_added;
+        restir_gi_saved + point_shadow_saved + gpu_scene_ring_saved - prev_gbuf_added;
     const double net_saved_mb = static_cast<double>(net_saved_bytes) / (1024.0 * 1024.0);
-    CHECK(net_saved_mb >= 320.0);
+    CHECK(net_saved_mb >= 355.0);
 }
 
 OOO_TEST(Dx12Issue157_PipelinedFramesInFlightAndZeroPerFrameStallContracts) {
@@ -295,4 +339,13 @@ OOO_TEST(Dx12Issue157_PipelinedFramesInFlightAndZeroPerFrameStallContracts) {
     CHECK(reset_pos != std::string::npos);
     const std::string after_reset = rf_body.substr(reset_pos);
     CHECK(after_reset.find("WaitForGpu(") == std::string::npos);
+
+    // 4. Mid-recording WaitForGpu() must NEVER free transient buffers for active_recording_slot_, and
+    //    unused u14 moments UAV must NOT be bound in kRtSR during rt_refl_ao_denoise / rt_restir_temporal.
+    const std::string wait_body = ExtractFunctionBody(code, "void WaitForGpu()");
+    CHECK(!wait_body.empty());
+    CHECK(wait_body.find("s != active_recording_slot_") != std::string::npos);
+    CHECK(rf_body.find("ActiveRecordingSlotGuardDX12") != std::string::npos);
+    CHECK(rf_body.find("srvGpuHandle(rt_svgf_mom_uav_[1u - rt_svgf_idx_])") == std::string::npos);
+    CHECK(rf_body.find("srvGpuHandle(rt_svgf_mom_uav_[cur_r])") == std::string::npos);
 }

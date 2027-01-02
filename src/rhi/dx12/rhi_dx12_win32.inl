@@ -1369,8 +1369,11 @@ public:
         vsm_mark_pipeline_attempted_ = false;
         rt_basic_pipeline_attempted_ = false;
         white_tex_.Reset(); flat_normal_tex_.Reset(); font_tex_.Reset(); default_depth_tex_.Reset();
+        default_r32u_tex_.Reset(); default_r32u_srv_index_ = 0u;
         zero_rgba8_tex_.Reset(); zero_hdr_tex_.Reset(); default_3d_tex_.Reset();
         shadow_arr_tex_.Reset(); point_shadow_cube_tex_.Reset();
+        point_shadow_allocated_512_ = false;
+        active_recording_slot_ = UINT_MAX;
         brdf_lut_tex_.Reset(); sky_ibl_cube_tex_.Reset(); sky_ibl_src_cube_.Reset();
         sky_trans_lut_tex_.Reset(); sky_ms_lut_tex_.Reset(); sky_aerial_lut_tex_.Reset();
         scene_color_copy_.Reset(); scene_depth_copy_.Reset();
@@ -1807,6 +1810,7 @@ public:
         auto& entry = it->second;
 
         const bool is_bc = (entry.format == DXGI_FORMAT_BC1_UNORM || entry.format == DXGI_FORMAT_BC1_UNORM_SRGB ||
+                            entry.format == DXGI_FORMAT_BC2_UNORM || entry.format == DXGI_FORMAT_BC2_UNORM_SRGB ||
                             entry.format == DXGI_FORMAT_BC3_UNORM || entry.format == DXGI_FORMAT_BC3_UNORM_SRGB ||
                             entry.format == DXGI_FORMAT_BC4_UNORM || entry.format == DXGI_FORMAT_BC5_UNORM ||
                             entry.format == DXGI_FORMAT_BC7_UNORM || entry.format == DXGI_FORMAT_BC7_UNORM_SRGB);
@@ -1959,8 +1963,8 @@ public:
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         const BufferUploadItemDX12 uploads[2] = {
-            {vertices, vbytes, &cm.vb, kGeomDefaultState},
-            {idx_src,  ibytes, &cm.ib, kGeomDefaultState},
+            {vertices, vbytes, std::addressof(cm.vb), kGeomDefaultState},
+            {idx_src,  ibytes, std::addressof(cm.ib), kGeomDefaultState},
         };
         if (!QueueDefaultBufferUpload(uploads, 2u)) return false;
         cm.vertex_count = vertex_count;
@@ -2189,11 +2193,8 @@ public:
                         const std::vector<GpuDecalItem>& decals,
                         const std::vector<GpuHudQuad>& hud_quads,
                         void* drawable_layer) override {
-        double t0 = FPlatformTime::Seconds();
         last_pass_timings_.clear();
-        const double rt_t0 = FPlatformTime::Seconds();
         const bool ok = RenderFrameExImpl(frame, skin_dispatches, draws, decals, hud_quads, drawable_layer);
-        (void)rt_t0;
         // last_pass_timings_ is populated purely from real hardware ID3D12QueryHeap GPU timestamps inside RenderFrameExImpl.
         return ok;
     }
@@ -2339,6 +2340,11 @@ public:
         WaitForFenceValue(frame_fence_vals_[slot]);
         frame_transient_bufs_[slot].clear();
         HarvestFrameTimestampsForSlot(slot);
+        struct ActiveRecordingSlotGuardDX12 {
+            uint32_t& active_slot;
+            explicit ActiveRecordingSlotGuardDX12(uint32_t& s, uint32_t val) : active_slot(s) { active_slot = val; }
+            ~ActiveRecordingSlotGuardDX12() { active_slot = UINT_MAX; }
+        } recording_slot_guard{active_recording_slot_, slot};
 
         auto& frame_cb_s         = frame_cb_[slot];
         auto& draw_cb_ring_s     = draw_cb_ring_[slot];
@@ -2575,6 +2581,12 @@ public:
                     (inst.index_format != sa.index_format) ||
                     (inst.index_stride != sa.index_stride);
 
+                if (need_vb_alloc || asset_or_topo_changed) {
+                    // Issue #157: Drain in-flight pipelined Frame N-1 before replacing/erasing live VB, prev_vb, or BLAS!
+                    if (inst.vb || inst.prev_vb || rt_blas_cache_.find(sd.instance_mesh_id) != rt_blas_cache_.end()) {
+                        WaitForGpu();
+                    }
+                }
                 if (need_vb_alloc) {
                     if (!inst.dedup_shared) {
                         allocated_gpu_bytes_ -= std::min(allocated_gpu_bytes_, inst.gpu_bytes);
@@ -3471,12 +3483,13 @@ public:
             }
         }
 
-        // Pass 1b: Omnidirectional Point Light Shadow Cubemap Array (lazy PSOs #146 + per-slot pt_face_cb_ #157)
+        // Pass 1b: Omnidirectional Point Light Shadow Cubemap Array (lazy 512x512x24 VRAM #156 + lazy PSOs #146 + per-slot pt_face_cb_ #157)
         const uint32_t pt_shadow_cnt = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, point_shadow_info_.near_far_cnt[2])), 4u);
-        if (pt_shadow_cnt > 0u && point_shadow_cube_tex_ && !draws.empty()) {
+        if (pt_shadow_cnt > 0u && !draws.empty()) {
+            EnsurePointShadowResources();
             EnsurePointShadowPipelines();
         }
-        if (pt_shadow_cnt > 0u && point_shadow_cube_tex_ && point_shadow_pso_ && !draws.empty()) {
+        if (pt_shadow_cnt > 0u && point_shadow_allocated_512_ && point_shadow_cube_tex_ && point_shadow_pso_ && !draws.empty()) {
             const bool force_all_pt = (draws.size() <= 64u) || !skin_dispatches.empty();
             uint64_t slot_sigs[4] = {0u, 0u, 0u, 0u};
             bool slot_dirty[4] = {false, false, false, false};
@@ -3770,9 +3783,9 @@ public:
                     for (uint32_t i = 0u; i < static_cast<uint32_t>(pt_dirty.size()); ++i) {
                         const uint32_t e = pt_dirty[i];
                         if (FVioVirtualShadowMap::IsPageResident(e) && FVioVirtualShadowMap::IsPageDirty(e)) {
-                            const uint32_t slot = FVioVirtualShadowMap::UnpackPhysY(e) * FVioVirtualShadowMap::kPhysicalPagesPerAxis +
-                                                  FVioVirtualShadowMap::UnpackPhysX(e);
-                            if (slot < FVioVirtualShadowMap::kMaxPhysicalPages) vsm_phys_rendered_[slot] = 0u;
+                            const uint32_t phys_slot = FVioVirtualShadowMap::UnpackPhysY(e) * FVioVirtualShadowMap::kPhysicalPagesPerAxis +
+                                                       FVioVirtualShadowMap::UnpackPhysX(e);
+                            if (phys_slot < FVioVirtualShadowMap::kMaxPhysicalPages) vsm_phys_rendered_[phys_slot] = 0u;
                         }
                     }
                 }
@@ -3873,8 +3886,8 @@ public:
                         if (!FVioVirtualShadowMap::IsPageResident(e)) continue;
                         const uint32_t px = FVioVirtualShadowMap::UnpackPhysX(e);
                         const uint32_t py = FVioVirtualShadowMap::UnpackPhysY(e);
-                        const uint32_t slot = py * FVioVirtualShadowMap::kPhysicalPagesPerAxis + px;
-                        if (slot >= FVioVirtualShadowMap::kMaxPhysicalPages || vsm_phys_rendered_[slot] != 0u) continue;
+                        const uint32_t phys_slot = py * FVioVirtualShadowMap::kPhysicalPagesPerAxis + px;
+                        if (phys_slot >= FVioVirtualShadowMap::kMaxPhysicalPages || vsm_phys_rendered_[phys_slot] != 0u) continue;
                         FVioVsmDirtyPage dp{};
                         dp.clipmap_level = lv;
                         dp.virtual_page_x = vx;
@@ -3900,8 +3913,8 @@ public:
             }
             for (auto& pg : batch_pages) {
                 pg.page_view_proj = vsm_.ComputePageViewProj(pg.clipmap_level, pg.virtual_page_x, pg.virtual_page_y);
-                const uint32_t slot = pg.physical_page_y * FVioVirtualShadowMap::kPhysicalPagesPerAxis + pg.physical_page_x;
-                if (slot < FVioVirtualShadowMap::kMaxPhysicalPages) vsm_phys_rendered_[slot] = 1u;
+                const uint32_t phys_slot = pg.physical_page_y * FVioVirtualShadowMap::kPhysicalPagesPerAxis + pg.physical_page_x;
+                if (phys_slot < FVioVirtualShadowMap::kMaxPhysicalPages) vsm_phys_rendered_[phys_slot] = 1u;
             }
             vsm_has_unrendered_ = (total_unrendered > raster_cap);
 
@@ -3911,9 +3924,9 @@ public:
                 for (uint32_t i = 0u; i < 65536u; ++i) {
                     uint32_t e = pt_ref[i];
                     if (FVioVirtualShadowMap::IsPageResident(e)) {
-                        const uint32_t slot = FVioVirtualShadowMap::UnpackPhysY(e) * FVioVirtualShadowMap::kPhysicalPagesPerAxis +
-                                              FVioVirtualShadowMap::UnpackPhysX(e);
-                        if (FVioVirtualShadowMap::IsPageDirty(e) || slot >= FVioVirtualShadowMap::kMaxPhysicalPages || vsm_phys_rendered_[slot] == 0u) {
+                        const uint32_t phys_slot = FVioVirtualShadowMap::UnpackPhysY(e) * FVioVirtualShadowMap::kPhysicalPagesPerAxis +
+                                                   FVioVirtualShadowMap::UnpackPhysX(e);
+                        if (FVioVirtualShadowMap::IsPageDirty(e) || phys_slot >= FVioVirtualShadowMap::kMaxPhysicalPages || vsm_phys_rendered_[phys_slot] == 0u) {
                             e &= ~0x00010000u;
                         }
                     }
@@ -4113,7 +4126,8 @@ public:
 
         const bool want_rt_soft_sun = use_hdr_post && ((aaa_flags & kRhiAaaFlagRtSoftShadows) != 0u) && run_rt_inline && (frame.shadow_params[0] > 0.5f);
         const bool want_restir_di = use_hdr_post && ((aaa_flags & kRhiAaaFlagRtRestirDI) != 0u) && run_rt_inline && restir_light_count_ > 0u && restir_lights_s != nullptr;
-        const bool need_resolve_tmp = !typed_uav_load_rgba16f_;
+        const bool can_inplace_resolve = typed_uav_load_rgba16f_ && (hdr_uav_index_ != 0u);
+        const bool need_resolve_tmp = !can_inplace_resolve;
         if (want_rt_soft_sun) EnsureSunDirectTarget();
         const bool rt_direct_ready = (want_rt_soft_sun || want_restir_di)
             ? (EnsureRtDirectPipelines() && EnsureRtDirectTargets(want_rt_soft_sun, want_restir_di, need_resolve_tmp))
@@ -4311,7 +4325,7 @@ public:
             if (mpc_cb_s) cmd_list_->SetGraphicsRootConstantBufferView(18, mpc_cb_s->GetGPUVirtualAddress());
             cmd_list_->SetGraphicsRootDescriptorTable(19, srvGpuHandle(has_rvt_ && vt_page_srv_index_ ? vt_page_srv_index_ : zero_rgba8_srv_index_));
             cmd_list_->SetGraphicsRootDescriptorTable(20, srvGpuHandle(has_rvt_ && vt_atlas_srv_index_ ? vt_atlas_srv_index_ : white_srv_index_));
-            cmd_list_->SetGraphicsRootDescriptorTable(21, srvGpuHandle(vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : white_srv_index_));
+            cmd_list_->SetGraphicsRootDescriptorTable(21, srvGpuHandle(vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : default_r32u_srv_index_));
             cmd_list_->SetGraphicsRootDescriptorTable(22, srvGpuHandle(vsm_atlas_srv_index_ ? vsm_atlas_srv_index_ : default_depth_srv_index_));
             if (substrate_wpo_cb_s) cmd_list_->SetGraphicsRootConstantBufferView(24, substrate_wpo_cb_s->GetGPUVirtualAddress());
             if (vsm_cb_s) cmd_list_->SetGraphicsRootConstantBufferView(25, vsm_cb_s->GetGPUVirtualAddress());
@@ -4552,7 +4566,7 @@ public:
             if (cluster_grid_buf_) cmd_list_->SetGraphicsRootShaderResourceView(13, cluster_grid_buf_->GetGPUVirtualAddress());
             if (cluster_indices_buf_) cmd_list_->SetGraphicsRootShaderResourceView(14, cluster_indices_buf_->GetGPUVirtualAddress());
             cmd_list_->SetGraphicsRootDescriptorTable(16, srvGpuHandle(shadow_srv_index_));
-            cmd_list_->SetGraphicsRootDescriptorTable(19, srvGpuHandle(vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : white_srv_index_));
+            cmd_list_->SetGraphicsRootDescriptorTable(19, srvGpuHandle(vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : default_r32u_srv_index_));
             cmd_list_->SetGraphicsRootDescriptorTable(20, srvGpuHandle(vsm_atlas_srv_index_ ? vsm_atlas_srv_index_ : default_depth_srv_index_));
             cmd_list_->SetGraphicsRootDescriptorTable(21, srvGpuHandle(ibl_srv_index_));
             cmd_list_->SetGraphicsRootDescriptorTable(22, srvGpuHandle(brdf_srv_index_));
@@ -4728,7 +4742,7 @@ public:
                 const uint32_t prev_sun = rt_sun_hist_idx_;
                 const uint32_t cur_di = 1u - rt_restir_di_hist_idx_;
                 const uint32_t prev_di = rt_restir_di_hist_idx_;
-                const bool use_inplace_resolve = typed_uav_load_rgba16f_ && (hdr_uav_index_ != 0u);
+                const bool use_inplace_resolve = can_inplace_resolve;
 
                 // Upload 4 distinct 256B CB slots matching HLSL RtDirectParamsCB (b29):
                 // [0]=sun trace, [1]=sun denoise, [2]=restir di (temporal/spatial/denoise), [3]=resolve
@@ -4762,7 +4776,7 @@ public:
                 cmd_list_->SetComputeRootDescriptorTable(10, srvGpuHandle(albedo_metal_srv_index_));
                 cmd_list_->SetComputeRootDescriptorTable(11, srvGpuHandle(has_sun_direct ? sun_direct_srv_index_ : zero_hdr_srv_index_));
                 cmd_list_->SetComputeRootDescriptorTable(12, srvGpuHandle(shadow_srv_index_));
-                cmd_list_->SetComputeRootDescriptorTable(13, srvGpuHandle(vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : white_srv_index_));
+                cmd_list_->SetComputeRootDescriptorTable(13, srvGpuHandle(vsm_page_table_srv_index_ ? vsm_page_table_srv_index_ : default_r32u_srv_index_));
                 cmd_list_->SetComputeRootDescriptorTable(14, srvGpuHandle(vsm_atlas_srv_index_ ? vsm_atlas_srv_index_ : default_depth_srv_index_));
 
                 uint32_t final_sun_srv = white_srv_index_;
@@ -4861,7 +4875,7 @@ public:
                     if (has_sun_direct) backToRt[backCnt++] = MakeTransition(sun_direct_rt_.Get(), kSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     backToRt[backCnt++] = MakeTransition(offscreen_depth_.Get(), kSR, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                     cmd_list_->ResourceBarrier(backCnt, backToRt);
-                } else {
+                } else if (hdr_resolve_tmp_) {
                     auto resU = MakeTransition(hdr_resolve_tmp_.Get(), kSR, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     cmd_list_->ResourceBarrier(1, &resU);
                     cmd_list_->SetComputeRootConstantBufferView(2, rt_direct_cb_s->GetGPUVirtualAddress() + 768u);
@@ -4881,6 +4895,15 @@ public:
                     UINT backCnt = 0u;
                     backToRt[backCnt++] = MakeTransition(hdr_resolve_tmp_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kSR);
                     backToRt[backCnt++] = MakeTransition(hdr_color_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    backToRt[backCnt++] = MakeTransition(normal_rough_.Get(), kSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    backToRt[backCnt++] = MakeTransition(albedo_metal_rt_.Get(), kSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    if (has_sun_direct) backToRt[backCnt++] = MakeTransition(sun_direct_rt_.Get(), kSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    backToRt[backCnt++] = MakeTransition(offscreen_depth_.Get(), kSR, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    cmd_list_->ResourceBarrier(backCnt, backToRt);
+                } else {
+                    D3D12_RESOURCE_BARRIER backToRt[5]{};
+                    UINT backCnt = 0u;
+                    backToRt[backCnt++] = MakeTransition(hdr_color_.Get(), kSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     backToRt[backCnt++] = MakeTransition(normal_rough_.Get(), kSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     backToRt[backCnt++] = MakeTransition(albedo_metal_rt_.Get(), kSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if (has_sun_direct) backToRt[backCnt++] = MakeTransition(sun_direct_rt_.Get(), kSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -5207,7 +5230,7 @@ public:
                     cmd_list_->SetComputeRootDescriptorTable(5, srvGpuHandle((rt_refl_ao_valid_ && gbuf_hist_ok) ? rt_refl_ao_srv_[prev_ra] : rt_refl_ao_raw_srv_));
                     cmd_list_->SetComputeRootDescriptorTable(6, srvGpuHandle(rt_svgf_mom_srv_[rt_svgf_idx_]));
                     cmd_list_->SetComputeRootDescriptorTable(7, srvGpuHandle(rt_refl_ao_uav_[cur_ra]));
-                    cmd_list_->SetComputeRootDescriptorTable(8, srvGpuHandle(rt_svgf_mom_uav_[1u - rt_svgf_idx_]));
+                    // Note: u14 (root param 8) is unused by rt_refl_ao_denoise_cs; do NOT bind rt_svgf_mom_uav_ while in kRtSR!
                     cmd_list_->SetComputeRootDescriptorTable(9, srvGpuHandle(prev_d_srv));
                     cmd_list_->SetComputeRootDescriptorTable(10, srvGpuHandle(prev_n_srv));
                     cmd_list_->SetPipelineState(rt_refl_ao_denoise_pso_.Get());
@@ -5242,7 +5265,7 @@ public:
                     cmd_list_->SetComputeRootDescriptorTable(5, srvGpuHandle((rt_restir_valid_ && gbuf_hist_ok) ? rt_restir_srv_[prev_r] : cur_rt_srv));
                     cmd_list_->SetComputeRootDescriptorTable(6, srvGpuHandle(rt_svgf_mom_srv_[prev_r]));
                     cmd_list_->SetComputeRootDescriptorTable(7, srvGpuHandle(rt_restir_uav_[cur_r]));
-                    cmd_list_->SetComputeRootDescriptorTable(8, srvGpuHandle(rt_svgf_mom_uav_[cur_r]));
+                    // Note: u14 (root param 8) is unused by rt_restir_temporal_cs; do NOT bind rt_svgf_mom_uav_ while in kRtSR!
                     cmd_list_->Dispatch(rgx, rgy, 1u);
                     D3D12_RESOURCE_BARRIER rb2[2] = {
                         MakeTransition(rt_restir_hist_[cur_r].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRtSR),
@@ -5677,7 +5700,14 @@ public:
                     uint8_t* dp = nullptr;
                     if (SUCCEEDED(decal_cb_ring->Map(0, nullptr, reinterpret_cast<void**>(&dp))) && dp) {
                         for (size_t di = 0; di < decals.size(); ++di) {
-                            std::memcpy(dp + di * decal_stride, &decals[di].uniforms, sizeof(GpuDecalUniforms));
+                            GpuDecalUniforms du = decals[di].uniforms;
+                            if (decals[di].texture_id.IsValid()) {
+                                auto tit = texture_cache_.find(decals[di].texture_id);
+                                if (tit != texture_cache_.end() && tit->second.is_hw_srgb && du.params[2] > 0.5f) {
+                                    du.params[2] = 2.0f;
+                                }
+                            }
+                            std::memcpy(dp + di * decal_stride, &du, sizeof(GpuDecalUniforms));
                         }
                         decal_cb_ring->Unmap(0, nullptr);
                     }
@@ -5717,7 +5747,14 @@ public:
                     uint8_t* dp = nullptr;
                     if (SUCCEEDED(decal_cb_ring->Map(0, nullptr, reinterpret_cast<void**>(&dp))) && dp) {
                         for (size_t di = 0; di < decals.size(); ++di) {
-                            std::memcpy(dp + di * decal_stride, &decals[di].uniforms, sizeof(GpuDecalUniforms));
+                            GpuDecalUniforms du = decals[di].uniforms;
+                            if (decals[di].texture_id.IsValid()) {
+                                auto tit = texture_cache_.find(decals[di].texture_id);
+                                if (tit != texture_cache_.end() && tit->second.is_hw_srgb && du.params[2] > 0.5f) {
+                                    du.params[2] = 2.0f;
+                                }
+                            }
+                            std::memcpy(dp + di * decal_stride, &du, sizeof(GpuDecalUniforms));
                         }
                         decal_cb_ring->Unmap(0, nullptr);
                     }
@@ -5770,7 +5807,8 @@ public:
         }
 
         // Record G-buffer auxiliary targets (normals/velocity/semantic pick) cleanly into GPU MRTs
-        if (run_aux_mrt && pick_cb_ring_s) {
+        const bool aux_mrt_ran = (run_aux_mrt && pick_cb_ring_s != nullptr);
+        if (aux_mrt_ran) {
             if (use_hdr_post) {
                 auto nrToRt = MakeTransition(normal_rough_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 cmd_list_->ResourceBarrier(1, &nrToRt);
@@ -5977,7 +6015,7 @@ public:
             post_barriers[post_b_cnt++] = MakeTransition(velocity_rt_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
             post_barriers[post_b_cnt++] = MakeTransition(actor_pick_rt_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         }
-        const bool nr_needs_transition = !use_hdr_post || run_aux_mrt;
+        const bool nr_needs_transition = !use_hdr_post || aux_mrt_ran;
         if (nr_needs_transition) {
             post_barriers[post_b_cnt++] = MakeTransition(normal_rough_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
@@ -6082,6 +6120,7 @@ public:
             queue_->Signal(fence_.Get(), submitted_fence);
         }
         frame_fence_vals_[slot] = submitted_fence;
+        active_recording_slot_ = UINT_MAX;
         frame_ts_pending_[slot] = (ts_query_heap_ != nullptr && ts_readback_buf_ != nullptr);
         frame_ts_seq_[slot] = frame_seq;
         submitted_frame_seq_ = frame_seq;
@@ -6170,6 +6209,8 @@ public:
 
         bool grew_buffer = false;
         if (instance_count > gpu_scene_capacity_) {
+            // Issue #157: Drain in-flight pipelined frames before replacing/updating shared gpu_scene_buf_ & SRV!
+            if (gpu_scene_buf_) WaitForGpu();
             uint32_t new_cap = std::max<uint32_t>(gpu_scene_capacity_ > 0u ? gpu_scene_capacity_ * 2u : 1024u, instance_count);
             auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
             auto rd = MakeBufferDesc(static_cast<UINT64>(new_cap) * sizeof(FVioGpuSceneInstance), D3D12_RESOURCE_FLAG_NONE);
@@ -6229,9 +6270,10 @@ public:
             return true;
         }
 
-        // Ensure persistent upload-heap ring buffer (default 16 MB, auto-grow if a single batch exceeds it)
-        const UINT64 min_ring = std::max<UINT64>(16ULL * 1024ULL * 1024ULL, total_dirty_bytes);
+        // Ensure persistent upload-heap ring buffer (default 2 MB for #156 VRAM savings, auto-grow if a single batch exceeds it)
+        const UINT64 min_ring = std::max<UINT64>(2ULL * 1024ULL * 1024ULL, total_dirty_bytes);
         if (!gpu_scene_upload_ring_ || gpu_scene_ring_size_ < min_ring) {
+            if (gpu_scene_upload_ring_) WaitForGpu();
             if (gpu_scene_upload_ring_ && gpu_scene_ring_mapped_) {
                 gpu_scene_upload_ring_->Unmap(0, nullptr);
             }
@@ -6681,17 +6723,8 @@ public:
         point_shadow_mats_ = mats;
         for (uint32_t s = 0; s < kMaxFramesInFlight; ++s) point_shadow_cb_dirty_[s] = true;
         const uint32_t cnt = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.f, info.near_far_cnt[2])), 4u);
-        if (cnt > 0u && !point_shadow_cube_tex_ && device_) {
-            auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
-            D3D12_RESOURCE_DESC pdesc{};
-            pdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            pdesc.Width = 512; pdesc.Height = 512; pdesc.DepthOrArraySize = 24;
-            pdesc.MipLevels = 1; pdesc.Format = DXGI_FORMAT_R32_TYPELESS;
-            pdesc.SampleDesc.Count = 1; pdesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            D3D12_CLEAR_VALUE pcv{}; pcv.Format = DXGI_FORMAT_D32_FLOAT; pcv.DepthStencil.Depth = 1.0f;
-            device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &pdesc,
-                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &pcv,
-                                             IID_PPV_ARGS(&point_shadow_cube_tex_));
+        if (cnt > 0u) {
+            EnsurePointShadowResources();
         }
         return true;
     }
@@ -6773,6 +6806,7 @@ public:
 
     void EnsureFluidTextures(uint32_t nx, uint32_t ny, uint32_t nz) {
         if (fluid_dens_tex_ && fluid_dims_[0] == nx && fluid_dims_[1] == ny && fluid_dims_[2] == nz) return;
+        if (fluid_dens_tex_) WaitForGpu();
         fluid_dims_[0] = nx; fluid_dims_[1] = ny; fluid_dims_[2] = nz;
         auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         auto make3D = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& tex, uint32_t& srv_i, uint32_t& uav_i) {
@@ -8321,10 +8355,10 @@ public:
             constexpr D3D12_RESOURCE_STATES kMlSrvState =
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             const BufferUploadItemDX12 uploads[4] = {
-                {gms.data(), gms.size() * sizeof(GpuMeshletDX12), &cm.meshlets_buf, kMlSrvState},
-                {verts.data(), verts.size() * sizeof(GpuVertex), &cm.vbuf, kMlSrvState},
-                {mm.meshlet_vertices.data(), mm.meshlet_vertices.size() * sizeof(uint32_t), &cm.vidx_buf, kMlSrvState},
-                {tidx_pad.data(), tidx_pad.size(), &cm.tidx_buf, kMlSrvState},
+                {gms.data(), gms.size() * sizeof(GpuMeshletDX12), std::addressof(cm.meshlets_buf), kMlSrvState},
+                {verts.data(), verts.size() * sizeof(GpuVertex), std::addressof(cm.vbuf), kMlSrvState},
+                {mm.meshlet_vertices.data(), mm.meshlet_vertices.size() * sizeof(uint32_t), std::addressof(cm.vidx_buf), kMlSrvState},
+                {tidx_pad.data(), tidx_pad.size(), std::addressof(cm.tidx_buf), kMlSrvState},
             };
             QueueDefaultBufferUpload(uploads, 4u);
             // Issue #156: Skip unused vis_buf UAV on HW mesh shader GPUs (amplification shader culls on-chip!)
@@ -8651,8 +8685,14 @@ public:
     }
 
     bool ReadbackVelocityBufferRG16F(std::vector<float>& out_rg, int& out_w, int& out_h) override {
-        if (!initialized_ || !velocity_rt_ || !device_) return false;
+        if (!initialized_ || !device_) return false;
+        WaitForGpu();
         out_w = width_; out_h = height_;
+        if (!velocity_rt_) {
+            // Metal 3 parity (#156): when lazy Aux MRT was skipped on a large static scene, return zeroed velocity buffer.
+            out_rg.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 2u, 0.0f);
+            return true;
+        }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT num_rows = 0; UINT64 row_bytes = 0, total_bytes = 0;
         auto desc = velocity_rt_->GetDesc();
@@ -8667,7 +8707,6 @@ public:
                 return false;
             }
         }
-        WaitForGpu();
         cmd_alloc_->Reset(); cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
         D3D12_TEXTURE_COPY_LOCATION src{velocity_rt_.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
         D3D12_TEXTURE_COPY_LOCATION dst{velocity_rb_.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
@@ -8690,8 +8729,14 @@ public:
     }
 
     bool ReadbackActorPickIds(std::vector<uint32_t>& out_ids, int& out_w, int& out_h) override {
-        if (!initialized_ || !actor_pick_rt_ || !device_) return false;
+        if (!initialized_ || !device_) return false;
+        WaitForGpu();
         out_w = width_; out_h = height_;
+        if (!actor_pick_rt_) {
+            // Metal 3 parity (#156): when lazy Aux MRT was skipped on a large static scene, return zeroed pick buffer.
+            out_ids.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_), 0u);
+            return true;
+        }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT num_rows = 0; UINT64 row_bytes = 0, total_bytes = 0;
         auto desc = actor_pick_rt_->GetDesc();
@@ -8706,7 +8751,6 @@ public:
                 return false;
             }
         }
-        WaitForGpu();
         cmd_alloc_->Reset(); cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
         D3D12_TEXTURE_COPY_LOCATION src{actor_pick_rt_.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
         D3D12_TEXTURE_COPY_LOCATION dst{pick_rb_.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
@@ -9094,7 +9138,11 @@ private:
         }
         HarvestCompletedTimestampsNonBlocking();
         for (uint32_t s = 0; s < kMaxFramesInFlight; ++s) {
-            frame_transient_bufs_[s].clear();
+            // Issue #157 SAFETY: Never destroy transient buffers belonging to the slot currently being recorded
+            // (e.g. skinning bone/delta upload buffers held by raw pointer before VisBuf pool growth WaitForGpu!).
+            if (s != active_recording_slot_) {
+                frame_transient_bufs_[s].clear();
+            }
         }
     }
 
@@ -9196,6 +9244,9 @@ private:
         WaitForGpu();
         pending_default_uploads_.clear();
         pending_upload_bytes_.clear();
+        if (pending_upload_bytes_.capacity() > kMaxPersistentUploadStagingBytes) {
+            pending_upload_bytes_.shrink_to_fit();
+        }
         pending_tex_uploads_.clear();
         pending_tex_staging_bytes_ = 0u;
         // Issue #156: Release Frame-1 burst staging buffer (>4 MB) immediately after flush so it never bloats peak VRAM!
@@ -9214,7 +9265,8 @@ private:
             req_bytes = (req_bytes + 15u) & ~15u;
             req_bytes += static_cast<size_t>(std::max<UINT64>(items[i].bytes, 16ull));
         }
-        if (!pending_default_uploads_.empty() && pending_upload_bytes_.size() + req_bytes > kMaxBatchBytes) {
+        if ((!pending_default_uploads_.empty() || !pending_tex_uploads_.empty()) &&
+            static_cast<UINT64>(pending_upload_bytes_.size()) + pending_tex_staging_bytes_ + static_cast<UINT64>(req_bytes) > kMaxBatchBytes) {
             if (!FlushPendingDefaultUploads()) return false;
         }
         auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
@@ -9242,6 +9294,13 @@ private:
         return true;
     }
 
+    static constexpr uint32_t kPsoLibrarySchemaVersion = 2u;
+
+    std::filesystem::path GetPsoLibraryCachePath() const {
+        return std::filesystem::path(shader_cache_path_) /
+            ("ooo_pso_lib_v" + std::to_string(kPsoLibrarySchemaVersion) + "_" + std::to_string(adapter_vendor_id_) + ".bin");
+    }
+
     void LoadPsoLibraryFromDisk() {
         pso_library_.Reset();
         pso_lib_backing_.clear();
@@ -9249,8 +9308,7 @@ private:
         if (!device_ || shader_cache_path_.empty()) return;
         ComPtr<ID3D12Device1> dev1;
         if (FAILED(device_.As(&dev1)) || !dev1) return;
-        std::filesystem::path p = std::filesystem::path(shader_cache_path_) /
-            ("ooo_pso_lib_" + std::to_string(adapter_vendor_id_) + ".bin");
+        std::filesystem::path p = GetPsoLibraryCachePath();
         std::ifstream f(p, std::ios::binary | std::ios::ate);
         if (f) {
             const std::streamoff sz = f.tellg();
@@ -9276,8 +9334,7 @@ private:
         if (FAILED(pso_library_->Serialize(buf.data(), sz))) return;
         std::error_code ec;
         std::filesystem::create_directories(shader_cache_path_, ec);
-        std::filesystem::path final_p = std::filesystem::path(shader_cache_path_) /
-            ("ooo_pso_lib_" + std::to_string(adapter_vendor_id_) + ".bin");
+        std::filesystem::path final_p = GetPsoLibraryCachePath();
         std::filesystem::path tmp_p = final_p;
         tmp_p += ".tmp";
         {
@@ -9295,12 +9352,17 @@ private:
         pso_lib_dirty_ = false;
     }
 
-    std::wstring MakePsoCacheKey(const char* name, const void* bc0, size_t sz0, const void* bc1 = nullptr, size_t sz1 = 0u) const {
+    std::wstring MakePsoCacheKey(const char* name, const void* bc0, size_t sz0,
+                                 const void* bc1 = nullptr, size_t sz1 = 0u,
+                                 const void* state_blob = nullptr, size_t state_sz = 0u) const {
         OooBlake3Hasher h;
         ooo_blake3_init(&h);
+        const uint32_t ver = kPsoLibrarySchemaVersion;
+        ooo_blake3_update(&h, &ver, sizeof(ver));
         ooo_blake3_update(&h, name, std::strlen(name));
         if (bc0 && sz0 > 0u) ooo_blake3_update(&h, bc0, sz0);
         if (bc1 && sz1 > 0u) ooo_blake3_update(&h, bc1, sz1);
+        if (state_blob && state_sz > 0u) ooo_blake3_update(&h, state_blob, state_sz);
         uint8_t d[16];
         ooo_blake3_finalize(&h, d, 16);
         static const char kHex[] = "0123456789abcdef";
@@ -9312,11 +9374,39 @@ private:
         return Utf8ToWide(s);
     }
 
+    std::wstring MakeGraphicsPsoCacheKey(const char* name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) const {
+        // Hash pipeline state (RTVFormats, DSVFormat, blend, cull, depth, input layout) so state/format updates
+        // (e.g., RTV[3] RGBA16F -> R11G11B10F or root sig bumps) NEVER collide with stale disk PSO library keys!
+        struct GfxPsoStateKey {
+            uint32_t num_rtv;
+            uint32_t rtv_fmts[8];
+            uint32_t dsv_fmt;
+            uint32_t blend_en;
+            uint32_t cull_mode;
+            uint32_t depth_en;
+            uint32_t depth_write;
+            uint32_t depth_func;
+            uint32_t input_elems;
+            uint32_t sample_cnt;
+        } sk{};
+        sk.num_rtv = static_cast<uint32_t>(desc.NumRenderTargets);
+        for (uint32_t i = 0u; i < 8u; ++i) sk.rtv_fmts[i] = static_cast<uint32_t>(desc.RTVFormats[i]);
+        sk.dsv_fmt = static_cast<uint32_t>(desc.DSVFormat);
+        sk.blend_en = static_cast<uint32_t>(desc.BlendState.RenderTarget[0].BlendEnable ? 1u : 0u);
+        sk.cull_mode = static_cast<uint32_t>(desc.RasterizerState.CullMode);
+        sk.depth_en = static_cast<uint32_t>(desc.DepthStencilState.DepthEnable ? 1u : 0u);
+        sk.depth_write = static_cast<uint32_t>(desc.DepthStencilState.DepthWriteMask);
+        sk.depth_func = static_cast<uint32_t>(desc.DepthStencilState.DepthFunc);
+        sk.input_elems = static_cast<uint32_t>(desc.InputLayout.NumElements);
+        sk.sample_cnt = static_cast<uint32_t>(desc.SampleDesc.Count);
+        return MakePsoCacheKey(name, desc.VS.pShaderBytecode, desc.VS.BytecodeLength,
+                               desc.PS.pShaderBytecode, desc.PS.BytecodeLength, &sk, sizeof(sk));
+    }
+
     HRESULT CreateCachedGraphicsPSO(const char* name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, ComPtr<ID3D12PipelineState>& out) {
         std::wstring key;
         if (pso_library_) {
-            key = MakePsoCacheKey(name, desc.VS.pShaderBytecode, desc.VS.BytecodeLength,
-                                  desc.PS.pShaderBytecode, desc.PS.BytecodeLength);
+            key = MakeGraphicsPsoCacheKey(name, desc);
             std::lock_guard<std::mutex> lk(pso_lib_mtx_);
             if (SUCCEEDED(pso_library_->LoadGraphicsPipeline(key.c_str(), &desc, IID_PPV_ARGS(&out))) && out) {
                 return S_OK;
@@ -10092,7 +10182,8 @@ PSOut aux_skin_ps(VSOut i) {
                 mp[30].DescriptorTable = {1, &mr[12]};
                 mp[30].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
                 D3D12_STATIC_SAMPLER_DESC msamps[3]{};
-                msamps[0] = {D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, -0.5f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
+                // Metal 3 parity (#145): MipLODBias = 0.0f so SampleBias(..., taa_mip_bias) applies -0.5 once (not -1.0!).
+                msamps[0] = {D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 0.0f, 16, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0.0f, D3D12_FLOAT32_MAX, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 msamps[1] = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 1, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 msamps[2] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, 0, D3D12_FLOAT32_MAX, 2, 0, D3D12_SHADER_VISIBILITY_PIXEL};
                 D3D12_ROOT_SIGNATURE_FLAGS mrs_flags = visbuf_sm66_supported_
@@ -10495,7 +10586,7 @@ PSOut aux_skin_ps(VSOut i) {
             job.name = entry;
             job.cs_desc.pRootSignature = rs;
             job.cs_desc.CS = {dxil_keep.back().data(), dxil_keep.back().size()};
-            job.out_pso = &out;
+            job.out_pso = std::addressof(out);
             pso_jobs.push_back(job);
             return true;
         };
@@ -10506,7 +10597,7 @@ PSOut aux_skin_ps(VSOut i) {
             job.required = required;
             job.name = name;
             job.gfx_desc = desc;
-            job.out_pso = &out;
+            job.out_pso = std::addressof(out);
             pso_jobs.push_back(job);
         };
 
@@ -10618,7 +10709,8 @@ PSOut aux_skin_ps(VSOut i) {
             D3D12_STATIC_SAMPLER_DESC samps[3]{};
             samps[0].Filter = D3D12_FILTER_ANISOTROPIC;
             samps[0].AddressU = samps[0].AddressV = samps[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-            samps[0].MipLODBias = -0.5f;
+            // Metal 3 parity (#145): MipLODBias = 0.0f so SampleBias(..., taa_mip_bias) applies -0.5 once (not -1.0!).
+            samps[0].MipLODBias = 0.0f;
             samps[0].MaxAnisotropy = 16;
             samps[0].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
             samps[0].MinLOD = 0.0f;
@@ -11504,9 +11596,9 @@ PSOut aux_skin_ps(VSOut i) {
             D3D12_SHADER_RESOURCE_VIEW_DESC osrv{};
             osrv.Format = DXGI_FORMAT_B8G8R8A8_UNORM; osrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             osrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; osrv.Texture2D.MipLevels = 1;
-            D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += static_cast<SIZE_T>(offscreen_color_srv_index_) * srv_step_;
-            device_->CreateShaderResourceView(offscreen_color_.Get(), &osrv, h);
+            D3D12_CPU_DESCRIPTOR_HANDLE osh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+            osh.ptr += static_cast<SIZE_T>(offscreen_color_srv_index_) * srv_step_;
+            device_->CreateShaderResourceView(offscreen_color_.Get(), &osrv, osh);
         }
 
         // RTV 1: Normal + Roughness (R16G16B16A16_FLOAT)
@@ -11524,9 +11616,9 @@ PSOut aux_skin_ps(VSOut i) {
             nrsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             nrsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             nrsrv.Texture2D.MipLevels = 1;
-            D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += static_cast<SIZE_T>(normal_rough_srv_index_) * srv_step_;
-            device_->CreateShaderResourceView(normal_rough_.Get(), &nrsrv, h);
+            D3D12_CPU_DESCRIPTOR_HANDLE nrh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+            nrh.ptr += static_cast<SIZE_T>(normal_rough_srv_index_) * srv_step_;
+            device_->CreateShaderResourceView(normal_rough_.Get(), &nrsrv, nrh);
         }
 
         // HDR color target (RTV 4 + SRV + UAV for VisBuf Shade & in-place RT direct resolve!)
@@ -11619,9 +11711,9 @@ PSOut aux_skin_ps(VSOut i) {
             amsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             amsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             amsrv.Texture2D.MipLevels = 1;
-            D3D12_CPU_DESCRIPTOR_HANDLE h = srv_heap_->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += static_cast<SIZE_T>(albedo_metal_srv_index_) * srv_step_;
-            device_->CreateShaderResourceView(albedo_metal_rt_.Get(), &amsrv, h);
+            D3D12_CPU_DESCRIPTOR_HANDLE amh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+            amh.ptr += static_cast<SIZE_T>(albedo_metal_srv_index_) * srv_step_;
+            device_->CreateShaderResourceView(albedo_metal_rt_.Get(), &amsrv, amh);
         }
 
         // 5-mip Hi-Z depth pyramid (R32_FLOAT, UAV + SRV per mip)
@@ -11640,9 +11732,9 @@ PSOut aux_skin_ps(VSOut i) {
                     sd.Format = DXGI_FORMAT_R32_FLOAT; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                     sd.Texture2D.MostDetailedMip = m; sd.Texture2D.MipLevels = 1;
-                    D3D12_CPU_DESCRIPTOR_HANDLE sh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
-                    sh.ptr += static_cast<SIZE_T>(hiz_mip_srv_[m]) * srv_step_;
-                    device_->CreateShaderResourceView(hiz_tex_.Get(), &sd, sh);
+                    D3D12_CPU_DESCRIPTOR_HANDLE hz_sh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+                    hz_sh.ptr += static_cast<SIZE_T>(hiz_mip_srv_[m]) * srv_step_;
+                    device_->CreateShaderResourceView(hiz_tex_.Get(), &sd, hz_sh);
 
                     if (hiz_mip_uav_[m] == 0u) hiz_mip_uav_[m] = next_srv_index_++;
                     D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
@@ -11984,12 +12076,23 @@ PSOut aux_skin_ps(VSOut i) {
                 return false;
             }
         }
-
-        // 512x512x24 R32_TYPELESS point-shadow TextureCubeArray (4 lights x 6 faces, t31)
+        // 1x1 R32_UINT fallback texture for Texture2D<uint> g_vsm_page_table when VSM is lazily unallocated (D3D12 Debug Layer format match!)
         {
+            uint32_t zero_u32 = 0u;
+            if (!UploadTexture2D(DXGI_FORMAT_R32_UINT, 1, 1, 4,
+                                 reinterpret_cast<const uint8_t*>(&zero_u32),
+                                 default_r32u_tex_, default_r32u_srv_index_, true)) {
+                return false;
+            }
+        }
+
+        // Issue #156/#146: Start with a tiny 1x1x24 R32_TYPELESS dummy point-shadow TextureCubeArray (<4 KB)
+        // and lazily allocate the full 512x512x24 (25.2 MB) cubemap array in EnsurePointShadowResources() only when pt_shadow_cnt > 0!
+        {
+            point_shadow_allocated_512_ = false;
             D3D12_RESOURCE_DESC psdesc{};
             psdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            psdesc.Width = 512; psdesc.Height = 512; psdesc.DepthOrArraySize = 24;
+            psdesc.Width = 1; psdesc.Height = 1; psdesc.DepthOrArraySize = 24;
             psdesc.MipLevels = 1; psdesc.Format = DXGI_FORMAT_R32_TYPELESS;
             psdesc.SampleDesc.Count = 1;
             psdesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -11999,17 +12102,16 @@ PSOut aux_skin_ps(VSOut i) {
                                                         IID_PPV_ARGS(&point_shadow_cube_tex_)))) {
                 return false;
             }
-            for (UINT fi = 0; fi < 24u; ++fi) {
-                D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
-                dsvd.Format = DXGI_FORMAT_D32_FLOAT;
-                dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-                dsvd.Texture2DArray.FirstArraySlice = fi;
-                dsvd.Texture2DArray.ArraySize = 1;
-                D3D12_CPU_DESCRIPTOR_HANDLE dh = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
-                dh.ptr += static_cast<SIZE_T>(4u + fi) * dsv_step_;
-                device_->CreateDepthStencilView(point_shadow_cube_tex_.Get(), &dsvd, dh);
-            }
-            // Issue #146: Combine ae_state_buf_ init copy + 24-face point shadow clear into ONE GPU submit!
+            // Clear all 24 1x1 dummy slices in ONE ClearDepthStencilView call via a 24-slice array DSV!
+            D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+            dsvd.Format = DXGI_FORMAT_D32_FLOAT;
+            dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+            dsvd.Texture2DArray.FirstArraySlice = 0;
+            dsvd.Texture2DArray.ArraySize = 24;
+            D3D12_CPU_DESCRIPTOR_HANDLE dh0 = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+            dh0.ptr += static_cast<SIZE_T>(4u) * dsv_step_;
+            device_->CreateDepthStencilView(point_shadow_cube_tex_.Get(), &dsvd, dh0);
+
             cmd_alloc_->Reset();
             cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
             if (ae_state_buf_ && ae_init_stg) {
@@ -12019,11 +12121,7 @@ PSOut aux_skin_ps(VSOut i) {
             }
             auto toDw = MakeTransition(point_shadow_cube_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             cmd_list_->ResourceBarrier(1, &toDw);
-            for (UINT fi = 0; fi < 24u; ++fi) {
-                D3D12_CPU_DESCRIPTOR_HANDLE dh = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
-                dh.ptr += static_cast<SIZE_T>(4u + fi) * dsv_step_;
-                cmd_list_->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
-            }
+            cmd_list_->ClearDepthStencilView(dh0, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
             auto toPsr = MakeTransition(point_shadow_cube_tex_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             cmd_list_->ResourceBarrier(1, &toPsr);
             cmd_list_->Close();
@@ -12056,6 +12154,68 @@ PSOut aux_skin_ps(VSOut i) {
         return FlushPendingDefaultUploads();
     }
 
+    // Issue #156: Lazily upgrade 1x1x24 dummy point-shadow cubemap array to 512x512x24 (25.2 MB) only when point shadows are active!
+    bool EnsurePointShadowResources() {
+        if (point_shadow_allocated_512_ && point_shadow_cube_tex_) return true;
+        if (!device_ || !dsv_heap_ || !srv_heap_ || !cmd_alloc_ || !cmd_list_ || !queue_) return false;
+        WaitForGpu();
+        auto def_hp = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        D3D12_RESOURCE_DESC psdesc{};
+        psdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        psdesc.Width = 512; psdesc.Height = 512; psdesc.DepthOrArraySize = 24;
+        psdesc.MipLevels = 1; psdesc.Format = DXGI_FORMAT_R32_TYPELESS;
+        psdesc.SampleDesc.Count = 1;
+        psdesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE pcv{}; pcv.Format = DXGI_FORMAT_D32_FLOAT; pcv.DepthStencil.Depth = 1.0f;
+        ComPtr<ID3D12Resource> new_tex;
+        if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &psdesc,
+                                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &pcv,
+                                                    IID_PPV_ARGS(&new_tex)))) {
+            return false;
+        }
+        point_shadow_cube_tex_ = std::move(new_tex);
+        for (UINT fi = 0; fi < 24u; ++fi) {
+            D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+            dsvd.Format = DXGI_FORMAT_D32_FLOAT;
+            dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+            dsvd.Texture2DArray.FirstArraySlice = fi;
+            dsvd.Texture2DArray.ArraySize = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE dh = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+            dh.ptr += static_cast<SIZE_T>(4u + fi) * dsv_step_;
+            device_->CreateDepthStencilView(point_shadow_cube_tex_.Get(), &dsvd, dh);
+        }
+        if (point_shadow_srv_index_ == 0u) point_shadow_srv_index_ = next_srv_index_++;
+        D3D12_SHADER_RESOURCE_VIEW_DESC psrv{};
+        psrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        psrv.Format = DXGI_FORMAT_R32_FLOAT;
+        psrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+        psrv.TextureCubeArray.MipLevels = 1;
+        psrv.TextureCubeArray.First2DArrayFace = 0;
+        psrv.TextureCubeArray.NumCubes = 4;
+        D3D12_CPU_DESCRIPTOR_HANDLE psh = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+        psh.ptr += static_cast<SIZE_T>(point_shadow_srv_index_) * srv_step_;
+        device_->CreateShaderResourceView(point_shadow_cube_tex_.Get(), &psrv, psh);
+
+        cmd_alloc_->Reset();
+        cmd_list_->Reset(cmd_alloc_.Get(), nullptr);
+        auto toDw = MakeTransition(point_shadow_cube_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        cmd_list_->ResourceBarrier(1, &toDw);
+        for (UINT fi = 0; fi < 24u; ++fi) {
+            D3D12_CPU_DESCRIPTOR_HANDLE dh = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+            dh.ptr += static_cast<SIZE_T>(4u + fi) * dsv_step_;
+            cmd_list_->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        }
+        auto toPsr = MakeTransition(point_shadow_cube_tex_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmd_list_->ResourceBarrier(1, &toPsr);
+        cmd_list_->Close();
+        ID3D12CommandList* lists[] = {cmd_list_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+        for (int s = 0; s < 4; ++s) pt_shadow_valid_[s] = false;
+        point_shadow_allocated_512_ = true;
+        return true;
+    }
+
     void RecreateRtReflAoTargets() {
         if (!device_ || !srv_heap_ || width_ <= 0 || height_ <= 0 || !rt_refl_ao_raw_) return;
         const int rt_div = (rt_res_divisor_ >= 4u) ? 4 : 2;
@@ -12084,9 +12244,11 @@ PSOut aux_skin_ps(VSOut i) {
     //      sun_direct_rt_ (-8.3 MB) + in-place UAV resolve eliminating hdr_resolve_tmp_ (-16.6 MB):    ~66.4-83.0 MB
     //   9. Lazy 3D Froxel volumetric fog (scatter + accum, when froxels off):                           ~7.1 MB
     //  10. Lazy Sparse SDF GI targets (sparse_gi_uav_tex_ + sparse_gi_ping_tex_):                       ~8.3 MB
-    //  11. Lazy RT ReSTIR GI targets (when ReSTIR GI off, 3.1 MB) + RGBA16F probe SH (50% cut) +
+    //  11. Lazy 512x512x24 point-shadow cubemap array (1x1x24 dummy at startup):                       ~25.2 MB
+    //  12. Right-sized GPU scene upload ring (2 MB default vs 16 MB eager, auto-grows on demand):      ~14.0 MB
+    //  13. Lazy RT ReSTIR GI targets (when ReSTIR GI off, 3.1 MB) + RGBA16F probe SH (50% cut) +
     //      static BLAS omits ALLOW_UPDATE (~15-25% BLAS savings) & evicts superseded whole-mesh BLAS.
-    //  Net recovery at 1080p: >= 320 MB (offsetting +6.1 MB for half-res rt_prev_depth_/rt_prev_normal_).
+    //  Net recovery at 1080p: >= 355 MB (offsetting +6.1 MB for half-res rt_prev_depth_/rt_prev_normal_).
 
     RuntimeDxcCompiler dxc_;
     std::string hlsl_source_;
@@ -12223,8 +12385,8 @@ PSOut aux_skin_ps(VSOut i) {
         PrecompileShadersParallel(hlsl_source_, {jobs[0], jobs[1], jobs[2], jobs[3], jobs[4], jobs[5]});
 
         ComPtr<ID3D12PipelineState>* outs[6] = {
-            &rt_soft_sun_pso_, &rt_soft_sun_denoise_pso_, &rt_restir_di_temp_pso_,
-            &rt_restir_di_spatial_pso_, &rt_restir_di_denoise_pso_, &rt_direct_resolve_pso_,
+            std::addressof(rt_soft_sun_pso_), std::addressof(rt_soft_sun_denoise_pso_), std::addressof(rt_restir_di_temp_pso_),
+            std::addressof(rt_restir_di_spatial_pso_), std::addressof(rt_restir_di_denoise_pso_), std::addressof(rt_direct_resolve_pso_),
         };
         std::deque<std::vector<uint8_t>> dxil_keep;
         struct PendingRtDirectPso {
@@ -12745,8 +12907,10 @@ PSOut aux_skin_ps(VSOut i) {
     std::vector<uint64_t> dedup_small_keys_;
     GpuMat4 last_csm_vp_[3] = {};
 
-    ComPtr<ID3D12Resource> white_tex_, flat_normal_tex_, font_tex_, default_depth_tex_, zero_rgba8_tex_, zero_hdr_tex_, default_3d_tex_;
-    uint32_t white_srv_index_ = 0, flat_normal_srv_index_ = 0, shadow_srv_index_ = 0;
+    ComPtr<ID3D12Resource> white_tex_, flat_normal_tex_, font_tex_, default_depth_tex_, default_r32u_tex_, zero_rgba8_tex_, zero_hdr_tex_, default_3d_tex_;
+    uint32_t white_srv_index_ = 0, flat_normal_srv_index_ = 0, shadow_srv_index_ = 0, default_r32u_srv_index_ = 0;
+    bool point_shadow_allocated_512_ = false;
+    uint32_t active_recording_slot_ = UINT_MAX;
     uint32_t zero_rgba8_srv_index_ = 0, zero_hdr_srv_index_ = 0, default_3d_srv_index_ = 0;
     uint32_t offscreen_color_srv_index_ = 0, velocity_srv_index_ = 0, contact_sheet_uav_ = 0;
     uint32_t global_sdf_srv_index_ = 0, vt_page_srv_index_ = 0, vt_atlas_srv_index_ = 0;

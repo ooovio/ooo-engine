@@ -1088,11 +1088,6 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
     const uint64_t tick_id = world ? world->TickCount : 0u;
     const uint64_t expected_frame_id = renderer->CurrentFrameId() + 1u;
 
-    if (!has_first_capture_) {
-        first_capture_start_s_ = FPlatformTime::Seconds();
-        has_first_capture_ = true;
-    }
-
     if (use_async_gpu) {
         const uint64_t handle = next_handle_++;
         if (!device_->ArmAsyncFrameCapture(handle, expected_frame_id, tick_id, config_.max_staging_buffers)) {
@@ -1106,6 +1101,10 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
             device_->DiscardAsyncFrameCapture(handle);
             out_step.error = "RenderWorld failed during capture_sequence";
             return false;
+        }
+        if (!has_first_capture_) {
+            first_capture_start_s_ = t_sub0;
+            has_first_capture_ = true;
         }
 
         const uint64_t actual_frame_id = renderer->CurrentFrameId();
@@ -1166,6 +1165,10 @@ bool FVioCaptureSequenceManager::CaptureFrame(Renderer* renderer,
         if (!ok_render) {
             out_step.error = "RenderWorld failed during capture_sequence";
             return false;
+        }
+        if (!has_first_capture_) {
+            first_capture_start_s_ = t_sub0;
+            has_first_capture_ = true;
         }
         const uint64_t actual_frame_id = renderer->CurrentFrameId();
         const FVioCaptureRtMetadata rt_meta = renderer->LastSubmittedRtMetadata();

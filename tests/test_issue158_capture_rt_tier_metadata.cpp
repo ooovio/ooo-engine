@@ -738,10 +738,11 @@ OOO_TEST(Issue158_AsyncCaptureBackedUpQueue_PreservesSubmissionTimeRtMetadata_Me
         CHECK(fin.IsValid());
         bool ok_flag = false;
         CHECK(fin->TryGetBoolField(TEXT("ok"), ok_flag) && ok_flag);
-        double completed = 0.0, failed = 0.0, transitions = 0.0, peak_eq = 0.0, bp_waits = 0.0;
+        double completed = 0.0, failed = 0.0, transitions = 0.0, peak_stg = 0.0, peak_eq = 0.0, bp_waits = 0.0;
         CHECK(fin->TryGetNumberField(TEXT("completed_frames"), completed) && static_cast<int>(completed) == 16);
         CHECK(fin->TryGetNumberField(TEXT("failed_frames"), failed) && static_cast<int>(failed) == 0);
         CHECK(fin->TryGetNumberField(TEXT("rt_tier_transitions"), transitions) && static_cast<int>(transitions) == 3);
+        fin->TryGetNumberField(TEXT("peak_staging_in_flight"), peak_stg);
         fin->TryGetNumberField(TEXT("peak_encode_queue_depth"), peak_eq);
         fin->TryGetNumberField(TEXT("backpressure_waits"), bp_waits);
         // Confirm the queue actually backed up while tiers were switching!
@@ -749,8 +750,8 @@ OOO_TEST(Issue158_AsyncCaptureBackedUpQueue_PreservesSubmissionTimeRtMetadata_Me
 
         const TArray<TSharedPtr<FJsonValue>>* frames_arr = nullptr;
         CHECK(fin->TryGetArrayField(TEXT("frames"), frames_arr) && frames_arr && frames_arr->Num() == 16);
-        std::printf("  [Issue158 BackedUpQueue PartA] peak_encode_q=%.0f bp_waits=%.0f transitions=%.0f\n",
-                    peak_eq, bp_waits, transitions);
+        std::printf("  [Issue158 BackedUpQueue PartA] peak_stg=%.0f peak_encode_q=%.0f bp_waits=%.0f transitions=%.0f\n",
+                    peak_stg, peak_eq, bp_waits, transitions);
         for (int i = 0; i < 16; ++i) {
             auto fo = (*frames_arr)[i]->AsObject();
             double seq_idx = -1.0;
@@ -851,8 +852,9 @@ OOO_TEST(Issue158_AsyncCaptureBackedUpQueue_PreservesSubmissionTimeRtMetadata_Me
             CHECK_EQ(fm.internal_width, sm.internal_width);
             CHECK_EQ(fm.internal_height, sm.internal_height);
         }
-        double auto_trans = 0.0, auto_peak_eq = 0.0, auto_bp = 0.0;
+        double auto_trans = 0.0, auto_peak_stg = 0.0, auto_peak_eq = 0.0, auto_bp = 0.0;
         CHECK(fin->TryGetNumberField(TEXT("rt_tier_transitions"), auto_trans));
+        fin->TryGetNumberField(TEXT("peak_staging_in_flight"), auto_peak_stg);
         fin->TryGetNumberField(TEXT("peak_encode_queue_depth"), auto_peak_eq);
         fin->TryGetNumberField(TEXT("backpressure_waits"), auto_bp);
         CHECK(auto_peak_eq >= 2.0 || auto_bp >= 1.0);
@@ -865,12 +867,12 @@ OOO_TEST(Issue158_AsyncCaptureBackedUpQueue_PreservesSubmissionTimeRtMetadata_Me
                 break;
             }
         }
-        std::printf("  [Issue158 BackedUpQueue PartB Auto] init=%s demoted=%s promo_seq=%d(%s) peak_q=%.0f bp=%.0f transitions=%.0f\n",
+        std::printf("  [Issue158 BackedUpQueue PartB Auto] init=%s demoted=%s promo_seq=%d(%s) peak_stg=%.0f peak_q=%.0f bp=%.0f transitions=%.0f\n",
                     initial_auto_tier.c_str(),
                     demoted_auto_tier.empty() ? "(none)" : demoted_auto_tier.c_str(),
                     promo_seq,
                     promo_reason.empty() ? "none" : promo_reason.c_str(),
-                    auto_peak_eq, auto_bp, auto_trans);
+                    auto_peak_stg, auto_peak_eq, auto_bp, auto_trans);
         // If GPU load caused real demotion, we MUST have observed real mid-sequence promotion!
         if (!demoted_auto_tier.empty()) {
             CHECK(saw_auto_promo_reason);
@@ -1055,7 +1057,7 @@ OOO_TEST(Issue158_ReproduciblePinWarmupFallbackAndRestoreOnAllExitPaths_Metal) {
         CHECK(InitMetalMcp158(srv, req_id, 640, 360));
         SetupIssue158SphereScene(srv, req_id);
 
-        // Verify tools/list still reports exactly 122 tools and exposes pin_rt_tier / warmup_frames
+        // Verify tools/list still reports exactly 122 tools and exposes valid typed schemas for pin_rt_tier / warmup_frames
         {
             auto tl = ParseObj158(srv.HandleJsonRpcMessage(R"({"jsonrpc":"2.0","id":999,"method":"tools/list"})"));
             CHECK(tl.IsValid());
@@ -1064,6 +1066,30 @@ OOO_TEST(Issue158_ReproduciblePinWarmupFallbackAndRestoreOnAllExitPaths_Metal) {
             const TArray<TSharedPtr<FJsonValue>>* tools = nullptr;
             CHECK((*res_ptr)->TryGetArrayField(TEXT("tools"), tools) && tools);
             CHECK_EQ(tools->Num(), 122);
+            int checked_capture_schemas = 0;
+            for (int32 ti = 0; ti < tools->Num(); ++ti) {
+                auto to = (*tools)[ti]->AsObject();
+                FString tname;
+                if (!to.IsValid() || !to->TryGetStringField(TEXT("name"), tname)) continue;
+                if (tname.Std() != "render_frame_and_capture" && tname.Std() != "capture_sequence") continue;
+                const TSharedPtr<FJsonObject>* schema_ptr = nullptr;
+                const TSharedPtr<FJsonObject>* props_ptr = nullptr;
+                CHECK(to->TryGetObjectField(TEXT("inputSchema"), schema_ptr) && schema_ptr && schema_ptr->IsValid());
+                CHECK((*schema_ptr)->TryGetObjectField(TEXT("properties"), props_ptr) && props_ptr && props_ptr->IsValid());
+                for (const char* pfield : {"pin_rt_tier", "rt_quality"}) {
+                    const TSharedPtr<FJsonObject>* pf_ptr = nullptr;
+                    CHECK((*props_ptr)->TryGetObjectField(FString(pfield), pf_ptr) && pf_ptr && pf_ptr->IsValid());
+                    const TArray<TSharedPtr<FJsonValue>>* type_arr = nullptr;
+                    CHECK((*pf_ptr)->TryGetArrayField(TEXT("type"), type_arr) && type_arr && type_arr->Num() == 2);
+                }
+                const TSharedPtr<FJsonObject>* wf_ptr = nullptr;
+                CHECK((*props_ptr)->TryGetObjectField(TEXT("warmup_frames"), wf_ptr) && wf_ptr && wf_ptr->IsValid());
+                double wf_min = -1.0, wf_max = -1.0;
+                CHECK((*wf_ptr)->TryGetNumberField(TEXT("minimum"), wf_min) && wf_min == 0.0);
+                CHECK((*wf_ptr)->TryGetNumberField(TEXT("maximum"), wf_max) && wf_max == 120.0);
+                ++checked_capture_schemas;
+            }
+            CHECK_EQ(checked_capture_schemas, 2);
         }
 
         // (a) Restore on finish (with warmup_frames=4 applied AFTER pinning!)
@@ -1171,6 +1197,10 @@ OOO_TEST(Issue158_ReproduciblePinWarmupFallbackAndRestoreOnAllExitPaths_Metal) {
                 R"({"action":"start","pin_rt_tier":"low","warmup_frames":-1})",
                 R"({"action":"start","pin_rt_tier":"low","warmup_frames":121})",
                 R"({"action":"start","pin_rt_tier":"low","warmup_frames":"4"})",
+                R"({"action":"start","pin_rt_tier":"low","width":-1})",
+                R"({"action":"start","pin_rt_tier":"low","width":1e20})",
+                R"({"action":"start","pin_rt_tier":"low","width":320.5})",
+                R"({"action":"start","pin_rt_tier":"low","width":"640"})",
             };
             for (const char* a : bad_args) {
                 bool is_err = false;
@@ -1185,6 +1215,12 @@ OOO_TEST(Issue158_ReproduciblePinWarmupFallbackAndRestoreOnAllExitPaths_Metal) {
             CHECK(is_err);
             checkSentinel(0, 2);
             CallMcp158(srv, req_id, "render_frame_and_capture", R"({"pin_rt_tier":"low","warmup_frames":200})", &is_err);
+            CHECK(is_err);
+            checkSentinel(0, 2);
+            CallMcp158(srv, req_id, "render_frame_and_capture", R"({"pin_rt_tier":"low","width":1e20})", &is_err);
+            CHECK(is_err);
+            checkSentinel(0, 2);
+            CallMcp158(srv, req_id, "render_frame_and_capture", R"({"pin_rt_tier":"low","height":180.5})", &is_err);
             CHECK(is_err);
             checkSentinel(0, 2);
         }
@@ -1227,6 +1263,181 @@ OOO_TEST(Issue158_ReproduciblePinWarmupFallbackAndRestoreOnAllExitPaths_Metal) {
             CHECK(srv.GetRenderer()->RenderWorld(srv.World(), nullptr, nullptr, fm));
             CHECK_EQ(srv.GetRenderer()->LastSubmittedRtMetadata().effective_tier, std::string("low"));
             CHECK_EQ(srv.GetRenderer()->LastSubmittedRtMetadata().resolution_divisor, 4u);
+        }
+
+        // --------------------------------------------------------------------
+        // 3C2. Adversarial hardening: r.ScreenPercentage preview parity before RenderWorld,
+        //      partial-dimension warmup/capture resize, nested pin stack, and failed frame-0
+        //      CaptureFrame wall-clock/restore invariants!
+        // --------------------------------------------------------------------
+        {
+            // (1) r.ScreenPercentage = 75 changed BEFORE any RenderWorld sync:
+            //     start(warmup_frames=0) preview MUST match frame 0's 240x135 (not stale 320x180)!
+            CallMcp158(srv, req_id, "console_set_cvar", R"({"name":"r.MetalFX","int_val":1})");
+            CallMcp158(srv, req_id, "console_set_cvar", R"({"name":"r.ScreenPercentage","int_val":75})");
+            {
+                const std::string sp = (fs::path(base_dir) / "sp75_preview.oooraw").string();
+                bool is_err = false;
+                auto st = CallMcp158(srv, req_id, "capture_sequence",
+                                     "{\"action\":\"start\",\"format\":\"raw_framed\",\"stream_path\":\"" +
+                                     JsonEsc158(sp) + "\",\"width\":640,\"height\":360,\"pin_rt_tier\":\"medium\",\"warmup_frames\":0}",
+                                     &is_err);
+                CHECK(!is_err);
+                const ParsedRtMeta158 srm = ExtractRtMeta158(st);
+                CHECK(srm.ok);
+                CHECK_EQ(srm.effective_tier, std::string("medium"));
+                CHECK_EQ(srm.internal_width, 240u);
+                CHECK_EQ(srm.internal_height, 135u);
+
+                auto cap0 = CallMcp158(srv, req_id, "capture_sequence", R"({"action":"capture"})", &is_err);
+                CHECK(!is_err);
+                const ParsedRtMeta158 crm = ExtractRtMeta158(cap0);
+                CHECK(crm.ok);
+                CHECK_EQ(crm.internal_width, 240u);
+                CHECK_EQ(crm.internal_height, 135u);
+
+                // Invalid capture dimension must NOT advance world ticks!
+                const uint64_t ticks_before = srv.World()->TickCount;
+                bool bad_cap_err = false;
+                CallMcp158(srv, req_id, "capture_sequence",
+                           R"({"action":"capture","advance_ticks":5,"width":-1})", &bad_cap_err);
+                CHECK(bad_cap_err);
+                CHECK_EQ(srv.World()->TickCount, ticks_before);
+
+                auto fin = CallMcp158(srv, req_id, "capture_sequence", R"({"action":"finish"})", &is_err);
+                CHECK(!is_err);
+            }
+            // Now reset r.ScreenPercentage back to 100 BEFORE rendering -> preview MUST immediately return 320x180!
+            CallMcp158(srv, req_id, "console_set_cvar", R"({"name":"r.ScreenPercentage","int_val":100})");
+            {
+                const std::string sp = (fs::path(base_dir) / "sp100_preview.oooraw").string();
+                bool is_err = false;
+                auto st = CallMcp158(srv, req_id, "capture_sequence",
+                                     "{\"action\":\"start\",\"format\":\"raw_framed\",\"stream_path\":\"" +
+                                     JsonEsc158(sp) + "\",\"width\":640,\"height\":360,\"pin_rt_tier\":\"medium\",\"warmup_frames\":0}",
+                                     &is_err);
+                CHECK(!is_err);
+                const ParsedRtMeta158 srm = ExtractRtMeta158(st);
+                CHECK(srm.ok);
+                CHECK_EQ(srm.internal_width, 320u);
+                CHECK_EQ(srm.internal_height, 180u);
+                CallMcp158(srv, req_id, "capture_sequence", R"({"action":"finish"})", &is_err);
+            }
+            // Also verify r.ScreenPercentage=75 with warmup_frames=2 matches frame 0 (120x67 at Low)
+            CallMcp158(srv, req_id, "console_set_cvar", R"({"name":"r.ScreenPercentage","int_val":75})");
+            {
+                const std::string sp = (fs::path(base_dir) / "sp75_warmup.oooraw").string();
+                bool is_err = false;
+                auto st = CallMcp158(srv, req_id, "capture_sequence",
+                                     "{\"action\":\"start\",\"format\":\"raw_framed\",\"stream_path\":\"" +
+                                     JsonEsc158(sp) + "\",\"width\":640,\"height\":360,\"pin_rt_tier\":\"low\",\"warmup_frames\":2}",
+                                     &is_err);
+                CHECK(!is_err);
+                const ParsedRtMeta158 srm = ExtractRtMeta158(st);
+                CHECK(srm.ok && srm.internal_width == 120u && srm.internal_height == 67u);
+                auto cap0 = CallMcp158(srv, req_id, "capture_sequence", R"({"action":"capture"})", &is_err);
+                CHECK(!is_err);
+                const ParsedRtMeta158 crm = ExtractRtMeta158(cap0);
+                CHECK(crm.ok && crm.internal_width == 120u && crm.internal_height == 67u);
+                CallMcp158(srv, req_id, "capture_sequence", R"({"action":"finish"})", &is_err);
+            }
+            CallMcp158(srv, req_id, "console_set_cvar", R"({"name":"r.ScreenPercentage","int_val":100})");
+
+            // (2) Partial-dimension resize: width-only with warmup_frames=2 on capture_sequence,
+            //     and height=0 with width=480 on render_frame_and_capture!
+            {
+                srv.GetRenderer()->Resize(640, 360);
+                const std::string sp = (fs::path(base_dir) / "partial_dim.oooraw").string();
+                bool is_err = false;
+                auto st = CallMcp158(srv, req_id, "capture_sequence",
+                                     "{\"action\":\"start\",\"format\":\"raw_framed\",\"stream_path\":\"" +
+                                     JsonEsc158(sp) + "\",\"width\":480,\"pin_rt_tier\":\"low\",\"warmup_frames\":2}",
+                                     &is_err);
+                CHECK(!is_err);
+                const ParsedRtMeta158 srm = ExtractRtMeta158(st);
+                CHECK(srm.ok && srm.internal_width == 120u && srm.internal_height == 90u);
+                auto cap0 = CallMcp158(srv, req_id, "capture_sequence", R"({"action":"capture"})", &is_err);
+                CHECK(!is_err);
+                double cw = 0.0, ch = 0.0;
+                CHECK(cap0->TryGetNumberField(TEXT("width"), cw) && static_cast<int>(cw) == 480);
+                CHECK(cap0->TryGetNumberField(TEXT("height"), ch) && static_cast<int>(ch) == 360);
+                const ParsedRtMeta158 crm = ExtractRtMeta158(cap0);
+                CHECK(crm.ok && crm.internal_width == 120u && crm.internal_height == 90u);
+                CallMcp158(srv, req_id, "capture_sequence", R"({"action":"finish"})", &is_err);
+
+                const std::string p_partial = (fs::path(base_dir) / "rfc_partial.png").string();
+                auto rfc = CallMcp158(srv, req_id, "render_frame_and_capture",
+                                      "{\"output_path\":\"" + JsonEsc158(p_partial) +
+                                      "\",\"width\":320,\"height\":0,\"pin_rt_tier\":\"medium\"}",
+                                      &is_err);
+                CHECK(!is_err);
+                CHECK(rfc->TryGetNumberField(TEXT("width"), cw) && static_cast<int>(cw) == 320);
+                CHECK(rfc->TryGetNumberField(TEXT("height"), ch) && static_cast<int>(ch) == 360);
+                const ParsedRtMeta158 rrm = ExtractRtMeta158(rfc);
+                CHECK(rrm.ok && rrm.internal_width == 160u && rrm.internal_height == 180u);
+            }
+
+            // (3) Nested pin stack: render_frame_and_capture(pin_rt_tier="high") inside active
+            //     capture_sequence(pin_rt_tier="low") restores (1,1) during sequence and (0,2) after finish!
+            setSentinel(0, 2);
+            {
+                const std::string sp = (fs::path(base_dir) / "nested_pin.oooraw").string();
+                const std::string nested_png = (fs::path(base_dir) / "nested_high.png").string();
+                bool is_err = false;
+                auto st = CallMcp158(srv, req_id, "capture_sequence",
+                                     "{\"action\":\"start\",\"format\":\"raw_framed\",\"stream_path\":\"" +
+                                     JsonEsc158(sp) + "\",\"width\":320,\"height\":180,\"pin_rt_tier\":\"low\"}",
+                                     &is_err);
+                CHECK(!is_err);
+                checkSentinel(1, 1);
+
+                auto rfc = CallMcp158(srv, req_id, "render_frame_and_capture",
+                                      "{\"output_path\":\"" + JsonEsc158(nested_png) +
+                                      "\",\"width\":320,\"height\":180,\"pin_rt_tier\":\"high\"}",
+                                      &is_err);
+                CHECK(!is_err);
+                const ParsedRtMeta158 hrm = ExtractRtMeta158(rfc);
+                CHECK(hrm.ok && hrm.effective_tier == "high");
+                // Must restore sequence's active pin (1, 1), NOT clobber it!
+                checkSentinel(1, 1);
+
+                auto cap0 = CallMcp158(srv, req_id, "capture_sequence", R"({"action":"capture"})", &is_err);
+                CHECK(!is_err);
+                const ParsedRtMeta158 lrm = ExtractRtMeta158(cap0);
+                CHECK(lrm.ok && lrm.effective_tier == "low" && lrm.resolution_divisor == 4u);
+
+                auto fin = CallMcp158(srv, req_id, "capture_sequence", R"({"action":"finish"})", &is_err);
+                CHECK(!is_err);
+                checkSentinel(0, 2);
+            }
+
+            // (4) Direct FVioCaptureSequenceManager::CaptureFrame failure on frame 0 (null world):
+            //     must NOT latch wall_elapsed_ms and Cancel() must still restore pinned CVars!
+            setSentinel(0, 2);
+            {
+                FVioCaptureSequenceManager mgr;
+                FVioCaptureSequenceConfig mcfg{};
+                mcfg.format = EVioCaptureFormat::RawFramed;
+                mcfg.stream_path = (fs::path(base_dir) / "null_world_fail.oooraw").string();
+                mcfg.pin_rt_tier = EVioCaptureRtPinMode::Low;
+                std::string serr;
+                CHECK(mgr.Start(srv.GetRenderer()->Device(), mcfg, &serr));
+                checkSentinel(1, 1);
+
+                FrameMetrics fm{};
+                FVioCaptureFrameRequest freq{};
+                FVioCaptureStepResult step{};
+                CHECK(!mgr.CaptureFrame(srv.GetRenderer(), nullptr /*world*/, nullptr, nullptr, fm, freq, step));
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+                FVioCaptureSequenceSummary sum{};
+                CHECK(mgr.Cancel(sum));
+                CHECK_EQ(sum.submitted_frames, 0u);
+                CHECK(sum.wall_elapsed_ms == 0.0);
+                CHECK(sum.rt_policy_restored);
+                CHECK_EQ(sum.pinned_rt_tier, std::string("low"));
+                checkSentinel(0, 2);
+            }
         }
 
         srv.Shutdown();

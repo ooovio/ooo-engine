@@ -8450,7 +8450,14 @@ FVioCaptureRtMetadata Renderer::PreviewCaptureRtMetadata(int width_override, int
     const int rt_quality_override = getInt(TEXT("r.RayTracing.Quality"), -1);
     const double rt_target_ms = std::max(1.0, static_cast<double>(getFloat(TEXT("r.RayTracing.TargetFrameMs"), 16.6f)));
     const GpuRayTracingCapabilities rt_cap = device_->GetRayTracingCapabilities();
-    const float cur_rscale = std::clamp(device_->GetRenderScale(), 0.25f, 1.0f);
+    // Mirror RenderWorld's CVar-driven render scale sync so preview matches frame 1 even before
+    // RenderWorld has pushed updated r.ScreenPercentage / r.MetalFX values to device_->SetRenderScale().
+    const int sp = std::clamp(getInt(TEXT("r.ScreenPercentage"), 100), 50, 100);
+    const bool mfx_on = (getInt(TEXT("r.MetalFX"), 1) != 0);
+    const float desired_scale = (mfx_on && sp < 100) ? (static_cast<float>(sp) / 100.0f) : 1.0f;
+    const float cur_rscale = (device_->BackendType() == RHIBackendType::CUDA)
+        ? std::clamp(device_->GetRenderScale(), 0.25f, 1.0f)
+        : std::clamp(desired_scale, 0.5f, 1.0f);
     const int eff_w = (width_override > 0) ? width_override : width_;
     const int eff_h = (height_override > 0) ? height_override : height_;
 

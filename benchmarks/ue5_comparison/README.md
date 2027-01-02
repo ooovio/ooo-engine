@@ -128,23 +128,23 @@ Host: `Apple M5 Max` (`18C / 18T`), `128.0 GB` unified RAM, `Apple M5 Max` GPU (
 
 | Metric | Unreal Engine 5.9.0 (Metal 3) | ooo-engine (Metal 3) | Metal 3 vs UE5 |
 |---|---:|---:|---:|
-| **Uncapped Avg FPS** | `39.6` | **`175.4`** *(peak `247.2`)* | **4.43x faster** |
-| **1% Low FPS** | `10.5` | **`124.9`** | **11.90x smoother** |
-| **Frame Time (Avg / P95)** | `25.25 / 45.05 ms` | **`5.70 / 7.33 ms`** | **4.43x lower avg** |
-| **Per-Second Wins vs UE5** | — | **`36/36`** *(+78.5 to +201.3 FPS)* | — |
-| **Peak RAM RSS** | `3,513.9 MB` | **`416.8 MB`** | **8.43x less RAM** |
-| **Peak GPU VRAM** | `11,608.0 MB` *(system unified)* | **`5,867.0 MB`** *(engine alloc peak `731.0 MB`, avg `728.2 MB`)* | **1.98x less unified** |
+| **Uncapped Avg FPS** | `39.6` | **`193.8`** *(peak `266.5`)* | **4.89x faster** |
+| **1% Low FPS** | `10.5` | **`141.7`** | **13.50x smoother** |
+| **Frame Time (Avg / P95)** | `25.25 / 45.05 ms` | **`5.16 / 6.30 ms`** | **4.89x lower avg** |
+| **Per-Second Wins vs UE5** | — | **`36/36`** *(+121.9 to +173.9 FPS)* | — |
+| **Peak RAM RSS** | `3,513.9 MB` | **`414.4 MB`** | **8.48x less RAM** |
+| **Peak GPU VRAM** | `11,608.0 MB` *(system unified)* | **`4,979.9 MB`** *(engine alloc peak `731.0 MB`, avg `728.3 MB`)* | **2.33x less unified** |
 | **Fresh Cook / Package Time** | `36.74 s` (`711.45 MB`) | **`2.10 s` (`107.04 MB`)** | **17.5x faster** |
-| **Launch to Frame 1** | `28.14 s` | **`0.96 s`** | **29.3x faster** |
+| **Launch to Frame 1** | `28.14 s` | **`1.57 s`** | **17.9x faster** |
 | **Engine Disk Footprint** | `44.55 GB` | **`53.89 MB`** | **846.5x smaller** |
-| **2160-Frame 1080p60 Capture** | `136.9 s` | **`41.7 s`** | **3.28x faster** |
+| **2160-Frame 1080p60 Capture** | `136.9 s` | **`26.8 s`** | **5.11x faster** |
 
-*Note: UE5 CSV profiler did not emit per-frame draw/triangle columns (`n/a`); `ooo-engine` averaged `516` visible draw calls and `1,211,035` visible triangles/frame on Metal 3 (`0.03 ms` CPU tick). On macOS unified memory, `Peak GPU VRAM` reports system-wide `IOAccelerator` in-use unified memory (`5,867.0 MB` peak / `5,282.3 MB` avg including host desktop processes); `ooo-engine`'s own tracked GPU allocation (`AllocatedGpuBytes()`) peaked at `731.0 MB` (`728.2 MB` avg).*
+*Note: UE5 CSV profiler did not emit per-frame draw/triangle columns (`n/a`); `ooo-engine` averaged `517` visible draw calls and `1,213,474` visible triangles/frame on Metal 3 (`0.03 ms` CPU tick, `99.9%` GPU utilization, `54.8%` CPU). On macOS unified memory, `Peak GPU VRAM` reports system-wide `IOAccelerator` in-use unified memory (`4,979.9 MB` peak / `4,526.5 MB` avg including host desktop processes); `ooo-engine`'s own tracked GPU allocation (`AllocatedGpuBytes()`) peaked at `731.0 MB` (`728.3 MB` avg).*
 
 ### Strict 11-Gate Localized Visual Parity — macOS Metal 3 (Matched 4s / 14s / 24s / 34s Frames)
 
-- **Metal 3 Status**: **PASS** (`numpy+pil`; `avg_dL=4.03 <= 6.0`, `avg_dRB=0.035 <= 0.055`, `avg_ssim=0.794 >= 0.69`, `min_ssim=0.728 >= 0.65`, `avg_edge=0.853 >= 0.74`, `max_mad=20.1 <= 23.0`, `max_>35=16.39% <= 22.0%`, `maxT=73.9 <= 84.0`, `maxP95T=59.0 <= 73.0`, `maxChroma=0.409% <= 1.50%`, `maxPurp=0.006% <= 0.02%`)
-  - Per-timestamp Metal 3 breakdown: `t=4s` (`dL=2.8, mad=15.1, >35=9.4%, dRB=0.056, ssim=0.827, edge=0.862, maxT=67.5, p95T=40.9`), `t=14s` (`dL=4.4, mad=20.1, >35=16.4%, dRB=0.011, ssim=0.728, edge=0.822, maxT=73.9, p95T=59.0`), `t=24s` (`dL=7.2, mad=19.2, >35=14.3%, dRB=0.022, ssim=0.792, edge=0.865, maxT=63.7, p95T=55.0`), `t=34s` (`dL=1.7, mad=16.0, >35=10.4%, dRB=0.049, ssim=0.830, edge=0.862, maxT=71.7, p95T=43.3`).
+- **Metal 3 Status**: **PASS** (`numpy+pil`; `avg_dL=3.88 <= 6.0`, `avg_dRB=0.035 <= 0.055`, `avg_ssim=0.796 >= 0.69`, `min_ssim=0.736 >= 0.65`, `avg_edge=0.854 >= 0.74`, `max_mad=19.8 <= 23.0`, `max_>35=16.05% <= 22.0%`, `maxT=74.5 <= 84.0`, `maxP95T=58.0 <= 73.0`, `maxChroma=0.426% <= 1.50%`, `maxPurp=0.006% <= 0.02%`)
+  - Per-timestamp Metal 3 breakdown: `t=4s` (`dL=2.7, mad=15.2, >35=9.3%, dRB=0.055, ssim=0.826, edge=0.863, maxT=67.9, p95T=40.6`), `t=14s` (`dL=3.9, mad=19.8, >35=16.1%, dRB=0.012, ssim=0.736, edge=0.826, maxT=74.5, p95T=58.0`), `t=24s` (`dL=7.2, mad=19.2, >35=14.1%, dRB=0.022, ssim=0.794, edge=0.866, maxT=65.7, p95T=55.5`), `t=34s` (`dL=1.7, mad=16.1, >35=10.4%, dRB=0.049, ssim=0.828, edge=0.862, maxT=71.0, p95T=43.0`).
 - **Key Cross-Platform Quality, Simulation & Performance Improvements (Metal 3, DX12, Vulkan 1.3, Physics, Fluids, Ocean, Cloth, Groom & Secondary Motion)**:
   - **Bindless Per-Texel RT Hit Shading, RT Soft Area Shadows, ReSTIR DI & Specular/Sky/Refraction Upgrades**: Replaced flat per-instance `mean_albedo` RT shading with bindless per-texel hit shading (`GpuRtInstanceGeom`), added Hardware RT soft area sun shadows + ReSTIR DI unlimited local light RT shadows, Geometric Specular AA (`r.SpecularAA`), Native-Res MetalFX Temporal AA (`r.MetalFX.NativeAA`) / TSR-class `VioTAA`, RT Water/Glass Beer-Lambert Snell IOR `1.333` refraction, Hillaire 2020 GPU-precomputed Sky Atmosphere LUTs (`256×64` Transmittance, `32×32` Multi-Scattering, `32×32×32` Aerial Perspective 3D LUT), and Vulkan 1.3 16× Anisotropy, RGBA8 mipmaps, linear-HDR Karis RGBA16F TAA, and hardware `VkQueryPool` pass timestamps (`#150`).
   - **Studio-Scale `r.VioVisBuf`, Demand-Driven GPU Mip-Feedback Texture Streaming & Async Compute Overlap**: Lifted VisBuf bindless texture tables to `1024` slots across Metal 3 / DX12 / Vulkan 1.3 with per-tile material-class binning, watertight `r.VioVisBuf.ClusterErrorPx` Cluster LOD streaming, LRU pool compaction, and `0.008` MAD (`SSIM=1.000`) parity on Metal 3; added GPU-side top-mip trimming (`TrimTextureTopMips`) and anti-oscillation demand-driven mip residency streaming (`FVioTextureStreamingPool` strictly enforcing `r.Streaming.PoolSizeMB` with smooth DDC/disk promotion); and wired dedicated async compute overlap (`r.AsyncCompute`) alongside expanded GPU-driven indirect draw culling (`r.GpuDriven.IndirectDraw`).

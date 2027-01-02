@@ -114,7 +114,11 @@ private:
                                 std::string& out_info,
                                 std::string& out_error,
                                 const std::string& map_override = "",
-                                const std::string& module_dir_override = "");
+                                const std::string& module_dir_override = "",
+                                const std::vector<std::string>& selected_modules = {},
+                                const std::string& preflight_json = "");
+    std::string FormatSessionCompletenessFieldsJson() const;
+    std::string InjectSessionCompletenessIntoObjectJson(const std::string& obj_json) const;
     UStaticMesh* CreatePrimitiveMesh(const std::string& shape, double size_cm);
 
     std::string DispatchToolCall(const std::string& tool_name, const std::string& args_json,
@@ -175,6 +179,17 @@ private:
     FVioSparseSdfBrickGrid sparse_sdf_grid_;
     FVioRadianceCache radiance_cache_{50.0f};
     FVioSpatialInterestGrid spatial_interest_grid_{1000.0};
+    struct FProjectSessionState {
+        bool has_loaded_project = false;
+        std::string uproject_path;
+        std::string project_name;
+        bool project_complete = true;
+        bool partial_load = false;
+        std::vector<std::string> loaded_modules;
+        std::vector<std::string> excluded_modules;
+        std::vector<std::string> missing_capabilities;
+    } project_session_state_;
+
     FVioLagCompensatedHitscan lag_comp_hitscan_{0.5};
 };
 

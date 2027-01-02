@@ -1444,6 +1444,11 @@ public:
     virtual bool ReadbackHdrColorRGBA16F(std::vector<float>& out_rgba, int& out_w, int& out_h) {
         out_rgba.clear(); out_w = 0; out_h = 0; return false;
     }
+    // Issue #87: Readback hardware scene depth buffer (R32F NDC depth in [0, 1]) via on-demand blit.
+    virtual bool SupportsSceneDepthReadback() const { return false; }
+    virtual bool ReadbackSceneDepthR32F(std::vector<float>& out_depth, int& out_w, int& out_h) {
+        out_depth.clear(); out_w = 0; out_h = 0; return false;
+    }
 
     // Wave 7 Track 2: GPU-Resident Sparse 3D Brick SDF & World-Space Radiance Cache
     virtual bool UploadSparseSdfAndRadianceCache(const FVioSparseSdfBrickGrid& sdf,

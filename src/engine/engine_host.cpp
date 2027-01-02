@@ -49,6 +49,7 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -56,39 +57,57 @@ namespace ooo {
 namespace {
 
 #ifdef _WIN32
-static HMODULE CopyDllAndPdbToShadowAndLoad(const fs::path& src_lib, fs::path& out_copy_path, std::string& out_err) {
+static HMODULE CopyDllAndPdbToShadowAndLoad(const fs::path& src_lib, fs::path& out_copy_path, std::string& out_err,
+                                            const fs::path& session_shadow_dir = {}) {
     std::error_code ec;
-    const std::string hr_tag = Uuid7::New().ToString();
-    fs::path tmp_dir = src_lib.parent_path() / ".ooo_shadow";
-    fs::create_directories(tmp_dir, ec);
-    if (ec) {
+    fs::path copy_path;
+    if (!session_shadow_dir.empty()) {
+        fs::create_directories(session_shadow_dir, ec);
         ec.clear();
-        tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
-        ec.clear();
+        copy_path = session_shadow_dir / src_lib.filename();
+    } else {
+        const std::string hr_tag = Uuid7::New().ToString();
+        fs::path tmp_dir = src_lib.parent_path() / ".ooo_shadow";
         fs::create_directories(tmp_dir, ec);
+        if (ec) {
+            ec.clear();
+            tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
+            ec.clear();
+            fs::create_directories(tmp_dir, ec);
+        }
+        ec.clear();
+        copy_path = tmp_dir / (src_lib.stem().string() + "_hot_" + hr_tag + src_lib.extension().string());
     }
-    ec.clear();
-    fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hot_" + hr_tag + src_lib.extension().string());
-    fs::copy_file(src_lib, copy_path, fs::copy_options::none, ec);
-    if (ec) {
-        out_err = "Failed to stage shadow DLL copy: " + ec.message();
-        return nullptr;
-    }
-    // Copy sibling PDB if present so original PDB is never locked by Windows loader/debugger
-    fs::path src_pdb = src_lib;
-    src_pdb.replace_extension(".pdb");
-    if (fs::is_regular_file(src_pdb, ec)) {
-        fs::path dst_pdb = copy_path;
-        dst_pdb.replace_extension(".pdb");
-        std::error_code pdb_ec;
-        fs::copy_file(src_pdb, dst_pdb, fs::copy_options::none, pdb_ec);
+    if (!fs::is_regular_file(copy_path, ec)) {
+        ec.clear();
+        fs::copy_file(src_lib, copy_path, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            out_err = "Failed to stage shadow DLL copy: " + ec.message();
+            return nullptr;
+        }
+        // Copy sibling PDB if present so original PDB is never locked by Windows loader/debugger
+        fs::path src_pdb = src_lib;
+        src_pdb.replace_extension(".pdb");
+        if (fs::is_regular_file(src_pdb, ec)) {
+            fs::path dst_pdb = copy_path;
+            dst_pdb.replace_extension(".pdb");
+            std::error_code pdb_ec;
+            fs::copy_file(src_pdb, dst_pdb, fs::copy_options::overwrite_existing, pdb_ec);
+        }
     }
     out_copy_path = copy_path;
     const std::string copy_utf8 = copy_path.string();
     const int wlen = MultiByteToWideChar(CP_UTF8, 0, copy_utf8.c_str(), -1, nullptr, 0);
     std::wstring copy_w(wlen > 0 ? static_cast<size_t>(wlen - 1) : 0, L'\0');
     if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, copy_utf8.c_str(), -1, copy_w.data(), wlen);
-    HMODULE h = LoadLibraryW(copy_w.c_str());
+    HMODULE h = nullptr;
+    if (!session_shadow_dir.empty()) {
+        h = LoadLibraryExW(copy_w.c_str(), nullptr,
+                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+    if (!h) {
+        h = LoadLibraryW(copy_w.c_str());
+    }
     if (!h) {
         out_err = "LoadLibraryW failed on " + copy_utf8 + " (Win32 error " + std::to_string(GetLastError()) + ")";
     }
@@ -98,18 +117,29 @@ static HMODULE CopyDllAndPdbToShadowAndLoad(const fs::path& src_lib, fs::path& o
 static void* CopySharedLibToShadowAndLoad(const fs::path& src_lib,
                                           int dlopen_flags,
                                           fs::path& out_copy_path,
-                                          std::string& out_err) {
+                                          std::string& out_err,
+                                          const fs::path& session_shadow_dir = {}) {
     std::error_code ec;
-    const std::string hr_tag = Uuid7::New().ToString();
-    fs::path tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
-    ec.clear();
-    fs::create_directories(tmp_dir, ec);
-    ec.clear();
-    fs::path copy_path = tmp_dir / (src_lib.stem().string() + "_hr_" + hr_tag + src_lib.extension().string());
-    fs::copy_file(src_lib, copy_path, fs::copy_options::none, ec);
-    if (ec) {
-        out_err = "Failed to stage shadow library copy: " + ec.message();
-        return nullptr;
+    fs::path copy_path;
+    if (!session_shadow_dir.empty()) {
+        fs::create_directories(session_shadow_dir, ec);
+        ec.clear();
+        copy_path = session_shadow_dir / src_lib.filename();
+    } else {
+        const std::string hr_tag = Uuid7::New().ToString();
+        fs::path tmp_dir = fs::temp_directory_path(ec) / "ooo_hotreload";
+        ec.clear();
+        fs::create_directories(tmp_dir, ec);
+        ec.clear();
+        copy_path = tmp_dir / (src_lib.stem().string() + "_hr_" + hr_tag + src_lib.extension().string());
+    }
+    if (!fs::is_regular_file(copy_path, ec)) {
+        ec.clear();
+        fs::copy_file(src_lib, copy_path, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            out_err = "Failed to stage shadow library copy: " + ec.message();
+            return nullptr;
+        }
     }
     out_copy_path = copy_path;
     void* h = dlopen(copy_path.c_str(), dlopen_flags);
@@ -291,7 +321,8 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
                            int viewport_width,
                            int viewport_height,
                            ProjectBootstrapResult& out,
-                           const std::string& module_dir_override) {
+                           const std::string& module_dir_override,
+                           const std::vector<std::string>& selected_modules) {
     out = ProjectBootstrapResult{};
     fs::path uproj = fs::absolute(uproject_path).lexically_normal();
     fs::path proj_dir = uproj.parent_path();
@@ -330,26 +361,155 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
 
     // Resolve ABI-matching module binaries (auto-rebuilding out-of-tree into cache if stale/missing)
     const auto& mods = root->GetArrayField(TEXT("Modules"));
+    auto isRuntimeMod = [](const std::string& mod_type) -> bool {
+        return mod_type.empty() || mod_type == "Runtime" || mod_type == "RuntimeNoCommandlet" ||
+               mod_type == "RuntimeAndProgram" || mod_type == "ClientOnly" ||
+               mod_type == "ClientOnlyNoCommandlet" || mod_type == "ServerOnly";
+    };
+
+    std::vector<std::string> all_runtime_mods;
+    for (int32 i = 0; i < mods.Num(); ++i) {
+        if (!mods[i] || mods[i]->Type != EJson::Object) continue;
+        auto mod_obj = mods[i]->AsObject();
+        std::string mod_name = mod_obj->GetStringField(TEXT("Name")).Std();
+        std::string mod_type = mod_obj->GetStringField(TEXT("Type")).Std();
+        if (!mod_name.empty() && isRuntimeMod(mod_type)) {
+            all_runtime_mods.push_back(std::move(mod_name));
+        }
+    }
+
+    std::vector<std::string> modules_to_load = all_runtime_mods;
+    std::vector<std::string> missing_caps;
+    if (!selected_modules.empty()) {
+        std::unordered_set<std::string> all_rt_set(all_runtime_mods.begin(), all_runtime_mods.end());
+        for (const auto& req : selected_modules) {
+            if (!all_rt_set.count(req)) {
+                out.error = "Selected module '" + req + "' is not a declared runtime module in " + uproj.string();
+                return false;
+            }
+        }
+        std::error_code src_ec;
+        if (fs::is_directory(proj_dir / "Source", src_ec)) {
+            FProjectPreflightReport pf = PreflightProjectCompatibility(uproj.string());
+            if (!pf.ok) {
+                out.error = "Preflight failed: " + pf.error;
+                return false;
+            }
+            missing_caps = pf.missing_capabilities;
+            std::unordered_map<std::string, const FModulePreflightReport*> pf_by_name;
+            for (const auto& m : pf.modules) pf_by_name[m.name] = &m;
+
+            std::unordered_set<std::string> closure_set;
+            std::vector<std::string> work;
+            for (const auto& req : selected_modules) {
+                auto it = pf_by_name.find(req);
+                if (it == pf_by_name.end() || !it->second->is_runtime || !it->second->compatible) {
+                    out.error = "Selected module '" + req + "' is blocked by preflight (" +
+                                ((it != pf_by_name.end()) ? it->second->status : std::string("unknown")) + ")";
+                    return false;
+                }
+                if (closure_set.insert(req).second) work.push_back(req);
+            }
+            for (size_t wi = 0; wi < work.size(); ++wi) {
+                auto it = pf_by_name.find(work[wi]);
+                if (it == pf_by_name.end()) continue;
+                for (const auto& dep : it->second->project_dependencies) {
+                    auto dit = pf_by_name.find(dep);
+                    if (dit == pf_by_name.end() || !dit->second->is_runtime) continue;
+                    if (!dit->second->compatible) {
+                        out.error = "Selected module closure depends on blocked module '" + dep + "'";
+                        return false;
+                    }
+                    if (closure_set.insert(dep).second) work.push_back(dep);
+                }
+            }
+            // Order selected closure using preflight's topological buildable_dependency_closure
+            modules_to_load.clear();
+            for (const auto& bm : pf.buildable_dependency_closure) {
+                if (closure_set.count(bm)) modules_to_load.push_back(bm);
+            }
+        } else {
+            modules_to_load.clear();
+            std::unordered_set<std::string> seen;
+            for (const auto& req : selected_modules) {
+                if (seen.insert(req).second) modules_to_load.push_back(req);
+            }
+        }
+    } else {
+        // Order full runtime modules topologically when sources exist so dependencies load before dependents
+        std::error_code src_ec;
+        if (all_runtime_mods.size() > 1u && fs::is_directory(proj_dir / "Source", src_ec)) {
+            FProjectPreflightReport pf = PreflightProjectCompatibility(uproj.string());
+            if (pf.ok && pf.project_complete && pf.buildable_dependency_closure.size() == all_runtime_mods.size()) {
+                modules_to_load = pf.buildable_dependency_closure;
+            }
+        }
+    }
+
     std::string mod_resolve_err;
-    std::string resolved_mod_dir = ResolveOrBuildProjectModules(uproj.string(), module_dir_override, &mod_resolve_err);
+    std::string resolved_mod_dir = ResolveOrBuildProjectModules(
+        uproj.string(), module_dir_override, &mod_resolve_err, nullptr, nullptr,
+        selected_modules.empty() ? std::vector<std::string>{} : modules_to_load);
     if (!mod_resolve_err.empty()) {
         out.error = mod_resolve_err;
         return false;
     }
     const std::string expected_abi = ComputeEngineAbiSignature();
 
-    // Load all runtime project module shared libraries (skipping Editor / non-runtime modules)
-    for (int32 i = 0; i < mods.Num(); ++i) {
-        auto mod_obj = mods[i]->AsObject();
-        std::string mod_name = mod_obj->GetStringField(TEXT("Name")).Std();
-        std::string mod_type = mod_obj->GetStringField(TEXT("Type")).Std();
-        if (!mod_type.empty() && mod_type != "Runtime" && mod_type != "RuntimeNoCommandlet" &&
-            mod_type != "RuntimeAndProgram" && mod_type != "ClientOnly" && mod_type != "ServerOnly") {
-            continue;
+    // When loading multiple interdependent modules, stage all binaries together under canonical filenames
+    // in a unique per-session shadow directory so @loader_path / $ORIGIN / DLL search resolves every
+    // inter-module dependency to the single loaded shadow image (never duplicating static state!).
+    fs::path session_shadow_dir;
+    fs::path module_bin_dir = !resolved_mod_dir.empty()
+        ? fs::absolute(resolved_mod_dir).lexically_normal()
+        : (proj_dir / "Binaries" / "Ooo");
+    if (modules_to_load.size() > 1u) {
+        std::error_code sh_ec;
+        const std::string session_tag = "session_" + Uuid7::New().ToString();
+#ifdef _WIN32
+        session_shadow_dir = module_bin_dir / ".ooo_shadow" / session_tag;
+        fs::create_directories(session_shadow_dir, sh_ec);
+        if (sh_ec) {
+            sh_ec.clear();
+            session_shadow_dir = fs::temp_directory_path(sh_ec) / "ooo_hotreload" / session_tag;
+            sh_ec.clear();
+            fs::create_directories(session_shadow_dir, sh_ec);
         }
-        fs::path module_bin_dir = !resolved_mod_dir.empty()
-            ? fs::absolute(resolved_mod_dir).lexically_normal()
-            : (proj_dir / "Binaries" / "Ooo");
+#else
+        session_shadow_dir = fs::temp_directory_path(sh_ec) / "ooo_hotreload" / session_tag;
+        sh_ec.clear();
+        fs::create_directories(session_shadow_dir, sh_ec);
+#endif
+        for (const auto& mod_name : modules_to_load) {
+#if defined(__APPLE__)
+            fs::path src_lib = module_bin_dir / ("lib" + mod_name + ".dylib");
+#elif defined(_WIN32)
+            fs::path src_lib = module_bin_dir / (mod_name + ".dll");
+#else
+            fs::path src_lib = module_bin_dir / ("lib" + mod_name + ".so");
+#endif
+            std::error_code cp_ec;
+            fs::path dst_lib = session_shadow_dir / src_lib.filename();
+            fs::copy_file(src_lib, dst_lib, fs::copy_options::overwrite_existing, cp_ec);
+            if (cp_ec) {
+                out.error = "Failed to stage module '" + mod_name + "' (" + src_lib.string() + "): " + cp_ec.message();
+                return false;
+            }
+#ifdef _WIN32
+            fs::path src_pdb = src_lib;
+            src_pdb.replace_extension(".pdb");
+            if (fs::is_regular_file(src_pdb, cp_ec)) {
+                fs::path dst_pdb = dst_lib;
+                dst_pdb.replace_extension(".pdb");
+                std::error_code pdb_ec;
+                fs::copy_file(src_pdb, dst_pdb, fs::copy_options::overwrite_existing, pdb_ec);
+            }
+#endif
+        }
+    }
+
+    // Load target runtime project module shared libraries in topological dependency order
+    for (const auto& mod_name : modules_to_load) {
 #if defined(__APPLE__)
         fs::path lib_path = module_bin_dir / ("lib" + mod_name + ".dylib");
 #elif defined(_WIN32)
@@ -362,7 +522,7 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
 #ifdef _WIN32
         fs::path shadow_path;
         std::string load_err;
-        HMODULE h = CopyDllAndPdbToShadowAndLoad(lib_path, shadow_path, load_err);
+        HMODULE h = CopyDllAndPdbToShadowAndLoad(lib_path, shadow_path, load_err, session_shadow_dir);
         if (!h) {
             out.error = "Failed to load module " + lib_path.string() + ": " + load_err;
             return false;
@@ -388,7 +548,7 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
 #else
         fs::path shadow_path;
         std::string load_err;
-        void* h = CopySharedLibToShadowAndLoad(lib_path, RTLD_NOW | RTLD_GLOBAL, shadow_path, load_err);
+        void* h = CopySharedLibToShadowAndLoad(lib_path, RTLD_NOW | RTLD_GLOBAL, shadow_path, load_err, session_shadow_dir);
         if (!h) {
             out.error = "Failed to load module " + lib_path.string() + ": " + load_err;
             return false;
@@ -412,6 +572,20 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
             if (IModuleInterface* mi = fn()) mi->StartupModule();
         }
 #endif
+    }
+
+    // Record exact loaded vs excluded runtime module state (Issue #87)
+    out.loaded_modules = modules_to_load;
+    {
+        std::unordered_set<std::string> loaded_set(modules_to_load.begin(), modules_to_load.end());
+        out.excluded_modules.clear();
+        for (const auto& m : all_runtime_mods) {
+            if (!loaded_set.count(m)) out.excluded_modules.push_back(m);
+        }
+        std::sort(out.excluded_modules.begin(), out.excluded_modules.end());
+        out.partial_load = !out.excluded_modules.empty();
+        out.project_complete = !out.partial_load && missing_caps.empty();
+        out.missing_capabilities = std::move(missing_caps);
     }
 
     if (!GEngine) {
@@ -440,9 +614,26 @@ bool BootstrapProjectWorld(const std::string& uproject_path,
     ParsedBlueprintInfo gm_bp;
     UClass* gm_class = ResolveClassOrBlueprint(cfg.global_default_game_mode, &gm_bp);
     if (!gm_class) {
-        Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Display,
-            "GlobalDefaultGameMode '" + cfg.global_default_game_mode +
-            "' resolved to Blueprint-only fallback AGameModeBase");
+        std::string excluded_owner;
+        if (out.partial_load && cfg.global_default_game_mode.rfind("/Script/", 0) == 0) {
+            const size_t dot_pos = cfg.global_default_game_mode.find('.', 8);
+            const std::string gm_mod = (dot_pos != std::string::npos)
+                ? cfg.global_default_game_mode.substr(8, dot_pos - 8)
+                : std::string();
+            for (const auto& em : out.excluded_modules) {
+                if (em == gm_mod) { excluded_owner = em; break; }
+            }
+        }
+        if (!excluded_owner.empty()) {
+            Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Warning,
+                "Partial project load: GlobalDefaultGameMode '" + cfg.global_default_game_mode +
+                "' belongs to excluded module '" + excluded_owner +
+                "'; falling back to AGameModeBase while project_complete=false");
+        } else {
+            Telemetry::Get().EmitLog("LogOooHost", LogSeverity::Display,
+                "GlobalDefaultGameMode '" + cfg.global_default_game_mode +
+                "' resolved to Blueprint-only fallback AGameModeBase");
+        }
         gm_class = AGameModeBase::StaticClass();
     }
     AGameModeBase* gm = Cast<AGameModeBase>(world->SpawnActorByClass(gm_class));

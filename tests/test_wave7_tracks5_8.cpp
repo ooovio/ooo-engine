@@ -890,7 +890,7 @@ OOO_TEST(Wave7_Track8_NewMcpToolsAnd114Count) {
     const TSharedPtr<FJsonObject>* res_obj = nullptr;
     const TArray<TSharedPtr<FJsonValue>>* tools = nullptr;
     CHECK(tl->TryGetObjectField(TEXT("result"), res_obj) && (*res_obj)->TryGetArrayField(TEXT("tools"), tools));
-    CHECK_EQ(tools->Num(), 120);
+    CHECK_EQ(tools->Num(), 121);
 
     // 1. gi_inspect_radiance_cache
     auto gi = CallMcpW7(srv, 2, "gi_inspect_radiance_cache", R"({"voxel_size_cm":25,"cell_size_cm":60,"upload_to_gpu":true})");

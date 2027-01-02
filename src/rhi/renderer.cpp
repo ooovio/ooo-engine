@@ -1261,6 +1261,8 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.skinned_bound_asset.clear();
     cs.skinned_last_used_frame.clear();
     cs.static_revisions.clear();
+    pending_custom_skinned_inputs_.clear();
+    custom_skinned_asset_revs_.clear();
     cs.meshlet_publish_state.clear();
     cs.multi_mat_meshlet_keys.clear();
     cs.last_world_id = Uuid7::Nil();
@@ -1343,6 +1345,8 @@ void Renderer::Shutdown() {
     cs.skinned_bound_asset.clear();
     cs.skinned_last_used_frame.clear();
     cs.static_revisions.clear();
+    pending_custom_skinned_inputs_.clear();
+    custom_skinned_asset_revs_.clear();
     cs.meshlet_publish_state.clear();
     cs.multi_mat_meshlet_keys.clear();
     cs.last_world_id = Uuid7::Nil();
@@ -2496,7 +2500,10 @@ FWorldLightInventory Renderer::InspectWorldLights(const UWorld* world) {
 }
 
 bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, FrameMetrics& out_metrics) {
-    if (!device_ || !world) return false;
+    if (!device_ || !world) {
+        pending_custom_skinned_inputs_.clear();
+        return false;
+    }
     AttachWorld(world);
     OOO_TRACE_SCOPE("Renderer::RenderWorld", "render");
     double t0 = FPlatformTime::Seconds();
@@ -2569,6 +2576,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     const float aspect = static_cast<float>(aspect_d);
     const double near_z_d = 2.0;
     const double far_z_d = 250000.0;
+    last_near_clip_cm_ = static_cast<float>(near_z_d);
+    last_far_clip_cm_ = static_cast<float>(far_z_d);
+    GpuMat4 view_mat{};
     GpuMat4 proj{};
     {
         double V[16] = {};
@@ -2576,6 +2586,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         V[1]  = cam_up.X;    V[5]  = cam_up.Y;    V[9]  = cam_up.Z;     V[13] = -FVector::DotProduct(cam_up, cam_pos);
         V[2]  = cam_fwd.X;   V[6]  = cam_fwd.Y;   V[10] = cam_fwd.Z;    V[14] = -FVector::DotProduct(cam_fwd, cam_pos);
         V[15] = 1.0;
+        for (int i = 0; i < 16; ++i) view_mat.m[i] = static_cast<float>(V[i]);
 
         const double half_hfov = static_cast<double>(fov) * 0.5 * (PI / 180.0);
         const double sx = 1.0 / std::max(1e-4, std::tan(half_hfov));
@@ -2625,6 +2636,32 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
     }
     SetActiveViewportProjection(frame.view_proj, width_, height_);
+
+    // Issue #87: Build per-view extension context & fire OnPreRenderView hooks.
+    FVioViewHookContext view_hook_ctx{};
+    view_hook_ctx.renderer = this;
+    view_hook_ctx.world = world;
+    view_hook_ctx.frame_index = cs.frame_counter;
+    view_hook_ctx.viewport_width = width_;
+    view_hook_ctx.viewport_height = height_;
+    view_hook_ctx.horizontal_fov_deg = fov;
+    view_hook_ctx.near_clip_cm = static_cast<float>(near_z_d);
+    view_hook_ctx.far_clip_cm = static_cast<float>(far_z_d);
+    view_hook_ctx.camera_location = cam_pos;
+    view_hook_ctx.camera_rotation = cam_rot;
+    view_hook_ctx.camera_forward = cam_fwd;
+    view_hook_ctx.camera_right = cam_right;
+    view_hook_ctx.camera_up = cam_up;
+    view_hook_ctx.view_matrix = view_mat;
+    view_hook_ctx.projection_matrix = proj;
+    view_hook_ctx.view_projection_matrix = frame.view_proj;
+    view_hook_ctx.inv_view_projection_matrix = frame.inv_view_proj;
+    if (!view_extensions_.empty()) {
+        auto active_exts = view_extensions_;
+        for (const auto& ext : active_exts) {
+            if (ext) ext->OnPreRenderView(view_hook_ctx);
+        }
+    }
 
     // Extract 6 view-frustum planes early so both light shadow selection and draw culling can use them
     FrustumPlane frustum[6];
@@ -5657,6 +5694,149 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         draws[r.draw_index].instance_count = r.inst_count;
     }
 
+    // Issue #87: Consume custom dynamic/skinned vertex streams submitted via SubmitCustomSkinnedGeometry().
+    if (!pending_custom_skinned_inputs_.empty()) {
+        auto custom_inputs = std::move(pending_custom_skinned_inputs_);
+        pending_custom_skinned_inputs_.clear();
+        for (const auto& csi : custom_inputs) {
+            if (csi.vertices.empty() || csi.indices.size() < 3u || (csi.indices.size() % 3u) != 0u ||
+                !csi.asset_id.IsValid() || !csi.instance_id.IsValid()) {
+                continue;
+            }
+            const uint32_t nv = static_cast<uint32_t>(csi.vertices.size());
+            const uint32_t ni = static_cast<uint32_t>(csi.indices.size());
+            bool indices_valid = true;
+            for (uint32_t idx : csi.indices) {
+                if (idx >= nv) { indices_valid = false; break; }
+            }
+            if (!indices_valid) continue;
+
+            auto rev_it = custom_skinned_asset_revs_.find(csi.asset_id);
+            const bool need_upload = (rev_it == custom_skinned_asset_revs_.end()) ||
+                                     (rev_it->second != csi.geometry_revision) ||
+                                     !device_->HasSkinnedAsset(csi.asset_id);
+            if (need_upload) {
+                if (!device_->UploadSkinnedAsset(csi.asset_id, csi.vertices.data(), nv, csi.indices.data(), ni)) {
+                    continue;
+                }
+                custom_skinned_asset_revs_[csi.asset_id] = csi.geometry_revision;
+            }
+
+            const size_t bone_off = frame_bone_pool.size();
+            uint32_t nb = static_cast<uint32_t>(csi.bone_matrices.size());
+            if (nb > 0u) {
+                frame_bone_pool.insert(frame_bone_pool.end(), csi.bone_matrices.begin(), csi.bone_matrices.end());
+            } else {
+                GpuMat4 ident{};
+                ident.m[0] = ident.m[5] = ident.m[10] = ident.m[15] = 1.0f;
+                frame_bone_pool.push_back(ident);
+                nb = 1u;
+            }
+
+            const size_t prev_bone_off = frame_prev_bone_pool.size();
+            if (csi.prev_bone_matrices.size() == nb) {
+                frame_prev_bone_pool.insert(frame_prev_bone_pool.end(),
+                                            csi.prev_bone_matrices.begin(), csi.prev_bone_matrices.end());
+            } else {
+                frame_prev_bone_pool.insert(frame_prev_bone_pool.end(),
+                                            frame_bone_pool.begin() + static_cast<std::ptrdiff_t>(bone_off),
+                                            frame_bone_pool.end());
+            }
+
+            const size_t delta_off = frame_delta_pool.size();
+            if (!csi.morph_deltas.empty()) {
+                frame_delta_pool.insert(frame_delta_pool.end(), csi.morph_deltas.begin(), csi.morph_deltas.end());
+            }
+            const uint32_t delta_cnt = static_cast<uint32_t>(frame_delta_pool.size() - delta_off);
+
+            auto bait = cs.skinned_bound_asset.find(csi.instance_id);
+            const bool asset_swapped = (bait != cs.skinned_bound_asset.end() && bait->second != csi.asset_id);
+            if (asset_swapped) {
+                cs.skinned_inst_ready.erase(csi.instance_id);
+                cs.prev_comp_models.erase(csi.instance_id);
+            }
+            cs.skinned_bound_asset[csi.instance_id] = csi.asset_id;
+
+            const bool first_seen = (cs.skinned_inst_ready.find(csi.instance_id) == cs.skinned_inst_ready.end());
+            const bool reset_motion = csi.reset_motion_history || first_seen || need_upload || asset_swapped;
+            pending_skins.push_back({csi.asset_id, csi.instance_id, nv,
+                                     bone_off, prev_bone_off, true, nb,
+                                     delta_off, delta_cnt,
+                                     reset_motion});
+            cs.skinned_inst_ready.insert(csi.instance_id);
+            cs.skinned_last_used_frame[csi.instance_id] = cs.frame_counter;
+            skinned_cnt++;
+
+            // Compute conservative world-space bounding sphere from bone-transformed vertices
+            FBox wbox{};
+            bool has_pt = false;
+            const GpuMat4 model = MakeModelMatrix(csi.world_transform);
+            for (const auto& sv : csi.vertices) {
+                float sx = 0.0f, sy = 0.0f, sz = 0.0f, tw = 0.0f;
+                for (int k = 0; k < 8; ++k) {
+                    const float w = static_cast<float>(sv.bone_weights[k]) * (1.0f / 255.0f);
+                    if (w <= 0.0f) continue;
+                    const uint32_t bi = sv.bone_indices[k];
+                    if (bi < nb) {
+                        const GpuMat4& bm = frame_bone_pool[bone_off + bi];
+                        sx += (bm.m[0]*sv.pos[0] + bm.m[4]*sv.pos[1] + bm.m[8]*sv.pos[2] + bm.m[12]) * w;
+                        sy += (bm.m[1]*sv.pos[0] + bm.m[5]*sv.pos[1] + bm.m[9]*sv.pos[2] + bm.m[13]) * w;
+                        sz += (bm.m[2]*sv.pos[0] + bm.m[6]*sv.pos[1] + bm.m[10]*sv.pos[2] + bm.m[14]) * w;
+                        tw += w;
+                    }
+                }
+                if (tw <= 1e-5f) { sx = sv.pos[0]; sy = sv.pos[1]; sz = sv.pos[2]; }
+                else if (std::fabs(tw - 1.0f) > 1e-3f) { sx /= tw; sy /= tw; sz /= tw; }
+                const FVector wp(
+                    static_cast<double>(model.m[0]*sx + model.m[4]*sy + model.m[8]*sz + model.m[12]),
+                    static_cast<double>(model.m[1]*sx + model.m[5]*sy + model.m[9]*sz + model.m[13]),
+                    static_cast<double>(model.m[2]*sx + model.m[6]*sy + model.m[10]*sz + model.m[14]));
+                if (!has_pt) { wbox = FBox(wp, wp); has_pt = true; }
+                else { wbox += wp; }
+            }
+            const FVector wcenter = has_pt ? wbox.GetCenter() : csi.world_transform.GetLocation();
+            const double wradius = has_pt ? std::max(1.0, wbox.GetExtent().Size()) : 50.0;
+
+            auto pm_it = cs.prev_comp_models.find(csi.instance_id);
+            const GpuMat4 prev_model = (!reset_motion && pm_it != cs.prev_comp_models.end()) ? pm_it->second : model;
+            cs.prev_comp_models[csi.instance_id] = model;
+
+            RenderDrawItem item{};
+            item.mesh_id = csi.instance_id;
+            item.vertex_count = nv;
+            item.first_index = 0;
+            item.index_count = ni;
+            item.uniforms.model = model;
+            item.uniforms.base_color[0] = csi.base_color.R;
+            item.uniforms.base_color[1] = csi.base_color.G;
+            item.uniforms.base_color[2] = csi.base_color.B;
+            item.uniforms.base_color[3] = csi.base_color.A;
+            item.uniforms.material_params[0] = std::clamp(csi.roughness, 0.04f, 1.0f);
+            item.uniforms.material_params[1] = std::clamp(csi.metallic, 0.0f, 1.0f);
+            item.uniforms.material_params[2] = 0.0f;
+            item.uniforms.material_params[3] = 0.0f;
+            item.uniforms.material_flags[0] = 0.0f;
+            item.uniforms.material_flags[1] = 0.0f;
+            item.uniforms.material_flags[2] = 0.0f;
+            item.uniforms.material_flags[3] = csi.use_vertex_color ? 1.0f : 0.0f;
+            item.prev_model = prev_model;
+            item.has_prev_model = true;
+            item.has_skinned_prev_pos = true;
+            item.translucent = csi.translucent;
+            item.cast_shadow = csi.cast_shadow && !csi.translucent;
+            item.bound_origin[0] = static_cast<float>(wcenter.X);
+            item.bound_origin[1] = static_cast<float>(wcenter.Y);
+            item.bound_origin[2] = static_cast<float>(wcenter.Z);
+            item.bound_radius = static_cast<float>(wradius);
+            const double surf_dist = std::max(0.0, (wcenter - cam_pos).Size() - wradius);
+            item.camera_dist_sq = static_cast<float>(surf_dist * surf_dist);
+            const double srad = static_cast<double>(kCascadeHalfExtents[2]) + wradius;
+            item.in_shadow_range = ((wcenter - far_shadow_center).SizeSquared() <= srad * srad);
+            total_tris += ni / 3u;
+            draws.push_back(std::move(item));
+        }
+    }
+
     std::vector<GpuSkinDispatchItem> skin_dispatches;
     skin_dispatches.reserve(pending_skins.size());
     for (const auto& ps : pending_skins) {
@@ -6479,6 +6659,12 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             start_cursor += dur;
         }
     }
+    if (ok && !view_extensions_.empty()) {
+        auto active_exts = view_extensions_;
+        for (const auto& ext : active_exts) {
+            if (ext) ext->OnPostRenderView(view_hook_ctx);
+        }
+    }
     return ok;
 }
 
@@ -6488,6 +6674,77 @@ bool Renderer::SaveScreenshotPNG(const std::string& path) {
 
 bool Renderer::ReadbackRGBA8(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h) {
     return device_ && device_->ReadbackColorRGBA8(out_rgba, out_w, out_h);
+}
+
+bool FVioViewHookContext::ReadSceneDepthBuffer(FVioSceneDepthSnapshot& out_depth) const {
+    return renderer ? renderer->ReadSceneDepthBuffer(out_depth) : false;
+}
+
+void Renderer::RegisterViewExtension(const std::shared_ptr<IVioViewExtension>& extension) {
+    if (!extension) return;
+    for (const auto& existing : view_extensions_) {
+        if (existing.get() == extension.get()) return;
+    }
+    view_extensions_.push_back(extension);
+}
+
+void Renderer::UnregisterViewExtension(const IVioViewExtension* extension) {
+    if (!extension) return;
+    view_extensions_.erase(
+        std::remove_if(view_extensions_.begin(), view_extensions_.end(),
+                       [extension](const std::shared_ptr<IVioViewExtension>& e) {
+                           return !e || e.get() == extension;
+                       }),
+        view_extensions_.end());
+}
+
+void Renderer::SubmitCustomSkinnedGeometry(FVioCustomSkinnedGeometryInput input) {
+    pending_custom_skinned_inputs_.push_back(std::move(input));
+}
+
+void Renderer::ClearPendingCustomSkinnedGeometry() {
+    pending_custom_skinned_inputs_.clear();
+}
+
+bool Renderer::SupportsSceneDepthReadback() const {
+    return device_ && device_->SupportsSceneDepthReadback();
+}
+
+bool Renderer::SupportsCustomSkinnedGeometry() const {
+    return device_ != nullptr;
+}
+
+bool Renderer::SupportsNativeViewExtensions() const {
+    return SupportsSceneDepthReadback() && SupportsCustomSkinnedGeometry();
+}
+
+bool Renderer::ReadSceneDepthBuffer(FVioSceneDepthSnapshot& out_depth) const {
+    out_depth = FVioSceneDepthSnapshot{};
+    if (!device_ || !device_->SupportsSceneDepthReadback()) return false;
+    std::vector<float> ndc;
+    int w = 0, h = 0;
+    if (!device_->ReadbackSceneDepthR32F(ndc, w, h) || w <= 0 || h <= 0) return false;
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (ndc.size() != n) return false;
+    out_depth.width = w;
+    out_depth.height = h;
+    out_depth.near_clip_cm = last_near_clip_cm_;
+    out_depth.far_clip_cm = last_far_clip_cm_;
+    out_depth.ndc_depth = std::move(ndc);
+    out_depth.linear_cm.resize(n);
+    const double near_z = static_cast<double>(last_near_clip_cm_);
+    const double far_z = static_cast<double>(last_far_clip_cm_);
+    const double span = far_z - near_z;
+    for (size_t i = 0; i < n; ++i) {
+        const float d = out_depth.ndc_depth[i];
+        const double denom = far_z - static_cast<double>(d) * span;
+        if (!std::isfinite(d) || d >= 0.999999f || denom <= 1e-6) {
+            out_depth.linear_cm[i] = last_far_clip_cm_;
+        } else {
+            out_depth.linear_cm[i] = static_cast<float>((near_z * far_z) / denom);
+        }
+    }
+    return true;
 }
 
 bool Renderer::CompileMaterialGraph(UMaterialInterface* mat) {
@@ -6761,6 +7018,10 @@ void Renderer::EvictMesh(const Uuid7& mesh_id) {
     cs.meshlet_publish_state.erase(mesh_id);
     cs.static_revisions.erase(mesh_id);
     cs.rt_blas_built.erase(mesh_id);
+    custom_skinned_asset_revs_.erase(mesh_id);
+    cs.skinned_bound_asset.erase(mesh_id);
+    cs.skinned_inst_ready.erase(mesh_id);
+    cs.prev_comp_models.erase(mesh_id);
 }
 
 uint64_t Renderer::TrimCpuStagingMemory(UWorld* world) {

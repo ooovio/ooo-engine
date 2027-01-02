@@ -261,6 +261,14 @@ cbuffer SurfaceCacheCB : register(b11) {
     uint4  g_sc_grid_dims;
 };
 
+cbuffer SdfGiCB : register(b4) {
+    float4 g_sdf_bmin;        // xyz = global SDF min cm, w = has_sdf (0/1)
+    float4 g_sdf_bmax;        // xyz = global SDF max cm, w = write_probes_uav (0/1)
+    float4 g_sdf_probe_bmin;  // xyz = probe grid min cm, w = pad
+    float4 g_sdf_probe_bmax;  // xyz = probe grid max cm, w = pad
+    uint4  g_sdf_dims;        // nx, ny, nz, total
+};
+
 cbuffer PointShadowFaceCB : register(b12) {
     float4x4 g_pt_face_vp;
 };
@@ -348,6 +356,9 @@ Texture2D<float4>          g_restir_di_tex_srv : register(t70);
 Texture2D<float4>          g_sky_trans_lut     : register(t71);
 Texture2D<float4>          g_sky_ms_lut        : register(t72);
 Texture3D<float4>          g_sky_aerial_lut    : register(t73);
+Texture3D<float>           g_global_sdf_tex    : register(t12);
+Texture2D<float>           g_rt_prev_depth_tex : register(t74);
+Texture2D<float4>          g_rt_prev_normal_tex : register(t75);
 #if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6) && (__SHADER_TARGET_MINOR >= 5)
 RaytracingAccelerationStructure g_rt_tlas      : register(t28);
 #endif
@@ -357,6 +368,12 @@ RWTexture2DArray<float4>   g_sky_ibl_dst_uav   : register(u17);
 RWTexture2D<float4>        g_sky_trans_uav     : register(u44);
 RWTexture2D<float4>        g_sky_ms_uav        : register(u45);
 RWTexture3D<float4>        g_sky_aerial_uav    : register(u46);
+RWTexture3D<float4>        g_probe_sh0_uav     : register(u47);
+RWTexture3D<float4>        g_probe_sh1_uav     : register(u48);
+RWTexture3D<float4>        g_probe_sh2_uav     : register(u49);
+RWTexture3D<float4>        g_probe_sh3_uav     : register(u50);
+RWTexture2D<float>         g_rt_prev_depth_uav : register(u51);
+RWTexture2D<float4>        g_rt_prev_normal_uav : register(u52);
 
 SamplerState g_linear_samp       : register(s0);
 SamplerState g_nearest_samp      : register(s1);
@@ -626,6 +643,29 @@ static float3 ComputeModelVertexCameraRelative(float4x4 model, float3 local_pos,
     float3 origin_rel = float3(model[0][3], model[1][3], model[2][3]) - eye;
     float3 local_off  = mul((float3x3)model, local_pos);
     return origin_rel + local_off;
+}
+
+// Exact 3x3 cofactor/adjugate normal transform (handles non-uniform scale & mirrored negative-det meshes, Metal 3 parity)
+static float3 TransformNormalCofactor(float4x4 m, float3 n) {
+    float3 c0 = float3(m[0][0], m[1][0], m[2][0]);
+    float3 c1 = float3(m[0][1], m[1][1], m[2][1]);
+    float3 c2 = float3(m[0][2], m[1][2], m[2][2]);
+    float3 r0 = cross(c1, c2);
+    float3 r1 = cross(c2, c0);
+    float3 r2 = cross(c0, c1);
+    float det = dot(c0, r0);
+    if (abs(det) > 1e-12) {
+        float s = (det < 0.0) ? -1.0 : 1.0;
+        return r0 * (n.x * s) + r1 * (n.y * s) + r2 * (n.z * s);
+    }
+    return mul((float3x3)m, n);
+}
+
+static float SampleGlobalSdfHlsl(float3 world_pos) {
+    float3 ext = max(g_sdf_bmax.xyz - g_sdf_bmin.xyz, float3(1.0, 1.0, 1.0));
+    float3 uvw = (world_pos - g_sdf_bmin.xyz) / ext;
+    if (any(uvw < 0.0) || any(uvw > 1.0)) return 1000.0;
+    return g_global_sdf_tex.SampleLevel(g_clamp_linear_samp, clamp(uvw, float3(0.001, 0.001, 0.001), float3(0.999, 0.999, 0.999)), 0.0);
 }
 
 static float4 ProjectModelVertexCurrCameraRelative(float4x4 model, float3 local_pos) {
@@ -1293,8 +1333,8 @@ PbrVSOut pbr_vs(PbrVSIn input) {
     o.position = clip;
     o.position.xy += g_frame.jitter_params.xy * clip.w;
     o.world_pos = wp.xyz;
-    o.world_normal = normalize(mul((float3x3)g_draw.model, ln));
-    o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(mul((float3x3)g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
+    o.world_normal = normalize(TransformNormalCofactor(g_draw.model, ln));
+    o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(TransformNormalCofactor(g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
     o.uv = float2(input.u, input.v);
     o.color = input.color;
     o.cur_clip = clip;
@@ -1313,8 +1353,8 @@ PbrVSOut pbr_instanced_vs(PbrVSIn input, uint iid : SV_InstanceID) {
     o.position = clip;
     o.position.xy += g_frame.jitter_params.xy * clip.w;
     o.world_pos = wp.xyz;
-    o.world_normal = normalize(mul((float3x3)m, ln));
-    o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(mul((float3x3)m, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
+    o.world_normal = normalize(TransformNormalCofactor(m, ln));
+    o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(TransformNormalCofactor(m, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
     o.uv = float2(input.u, input.v);
     o.color = input.color;
     o.cur_clip = clip;
@@ -1561,7 +1601,7 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
     float ndv = max(dot(N, V), 0.001);
     float4 tex_c = (g_draw.material_params.w > 0.5) ? g_albedo_tex.SampleBias(g_linear_samp, input.uv, taa_mip_bias) : float4(1.0, 1.0, 1.0, 1.0);
     if (allow_discard && g_draw.extra_params.x > 0.0 && (tex_c.a * g_draw.base_color.a) < g_draw.extra_params.x) discard;
-    float3 tex_lin = SRGBToLinear(tex_c.rgb);
+    float3 tex_lin = (g_draw.material_params.w > 1.5) ? tex_c.rgb : SRGBToLinear(tex_c.rgb);
     float3 tint_col = clamp(g_draw.base_color.rgb, 0.0, 3.5);
     float3 albedo;
     if (g_draw.material_flags.w < 0.5) {
@@ -1569,9 +1609,12 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
     } else {
         float3 vcol_lin = SRGBToLinear(input.color.rgb);
         if (g_draw.material_flags.w > 1.5 && g_draw.material_params.w > 0.5) {
-            float tlum = dot(tex_c.rgb, float3(0.2126, 0.7152, 0.0722));
+            float3 tex_srgb_approx = (g_draw.material_params.w > 1.5)
+                ? pow(saturate(tex_c.rgb), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2))
+                : tex_c.rgb;
+            float tlum = dot(tex_srgb_approx, float3(0.2126, 0.7152, 0.0722));
             float mod_f = clamp(1.0 + (tlum - 0.45) * 0.65, 0.68, 1.32);
-            float3 chroma = clamp(tex_c.rgb / max(tlum, 0.08), float3(0.75, 0.75, 0.75), float3(1.25, 1.25, 1.25));
+            float3 chroma = clamp(tex_srgb_approx / max(tlum, 0.08), float3(0.75, 0.75, 0.75), float3(1.25, 1.25, 1.25));
             albedo = vcol_lin * lerp(float3(1.0, 1.0, 1.0), chroma, 0.25) * mod_f * tint_col;
         } else if (g_draw.material_flags.w > 1.5) {
             albedo = pow(vcol_lin, float3(2.0, 2.0, 2.0)) * tint_col;
@@ -1770,7 +1813,7 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
     float3 sun_trans = g_frame.sun_color.rgb * rayleigh_sun;
     float3 radiance = sun_trans * (g_frame.sun_dir.w * 1.24);
     bool is_foliage_mat = (g_draw.material_flags.z > 2.5 && g_draw.material_flags.z < 3.5);
-    const bool defer_rt_sun = ((g_cluster_info.y & 4u) != 0u) && (alpha > 0.99) && !is_water && (dist_cm < 17500.0);
+    const bool defer_rt_sun = ((g_cluster_info.y & 4u) != 0u) && (g_frame.shadow_params.x > 0.5) && (alpha > 0.99) && !is_water && (dist_cm < 17500.0);
     const bool defer_restir_di = ((g_cluster_info.y & 8u) != 0u) && (alpha > 0.99) && !is_water;
     float shadow = 1.0;
     if (!defer_rt_sun && (ndl > 0.0001 || is_foliage_mat || is_hair)) {
@@ -1967,6 +2010,7 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
 
     // Photometric warm daylight hemisphere Sky IBL + sunlit ground/wall bounce + 3D Surface-Cache GI (synced to Metal 3, #145/#147)
     const bool rt_active = ((g_cluster_info.y & 2u) != 0u);
+    const bool rt_refl_active = ((g_cluster_info.y & 16u) != 0u) || (rt_active && ((g_cluster_info.y & 32u) == 0u));
     float sky_i = max(g_frame.sun_color.w, 0.0);
     float sky_norm = sky_i * (1.0 / 1.8);
     float sky_diff_scale = (rt_active ? 0.26666667 : 0.27666667) * sky_norm;
@@ -1999,7 +2043,7 @@ static PbrMRTOut EvaluatePbrMrtImpl(PbrVSOut input, bool is_front, const bool al
     float3 F90_ibl = lerp(float3(f90_s, f90_s, f90_s), F0, metallic);
     float3 kD_ibl = (1.0 - F_ibl) * (1.0 - metallic);
     float3 mb_ao = MultiBounceAO(mat_ao, albedo);
-    float spec_rt_fade = rt_active ? smoothstep(0.06, 0.35, rough) : 1.0;
+    float spec_rt_fade = rt_refl_active ? smoothstep(0.06, 0.35, rough) : 1.0;
     float3 ambient_col = kD_ibl * albedo * sky_irrad * mb_ao * (sky_diff_scale * sky_occ);
     ambient_col += prefiltered_env * (F0 * brdf.x + F90_ibl * brdf.y) * (sky_spec_scale * sky_occ * lerp(1.0, mat_ao, 0.75) * spec_rt_fade);
     if (g_sc_bounds_min.w > 0.5) {
@@ -2238,7 +2282,8 @@ float4 decal_ps(SkyVSOut input) : SV_Target {
     float edge_fade = saturate(1.0 - abs(lp.z) * 0.35);
     float alpha = saturate(tc.a * g_decal.color_tint.a * edge_fade);
     if (alpha < 0.01) discard;
-    float3 col = ACESFilm(SRGBToLinear(tc.rgb) * g_decal.color_tint.rgb * exp2(clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.65));
+    float3 tc_lin = (g_decal.params.z > 1.5) ? tc.rgb : SRGBToLinear(tc.rgb);
+    float3 col = ACESFilm(tc_lin * g_decal.color_tint.rgb * exp2(clamp(g_frame.sky_color.w, -2.0, 2.0) * 0.65));
     return float4(LinearToSRGB(col), alpha);
 }
 
@@ -2246,7 +2291,7 @@ float gtao_ps(SkyVSOut input) : SV_Target {
     float d = g_depth_tex.Sample(g_nearest_samp, input.uv);
     float4 nr = g_normal_rough.Sample(g_nearest_samp, input.uv);
     if (d >= 0.9998 || nr.a <= 0.001) return 1.0;
-    // Precompute screen-UV linear basis of inv_view_proj (replaces 13 full 4x4 matrix multiplies with FMA!)
+    // Precompute screen-UV linear basis of inv_view_proj (replaces full 4x4 matrix multiplies with FMA, Metal 3 parity #145)
     float4 c0 = mul(g_frame.inv_view_proj, float4(1.0, 0.0, 0.0, 0.0));
     float4 c1 = mul(g_frame.inv_view_proj, float4(0.0, 1.0, 0.0, 0.0));
     float4 ivp_z = mul(g_frame.inv_view_proj, float4(0.0, 0.0, 1.0, 0.0));
@@ -2258,43 +2303,55 @@ float gtao_ps(SkyVSOut input) : SV_Target {
     float4 p4 = ivp_b + ivp_x * input.uv.x + ivp_y * input.uv.y + ivp_z * d;
     float3 P = p4.xyz / max(abs(p4.w), 1e-5);
     float3 N = normalize(nr.xyz * 2.0 - 1.0);
+    float dist = length(g_frame.camera_pos.xyz - P);
+    uint dw = 1u, dh = 1u;
+    g_depth_tex.GetDimensions(dw, dh);
+    float2 texel = 1.0 / max(float2((float)dw, (float)dh), float2(1.0, 1.0));
+    float radius_px = clamp(420.0 / max(dist * 0.01, 2.0), 3.0, 18.0);
+
     float ang0 = frac(52.9829189 * frac(dot(floor(input.position.xy), float2(0.06711056, 0.00583715)))) * 6.2831853;
     float2 dir2 = float2(cos(ang0), sin(ang0));
     float occ = 0.0;
-    const float radii[3] = { 0.006, 0.015, 0.032 };
     [unroll]
     for (int i = 0; i < 4; ++i) {
+        float2 step_uv = dir2 * (radius_px * 0.5) * texel;
         [unroll]
-        for (int s = 0; s < 3; ++s) {
-            float2 suv = clamp(input.uv + dir2 * radii[s], float2(0.001, 0.001), float2(0.999, 0.999));
+        for (int s = 1; s <= 2; ++s) {
+            float2 suv = clamp(input.uv + step_uv * (float)s, float2(0.001, 0.001), float2(0.999, 0.999));
             float sd = g_depth_tex.Sample(g_nearest_samp, suv);
             if (sd >= 0.9998) continue;
             float4 sp4 = ivp_b + ivp_x * suv.x + ivp_y * suv.y + ivp_z * sd;
             float3 diff = sp4.xyz / max(abs(sp4.w), 1e-5) - P;
             float dlen2 = dot(diff, diff);
-            if (dlen2 > 4.0 && dlen2 < 102400.0) {
+            if (dlen2 > 4.0 && dlen2 < 48400.0) {
                 float inv_d = rsqrt(dlen2);
-                occ += saturate(dot(N, diff * inv_d) - 0.14) * saturate(1.0 - (dlen2 * inv_d) * (1.0 / 320.0));
+                occ += saturate(dot(N, diff * inv_d) - 0.14) * saturate(1.0 - (dlen2 * inv_d) * (1.0 / 220.0));
             }
         }
         dir2 = float2(-dir2.y, dir2.x);
     }
-    return clamp(1.0 - occ * (1.85 / 12.0), 0.30, 1.0);
+    return clamp(1.0 - occ * (1.45 / 8.0), 0.42, 1.0);
 }
 
 float gtao_blur_ps(SkyVSOut input) : SV_Target {
-    float center_ao = g_gtao_tex.Sample(g_linear_samp, input.uv);
-    float center_d = g_depth_tex.Sample(g_linear_samp, input.uv);
+    uint gw = 1u, gh = 1u;
+    g_gtao_tex.GetDimensions(gw, gh);
+    float2 texel = 1.0 / max(float2((float)gw, (float)gh), float2(1.0, 1.0));
+    float center_ao = g_gtao_tex.Sample(g_clamp_linear_samp, input.uv);
+    float center_d = g_depth_tex.Sample(g_nearest_samp, input.uv);
     if (center_d >= 0.9998) return 1.0;
-    float2 offs[4] = { float2(-0.002, 0), float2(0.002, 0), float2(0, -0.003), float2(0, 0.003) };
+    static const float2 offs[4] = {
+        float2(-1.5, 0.0), float2(1.5, 0.0),
+        float2(0.0, -1.5), float2(0.0, 1.5)
+    };
     float sum = center_ao * 2.0;
     float wsum = 2.0;
     [unroll]
     for (int i = 0; i < 4; ++i) {
-        float2 suv = clamp(input.uv + offs[i], float2(0.001, 0.001), float2(0.999, 0.999));
-        float sd = g_depth_tex.Sample(g_linear_samp, suv);
+        float2 suv = clamp(input.uv + offs[i] * texel, float2(0.001, 0.001), float2(0.999, 0.999));
+        float sd = g_depth_tex.Sample(g_nearest_samp, suv);
         float w = exp(-abs(sd - center_d) * 350.0);
-        sum += g_gtao_tex.Sample(g_linear_samp, suv) * w;
+        sum += g_gtao_tex.Sample(g_clamp_linear_samp, suv) * w;
         wsum += w;
     }
     return sum / max(wsum, 1e-4);
@@ -2402,7 +2459,7 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
     float4 ra = (g_post_ext.z > 0.01) ? g_rt_refl_ao_tex.SampleLevel(g_clamp_linear_samp, input.uv, 0) : float4(0.0, 0.0, 0.0, 1.0);
     float rt_ao_c = saturate(ra.a);
     float sky_occ_rt = lerp(0.42, 1.0, rt_ao_c);
-    float direct_cav = smoothstep(0.0, 0.48, rt_ao_c);
+    float direct_cav = smoothstep(0.0, 0.45, rt_ao_c);
     // 8-Step Screen-Space Contact Micro-Shadows (skipped when Phase 1 HW RT Soft Sun Shadows handle exact contact shadows)
     float contact_mul = 1.0;
     if ((flags & 4096u) != 0u && (flags & 65536u) == 0u && g_frame.shadow_params.x > 0.5 && dot(direct_part, float3(1.0, 1.0, 1.0)) > 1e-3) {
@@ -2432,10 +2489,24 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
         }
     }
     float3 col = direct_part * lerp(0.90, 1.0, direct_cav) * contact_mul + amb_part * sky_occ_rt * lerp(1.0, ao, 0.68);
+    // World-space GPU 3D Global SDF cone-marched DFAO (exact Metal 3 parity, #145)
+    if ((flags & 2u) != 0u && g_sdf_bmin.w > 0.5) {
+        float dfao = 1.0;
+        static const float kDfaoSteps[4] = { 28.0, 64.0, 115.0, 180.0 };
+        [unroll]
+        for (int s = 0; s < 4; ++s) {
+            float t = kDfaoSteps[s];
+            float sd = SampleGlobalSdfHlsl(P + N * t);
+            float occ = clamp(sd / max(t * 0.55, 1.0), 0.25, 1.0);
+            dfao = min(dfao, occ);
+        }
+        col *= lerp(1.0, dfao, 0.05);
+    }
+    float3 surf_diff_recv = surf_diff * (1.0 - diel_fresnel);
     if ((flags & 2u) != 0u) {
         float3 bounce = float3(0.0, 0.0, 0.0);
         float bw = 0.0;
-        float rot = frac(52.9829189 * frac(dot(input.position.xy, float2(0.06711056, 0.00583715)))) * 6.2831853;
+        float rot = frac(52.9829189 * frac(dot(floor(input.position.xy), float2(0.06711056, 0.00583715)))) * 6.2831853;
         if (g_post_ext.z > 0.5) {
             // Near-field 4-tap contact bounce only when DXR multi-bounce GI drives global indirect light
             float2 bdir = float2(cos(rot), sin(rot));
@@ -2459,7 +2530,7 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
                 bounce += s_rad * w;
                 bw += w;
             }
-            if (bw > 0.01) col += (bounce / bw) * surf_diff * 0.055;
+            if (bw > 0.01) col += (bounce / bw) * surf_diff_recv * 0.055;
         } else {
             const float ring_radii[3] = {0.012, 0.032, 0.070};
             const float ring_weights[3] = {1.0, 0.72, 0.45};
@@ -2488,7 +2559,7 @@ float4 viogi_composite_ps(SkyVSOut input) : SV_Target {
                     bw += w;
                 }
             }
-            if (bw > 0.01) col += (bounce / bw) * surf_diff * 0.14;
+            if (bw > 0.01) col += (bounce / bw) * surf_diff_recv * 0.14;
         }
     }
     if (g_post_ext.z > 0.01) {
@@ -2832,7 +2903,6 @@ RWTexture2D<float>         g_hiz_dst_uav     : register(u3);
 RWStructuredBuffer<float4> g_gi_probes_uav   : register(u4);
 RWStructuredBuffer<uint>   g_meshlet_vis_uav : register(u5);
 
-Texture3D<float>           g_global_sdf_tex  : register(t12);
 Texture2D<float>           g_hiz_src_tex     : register(t13);
 
 struct GpuMeshlet {
@@ -2854,12 +2924,6 @@ StructuredBuffer<GpuMeshlet> g_meshlets_srv     : register(t14);
 StructuredBuffer<GpuVertex>  g_meshlet_vbuf_srv : register(t15);
 StructuredBuffer<uint>       g_meshlet_vidx_srv : register(t16);
 ByteAddressBuffer            g_meshlet_tidx_srv : register(t17);
-
-cbuffer SdfGiCB : register(b4) {
-    float4 g_sdf_bmin; // w = has_sdf
-    float4 g_sdf_bmax;
-    uint4  g_sdf_dims; // nx, ny, nz, total
-};
 
 cbuffer MeshletCullCB : register(b5) {
     float4 g_m_frustum[6];
@@ -2983,29 +3047,35 @@ void sdf_gi_probe_trace_cs(uint3 gid : SV_DispatchThreadID) {
     uint rem = idx - iz * (nx * ny);
     uint iy = rem / nx;
     uint ix = rem - iy * nx;
-    float3 frac = float3((nx > 1u) ? (float)ix / (float)(nx - 1u) : 0.5,
-                         (ny > 1u) ? (float)iy / (float)(ny - 1u) : 0.5,
-                         (nz > 1u) ? (float)iz / (float)(nz - 1u) : 0.5);
-    float3 P = lerp(g_sdf_bmin.xyz, g_sdf_bmax.xyz, frac);
+    float3 frac_pos = float3((nx > 1u) ? (float)ix / (float)(nx - 1u) : 0.5,
+                             (ny > 1u) ? (float)iy / (float)(ny - 1u) : 0.5,
+                             (nz > 1u) ? (float)iz / (float)(nz - 1u) : 0.5);
+    float3 P = lerp(g_sdf_probe_bmin.xyz, g_sdf_probe_bmax.xyz, frac_pos);
     float3 ext = max(g_sdf_bmax.xyz - g_sdf_bmin.xyz, float3(1.0, 1.0, 1.0));
     if (g_sdf_bmin.w > 0.5) {
-        float d0 = g_global_sdf_tex.SampleLevel(g_linear_samp, saturate((P - g_sdf_bmin.xyz) / ext), 0);
+        float d0 = SampleGlobalSdfHlsl(P);
         if (d0 < 24.0) {
             const float eps = 16.0;
-            float d1 = g_global_sdf_tex.SampleLevel(g_linear_samp, saturate((P + float3( eps, -eps, -eps) - g_sdf_bmin.xyz) / ext), 0);
-            float d2 = g_global_sdf_tex.SampleLevel(g_linear_samp, saturate((P + float3(-eps, -eps,  eps) - g_sdf_bmin.xyz) / ext), 0);
-            float d3 = g_global_sdf_tex.SampleLevel(g_linear_samp, saturate((P + float3(-eps,  eps, -eps) - g_sdf_bmin.xyz) / ext), 0);
-            float d4 = g_global_sdf_tex.SampleLevel(g_linear_samp, saturate((P + float3( eps,  eps,  eps) - g_sdf_bmin.xyz) / ext), 0);
+            float d1 = SampleGlobalSdfHlsl(P + float3( eps, -eps, -eps));
+            float d2 = SampleGlobalSdfHlsl(P + float3(-eps, -eps,  eps));
+            float d3 = SampleGlobalSdfHlsl(P + float3(-eps,  eps, -eps));
+            float d4 = SampleGlobalSdfHlsl(P + float3( eps,  eps,  eps));
             float3 g = float3(d1 - d2 - d3 + d4, -d1 - d2 + d3 + d4, -d1 + d2 - d3 + d4);
             float glen = length(g);
             if (glen > 1e-4) P += (g / glen) * clamp(24.0 - d0, 0.0, 220.0);
         }
     }
+    // Exact Metal 3 sdf_gi_probe_trace_kernel parity (#145): Rayleigh sun transmittance, 24-step SDF march,
+    // 4-tap tetrahedron SDF normal shading, 0.55x sky dome scaling, and full-sphere sky_hits / 24.0 sky visibility!
     float3 L_sun = normalize(g_frame.sun_dir.xyz);
+    float sun_el_gi = saturate(L_sun.z);
+    float3 sun_trans_gi = g_frame.sun_color.rgb * exp(-float3(0.022, 0.115, 0.340) / max(sun_el_gi, 0.22));
     float sky_i_gi = max(g_frame.sun_color.w, 0.0);
     float sky_norm_gi = sky_i_gi * (1.0 / 1.8);
-    float3 sun_rad = g_frame.sun_color.rgb * clamp(g_frame.sun_dir.w * 0.28, 0.0, 2.2);
-    float3 sky_rad = g_frame.sky_color.rgb * (sky_i_gi * 0.35);
+    float3 sun_rad = sun_trans_gi * clamp(g_frame.sun_dir.w * 0.30, 0.0, 2.5);
+    float3 sky_rad = g_frame.sky_color.rgb * (sky_i_gi * 0.38);
+    float3 bounce_albedo = float3(0.36, 0.37, 0.38);
+    uint pl_cnt = min((uint)g_frame.post_params.w, 16u);
     float3 sh0 = 0, shx = 0, shy = 0, shz = 0;
     float sky_hits = 0.0;
     for (uint r = 0u; r < 24u; ++r) {
@@ -3015,43 +3085,68 @@ void sdf_gi_probe_trace_cs(uint3 gid : SV_DispatchThreadID) {
         float3 dir = float3(cos(phi) * rad, sin(phi) * rad, z);
         float t = 18.0;
         bool hit = false;
+        float3 hit_p = P;
         if (g_sdf_bmin.w > 0.5) {
-            for (int st = 0; st < 16; ++st) {
-                float3 uvw = (P + dir * t - g_sdf_bmin.xyz) / ext;
+            for (int st = 0; st < 24; ++st) {
+                hit_p = P + dir * t;
+                float3 uvw = (hit_p - g_sdf_bmin.xyz) / ext;
                 if (any(uvw < 0.0) || any(uvw > 1.0)) break;
-                float d = g_global_sdf_tex.SampleLevel(g_linear_samp, saturate(uvw), 0);
-                if (d < 8.0) { hit = true; break; }
-                t += max(d, 16.0);
+                float d = g_global_sdf_tex.SampleLevel(g_clamp_linear_samp, clamp(uvw, float3(0.001, 0.001, 0.001), float3(0.999, 0.999, 0.999)), 0.0);
+                if (d < 14.0) { hit = true; break; }
+                t += max(d * 0.85, 12.0);
                 if (t > 1800.0) break;
             }
         }
-        if (!hit && dir.z >= 0.0) sky_hits += 1.0;
-        float3 L_in = hit ? (float3(0.32, 0.33, 0.35) * (sun_rad * 0.45 + sky_rad * 0.4))
-                          : ((dir.z >= 0.0) ? (min(EvaluatePhysicalSkyRadiance(dir, false), float3(2.2, 2.2, 2.2)) * sky_norm_gi)
-                                            : (float3(0.32, 0.33, 0.35) * (sun_rad * max(L_sun.z, 0.1) * 0.55 + sky_rad * 0.25)));
-        float w = 1.0 / 24.0;
-        sh0 += L_in * w; shx += L_in * (dir.x * w * 1.5); shy += L_in * (dir.y * w * 1.5); shz += L_in * (dir.z * w * 1.5);
-    }
-    uint pl_cnt = min((uint)g_frame.post_params.w, 16u);
-    for (uint pi = 0u; pi < pl_cnt; ++pi) {
-        float3 to_l = g_frame.point_lights[pi].pos_radius.xyz - P;
-        float dist = length(to_l);
-        float rad = max(g_frame.point_lights[pi].pos_radius.w, 1.0);
-        if (dist < rad && dist > 1e-3) {
-            float3 ldir = to_l / dist;
-            float att = saturate(1.0 - dist / rad);
-            att = att * att;
-            float3 lrad = g_frame.point_lights[pi].color_inten.rgb * ((g_frame.point_lights[pi].color_inten.w * 0.0005) * 0.00018 * att);
-            sh0 += lrad;
-            shx += lrad * ldir.x * 1.5;
-            shy += lrad * ldir.y * 1.5;
-            shz += lrad * ldir.z * 1.5;
+        float3 L_in = float3(0.0, 0.0, 0.0);
+        if (hit) {
+            const float eps = 12.0;
+            float d1 = SampleGlobalSdfHlsl(hit_p + float3( eps, -eps, -eps));
+            float d2 = SampleGlobalSdfHlsl(hit_p + float3(-eps, -eps,  eps));
+            float d3 = SampleGlobalSdfHlsl(hit_p + float3(-eps,  eps, -eps));
+            float d4 = SampleGlobalSdfHlsl(hit_p + float3( eps,  eps,  eps));
+            float3 n = normalize(float3(d1 - d2 - d3 + d4, -d1 - d2 + d3 + d4, -d1 + d2 - d3 + d4) + float3(0.0, 0.0, 1e-4));
+            float ndl = max(dot(n, L_sun), 0.0);
+            float hemi = n.z * 0.5 + 0.5;
+            L_in = bounce_albedo * (sun_rad * ndl + sky_rad * (0.25 + 0.35 * hemi));
+            for (uint li = 0u; li < pl_cnt; ++li) {
+                float3 lp = g_frame.point_lights[li].pos_radius.xyz;
+                float lrad = max(g_frame.point_lights[li].pos_radius.w, 1.0);
+                float3 ld = lp - hit_p;
+                float ldist = length(ld);
+                if (ldist < lrad && ldist > 1.0) {
+                    float ratio = ldist / lrad;
+                    float r2 = ratio * ratio;
+                    float win = saturate(1.0 - r2 * r2);
+                    float dist_m = ldist * 0.01;
+                    float att = (win * win) / (dist_m * dist_m + 0.35 * 0.35);
+                    float lndl = max(dot(n, ld / ldist), 0.0);
+                    float3 pl_b = bounce_albedo * g_frame.point_lights[li].color_inten.rgb *
+                                  ((g_frame.point_lights[li].color_inten.w * 0.0005) * att * lndl);
+                    L_in += min(pl_b, float3(2.5, 2.5, 2.5));
+                }
+            }
+        } else {
+            sky_hits += 1.0;
+            L_in = EvaluatePhysicalSkyRadiance(dir, false) * (0.55 * sky_norm_gi);
         }
+        const float w = 1.0 / 24.0;
+        sh0 += L_in * w;
+        shx += L_in * (dir.x * w * 1.5);
+        shy += L_in * (dir.y * w * 1.5);
+        shz += L_in * (dir.z * w * 1.5);
     }
-    g_gi_probes_uav[idx * 4u + 0u] = float4(sh0, saturate(sky_hits * (1.0 / 12.0)));
-    g_gi_probes_uav[idx * 4u + 1u] = float4(shx, 0.0);
-    g_gi_probes_uav[idx * 4u + 2u] = float4(shy, 0.0);
-    g_gi_probes_uav[idx * 4u + 3u] = float4(shz, 0.0);
+    float sky_vis = sky_hits * (1.0 / 24.0);
+    uint3 tc = uint3(ix, iy, iz);
+    g_probe_sh0_uav[tc] = float4(sh0, sky_vis);
+    g_probe_sh1_uav[tc] = float4(shx, 0.0);
+    g_probe_sh2_uav[tc] = float4(shy, 0.0);
+    g_probe_sh3_uav[tc] = float4(shz, 0.0);
+    if (g_sdf_bmax.w > 0.5) {
+        g_gi_probes_uav[idx * 4u + 0u] = float4(sh0, sky_vis);
+        g_gi_probes_uav[idx * 4u + 1u] = float4(shx, 0.0);
+        g_gi_probes_uav[idx * 4u + 2u] = float4(shy, 0.0);
+        g_gi_probes_uav[idx * 4u + 3u] = float4(shz, 0.0);
+    }
 }
 
 [numthreads(64, 1, 1)]
@@ -3142,8 +3237,8 @@ void meshlet_ms(uint mg_id : SV_GroupID, uint tid : SV_GroupIndex,
         o.position = clip;
         o.position.xy += g_frame.jitter_params.xy * clip.w;
         o.world_pos = wp.xyz;
-        o.world_normal = normalize(mul((float3x3)g_draw.model, ln));
-        o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(mul((float3x3)g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
+        o.world_normal = normalize(TransformNormalCofactor(g_draw.model, ln));
+        o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(TransformNormalCofactor(g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
         o.uv = float2(v.u, v.v);
         o.color = float4((v.color_rgba8 & 255u) / 255.0, ((v.color_rgba8 >> 8) & 255u) / 255.0,
                          ((v.color_rgba8 >> 16) & 255u) / 255.0, ((v.color_rgba8 >> 24) & 255u) / 255.0);
@@ -3442,7 +3537,7 @@ PbrVSOut pbr_wpo_vs(PbrVSIn input) {
     float3 ln = normalize(input.normal.xyz);
     uint pt = (uint)((int)round(input.normal.w * 32767.0) & 0xFFFF);
     float4 lt = UnpackTangentFromNormal(ln, pt);
-    float3 base_n = normalize(mul((float3x3)g_draw.model, ln));
+    float3 base_n = normalize(TransformNormalCofactor(g_draw.model, ln));
     float3 perturbed_n = normalize(base_n + float3(wpo_cur.x, wpo_cur.y, 0.0) * 0.015);
 
     PbrVSOut o;
@@ -3450,7 +3545,7 @@ PbrVSOut pbr_wpo_vs(PbrVSIn input) {
     o.position.xy += g_frame.jitter_params.xy * clip.w;
     o.world_pos = wp.xyz;
     o.world_normal = perturbed_n;
-    o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(mul((float3x3)g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
+    o.world_tangent = (abs(lt.w) > 0.5) ? float4(normalize(TransformNormalCofactor(g_draw.model, lt.xyz)), lt.w) : float4(0.0, 0.0, 0.0, 0.0);
     o.uv = float2(input.u, input.v);
     o.color = input.color;
     o.cur_clip = clip;
@@ -3621,7 +3716,7 @@ PbrMRTOut pbr_substrate_ps(PbrVSOut input, bool is_front : SV_IsFrontFace) {
     float4 tex_c = (g_draw.material_params.w > 0.5)
         ? SampleVirtualTexture(input.uv, 0.0)
         : float4(1.0, 1.0, 1.0, 1.0);
-    float3 albedo = SRGBToLinear(tex_c.rgb) * clamp(g_draw.base_color.rgb, 0.0, 3.5);
+    float3 albedo = ((g_draw.material_params.w > 1.5) ? tex_c.rgb : SRGBToLinear(tex_c.rgb)) * clamp(g_draw.base_color.rgb, 0.0, 3.5);
     bool sub_spec_aa = ((((uint)g_frame.jitter_params.w) & 524288u) != 0u);
     float base_rough = ApplyGeometricSpecularAA(N, clamp(g_draw.material_params.x, 0.04, 0.98), sub_spec_aa);
     float metallic = saturate(g_draw.material_params.y);
@@ -3880,7 +3975,7 @@ void rt_multi_bounce_gi_cs(uint3 gid : SV_DispatchThreadID) {
         } else {
             gi_col = open_sky_rad;
         }
-        gi_col = FireflySoftClampGiHlsl(gi_col, 1.85, 3.80);
+        gi_col = FireflySoftClampGiHlsl(gi_col, 1.75, 3.45);
         float p_hat = max(dot(gi_col, float3(0.2126, 0.7152, 0.0722)), 0.01);
         wsum += p_hat;
         res_M += 1.0;
@@ -4010,7 +4105,7 @@ void rt_refl_ao_cs(uint3 gid : SV_DispatchThreadID) {
             } else {
                 low_gi_col = open_sky_rad;
             }
-            low_gi_col = FireflySoftClampGiHlsl(low_gi_col, 1.85, 3.80);
+            low_gi_col = FireflySoftClampGiHlsl(low_gi_col, 1.75, 3.45);
             g_rt_out_uav[gi_coord] = float4(low_gi_col, 1.0);
         } else {
             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
@@ -4103,24 +4198,40 @@ void rt_refl_ao_denoise_cs(uint3 gid : SV_DispatchThreadID) {
     float cur_ao = ao_sum / max(ao_w, 1e-4);
     float3 cur_refl = need_refl ? (refl_sum / max(refl_w, 1e-4)) : float3(0.0, 0.0, 0.0);
 
-    // Temporal accumulation with depth + normal validation
+    // Temporal accumulation with exact camera-relative reprojected depth + previous-frame normal validation (Metal 3 parity #64/#145)
     float3 wp = ReconstructWorldPos(cuv, c_d);
     float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp);
-    float2 prev_uv = (prev_clip.xy / max(abs(prev_clip.w), 1e-4)) * float2(0.5, -0.5) + 0.5;
+    float inv_pw = 1.0 / max(abs(prev_clip.w), 1e-4);
+    float2 prev_uv = prev_clip.xy * inv_pw * float2(0.5, -0.5) + 0.5;
+    float reproj_d = prev_clip.z * inv_pw;
     float out_ao = cur_ao;
     float3 out_refl = cur_refl;
     if ((((uint)g_frame.jitter_params.w) & 262144u) == 0u && g_svgf_temporal.w >= 0.5 &&
-        prev_clip.w > 1e-3 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
+        prev_clip.w > 0.01 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
         prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
-        float4 prev_nr = g_normal_rough.SampleLevel(g_nearest_samp, prev_uv, 0);
-        float3 prev_n = normalize(prev_nr.xyz * 2.0 - 1.0);
-        if (dot(c_n, prev_n) > 0.85) {
-            float4 hist = g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0);
-            out_ao = lerp(hist.a, cur_ao, 0.15);
-            out_refl = lerp(hist.rgb, cur_refl, is_mirror ? 0.35 : 0.22);
+        float prev_d = g_rt_prev_depth_tex.SampleLevel(g_nearest_samp, prev_uv, 0);
+        float4 prev_nr = g_rt_prev_normal_tex.SampleLevel(g_nearest_samp, prev_uv, 0);
+        if (prev_nr.a > 0.001 && abs(reproj_d - prev_d) < 0.012) {
+            float3 prev_n = normalize(prev_nr.xyz * 2.0 - 1.0);
+            if (dot(c_n, prev_n) > 0.85) {
+                float4 hist = g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0);
+                out_ao = lerp(hist.a, cur_ao, 0.14);
+                out_refl = lerp(hist.rgb, cur_refl, is_mirror ? 0.35 : 0.22);
+            }
         }
     }
     g_svgf_out_radiance_uav[gid.xy] = float4(out_refl, out_ao);
+}
+
+// Half-res previous-frame G-Buffer depth/normal history snapshot for exact disocclusion rejection (Metal 3 parity)
+[numthreads(8, 8, 1)]
+void rt_copy_gbuffer_history_cs(uint3 gid : SV_DispatchThreadID) {
+    uint w = 0u, h = 0u;
+    g_rt_prev_depth_uav.GetDimensions(w, h);
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid.xy) + 0.5) / float2((float)w, (float)h);
+    g_rt_prev_depth_uav[gid.xy] = g_depth_tex.SampleLevel(g_nearest_samp, uv, 0);
+    g_rt_prev_normal_uav[gid.xy] = g_normal_rough.SampleLevel(g_nearest_samp, uv, 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -4152,25 +4263,30 @@ void rt_restir_temporal_cs(uint3 gid : SV_DispatchThreadID) {
     float3 N = normalize(cur_nr.xyz * 2.0 - 1.0);
     float3 wp = ReconstructWorldPos(uv, cur_d);
     float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp);
-    float2 prev_uv = (prev_clip.xy / max(abs(prev_clip.w), 1e-4)) * float2(0.5, -0.5) + 0.5;
+    float inv_pw = 1.0 / max(abs(prev_clip.w), 1e-4);
+    float2 prev_uv = prev_clip.xy * inv_pw * float2(0.5, -0.5) + 0.5;
+    float reproj_d = prev_clip.z * inv_pw;
     float3 res_rad = FireflySoftClampHlsl(cur_r.rgb, 1.6, 3.6);
     float p_cur = max(dot(res_rad, float3(0.2126, 0.7152, 0.0722)), 0.01);
     float wsum = p_cur;
     float total_M = 1.0;
 
     if ((((uint)g_frame.jitter_params.w) & 262144u) == 0u && g_svgf_temporal.w >= 0.5 &&
-        prev_clip.w > 1e-3 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
+        prev_clip.w > 0.01 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
         prev_uv.y >= 0.001 && prev_uv.y <= 0.999) {
-        float4 prev_nr = g_normal_rough.SampleLevel(g_nearest_samp, prev_uv, 0);
-        float3 prev_n = normalize(prev_nr.xyz * 2.0 - 1.0);
-        if (dot(N, prev_n) > 0.85) {
-            float4 prev_r = g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0);
-            float prev_M = min(max(prev_r.a, 1.0), 20.0);
-            float3 pr = FireflySoftClampHlsl(prev_r.rgb, 1.6, 3.6);
-            float p_prev = max(dot(pr, float3(0.2126, 0.7152, 0.0722)), 0.01);
-            wsum += p_prev * prev_M;
-            total_M += prev_M;
-            res_rad = lerp(pr, res_rad, 1.0 / max(total_M, 1.0));
+        float prev_d = g_rt_prev_depth_tex.SampleLevel(g_nearest_samp, prev_uv, 0);
+        float4 prev_nr = g_rt_prev_normal_tex.SampleLevel(g_nearest_samp, prev_uv, 0);
+        if (prev_nr.a > 0.001 && abs(reproj_d - prev_d) < 0.015) {
+            float3 prev_n = normalize(prev_nr.xyz * 2.0 - 1.0);
+            if (dot(N, prev_n) > 0.85) {
+                float4 prev_r = g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0);
+                float prev_M = min(max(prev_r.a, 1.0), 20.0);
+                float3 pr = FireflySoftClampHlsl(prev_r.rgb, 1.6, 3.6);
+                float p_prev = max(dot(pr, float3(0.2126, 0.7152, 0.0722)), 0.01);
+                wsum += p_prev * prev_M;
+                total_M += prev_M;
+                res_rad = lerp(pr, res_rad, 1.0 / max(total_M, 1.0));
+            }
         }
     }
     g_svgf_out_radiance_uav[gid.xy] = float4(res_rad, min(total_M, 24.0));
@@ -4240,32 +4356,32 @@ void rt_svgf_temporal_cs(uint3 gid : SV_DispatchThreadID) {
     float3 cur_n = normalize(cur_nr.xyz * 2.0 - 1.0);
     float3 wp = ReconstructWorldPos(uv, cur_d);
     float4 prev_clip = ProjectWorldPosPrevCameraRelative(wp);
-    float2 prev_uv = (prev_clip.xy / max(abs(prev_clip.w), 1e-4)) * float2(0.5, -0.5) + 0.5;
+    float inv_pw = 1.0 / max(abs(prev_clip.w), 1e-4);
+    float2 prev_uv = prev_clip.xy * inv_pw * float2(0.5, -0.5) + 0.5;
+    float reproj_d = prev_clip.z * inv_pw;
 
     float luma = dot(cur_in.rgb, float3(0.2126, 0.7152, 0.0722));
-    float min_alpha = (g_svgf_temporal.x > 1e-4) ? g_svgf_temporal.x : 0.05;
-    float depth_thresh = (g_svgf_temporal.y > 1e-4) ? g_svgf_temporal.y : 0.05;
     float normal_thresh = (g_svgf_temporal.z > 1e-4) ? g_svgf_temporal.z : 0.85;
 
     bool valid_hist = ((((uint)g_frame.jitter_params.w) & 262144u) == 0u && g_svgf_temporal.w >= 0.5 &&
-                       prev_clip.w > 1e-3 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
+                       prev_clip.w > 0.01 && prev_uv.x >= 0.001 && prev_uv.x <= 0.999 &&
                        prev_uv.y >= 0.001 && prev_uv.y <= 0.999);
     float4 hist_rad = float4(0.0, 0.0, 0.0, 0.0);
     float4 hist_mom = float4(0.0, 0.0, 0.0, 1.0);
     if (valid_hist) {
+        float prev_d = g_rt_prev_depth_tex.SampleLevel(g_nearest_samp, prev_uv, 0);
+        float4 prev_nr = g_rt_prev_normal_tex.SampleLevel(g_nearest_samp, prev_uv, 0);
         hist_rad = g_svgf_hist_radiance.SampleLevel(g_clamp_linear_samp, prev_uv, 0);
         hist_mom = g_svgf_hist_moments.SampleLevel(g_clamp_linear_samp, prev_uv, 0);
-        float4 prev_nr = g_normal_rough.SampleLevel(g_nearest_samp, prev_uv, 0);
         float3 prev_n = normalize(prev_nr.xyz * 2.0 - 1.0);
-        float rel_d = abs(hist_mom.w - cur_d) / max(cur_d, 1e-4);
-        if (rel_d > depth_thresh || dot(cur_n, prev_n) < normal_thresh || hist_mom.z < 0.5) {
+        if (prev_nr.a <= 0.001 || abs(reproj_d - prev_d) >= 0.015 || dot(cur_n, prev_n) < normal_thresh || hist_mom.z < 0.5) {
             valid_hist = false;
         }
     }
 
     float hist_len = valid_hist ? min(hist_mom.z + 1.0, 32.0) : 1.0;
-    float alpha = valid_hist ? max(1.0 / hist_len, min_alpha) : 1.0;
-    float alpha_m = valid_hist ? max(1.0 / hist_len, 0.2) : 1.0;
+    float alpha = valid_hist ? 0.12 : 1.0;
+    float alpha_m = valid_hist ? 0.12 : 1.0;
 
     float3 out_rgb = valid_hist ? lerp(hist_rad.rgb, cur_in.rgb, alpha) : cur_in.rgb;
     float m1 = valid_hist ? lerp(hist_mom.x, luma, alpha_m) : luma;
@@ -4317,47 +4433,63 @@ void rt_svgf_atrous_cs(uint3 gid : SV_DispatchThreadID) {
     float3 c_n = normalize(c_nr.xyz * 2.0 - 1.0);
     float c_rough = clamp(c_nr.a, 0.05, 0.98);
     float c_luma = dot(c_val.rgb, float3(0.2126, 0.7152, 0.0722));
-    float c_var = max(c_val.a, 0.0);
+    float c_var = max(c_val.a, 1e-4);
 
+    // 3x3 split diffuse/specular edge-stopping A-Trous wavelet + step-1 neighbor firefly clamp (exact Metal 3 parity, #145)
     int step_sz = max((int)g_svgf_atrous.x, 1);
-    float phi_n = (g_svgf_atrous.y > 1e-4) ? g_svgf_atrous.y : lerp(64.0, 20.0, c_rough);
-    float phi_d = (g_svgf_atrous.z > 1e-4) ? g_svgf_atrous.z : 1.0;
-    float phi_l = (g_svgf_atrous.w > 1e-4) ? g_svgf_atrous.w : 4.0;
-    float rough_guide = lerp(0.45, 1.35, c_rough);
-    float luma_denom = max(phi_l * sqrt(c_var + 1e-5) * rough_guide + 1e-4, 1e-4);
-    float depth_denom = max(c_d * 0.0018 * (float)step_sz, 1e-5);
+    float step_f = (float)step_sz;
+    float spec_mask = 1.0 - smoothstep(0.12, 0.42, c_rough);
+    float rough_guide = lerp(1.40, 0.36, spec_mask);
+    float sigma_l = 4.0 * sqrt(c_var) * rough_guide + lerp(0.065, 0.028, spec_mask);
+    float sigma_z = (0.012 * lerp(1.15, 0.65, spec_mask)) * step_f + 1e-4;
+    float normal_pow = lerp(18.0, 96.0, spec_mask);
+    float rough_stop = lerp(3.5, 10.0, spec_mask);
 
-    static const float kKernel1D[5] = { 1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0 };
-
-    float3 sum_rgb = float3(0.0, 0.0, 0.0);
-    float sum_var = 0.0;
-    float sum_w = 0.0;
+    static const float kGauss[2] = { 1.0, 0.5 };
+    float3 sum_rgb = c_val.rgb;
+    float sum_var = max(c_val.a, 0.0);
+    float sum_w = 1.0;
     float3 nb_min = c_val.rgb;
     float3 nb_max = c_val.rgb;
+    float nb_luma_sum = c_luma;
+    float nb_luma_sq = c_luma * c_luma;
+    float nb_luma_cnt = 1.0;
+    float nb_luma_max1 = 0.0;
+    float nb_luma_max2 = 0.0;
 
     [unroll]
-    for (int ky = -2; ky <= 2; ++ky) {
+    for (int ky = -1; ky <= 1; ++ky) {
         [unroll]
-        for (int kx = -2; kx <= 2; ++kx) {
-            int2 p = center + int2(kx, ky) * step_sz;
-            if (p.x < 0 || p.x >= (int)w || p.y < 0 || p.y >= (int)h) continue;
-            float kw = kKernel1D[kx + 2] * kKernel1D[ky + 2];
+        for (int kx = -1; kx <= 1; ++kx) {
+            if (kx == 0 && ky == 0) continue;
+            int2 p = clamp(center + int2(kx, ky) * step_sz, int2(0, 0), int2((int)w - 1, (int)h - 1));
             float2 puv = (float2(p) + 0.5) * inv_wh;
-            float4 s_val = g_svgf_in_radiance.Load(int3(p, 0));
             float s_d = g_depth_tex.SampleLevel(g_nearest_samp, puv, 0);
             float4 s_nr = g_normal_rough.SampleLevel(g_nearest_samp, puv, 0);
+            if (s_d >= 0.9998 || s_nr.a <= 0.001) continue;
+            float4 s_val = g_svgf_in_radiance.Load(int3(p, 0));
             float3 s_n = normalize(s_nr.xyz * 2.0 - 1.0);
             float s_luma = dot(s_val.rgb, float3(0.2126, 0.7152, 0.0722));
 
-            float w_n = pow(max(0.0, dot(c_n, s_n)), phi_n);
-            float w_d = exp(-abs(c_d - s_d) / depth_denom);
-            float w_l = exp(-abs(c_luma - s_luma) / luma_denom);
-            float w_r = exp(-abs(c_rough - clamp(s_nr.a, 0.05, 0.98)) * 4.5);
-            float wt = (kx == 0 && ky == 0) ? kw : (kw * w_n * w_d * w_l * w_r);
+            float w_g = kGauss[abs(kx)] * kGauss[abs(ky)];
+            float w_n = pow(max(0.0, dot(c_n, s_n)), normal_pow);
+            float w_z = exp(-abs(c_d - s_d) / sigma_z);
+            float w_l = exp(-abs(c_luma - s_luma) / max(sigma_l, 1e-4));
+            float w_r = exp(-abs(c_rough - clamp(s_nr.a, 0.05, 0.98)) * rough_stop);
+            float wt = w_g * w_n * w_z * w_l * w_r;
 
-            if (abs(kx) <= 1 && abs(ky) <= 1) {
-                nb_min = min(nb_min, s_val.rgb);
-                nb_max = max(nb_max, s_val.rgb);
+            nb_min = min(nb_min, s_val.rgb);
+            nb_max = max(nb_max, s_val.rgb);
+            nb_luma_sum += s_luma;
+            nb_luma_sq += s_luma * s_luma;
+            nb_luma_cnt += 1.0;
+            if (w_n > 0.35 && w_z > 0.35) {
+                if (s_luma > nb_luma_max1) {
+                    nb_luma_max2 = nb_luma_max1;
+                    nb_luma_max1 = s_luma;
+                } else if (s_luma > nb_luma_max2) {
+                    nb_luma_max2 = s_luma;
+                }
             }
             sum_rgb += s_val.rgb * wt;
             sum_var += max(s_val.a, 0.0) * (wt * wt);
@@ -4365,8 +4497,19 @@ void rt_svgf_atrous_cs(uint3 gid : SV_DispatchThreadID) {
         }
     }
 
-    float inv_w = 1.0 / max(sum_w, 1e-6);
+    float inv_w = 1.0 / max(sum_w, 1e-4);
     float3 out_rgb = sum_rgb * inv_w;
+    if (step_sz == 1) {
+        float fluma = dot(out_rgb, float3(0.2126, 0.7152, 0.0722));
+        float nb_mu = nb_luma_sum / max(nb_luma_cnt, 1.0);
+        float nb_sig = sqrt(max(nb_luma_sq / max(nb_luma_cnt, 1.0) - nb_mu * nb_mu, 0.0));
+        float var_cap = nb_mu + 2.25 * nb_sig + 0.14;
+        float ord_cap = (nb_luma_max2 > 0.0) ? (nb_luma_max2 * 1.35 + 0.12) : var_cap;
+        float cap_luma = min(var_cap, ord_cap);
+        if (fluma > cap_luma) {
+            out_rgb *= (cap_luma / max(fluma, 1e-5));
+        }
+    }
     float clamp_strength = 1.0 - smoothstep(0.08, 0.45, c_rough);
     out_rgb = lerp(out_rgb, clamp(out_rgb, nb_min, nb_max), clamp_strength * 0.65);
     g_svgf_out_radiance_uav[gid.xy] = float4(out_rgb, sum_var * inv_w * inv_w);
@@ -5539,11 +5682,11 @@ static void VisBufShadeImpl(uint3 gid,
     float2 duv_dy = uv0 * dbary_dy.x + uv1 * dbary_dy.y + uv2 * dbary_dy.z;
 
     float3 ln = normalize(gv0.norm_v.xyz * bary.x + gv1.norm_v.xyz * bary.y + gv2.norm_v.xyz * bary.z + float3(0, 0, 1e-5));
-    float3 wn_raw = mul((float3x3)d.model, ln) + float3(0, 0, 1e-5);
+    float3 wn_raw = TransformNormalCofactor(d.model, ln) + float3(0, 0, 1e-5);
     float wn_len = max(length(wn_raw), 1e-5);
     float3 wn = wn_raw / wn_len;
-    float3 dwn_dx = mul((float3x3)d.model, gv0.norm_v.xyz * dbary_dx.x + gv1.norm_v.xyz * dbary_dx.y + gv2.norm_v.xyz * dbary_dx.z) / wn_len;
-    float3 dwn_dy = mul((float3x3)d.model, gv0.norm_v.xyz * dbary_dy.x + gv1.norm_v.xyz * dbary_dy.y + gv2.norm_v.xyz * dbary_dy.z) / wn_len;
+    float3 dwn_dx = TransformNormalCofactor(d.model, gv0.norm_v.xyz * dbary_dx.x + gv1.norm_v.xyz * dbary_dx.y + gv2.norm_v.xyz * dbary_dx.z) / wn_len;
+    float3 dwn_dy = TransformNormalCofactor(d.model, gv0.norm_v.xyz * dbary_dy.x + gv1.norm_v.xyz * dbary_dy.y + gv2.norm_v.xyz * dbary_dy.z) / wn_len;
     dwn_dx -= wn * dot(dwn_dx, wn);
     dwn_dy -= wn * dot(dwn_dy, wn);
 
@@ -6682,9 +6825,10 @@ void rt_direct_resolve_cs(uint3 gid : SV_DispatchThreadID) {
     if (gid.x >= w || gid.y >= h) return;
 
     float2 uv = (float2(gid.xy) + 0.5) / float2(w, h);
-    float4 hdr = g_hdr_tex.Load(int3(gid.xy, 0));
+    const bool in_place = ((g_rt_direct_u0.z & 4u) != 0u);
+    float4 hdr = in_place ? g_restir_di_out_uav[gid.xy] : g_hdr_tex.Load(int3(gid.xy, 0));
     if (hdr.a < 1.5) {
-        g_restir_di_out_uav[gid.xy] = hdr;
+        if (!in_place) g_restir_di_out_uav[gid.xy] = hdr;
         return;
     }
     float amb_luma = max(hdr.a - 2.0, 0.0);

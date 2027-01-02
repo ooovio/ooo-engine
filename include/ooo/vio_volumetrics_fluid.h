@@ -8,6 +8,7 @@
 #include <vector>
 
 class UWorld;
+class UVioClothComponent;
 class UVioGroomComponent;
 
 namespace ooo {
@@ -179,8 +180,8 @@ public:
     void StepCoupled(float dt,
                      VioPhysicsWorld* physics_world = nullptr,
                      VioArticulatedWorld* articulated_world = nullptr,
-                     std::vector<FVioClothSim*> cloth_sims = {},
-                     std::vector<UVioGroomComponent*> groom_comps = {},
+                     const std::vector<FVioClothSim*>& cloth_sims = {},
+                     const std::vector<UVioGroomComponent*>& groom_comps = {},
                      const CollisionWorld* static_world = nullptr,
                      const FVioFluidCouplingConfig& cfg = {});
 
@@ -198,6 +199,14 @@ private:
         int nx = 0;
         int ny = 0;
         int nz = 0;
+        float hx = 1.0f;
+        float hy = 1.0f;
+        float hz = 1.0f;
+        float h_ref = 1.0f;
+        float wx = 1.0f;
+        float wy = 1.0f;
+        float wz = 1.0f;
+        bool is_isotropic = true;
         bool has_solids = false;
         std::vector<float> p;
         std::vector<float> rhs;
@@ -254,6 +263,14 @@ private:
 
     // Pre-allocated V-Cycle Geometric Multigrid hierarchy (zero per-step heap allocations)
     std::vector<MultigridLevel> mg_levels_;
+    bool built_open_boundaries_ = true;
+    FVector built_world_min_ = FVector::ZeroVector;
+    FVector built_world_max_ = FVector::ZeroVector;
+
+    // Pre-allocated coupling scratch lists (zero per-step heap allocations in StepCoupledWorld)
+    std::vector<FVioClothSim*> coupled_cloths_scratch_;
+    std::vector<UVioClothComponent*> coupled_cloth_comps_scratch_;
+    std::vector<UVioGroomComponent*> coupled_grooms_scratch_;
 };
 
 // ============================================================================

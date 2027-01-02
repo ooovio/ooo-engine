@@ -24,7 +24,12 @@ void FVioClothSim::CreateGrid(int nx, int ny, double spacing_cm, const FVector& 
     velocities_.assign(count, FVector::ZeroVector);
     inv_masses_.assign(count, 1.0 / std::max(ParticleMass, 1e-6));
     pinned_.assign(count, 0);
+    forces_scratch_.assign(count, FVector::ZeroVector);
     external_forces_.assign(count, FVector::ZeroVector);
+    size_t self_table = 64u;
+    while (self_table < count * 2u) self_table <<= 1u;
+    self_col_head_.assign(self_table, -1);
+    self_col_next_.assign(count, -1);
     constraints_.clear();
     tri_indices_.clear();
 

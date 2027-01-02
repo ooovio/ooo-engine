@@ -286,8 +286,12 @@ public:
     FVector ComputeTotalMomentum() const;
     FVector ComputeCenterOfMass() const;
     float CellSize() const { return dx_; }
+    float CellSizeX() const { return dx_x_; }
+    float CellSizeY() const { return dx_y_; }
+    float CellSizeZ() const { return dx_z_; }
 
 private:
+    void SyncGridMetrics();
     void StepSubstep(float dt,
                      VioPhysicsWorld* physics_world,
                      VioArticulatedWorld* articulated_world,
@@ -303,9 +307,19 @@ private:
     FVioMpmSolverConfig cfg_;
     FVioMpmStats stats_{};
 
-    float dx_ = 1.0f;
-    float inv_dx_ = 1.0f;
-    float d_inv_ = 4.0f; // 4 / (dx * dx) for quadratic B-splines
+    float dx_x_ = 1.0f;
+    float dx_y_ = 1.0f;
+    float dx_z_ = 1.0f;
+    float inv_dx_x_ = 1.0f;
+    float inv_dx_y_ = 1.0f;
+    float inv_dx_z_ = 1.0f;
+    float d_inv_x_ = 4.0f; // 4 / (dx_x^2) exact separable quadratic B-spline inertia inverse
+    float d_inv_y_ = 4.0f;
+    float d_inv_z_ = 4.0f;
+    float dx_ = 1.0f;      // Geometric mean cell size for particle rendering/display
+    float dx_min_ = 1.0f;  // Minimum axis cell size for conservative CFL substepping
+    FVector built_world_min_ = FVector::ZeroVector;
+    FVector built_world_max_ = FVector::ZeroVector;
 
     std::vector<FVioMpmMaterialParams> materials_;
     std::vector<FVioMpmParticle> particles_;
@@ -317,6 +331,12 @@ private:
     std::vector<float> grid_mom_y_;
     std::vector<float> grid_mom_z_;
     std::vector<uint32_t> active_nodes_;
+
+    // Reusable surface-extraction scratch fields (avoids repeated multi-MB allocations)
+    mutable std::vector<float> surf_phi_;
+    mutable std::vector<float> surf_cr_;
+    mutable std::vector<float> surf_cg_;
+    mutable std::vector<float> surf_cb_;
 };
 
 } // namespace ooo

@@ -244,38 +244,78 @@ size_t FVioFluidSim3D::WIdx(int x, int y, int z) const {
 
 void FVioFluidSim3D::BuildMultigridHierarchy() {
     mg_levels_.clear();
+    const FVector ext = cfg_.world_max - cfg_.world_min;
     int cx = cfg_.nx;
     int cy = cfg_.ny;
     int cz = cfg_.nz;
+    float hx = static_cast<float>(std::max(1e-3, std::fabs(ext.X) / static_cast<double>(cx)));
+    float hy = static_cast<float>(std::max(1e-3, std::fabs(ext.Y) / static_cast<double>(cy)));
+    float hz = static_cast<float>(std::max(1e-3, std::fabs(ext.Z) / static_cast<double>(cz)));
+
+    auto canCoarsenAxis = [](int d) -> bool {
+        return ((d & 1) == 0 && d >= 8) || (d >= 16);
+    };
+    auto nextDim = [](int d) -> int {
+        return ((d & 1) == 0) ? (d / 2) : ((d + 1) / 2);
+    };
+
     while (true) {
         MultigridLevel lvl;
         lvl.nx = cx;
         lvl.ny = cy;
         lvl.nz = cz;
+        lvl.hx = hx;
+        lvl.hy = hy;
+        lvl.hz = hz;
+        lvl.h_ref = std::min({hx, hy, hz});
+        const float href2 = lvl.h_ref * lvl.h_ref;
+        lvl.wx = href2 / (hx * hx);
+        lvl.wy = href2 / (hy * hy);
+        lvl.wz = href2 / (hz * hz);
+        lvl.is_isotropic = (std::fabs(lvl.wx - 1.0f) < 1e-4f &&
+                            std::fabs(lvl.wy - 1.0f) < 1e-4f &&
+                            std::fabs(lvl.wz - 1.0f) < 1e-4f);
+        const float base_diag = 2.0f * (lvl.wx + lvl.wy + lvl.wz);
         const size_t n = static_cast<size_t>(cx) * static_cast<size_t>(cy) * static_cast<size_t>(cz);
         lvl.p.assign(n, 0.0f);
         lvl.rhs.assign(n, 0.0f);
         lvl.res.assign(n, 0.0f);
         lvl.solid.assign(n, 0u);
-        lvl.diag.assign(n, 6.0f);
-        lvl.inv_diag.assign(n, 1.0f / 6.0f);
+        lvl.diag.assign(n, base_diag);
+        lvl.inv_diag.assign(n, 1.0f / std::max(base_diag, 1e-6f));
         mg_levels_.push_back(std::move(lvl));
 
-        const bool all_even = ((cx & 1) == 0) && ((cy & 1) == 0) && ((cz & 1) == 0);
-        const int min_dim = std::min({cx, cy, cz});
-        if (all_even && min_dim >= 8) {
-            cx /= 2;
-            cy /= 2;
-            cz /= 2;
-        } else if (min_dim >= 16) {
-            cx = (cx + 1) / 2;
-            cy = (cy + 1) / 2;
-            cz = (cz + 1) / 2;
-        } else {
-            break;
-        }
+        const bool can_x = canCoarsenAxis(cx);
+        const bool can_y = canCoarsenAxis(cy);
+        const bool can_z = canCoarsenAxis(cz);
+        if (!can_x && !can_y && !can_z) break;
+
+        // Semi-coarsening: only coarsen axes whose physical cell spacing is within 1.75x of the
+        // finest coarsenable axis (exact 2x2x2 N -> N/2 -> ... -> 4^3 on isotropic grids;
+        // scale-independent convergence even at 6:1+ anisotropic grid aspect ratios!).
+        float h_min_coarsenable = 1e30f;
+        if (can_x) h_min_coarsenable = std::min(h_min_coarsenable, hx);
+        if (can_y) h_min_coarsenable = std::min(h_min_coarsenable, hy);
+        if (can_z) h_min_coarsenable = std::min(h_min_coarsenable, hz);
+
+        const bool do_x = can_x && (hx <= 1.75f * h_min_coarsenable);
+        const bool do_y = can_y && (hy <= 1.75f * h_min_coarsenable);
+        const bool do_z = can_z && (hz <= 1.75f * h_min_coarsenable);
+        if (!do_x && !do_y && !do_z) break;
+
+        const int ncx = do_x ? nextDim(cx) : cx;
+        const int ncy = do_y ? nextDim(cy) : cy;
+        const int ncz = do_z ? nextDim(cz) : cz;
+        hx = do_x ? (hx * 2.0f) : hx;
+        hy = do_y ? (hy * 2.0f) : hy;
+        hz = do_z ? (hz * 2.0f) : hz;
+        cx = ncx;
+        cy = ncy;
+        cz = ncz;
     }
 
+    built_world_min_ = cfg_.world_min;
+    built_world_max_ = cfg_.world_max;
     solid_dirty_ = true;
 }
 
@@ -299,6 +339,9 @@ void FVioFluidSim3D::RebuildMultigridOperators() {
         const size_t fsz = static_cast<size_t>(f.nx) * static_cast<size_t>(f.ny);
         const size_t csy = static_cast<size_t>(c.nx);
         const size_t csz = static_cast<size_t>(c.nx) * static_cast<size_t>(c.ny);
+        const bool cx_2 = (f.nx != c.nx);
+        const bool cy_2 = (f.ny != c.ny);
+        const bool cz_2 = (f.nz != c.nz);
 
         if (!f.has_solids) {
             std::fill(c.solid.begin(), c.solid.end(), 0u);
@@ -307,15 +350,15 @@ void FVioFluidSim3D::RebuildMultigridOperators() {
         }
         uint32_t c_solids = 0;
         for (int cz = 0; cz < c.nz; ++cz) {
-            const int fz0 = cz * 2;
-            const int fz1 = std::min(f.nz - 1, fz0 + 1);
+            const int fz0 = cz_2 ? (cz * 2) : cz;
+            const int fz1 = cz_2 ? std::min(f.nz - 1, fz0 + 1) : cz;
             for (int cy = 0; cy < c.ny; ++cy) {
-                const int fy0 = cy * 2;
-                const int fy1 = std::min(f.ny - 1, fy0 + 1);
+                const int fy0 = cy_2 ? (cy * 2) : cy;
+                const int fy1 = cy_2 ? std::min(f.ny - 1, fy0 + 1) : cy;
                 const size_t crow = static_cast<size_t>(cz) * csz + static_cast<size_t>(cy) * csy;
                 for (int cx = 0; cx < c.nx; ++cx) {
-                    const int fx0 = cx * 2;
-                    const int fx1 = std::min(f.nx - 1, fx0 + 1);
+                    const int fx0 = cx_2 ? (cx * 2) : cx;
+                    const int fx1 = cx_2 ? std::min(f.nx - 1, fx0 + 1) : cx;
                     bool all_solid = true;
                     for (int fz = fz0; fz <= fz1 && all_solid; ++fz) {
                         for (int fy = fy0; fy <= fy1 && all_solid; ++fy) {
@@ -337,12 +380,13 @@ void FVioFluidSim3D::RebuildMultigridOperators() {
         c.has_solids = (c_solids > 0u);
     }
 
-    // Build exact finite-volume Neumann solid / exact face-Dirichlet (p_wall=0 -> +2) or Neumann outer diagonal
-    const int open_face = cfg_.open_boundaries ? 2 : 0;
+    // Build exact anisotropic finite-volume Neumann solid / exact face-Dirichlet (p_wall=0 -> +2*w) or Neumann outer diagonal
+    const float open_f = cfg_.open_boundaries ? 2.0f : 0.0f;
     for (auto& lvl : mg_levels_) {
         const int nx = lvl.nx, ny = lvl.ny, nz = lvl.nz;
         const size_t sy = static_cast<size_t>(nx);
         const size_t sz = static_cast<size_t>(nx) * static_cast<size_t>(ny);
+        const float wx = lvl.wx, wy = lvl.wy, wz = lvl.wz;
         for (int z = 0; z < nz; ++z) {
             const size_t z_off = static_cast<size_t>(z) * sz;
             for (int y = 0; y < ny; ++y) {
@@ -355,20 +399,21 @@ void FVioFluidSim3D::RebuildMultigridOperators() {
                         lvl.p[i] = 0.0f;
                         continue;
                     }
-                    int d = 0;
-                    d += (x > 0) ? (lvl.solid[i - 1u] == 0u ? 1 : 0) : open_face;
-                    d += (x + 1 < nx) ? (lvl.solid[i + 1u] == 0u ? 1 : 0) : open_face;
-                    d += (y > 0) ? (lvl.solid[i - sy] == 0u ? 1 : 0) : open_face;
-                    d += (y + 1 < ny) ? (lvl.solid[i + sy] == 0u ? 1 : 0) : open_face;
-                    d += (z > 0) ? (lvl.solid[i - sz] == 0u ? 1 : 0) : open_face;
-                    d += (z + 1 < nz) ? (lvl.solid[i + sz] == 0u ? 1 : 0) : open_face;
-                    lvl.diag[i] = static_cast<float>(d);
-                    lvl.inv_diag[i] = (d > 0) ? (1.0f / static_cast<float>(d)) : 0.0f;
-                    if (d == 0) lvl.p[i] = 0.0f;
+                    float d = 0.0f;
+                    d += (x > 0) ? (lvl.solid[i - 1u] == 0u ? wx : 0.0f) : (open_f * wx);
+                    d += (x + 1 < nx) ? (lvl.solid[i + 1u] == 0u ? wx : 0.0f) : (open_f * wx);
+                    d += (y > 0) ? (lvl.solid[i - sy] == 0u ? wy : 0.0f) : (open_f * wy);
+                    d += (y + 1 < ny) ? (lvl.solid[i + sy] == 0u ? wy : 0.0f) : (open_f * wy);
+                    d += (z > 0) ? (lvl.solid[i - sz] == 0u ? wz : 0.0f) : (open_f * wz);
+                    d += (z + 1 < nz) ? (lvl.solid[i + sz] == 0u ? wz : 0.0f) : (open_f * wz);
+                    lvl.diag[i] = d;
+                    lvl.inv_diag[i] = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+                    if (d <= 1e-12f) lvl.p[i] = 0.0f;
                 }
             }
         }
     }
+    built_open_boundaries_ = cfg_.open_boundaries;
     solid_dirty_ = false;
 }
 
@@ -1013,6 +1058,9 @@ void FVioFluidSim3D::SmoothRedBlackGS(int level_idx, int iterations, float omega
     const float* inv_d = lvl.inv_diag.data();
     const bool pure_gs = (std::fabs(omega - 1.0f) < 1e-5f);
     const float keep = 1.0f - omega;
+    const float wx = lvl.wx, wy = lvl.wy, wz = lvl.wz;
+    const bool iso = lvl.is_isotropic;
+    const float inv_d_aniso = 1.0f / std::max(2.0f * (wx + wy + wz), 1e-6f);
 
     auto updateBoundaryCell = [&](int x, int y, int z, size_t i) {
         const float id = inv_d[i];
@@ -1021,12 +1069,21 @@ void FVioFluidSim3D::SmoothRedBlackGS(int level_idx, int iterations, float omega
             return;
         }
         float sum = rhs[i];
-        if (x > 0) sum += p[i - 1u];
-        if (x + 1 < nx) sum += p[i + 1u];
-        if (y > 0) sum += p[i - sy];
-        if (y + 1 < ny) sum += p[i + sy];
-        if (z > 0) sum += p[i - sz];
-        if (z + 1 < nz) sum += p[i + sz];
+        if (iso) {
+            if (x > 0) sum += p[i - 1u];
+            if (x + 1 < nx) sum += p[i + 1u];
+            if (y > 0) sum += p[i - sy];
+            if (y + 1 < ny) sum += p[i + sy];
+            if (z > 0) sum += p[i - sz];
+            if (z + 1 < nz) sum += p[i + sz];
+        } else {
+            if (x > 0) sum += wx * p[i - 1u];
+            if (x + 1 < nx) sum += wx * p[i + 1u];
+            if (y > 0) sum += wy * p[i - sy];
+            if (y + 1 < ny) sum += wy * p[i + sy];
+            if (z > 0) sum += wz * p[i - sz];
+            if (z + 1 < nz) sum += wz * p[i + sz];
+        }
         if (pure_gs) p[i] = sum * id;
         else p[i] = keep * p[i] + omega * (sum * id);
     };
@@ -1048,42 +1105,94 @@ void FVioFluidSim3D::SmoothRedBlackGS(int level_idx, int iterations, float omega
                             updateBoundaryCell(0, y, z, row);
                         }
                         const int xs = 1 + (((1 + y + z) & 1) ^ color);
-                        if (pure_gs && !lvl.has_solids) {
-                            constexpr float kInv6 = 1.0f / 6.0f;
-                            for (int x = xs; x < nx - 1; x += 2) {
-                                const size_t i = row + static_cast<size_t>(x);
-                                p[i] = (rhs[i] + p[i - 1u] + p[i + 1u] +
-                                        p[i - sy] + p[i + sy] +
-                                        p[i - sz] + p[i + sz]) * kInv6;
-                            }
-                        } else if (pure_gs) {
-                            for (int x = xs; x < nx - 1; x += 2) {
-                                const size_t i = row + static_cast<size_t>(x);
-                                p[i] = (rhs[i] + p[i - 1u] + p[i + 1u] +
-                                        p[i - sy] + p[i + sy] +
-                                        p[i - sz] + p[i + sz]) * inv_d[i];
+                        if (iso) {
+                            if (pure_gs && !lvl.has_solids) {
+                                constexpr float kInv6 = 1.0f / 6.0f;
+                                for (int x = xs; x < nx - 1; x += 2) {
+                                    const size_t i = row + static_cast<size_t>(x);
+                                    p[i] = (rhs[i] + p[i - 1u] + p[i + 1u] +
+                                            p[i - sy] + p[i + sy] +
+                                            p[i - sz] + p[i + sz]) * kInv6;
+                                }
+                            } else if (pure_gs) {
+                                for (int x = xs; x < nx - 1; x += 2) {
+                                    const size_t i = row + static_cast<size_t>(x);
+                                    p[i] = (rhs[i] + p[i - 1u] + p[i + 1u] +
+                                            p[i - sy] + p[i + sy] +
+                                            p[i - sz] + p[i + sz]) * inv_d[i];
+                                }
+                            } else if (!lvl.has_solids) {
+                                const float w_inv6 = omega * (1.0f / 6.0f);
+                                for (int x = xs; x < nx - 1; x += 2) {
+                                    const size_t i = row + static_cast<size_t>(x);
+                                    const float sum = rhs[i] + p[i - 1u] + p[i + 1u] +
+                                                      p[i - sy] + p[i + sy] +
+                                                      p[i - sz] + p[i + sz];
+                                    p[i] = keep * p[i] + sum * w_inv6;
+                                }
+                            } else {
+                                for (int x = xs; x < nx - 1; x += 2) {
+                                    const size_t i = row + static_cast<size_t>(x);
+                                    const float id = inv_d[i];
+                                    if (id == 0.0f) {
+                                        p[i] = 0.0f;
+                                        continue;
+                                    }
+                                    const float sum = rhs[i] + p[i - 1u] + p[i + 1u] +
+                                                      p[i - sy] + p[i + sy] +
+                                                      p[i - sz] + p[i + sz];
+                                    p[i] = keep * p[i] + omega * (sum * id);
+                                }
                             }
                         } else if (!lvl.has_solids) {
-                            const float w_inv6 = omega * (1.0f / 6.0f);
-                            for (int x = xs; x < nx - 1; x += 2) {
-                                const size_t i = row + static_cast<size_t>(x);
-                                const float sum = rhs[i] + p[i - 1u] + p[i + 1u] +
-                                                  p[i - sy] + p[i + sy] +
-                                                  p[i - sz] + p[i + sz];
-                                p[i] = keep * p[i] + sum * w_inv6;
+                            const float c_rhs = (pure_gs ? 1.0f : omega) * inv_d_aniso;
+                            const float c_x = wx * c_rhs;
+                            const float c_y = wy * c_rhs;
+                            const float c_z = wz * c_rhs;
+                            if (pure_gs) {
+                                for (int x = xs; x < nx - 1; x += 2) {
+                                    const size_t i = row + static_cast<size_t>(x);
+                                    p[i] = rhs[i] * c_rhs +
+                                           (p[i - 1u] + p[i + 1u]) * c_x +
+                                           (p[i - sy] + p[i + sy]) * c_y +
+                                           (p[i - sz] + p[i + sz]) * c_z;
+                                }
+                            } else {
+                                for (int x = xs; x < nx - 1; x += 2) {
+                                    const size_t i = row + static_cast<size_t>(x);
+                                    p[i] = keep * p[i] + rhs[i] * c_rhs +
+                                           (p[i - 1u] + p[i + 1u]) * c_x +
+                                           (p[i - sy] + p[i + sy]) * c_y +
+                                           (p[i - sz] + p[i + sz]) * c_z;
+                                }
                             }
                         } else {
-                            for (int x = xs; x < nx - 1; x += 2) {
-                                const size_t i = row + static_cast<size_t>(x);
-                                const float id = inv_d[i];
-                                if (id == 0.0f) {
-                                    p[i] = 0.0f;
-                                    continue;
+                            if (pure_gs) {
+                                for (int x = xs; x < nx - 1; x += 2) {
+                                    const size_t i = row + static_cast<size_t>(x);
+                                    const float id = inv_d[i];
+                                    if (id == 0.0f) {
+                                        p[i] = 0.0f;
+                                        continue;
+                                    }
+                                    const float sum = rhs[i] + wx * (p[i - 1u] + p[i + 1u]) +
+                                                      wy * (p[i - sy] + p[i + sy]) +
+                                                      wz * (p[i - sz] + p[i + sz]);
+                                    p[i] = sum * id;
                                 }
-                                const float sum = rhs[i] + p[i - 1u] + p[i + 1u] +
-                                                  p[i - sy] + p[i + sy] +
-                                                  p[i - sz] + p[i + sz];
-                                p[i] = keep * p[i] + omega * (sum * id);
+                            } else {
+                                for (int x = xs; x < nx - 1; x += 2) {
+                                    const size_t i = row + static_cast<size_t>(x);
+                                    const float id = inv_d[i];
+                                    if (id == 0.0f) {
+                                        p[i] = 0.0f;
+                                        continue;
+                                    }
+                                    const float sum = rhs[i] + wx * (p[i - 1u] + p[i + 1u]) +
+                                                      wy * (p[i - sy] + p[i + sy]) +
+                                                      wz * (p[i - sz] + p[i + sz]);
+                                    p[i] = keep * p[i] + omega * (sum * id);
+                                }
                             }
                         }
                         if (((nx - 1 + y + z) & 1) == color) {
@@ -1105,6 +1214,9 @@ void FVioFluidSim3D::ComputeResidual(int level_idx) {
     const float* rhs = lvl.rhs.data();
     const float* d = lvl.diag.data();
     float* res = lvl.res.data();
+    const float wx = lvl.wx, wy = lvl.wy, wz = lvl.wz;
+    const bool iso = lvl.is_isotropic;
+    const float d_aniso = 2.0f * (wx + wy + wz);
 
     auto evalBoundary = [&](int x, int y, int z, size_t i) {
         const float di = d[i];
@@ -1113,12 +1225,21 @@ void FVioFluidSim3D::ComputeResidual(int level_idx) {
             return;
         }
         float nb = 0.0f;
-        if (x > 0) nb += p[i - 1u];
-        if (x + 1 < nx) nb += p[i + 1u];
-        if (y > 0) nb += p[i - sy];
-        if (y + 1 < ny) nb += p[i + sy];
-        if (z > 0) nb += p[i - sz];
-        if (z + 1 < nz) nb += p[i + sz];
+        if (iso) {
+            if (x > 0) nb += p[i - 1u];
+            if (x + 1 < nx) nb += p[i + 1u];
+            if (y > 0) nb += p[i - sy];
+            if (y + 1 < ny) nb += p[i + sy];
+            if (z > 0) nb += p[i - sz];
+            if (z + 1 < nz) nb += p[i + sz];
+        } else {
+            if (x > 0) nb += wx * p[i - 1u];
+            if (x + 1 < nx) nb += wx * p[i + 1u];
+            if (y > 0) nb += wy * p[i - sy];
+            if (y + 1 < ny) nb += wy * p[i + sy];
+            if (z > 0) nb += wz * p[i - sz];
+            if (z + 1 < nz) nb += wz * p[i + sz];
+        }
         res[i] = rhs[i] - (di * p[i] - nb);
     };
 
@@ -1133,11 +1254,32 @@ void FVioFluidSim3D::ComputeResidual(int level_idx) {
                 }
             } else {
                 evalBoundary(0, y, z, row);
-                if (!lvl.has_solids) {
+                if (iso) {
+                    if (!lvl.has_solids) {
+                        for (int x = 1; x < nx - 1; ++x) {
+                            const size_t i = row + static_cast<size_t>(x);
+                            const float nb = p[i - 1u] + p[i + 1u] + p[i - sy] + p[i + sy] + p[i - sz] + p[i + sz];
+                            res[i] = rhs[i] - (6.0f * p[i] - nb);
+                        }
+                    } else {
+                        for (int x = 1; x < nx - 1; ++x) {
+                            const size_t i = row + static_cast<size_t>(x);
+                            const float di = d[i];
+                            if (di == 0.0f) {
+                                res[i] = 0.0f;
+                            } else {
+                                const float nb = p[i - 1u] + p[i + 1u] + p[i - sy] + p[i + sy] + p[i - sz] + p[i + sz];
+                                res[i] = rhs[i] - (di * p[i] - nb);
+                            }
+                        }
+                    }
+                } else if (!lvl.has_solids) {
                     for (int x = 1; x < nx - 1; ++x) {
                         const size_t i = row + static_cast<size_t>(x);
-                        const float nb = p[i - 1u] + p[i + 1u] + p[i - sy] + p[i + sy] + p[i - sz] + p[i + sz];
-                        res[i] = rhs[i] - (6.0f * p[i] - nb);
+                        const float nb = wx * (p[i - 1u] + p[i + 1u]) +
+                                         wy * (p[i - sy] + p[i + sy]) +
+                                         wz * (p[i - sz] + p[i + sz]);
+                        res[i] = rhs[i] - (d_aniso * p[i] - nb);
                     }
                 } else {
                     for (int x = 1; x < nx - 1; ++x) {
@@ -1146,7 +1288,9 @@ void FVioFluidSim3D::ComputeResidual(int level_idx) {
                         if (di == 0.0f) {
                             res[i] = 0.0f;
                         } else {
-                            const float nb = p[i - 1u] + p[i + 1u] + p[i - sy] + p[i + sy] + p[i - sz] + p[i + sz];
+                            const float nb = wx * (p[i - 1u] + p[i + 1u]) +
+                                             wy * (p[i - sy] + p[i + sy]) +
+                                             wz * (p[i - sz] + p[i + sz]);
                             res[i] = rhs[i] - (di * p[i] - nb);
                         }
                     }
@@ -1157,7 +1301,7 @@ void FVioFluidSim3D::ComputeResidual(int level_idx) {
     }
 }
 
-// Cell-centered 8-child volume Full-Weighting Restriction (1/8 sum over 2x2x2 children * 4 = 0.5 * sum)
+// Cell-centered volume Full-Weighting Restriction with exact semi-coarsening scale r_scale = (h_ref_c / h_ref_f)^2
 // Optimal cos(theta/2) transfer symbol when paired with trilinear prolongation; zero scratch buffers & zero cross-wall leakage!
 void FVioFluidSim3D::RestrictResidual(int fine_idx, int coarse_idx) {
     const auto& f = mg_levels_[static_cast<size_t>(fine_idx)];
@@ -1171,9 +1315,11 @@ void FVioFluidSim3D::RestrictResidual(int fine_idx, int coarse_idx) {
     const float* fr = f.res.data();
     const uint8_t* fsol = f.solid.data();
     float* crhs = c.rhs.data();
+    const float r_scale = (c.h_ref * c.h_ref) / std::max(1e-12f, f.h_ref * f.h_ref);
 
     if (!f.has_solids && fnx == cnx * 2 && fny == cny * 2 && fnz == cnz * 2) {
-        // Fast branchless 2x2x2 volume full-weighting (4 * 1/8 = 0.5)
+        // Fast branchless 2x2x2 volume full-weighting (r_scale * 1/8 = 0.5 for standard 2x coarsening)
+        const float factor = r_scale * 0.125f;
         for (int cz = 0; cz < cnz; ++cz) {
             const size_t fz0 = static_cast<size_t>(cz * 2) * fsz;
             const size_t fz1 = fz0 + fsz;
@@ -1188,22 +1334,25 @@ void FVioFluidSim3D::RestrictResidual(int fine_idx, int coarse_idx) {
                 float* dst = crhs + cz_off + static_cast<size_t>(cy) * csy;
                 for (int cx = 0; cx < cnx; ++cx) {
                     const int fx = cx * 2;
-                    dst[cx] = 0.5f * (r00[fx] + r00[fx + 1] + r01[fx] + r01[fx + 1] +
-                                      r10[fx] + r10[fx + 1] + r11[fx] + r11[fx + 1]);
+                    dst[cx] = factor * (r00[fx] + r00[fx + 1] + r01[fx] + r01[fx + 1] +
+                                        r10[fx] + r10[fx + 1] + r11[fx] + r11[fx + 1]);
                 }
             }
         }
         return;
     }
 
-    // Solid-aware & arbitrary-dimension 2x2x2 fluid-child volume full-weighting
+    // Solid-aware, odd-dimension, and semi-coarsening fluid-child volume full-weighting
+    const bool cx_2 = (fnx != cnx);
+    const bool cy_2 = (fny != cny);
+    const bool cz_2 = (fnz != cnz);
     for (int cz = 0; cz < cnz; ++cz) {
-        const int fz0 = cz * 2;
-        const int fz1 = std::min(fnz - 1, fz0 + 1);
+        const int fz0 = cz_2 ? (cz * 2) : cz;
+        const int fz1 = cz_2 ? std::min(fnz - 1, fz0 + 1) : cz;
         const size_t cz_off = static_cast<size_t>(cz) * csz;
         for (int cy = 0; cy < cny; ++cy) {
-            const int fy0 = cy * 2;
-            const int fy1 = std::min(fny - 1, fy0 + 1);
+            const int fy0 = cy_2 ? (cy * 2) : cy;
+            const int fy1 = cy_2 ? std::min(fny - 1, fy0 + 1) : cy;
             const size_t crow = cz_off + static_cast<size_t>(cy) * csy;
             for (int cx = 0; cx < cnx; ++cx) {
                 const size_t ci = crow + static_cast<size_t>(cx);
@@ -1211,8 +1360,8 @@ void FVioFluidSim3D::RestrictResidual(int fine_idx, int coarse_idx) {
                     crhs[ci] = 0.0f;
                     continue;
                 }
-                const int fx0 = cx * 2;
-                const int fx1 = std::min(fnx - 1, fx0 + 1);
+                const int fx0 = cx_2 ? (cx * 2) : cx;
+                const int fx1 = cx_2 ? std::min(fnx - 1, fx0 + 1) : cx;
                 float sum = 0.0f;
                 int cnt = 0;
                 for (int fz = fz0; fz <= fz1; ++fz) {
@@ -1227,14 +1376,14 @@ void FVioFluidSim3D::RestrictResidual(int fine_idx, int coarse_idx) {
                         }
                     }
                 }
-                crhs[ci] = (cnt > 0) ? (4.0f * sum / static_cast<float>(cnt)) : 0.0f;
+                crhs[ci] = (cnt > 0) ? (r_scale * sum / static_cast<float>(cnt)) : 0.0f;
             }
         }
     }
 }
 
 // Cell-Centered Trilinear Prolongation (27/64, 9/64, 3/64, 1/64) + residual correction
-// Respects solid Neumann boundaries and Dirichlet open boundaries!
+// Respects solid Neumann boundaries, Dirichlet open boundaries, odd dimensions, and semi-coarsening!
 void FVioFluidSim3D::ProlongateAndAdd(int coarse_idx, int fine_idx) {
     const auto& c = mg_levels_[static_cast<size_t>(coarse_idx)];
     auto& f = mg_levels_[static_cast<size_t>(fine_idx)];
@@ -1250,17 +1399,24 @@ void FVioFluidSim3D::ProlongateAndAdd(int coarse_idx, int fine_idx) {
     const uint8_t* fsol = f.solid.data();
     const float* fdiag = f.diag.data();
     const bool open_b = cfg_.open_boundaries;
+    const bool cx_2 = (fnx != cnx);
+    const bool cy_2 = (fny != cny);
+    const bool cz_2 = (fnz != cnz);
     const bool fast_interior = (!c.has_solids && !f.has_solids && fnx == cnx * 2 && fny == cny * 2 && fnz == cnz * 2);
 
     for (int fz = 0; fz < fnz; ++fz) {
-        const int cz0 = std::min(fz >> 1, cnz - 1);
-        const int cz1 = cz0 + ((fz & 1) ? 1 : -1);
-        const bool z_in = (cz1 >= 0 && cz1 < cnz);
+        const int cz0 = cz_2 ? std::min(fz >> 1, cnz - 1) : fz;
+        const int cz1 = cz_2 ? (cz0 + ((fz & 1) ? 1 : -1)) : cz0;
+        const bool z_in = cz_2 && (cz1 >= 0 && cz1 < cnz);
         const size_t fz_off = static_cast<size_t>(fz) * fsz;
+        const int nz_taps = cz_2 ? 2 : 1;
+        const int czs[2] = {cz0, cz1};
+        const float wz[2] = {cz_2 ? 0.75f : 1.0f, 0.25f};
+
         for (int fy = 0; fy < fny; ++fy) {
-            const int cy0 = std::min(fy >> 1, cny - 1);
-            const int cy1 = cy0 + ((fy & 1) ? 1 : -1);
-            const bool y_in = (cy1 >= 0 && cy1 < cny);
+            const int cy0 = cy_2 ? std::min(fy >> 1, cny - 1) : fy;
+            const int cy1 = cy_2 ? (cy0 + ((fy & 1) ? 1 : -1)) : cy0;
+            const bool y_in = cy_2 && (cy1 >= 0 && cy1 < cny);
             const size_t frow = fz_off + static_cast<size_t>(fy) * fsy;
 
             if (fast_interior && z_in && y_in) {
@@ -1294,27 +1450,28 @@ void FVioFluidSim3D::ProlongateAndAdd(int coarse_idx, int fine_idx) {
                 continue;
             }
 
-            const int czs[2] = {cz0, cz1};
+            const int ny_taps = cy_2 ? 2 : 1;
             const int cys[2] = {cy0, cy1};
-            const float wz[2] = {0.75f, 0.25f};
-            const float wy[2] = {0.75f, 0.25f};
-            const float wx[2] = {0.75f, 0.25f};
+            const float wy[2] = {cy_2 ? 0.75f : 1.0f, 0.25f};
+            const int nx_taps = cx_2 ? 2 : 1;
+            const float wx[2] = {cx_2 ? 0.75f : 1.0f, 0.25f};
+
             for (int fx = 0; fx < fnx; ++fx) {
                 const size_t fi = frow + static_cast<size_t>(fx);
                 if (fsol[fi] != 0u || fdiag[fi] == 0.0f) continue;
-                const int cx0 = std::min(fx >> 1, cnx - 1);
-                const int cx1 = cx0 + ((fx & 1) ? 1 : -1);
+                const int cx0 = cx_2 ? std::min(fx >> 1, cnx - 1) : fx;
+                const int cx1 = cx_2 ? (cx0 + ((fx & 1) ? 1 : -1)) : cx0;
                 const int cxs[2] = {cx0, cx1};
                 float vsum = 0.0f;
                 float wsum = 0.0f;
-                for (int kz = 0; kz < 2; ++kz) {
+                for (int kz = 0; kz < nz_taps; ++kz) {
                     int gz = czs[kz];
                     float sz_sign = 1.0f;
                     if (gz < 0 || gz >= cnz) {
                         if (open_b) { gz = cz0; sz_sign = -1.0f; } // Exact Dirichlet ghost reflection P[-1] = -P[0]!
                         else { continue; }
                     }
-                    for (int ky = 0; ky < 2; ++ky) {
+                    for (int ky = 0; ky < ny_taps; ++ky) {
                         int gy = cys[ky];
                         float sy_sign = sz_sign;
                         if (gy < 0 || gy >= cny) {
@@ -1322,7 +1479,7 @@ void FVioFluidSim3D::ProlongateAndAdd(int coarse_idx, int fine_idx) {
                             else { continue; }
                         }
                         const float wyz = wz[kz] * wy[ky];
-                        for (int kx = 0; kx < 2; ++kx) {
+                        for (int kx = 0; kx < nx_taps; ++kx) {
                             int gx = cxs[kx];
                             float s_sign = sy_sign;
                             const float w = wyz * wx[kx];
@@ -1350,6 +1507,23 @@ void FVioFluidSim3D::VCycle(int level_idx) {
     if (level_idx >= last_level) {
         const float coarse_omega = cfg_.open_boundaries ? 1.35f : 1.0f;
         SmoothRedBlackGS(level_idx, std::max(8, cfg_.multigrid_coarse_iters), coarse_omega);
+        if (!cfg_.open_boundaries) {
+            auto& lvl = mg_levels_[static_cast<size_t>(level_idx)];
+            double sum = 0.0;
+            size_t cnt = 0;
+            for (size_t i = 0; i < lvl.p.size(); ++i) {
+                if (lvl.diag[i] > 0.0f) {
+                    sum += static_cast<double>(lvl.p[i]);
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                const float mean = static_cast<float>(sum / static_cast<double>(cnt));
+                for (size_t i = 0; i < lvl.p.size(); ++i) {
+                    if (lvl.diag[i] > 0.0f) lvl.p[i] -= mean;
+                }
+            }
+        }
         return;
     }
     // Yavneh (1996) optimal 3D Red-Black GS smoother (omega = 1.15 lowers 3D smoothing factor from 0.445 to 0.29!)
@@ -1368,6 +1542,9 @@ float FVioFluidSim3D::ComputeDivergenceNorms(float& out_max_div) const {
     const int nx = cfg_.nx, ny = cfg_.ny, nz = cfg_.nz;
     const size_t csy = static_cast<size_t>(nx);
     const size_t csz = csy * static_cast<size_t>(ny);
+    const bool use_diag = (!solid_dirty_ && !mg_levels_.empty() && mg_levels_[0].diag.size() == solid_.size());
+    const float* diag0 = use_diag ? mg_levels_[0].diag.data() : nullptr;
+    const bool open_b = cfg_.open_boundaries;
     double sum_sq = 0.0;
     float max_d = 0.0f;
     size_t count = 0;
@@ -1383,6 +1560,18 @@ float FVioFluidSim3D::ComputeDivergenceNorms(float& out_max_div) const {
             for (int x = 0; x < nx; ++x) {
                 const size_t i = c_row + static_cast<size_t>(x);
                 if (solid_[i] != 0u) continue;
+                if (diag0) {
+                    if (diag0[i] <= 0.0f) continue;
+                } else {
+                    const bool has_free_face =
+                        (x > 0 ? solid_[i - 1u] == 0u : open_b) ||
+                        (x + 1 < nx ? solid_[i + 1u] == 0u : open_b) ||
+                        (y > 0 ? solid_[i - csy] == 0u : open_b) ||
+                        (y + 1 < ny ? solid_[i + csy] == 0u : open_b) ||
+                        (z > 0 ? solid_[i - csz] == 0u : open_b) ||
+                        (z + 1 < nz ? solid_[i + csz] == 0u : open_b);
+                    if (!has_free_face) continue;
+                }
                 const float d = (u_face_[u_row + static_cast<size_t>(x) + 1u] - u_face_[u_row + static_cast<size_t>(x)]) +
                                 (v_face_[v_row1 + static_cast<size_t>(x)] - v_face_[v_row0 + static_cast<size_t>(x)]) +
                                 (w_face_[w_row1 + static_cast<size_t>(x)] - w_face_[w_row0 + static_cast<size_t>(x)]);
@@ -1453,6 +1642,13 @@ void FVioFluidSim3D::ProjectVelocity(bool warm_start) {
     const auto t0 = std::chrono::steady_clock::now();
 
     EnforceSolidFaceVelocities();
+    if (cfg_.world_min != built_world_min_ || cfg_.world_max != built_world_max_) {
+        BuildMultigridHierarchy();
+        solid_dirty_ = true;
+    }
+    if (cfg_.open_boundaries != built_open_boundaries_) {
+        solid_dirty_ = true;
+    }
     if (solid_dirty_) {
         RebuildMultigridOperators();
     }
@@ -1523,26 +1719,41 @@ void FVioFluidSim3D::ProjectVelocity(bool warm_start) {
         SmoothRedBlackGS(0, sor_iters, 1.62f);
     }
 
-    // 3. Subtract MAC face pressure gradient (strictly preserving solid Neumann faces!)
+    // Keep closed-box pressure zero-mean to avoid nullspace drift across warm-started steps
+    if (!cfg_.open_boundaries && fluid_count > 0) {
+        double p_sum = 0.0;
+        for (size_t i = 0; i < lvl0.p.size(); ++i) {
+            if (lvl0.diag[i] > 0.0f) p_sum += static_cast<double>(lvl0.p[i]);
+        }
+        const float p_mean = static_cast<float>(p_sum / static_cast<double>(fluid_count));
+        for (size_t i = 0; i < lvl0.p.size(); ++i) {
+            if (lvl0.diag[i] > 0.0f) lvl0.p[i] -= p_mean;
+        }
+    }
+
+    // 3. Subtract anisotropic MAC face pressure gradient (strictly preserving solid Neumann faces!)
     const float* p = lvl0.p.data();
     const bool open_b = cfg_.open_boundaries;
+    const float wx0 = lvl0.wx;
+    const float wy0 = lvl0.wy;
+    const float wz0 = lvl0.wz;
 
-    // X-faces (exact outer wall p_wall = 0 at distance 0.5*h -> gradient = +/- 2*p!)
+    // X-faces (exact outer wall p_wall = 0 at distance 0.5*hx -> gradient = +/- 2*wx0*p!)
     for (int z = 0; z < nz; ++z) {
         for (int y = 0; y < ny; ++y) {
             const size_t crow = static_cast<size_t>(z) * csz + static_cast<size_t>(y) * csy;
             const size_t urow = (static_cast<size_t>(z) * static_cast<size_t>(ny) + static_cast<size_t>(y)) * static_cast<size_t>(nx + 1);
             if (open_b) {
-                if (solid_[crow] == 0u) u_face_[urow] -= 2.0f * p[crow];
+                if (solid_[crow] == 0u) u_face_[urow] -= (2.0f * wx0) * p[crow];
                 if (solid_[crow + static_cast<size_t>(nx - 1)] == 0u) {
-                    u_face_[urow + static_cast<size_t>(nx)] -= (-2.0f * p[crow + static_cast<size_t>(nx - 1)]);
+                    u_face_[urow + static_cast<size_t>(nx)] -= (-2.0f * wx0 * p[crow + static_cast<size_t>(nx - 1)]);
                 }
             }
             for (int x = 1; x < nx; ++x) {
                 const size_t l = crow + static_cast<size_t>(x - 1);
                 const size_t r = l + 1u;
                 if (solid_[l] == 0u && solid_[r] == 0u) {
-                    u_face_[urow + static_cast<size_t>(x)] -= (p[r] - p[l]);
+                    u_face_[urow + static_cast<size_t>(x)] -= wx0 * (p[r] - p[l]);
                 }
             }
         }
@@ -1555,8 +1766,8 @@ void FVioFluidSim3D::ProjectVelocity(bool warm_start) {
             for (int x = 0; x < nx; ++x) {
                 const size_t cb = cz_off + static_cast<size_t>(x);
                 const size_t ct = cz_off + static_cast<size_t>(ny - 1) * csy + static_cast<size_t>(x);
-                if (solid_[cb] == 0u) v_face_[vz_off + static_cast<size_t>(x)] -= 2.0f * p[cb];
-                if (solid_[ct] == 0u) v_face_[vz_off + static_cast<size_t>(ny) * csy + static_cast<size_t>(x)] -= (-2.0f * p[ct]);
+                if (solid_[cb] == 0u) v_face_[vz_off + static_cast<size_t>(x)] -= (2.0f * wy0) * p[cb];
+                if (solid_[ct] == 0u) v_face_[vz_off + static_cast<size_t>(ny) * csy + static_cast<size_t>(x)] -= (-2.0f * wy0 * p[ct]);
             }
         }
         for (int y = 1; y < ny; ++y) {
@@ -1567,7 +1778,7 @@ void FVioFluidSim3D::ProjectVelocity(bool warm_start) {
                 const size_t l = lrow + static_cast<size_t>(x);
                 const size_t r = rrow + static_cast<size_t>(x);
                 if (solid_[l] == 0u && solid_[r] == 0u) {
-                    v_face_[vrow + static_cast<size_t>(x)] -= (p[r] - p[l]);
+                    v_face_[vrow + static_cast<size_t>(x)] -= wy0 * (p[r] - p[l]);
                 }
             }
         }
@@ -1575,9 +1786,9 @@ void FVioFluidSim3D::ProjectVelocity(bool warm_start) {
     // Z-faces
     if (open_b) {
         for (size_t k = 0; k < csz; ++k) {
-            if (solid_[k] == 0u) w_face_[k] -= 2.0f * p[k];
+            if (solid_[k] == 0u) w_face_[k] -= (2.0f * wz0) * p[k];
             const size_t ct = static_cast<size_t>(nz - 1) * csz + k;
-            if (solid_[ct] == 0u) w_face_[static_cast<size_t>(nz) * csz + k] -= (-2.0f * p[ct]);
+            if (solid_[ct] == 0u) w_face_[static_cast<size_t>(nz) * csz + k] -= (-2.0f * wz0 * p[ct]);
         }
     }
     for (int z = 1; z < nz; ++z) {
@@ -1587,7 +1798,7 @@ void FVioFluidSim3D::ProjectVelocity(bool warm_start) {
             const size_t l = l_off + k;
             const size_t r = r_off + k;
             if (solid_[l] == 0u && solid_[r] == 0u) {
-                w_face_[r] -= (p[r] - p[l]);
+                w_face_[r] -= wz0 * (p[r] - p[l]);
             }
         }
     }
@@ -2004,17 +2215,19 @@ FVector FVioFluidSim3D::SamplePressureGradientWorld(const FVector& world_pos_cm)
     const float dpy = 0.5f * (SampleTrilinear(p, cx, cy + 1.0f, cz) - SampleTrilinear(p, cx, cy - 1.0f, cz));
     const float dpz = 0.5f * (SampleTrilinear(p, cx, cy, cz + 1.0f) - SampleTrilinear(p, cx, cy, cz - 1.0f));
 
-    // Convert grid pressure gradient to physical grad(P) in kg/(cm^2 * s^2)
+    // Convert grid pressure gradient to exact conservative physical grad(P) in kg/(cm^2 * s^2)
+    // where P = (rho * kGridVelToVoxelsPerSec * h_ref^2 / dt) * p -> grad(P) = (dP/dx, dP/dy, dP/dz)
     const FVector ext = cfg_.world_max - cfg_.world_min;
-    const double dx = std::max(1e-3, ext.X / static_cast<double>(cfg_.nx));
-    const double dy = std::max(1e-3, ext.Y / static_cast<double>(cfg_.ny));
-    const double dz = std::max(1e-3, ext.Z / static_cast<double>(cfg_.nz));
+    const double dx = std::max(1e-3, std::fabs(ext.X) / static_cast<double>(cfg_.nx));
+    const double dy = std::max(1e-3, std::fabs(ext.Y) / static_cast<double>(cfg_.ny));
+    const double dz = std::max(1e-3, std::fabs(ext.Z) / static_cast<double>(cfg_.nz));
+    const double h_ref = static_cast<double>(mg_levels_[0].h_ref);
     const double rho_kg_cm3 = static_cast<double>(cfg_.fluid_density_kg_m3) * 1.0e-6;
     const double inv_dt = 1.0 / static_cast<double>(std::max(last_dt_, 1e-3f));
-    const double scale = rho_kg_cm3 * static_cast<double>(kGridVelToVoxelsPerSec) * inv_dt;
-    return FVector(static_cast<double>(dpx) * dx * scale,
-                   static_cast<double>(dpy) * dy * scale,
-                   static_cast<double>(dpz) * dz * scale);
+    const double scale = rho_kg_cm3 * static_cast<double>(kGridVelToVoxelsPerSec) * (h_ref * h_ref) * inv_dt;
+    return FVector((static_cast<double>(dpx) / dx) * scale,
+                   (static_cast<double>(dpy) / dy) * scale,
+                   (static_cast<double>(dpz) / dz) * scale);
 }
 
 FVector FVioFluidSim3D::SampleVorticityWorld(const FVector& world_pos_cm) const {
@@ -2278,7 +2491,9 @@ void FVioFluidSim3D::InjectClothToFluid(const FVioClothSim& cloth, float dt, con
         float gx, gy, gz;
         if (!WorldToGrid(c, gx, gy, gz)) continue;
         const FVector vc = (vel[i0] + vel[i1] + vel[i2]) * (1.0 / 3.0);
-        if (vc.SizeSquared() < 1e-4) continue;
+        const FVector vf_world = SampleVelocityWorldCmS(c);
+        const FVector v_slip = vc - vf_world;
+        if (v_slip.SizeSquared() < 1e-4) continue;
 
         const FVector cross_e = FVector::CrossProduct(pos[i1] - pos[i0], pos[i2] - pos[i0]);
         const double area = 0.5 * cross_e.Size();
@@ -2291,8 +2506,6 @@ void FVioFluidSim3D::InjectClothToFluid(const FVioClothSim& cloth, float dt, con
         const size_t idx = Idx(ix, iy, iz);
         if (solid_[idx] != 0u) continue;
 
-        const FVector vf_world = SampleVelocityWorldCmS(c);
-        const FVector v_slip = vc - vf_world;
         const double area_ratio = std::clamp(area / (cell_cm * cell_cm), 0.08, 1.0);
         const double blend = std::clamp(static_cast<double>(cfg.cloth_feedback_scale) * area_ratio * 0.55, 0.0, 0.75);
         // Normal sweep pushes air strongly; tangential motion adds shear wake vorticity
@@ -2391,7 +2604,9 @@ void FVioFluidSim3D::InjectGroomToFluid(const UVioGroomComponent& groom, float d
             if (!WorldToGrid(p_w, gx, gy, gz)) continue;
             const FVector prev_w = comp_xf.TransformPosition(FVector(strand.prev_points[i].X, strand.prev_points[i].Y, strand.prev_points[i].Z));
             const FVector v_w = (p_w - prev_w) * inv_dt;
-            if (v_w.SizeSquared() < 1.0) continue;
+            const FVector vf_w = SampleVelocityWorldCmS(p_w);
+            const FVector v_slip = v_w - vf_w;
+            if (v_slip.SizeSquared() < 1.0) continue;
 
             const int ix = std::clamp(static_cast<int>(gx), 0, cfg_.nx - 1);
             const int iy = std::clamp(static_cast<int>(gy), 0, cfg_.ny - 1);
@@ -2399,9 +2614,8 @@ void FVioFluidSim3D::InjectGroomToFluid(const UVioGroomComponent& groom, float d
             const size_t idx = Idx(ix, iy, iz);
             if (solid_[idx] != 0u) continue;
 
-            const FVector vf_w = SampleVelocityWorldCmS(p_w);
             const double blend = std::clamp(static_cast<double>(cfg.groom_feedback_scale) * 0.08, 0.0, 0.35);
-            const FVector dv_g = WorldToGridVelocity((v_w - vf_w) * blend);
+            const FVector dv_g = WorldToGridVelocity(v_slip * blend);
             const float ax = static_cast<float>(dv_g.X);
             const float ay = static_cast<float>(dv_g.Y);
             const float az = static_cast<float>(dv_g.Z);
@@ -2511,8 +2725,8 @@ void FVioFluidSim3D::CoupleGroom(UVioGroomComponent& groom, float dt, const FVio
 void FVioFluidSim3D::StepCoupled(float dt,
                                  VioPhysicsWorld* physics_world,
                                  VioArticulatedWorld* articulated_world,
-                                 std::vector<FVioClothSim*> cloth_sims,
-                                 std::vector<UVioGroomComponent*> groom_comps,
+                                 const std::vector<FVioClothSim*>& cloth_sims,
+                                 const std::vector<UVioGroomComponent*>& groom_comps,
                                  const CollisionWorld* static_world,
                                  const FVioFluidCouplingConfig& cfg) {
     dt = std::clamp(dt, 1e-4f, 0.05f);
@@ -2553,24 +2767,25 @@ void FVioFluidSim3D::StepCoupled(float dt,
 }
 
 void FVioFluidSim3D::StepCoupledWorld(UWorld& world, float dt, const FVioFluidCouplingConfig& cfg) {
-    std::vector<FVioClothSim*> cloths;
-    std::vector<UVioClothComponent*> cloth_comps;
-    std::vector<UVioGroomComponent*> grooms;
+    coupled_cloths_scratch_.clear();
+    coupled_cloth_comps_scratch_.clear();
+    coupled_grooms_scratch_.clear();
 
     for (UPrimitiveComponent* pc : world.PrimitiveComponents) {
         if (!pc) continue;
         if (auto* cc = Cast<UVioClothComponent>(pc)) {
             cc->SyncFromGpuIfNeeded();
-            cloths.push_back(&cc->Sim);
-            cloth_comps.push_back(cc);
+            coupled_cloths_scratch_.push_back(&cc->Sim);
+            coupled_cloth_comps_scratch_.push_back(cc);
         } else if (auto* gc = Cast<UVioGroomComponent>(pc)) {
-            grooms.push_back(gc);
+            coupled_grooms_scratch_.push_back(gc);
         }
     }
 
-    StepCoupled(dt, &world.PhysicsSim, &world.GetArticulatedPhysics(), cloths, grooms, &world.Collision, cfg);
+    StepCoupled(dt, &world.PhysicsSim, &world.GetArticulatedPhysics(),
+                coupled_cloths_scratch_, coupled_grooms_scratch_, &world.Collision, cfg);
 
-    for (UVioClothComponent* cc : cloth_comps) {
+    for (UVioClothComponent* cc : coupled_cloth_comps_scratch_) {
         ++cc->CpuStateRevision;
         ++cc->SimStepRevision;
         cc->SyncMeshSectionFromSim();

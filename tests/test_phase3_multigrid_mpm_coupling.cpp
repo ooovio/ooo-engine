@@ -818,3 +818,252 @@ OOO_TEST(Phase3_AdversarialEdgeCasesAndReciprocalCoverage) {
         CHECK(mpm.Stats().substep_count >= mpm.Stats().step_count);
     }
 }
+
+OOO_TEST(Phase3_AnisotropicFluidSemiCoarseningAndMutableConfigSync) {
+    // 1. Strongly anisotropic 6:1 grid (600x100x100 cm on 32^3):
+    //    Semi-coarsening multigrid must achieve >100x divergence reduction AND conservative grad(P) (curl ~ 0)!
+    {
+        FVioFluidSim3DConfig cfg;
+        cfg.nx = 32; cfg.ny = 32; cfg.nz = 32;
+        cfg.world_min = FVector(-300.0, -50.0, 0.0);
+        cfg.world_max = FVector( 300.0,  50.0, 100.0); // dx=18.75, dy=dz=3.125 (6:1!)
+        cfg.multigrid_vcycles = 2;
+        FVioFluidSim3D fluid(cfg);
+        CHECK(fluid.MultigridLevelCount() >= 5); // Semi-coarsens Y/Z before X!
+
+        fluid.InjectExplosion(0.5f, 0.5f, 0.5f, 0.25f, 30.0f, 2.0f, 0.5f, 0.5f);
+        fluid.ProjectVelocity(false);
+        const FVioFluidSim3DStats st = fluid.Stats();
+        const float max_ratio = st.initial_max_divergence / std::max(st.max_divergence, 1e-12f);
+        CHECK(std::isfinite(st.l2_divergence) && std::isfinite(st.max_divergence));
+        CHECK(st.divergence_reduction_ratio > 100.0f);
+        CHECK(max_ratio > 100.0f);
+
+        // Conservative physical scalar pressure gradient: d(gradP_x)/dy == d(gradP_y)/dx
+        const FVector pt(30.0, 10.0, 50.0);
+        const double h = 1.0;
+        const FVector gx_p = fluid.SamplePressureGradientWorld(pt + FVector(h, 0.0, 0.0));
+        const FVector gx_m = fluid.SamplePressureGradientWorld(pt - FVector(h, 0.0, 0.0));
+        const FVector gy_p = fluid.SamplePressureGradientWorld(pt + FVector(0.0, h, 0.0));
+        const FVector gy_m = fluid.SamplePressureGradientWorld(pt - FVector(0.0, h, 0.0));
+        const double dgx_dy = (gy_p.X - gy_m.X) / (2.0 * h);
+        const double dgy_dx = (gx_p.Y - gx_m.Y) / (2.0 * h);
+        const double rel_curl = std::fabs(dgx_dy - dgy_dx) / (std::fabs(dgx_dy) + std::fabs(dgy_dx) + 1e-12);
+        CHECK(std::fabs(dgx_dy) > 1e-6);
+        CHECK(rel_curl < 0.05);
+    }
+
+    // 2. MutableConfig().open_boundaries live toggle without Reset() must auto-rebuild operators!
+    {
+        FVioFluidSim3DConfig cfg;
+        cfg.nx = 32; cfg.ny = 32; cfg.nz = 32;
+        cfg.open_boundaries = true;
+        cfg.multigrid_vcycles = 3;
+        FVioFluidSim3D fluid(cfg);
+
+        fluid.MutableConfig().open_boundaries = false;
+        fluid.InjectSphere(0.35f, 0.5f, 0.5f, 0.16f, 0.0f, 0.0f, 0.0f, 12.0f, 0.0f, 0.0f);
+        fluid.InjectSphere(0.65f, 0.5f, 0.5f, 0.16f, 0.0f, 0.0f, 0.0f, -12.0f, 0.0f, 0.0f);
+        fluid.ProjectVelocity(false);
+        CHECK(fluid.Stats().divergence_reduction_ratio > 100.0f);
+
+        fluid.MutableConfig().open_boundaries = true;
+        fluid.InjectExplosion(0.5f, 0.5f, 0.5f, 0.22f, 24.0f, 1.0f, 0.5f, 0.5f);
+        fluid.ProjectVelocity(false);
+        CHECK(fluid.Stats().divergence_reduction_ratio > 100.0f);
+    }
+
+    // 3. Moving-wall isolated cavity (diag == 0): consistent divergence reporting across solvable fluid cells
+    {
+        FVioFluidSim3DConfig cfg;
+        cfg.nx = 16; cfg.ny = 16; cfg.nz = 16;
+        FVioFluidSim3D fluid(cfg);
+        fluid.InjectExplosion(0.25f, 0.5f, 0.5f, 0.15f, 10.0f, 0.0f, 0.0f, 0.0f);
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    if (dx != 0 || dy != 0 || dz != 0)
+                        fluid.SetSolidVoxel(10 + dx, 8 + dy, 8 + dz, true, static_cast<float>(dx) * 2.0f, 0.0f, 0.0f, true);
+        fluid.ProjectVelocity(false);
+        CHECK(std::isfinite(fluid.Stats().l2_divergence));
+        CHECK(fluid.ComputeSolidBoundaryResidual() < 1e-6f);
+        CHECK(fluid.Stats().divergence_reduction_ratio > 100.0f);
+    }
+
+    // 4. Stationary cloth curtain & stationary groom strands attenuate oncoming wind (Newton's 3rd law)
+    {
+        FVioFluidSim3DConfig fcfg;
+        fcfg.nx = 24; fcfg.ny = 24; fcfg.nz = 24;
+        fcfg.world_min = FVector(-120.0, -120.0, 0.0);
+        fcfg.world_max = FVector( 120.0,  120.0, 240.0);
+        fcfg.buoyancy = 0.0f;
+
+        FVioFluidSim3D fluid_ref(fcfg), fluid_curtain(fcfg), fluid_groom(fcfg);
+        fluid_ref.InjectSphere(0.5f, 0.5f, 0.5f, 0.4f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 20.0f);
+        fluid_curtain.InjectSphere(0.5f, 0.5f, 0.5f, 0.4f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 20.0f);
+        fluid_groom.InjectSphere(0.5f, 0.5f, 0.5f, 0.4f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 20.0f);
+
+        FVioClothSim curtain;
+        curtain.CreateGrid(6, 6, 16.0, FVector(-40.0, -40.0, 120.0), false);
+        fluid_curtain.InjectClothToFluid(curtain, 1.0f / 60.0f);
+        const double vz_ref = fluid_ref.SampleVelocityWorldCmS(FVector(0.0, 0.0, 120.0)).Z;
+        const double vz_cur = fluid_curtain.SampleVelocityWorldCmS(FVector(0.0, 0.0, 120.0)).Z;
+        CHECK(vz_cur < vz_ref - 50.0);
+
+        UVioGroomAsset asset;
+        asset.GenerateProceduralGroom(24, 6, 30.0f, 10.0f);
+        UVioGroomComponent groom;
+        groom.SetWorldLocation(FVector(0.0, 0.0, 130.0));
+        groom.SetGroomAsset(&asset);
+        fluid_groom.InjectGroomToFluid(groom, 1.0f / 60.0f);
+        // Sample directly at a hair strand's draped world position (outside the hollow scalp crown!)
+        const FVector3f& sp = groom.SimStrands[0].points[3];
+        const FVector sample_pt = groom.GetComponentTransform().TransformPosition(FVector(sp.X, sp.Y, sp.Z));
+        const double vz_grm = fluid_groom.SampleVelocityWorldCmS(sample_pt).Z;
+        const double vz_ref_g = fluid_ref.SampleVelocityWorldCmS(sample_pt).Z;
+        CHECK(vz_grm < vz_ref_g - 5.0);
+    }
+}
+
+OOO_TEST(Phase3_MpmAnisotropicGridReducedMassCouplingAndTinySvd) {
+    // 1. Anisotropic MPM domain (4:1 aspect ratio: 480x120x120 cm on 24^3):
+    //    Zero boundary clipping, exact CoM preservation, exact momentum conservation, valid surface mesh!
+    {
+        FVioMpmSolverConfig cfg;
+        cfg.nx = 24; cfg.ny = 24; cfg.nz = 24;
+        cfg.world_min = FVector(-240.0, -60.0, 0.0);
+        cfg.world_max = FVector( 240.0,  60.0, 120.0);
+        cfg.gravity = FVector::ZeroVector;
+        cfg.enable_domain_boundaries = true;
+        FVioMpmSolver mpm(cfg);
+        CHECK_NEAR(mpm.CellSizeX(), 20.0, 1e-3);
+        CHECK_NEAR(mpm.CellSizeY(),  5.0, 1e-3);
+        CHECK_NEAR(mpm.CellSizeZ(),  5.0, 1e-3);
+
+        const uint16_t mat = mpm.AddMaterial(FVioMpmMaterialParams::MakeElastic(1.2e5f, 0.32f, 0.0f));
+        const size_t n = mpm.SpawnBox(FVector(100.0, -15.0, 40.0), FVector(140.0, 15.0, 80.0), mat, 2, FVector::ZeroVector, 1u);
+        CHECK(n > 60u);
+        const FVector com0 = mpm.ComputeCenterOfMass();
+        mpm.Step(1.0f / 60.0f, 4);
+        const FVector com1 = mpm.ComputeCenterOfMass();
+        CHECK((com1 - com0).Size() < 0.05);
+
+        std::vector<GpuVertex> verts;
+        std::vector<uint32_t> indices;
+        mpm.ExtractSurfaceMesh(verts, indices, 0.25f);
+        CHECK(!verts.empty() && !indices.empty());
+        bool mesh_in_bounds = true;
+        for (const auto& v : verts) {
+            if (v.pos[0] < 60.0f || v.pos[0] > 180.0f || std::fabs(v.pos[1]) > 40.0f || v.pos[2] < 15.0f || v.pos[2] > 105.0f) {
+                mesh_in_bounds = false;
+                break;
+            }
+        }
+        CHECK(mesh_in_bounds);
+    }
+
+    // 2. Exact reduced-mass passive two-way MPM <-> Light Dynamic Rigid & Articulated Bodies:
+    //    Exact total momentum conservation (< 1e-3) & strictly passive energy (KE_final <= KE_init) even at 23,000:1 mass ratio!
+    {
+        FVioMpmSolverConfig cfg;
+        cfg.nx = 24; cfg.ny = 24; cfg.nz = 24;
+        cfg.world_min = FVector(-120.0, -120.0, 0.0);
+        cfg.world_max = FVector( 120.0,  120.0, 240.0);
+        cfg.gravity = FVector::ZeroVector;
+        cfg.enable_domain_boundaries = false;
+
+        // 2a. VioPhysicsWorld light dynamic sphere + capsule
+        FVioMpmSolver mpm_p(cfg);
+        const uint16_t ms = mpm_p.AddMaterial(FVioMpmMaterialParams::MakeSnow());
+        mpm_p.SpawnSphere(FVector(-32.0, 0.0, 120.0), 22.0, ms, 2, FVector(400.0, 0.0, 0.0), 123u);
+        VioPhysicsWorld phys;
+        phys.Gravity = FVector::ZeroVector;
+        VioRigidBody cap;
+        cap.type = VioBodyType::Dynamic;
+        cap.shape.kind = CollisionShapeKind::Capsule;
+        cap.shape.extent = FVector(18.0, 18.0, 34.0);
+        cap.position = FVector(12.0, 0.0, 120.0);
+        cap.mass = 0.05;
+        const Uuid7 cid = phys.AddBody(cap);
+
+        const FVector p0 = mpm_p.ComputeTotalMomentum();
+        const double ke0 = 0.5 * mpm_p.ComputeTotalMass() * 400.0 * 400.0;
+        for (int s = 0; s < 10; ++s) {
+            mpm_p.Step(1.0f / 60.0f, 4, &phys, nullptr, nullptr);
+            phys.Step(1.0 / 60.0, nullptr, 2);
+        }
+        const auto* c_after = phys.FindBody(cid);
+        CHECK(c_after != nullptr && IsFiniteVec3(c_after->linear_velocity));
+        const FVector p1 = mpm_p.ComputeTotalMomentum() + c_after->linear_velocity * c_after->mass;
+        const double ke1 = mpm_p.Stats().kinetic_energy + 0.5 * c_after->mass * c_after->linear_velocity.SizeSquared();
+        CHECK(c_after->linear_velocity.X > 100.0 && c_after->linear_velocity.X < 600.0);
+        CHECK((p1 - p0).Size() / std::max(p0.Size(), 1e-9) < 1e-3);
+        CHECK(ke1 <= ke0 * 1.005);
+
+        // 2b. VioArticulatedWorld ultra-light dynamic sphere (0.005 kg hit by 115 kg water) + off-axis spin box
+        FVioMpmSolver mpm_a(cfg);
+        const uint16_t ml = mpm_a.AddMaterial(FVioMpmMaterialParams::MakeLiquid());
+        mpm_a.SpawnSphere(FVector(-25.0, 0.0, 120.0), 30.0, ml, 2, FVector(400.0, 0.0, 0.0), 123u);
+        VioArticulatedWorld art;
+        art.Gravity = FVector::ZeroVector;
+        art.SetSleepingEnabled(false);
+        FVioArticulatedBody ab;
+        ab.type = VioBodyType::Dynamic;
+        ab.shape = FVioColliderShape::MakeBox(FVector(18.0, 28.0, 18.0));
+        ab.position = FVector(15.0, 10.0, 120.0); // Off-axis for torque verification!
+        ab.mass = 0.005;
+        const Uuid7 aid = art.AddBody(ab);
+
+        const FVector pa0 = mpm_a.ComputeTotalMomentum();
+        const double kea0 = 0.5 * mpm_a.ComputeTotalMass() * 400.0 * 400.0;
+        for (int s = 0; s < 6; ++s) {
+            mpm_a.Step(1.0f / 60.0f, 4, nullptr, &art, nullptr);
+            art.Step(1.0 / 60.0, nullptr, 4, 8);
+        }
+        const auto* a_after = art.FindBody(aid);
+        CHECK(a_after != nullptr && IsFiniteVec3(a_after->linear_velocity) && IsFiniteVec3(a_after->angular_velocity));
+        const FVector pa1 = mpm_a.ComputeTotalMomentum() + a_after->linear_velocity * a_after->mass;
+        const double kea1 = mpm_a.Stats().kinetic_energy + 0.5 * a_after->mass * a_after->linear_velocity.SizeSquared();
+        CHECK(a_after->linear_velocity.X > 100.0 && a_after->linear_velocity.X < 600.0);
+        CHECK(a_after->angular_velocity.Size() > 0.01);
+        CHECK((pa1 - pa0).Size() / std::max(pa0.Size(), 1e-9) < 1e-3);
+        CHECK(kea1 <= kea0 * 1.005);
+    }
+
+    // 3. Scale-invariant 3x3 SVD (1e-8 tiny & 1e+6 huge matrices) + extreme untorn elastic impact stability
+    {
+        for (float sc : {1.0e-8f, 1.0e6f}) {
+            FMpmMat3 F;
+            F.m[0][0] = 1.2f * sc; F.m[0][1] = 0.7f * sc; F.m[0][2] = -0.3f * sc;
+            F.m[1][0] = -0.4f * sc; F.m[1][1] = 0.9f * sc; F.m[1][2] = 0.6f * sc;
+            F.m[2][0] = 0.2f * sc; F.m[2][1] = -0.5f * sc; F.m[2][2] = 1.4f * sc;
+            FMpmMat3 U, V;
+            float sig[3];
+            MpmComputeSvd3x3(F, U, sig, V);
+            CHECK_NEAR(U.Det(), 1.0, 1e-4);
+            CHECK_NEAR(V.Det(), 1.0, 1e-4);
+            const FMpmMat3 recon = U * FMpmMat3::FromDiag(sig[0], sig[1], sig[2]) * V.Transpose();
+            double err2 = 0.0, fn2 = 0.0;
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    const double d = static_cast<double>(recon.m[i][j]) - static_cast<double>(F.m[i][j]);
+                    err2 += d * d;
+                    fn2 += static_cast<double>(F.m[i][j]) * static_cast<double>(F.m[i][j]);
+                }
+            }
+            CHECK(std::sqrt(err2 / std::max(fn2, 1e-300)) < 1e-5);
+        }
+
+        FVioMpmSolverConfig ecfg;
+        ecfg.nx = 24; ecfg.ny = 24; ecfg.nz = 24;
+        ecfg.world_min = FVector(-120.0, -120.0, 0.0);
+        ecfg.world_max = FVector( 120.0,  120.0, 240.0);
+        FVioMpmSolver mpm(ecfg);
+        const uint16_t mel = mpm.AddMaterial(FVioMpmMaterialParams::MakeElastic(5.0e5f, 0.42f, 0.0f));
+        mpm.SpawnSphere(FVector(0.0, 0.0, 50.0), 22.0, mel, 2, FVector(0.0, 0.0, -2500.0), 7u);
+        for (int s = 0; s < 10; ++s) mpm.Step(1.0f / 60.0f);
+        for (const auto& p : mpm.Particles()) {
+            CHECK(IsFiniteVec3f(p.pos) && IsFiniteVec3f(p.vel) && std::isfinite(p.J));
+        }
+    }
+}

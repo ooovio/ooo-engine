@@ -59,6 +59,102 @@ inline void ApplyCoulombBounce(FVector3f& v_node, const FVector3f& v_col,
     }
 }
 
+inline bool TestSphereContact(const FVector& node_pos, const FVector& center, double radius, FVector& out_n) {
+    const FVector d = node_pos - center;
+    const double d2 = d.SizeSquared();
+    if (d2 > radius * radius) return false;
+    const double dist = std::sqrt(std::max(d2, 1e-12));
+    out_n = (dist > 1e-6) ? (d / dist) : FVector::UpVector;
+    return true;
+}
+
+inline bool TestBoxContact(const FVector& node_pos, const FVector& center, const FQuat& rot,
+                           const FVector& he, FVector& out_n) {
+    const FVector loc = rot.UnrotateVector(node_pos - center);
+    if (std::fabs(loc.X) > he.X || std::fabs(loc.Y) > he.Y || std::fabs(loc.Z) > he.Z) return false;
+    const double dx = he.X - std::fabs(loc.X);
+    const double dy = he.Y - std::fabs(loc.Y);
+    const double dz = he.Z - std::fabs(loc.Z);
+    FVector n_loc = FVector::UpVector;
+    if (dx <= dy && dx <= dz) n_loc = FVector(loc.X >= 0.0 ? 1.0 : -1.0, 0.0, 0.0);
+    else if (dy <= dz) n_loc = FVector(0.0, loc.Y >= 0.0 ? 1.0 : -1.0, 0.0);
+    else n_loc = FVector(0.0, 0.0, loc.Z >= 0.0 ? 1.0 : -1.0);
+    out_n = rot.RotateVector(n_loc);
+    return true;
+}
+
+inline bool TestCapsuleContact(const FVector& node_pos, const FVector& center, const FQuat& rot,
+                               double radius, double half_height, FVector& out_n) {
+    const double r = std::max(1e-3, radius);
+    const double seg_h = std::max(0.0, half_height - r);
+    const FVector axis = rot.RotateVector(FVector::UpVector);
+    const FVector p0 = center - axis * seg_h;
+    const FVector p1 = center + axis * seg_h;
+    const FVector ab = p1 - p0;
+    const double ab2 = ab.SizeSquared();
+    const double t = (ab2 > 1e-8) ? std::clamp(FVector::DotProduct(node_pos - p0, ab) / ab2, 0.0, 1.0) : 0.0;
+    const FVector closest = p0 + ab * t;
+    const FVector d = node_pos - closest;
+    const double d2 = d.SizeSquared();
+    if (d2 > r * r) return false;
+    const double dist = std::sqrt(std::max(d2, 1e-12));
+    out_n = (dist > 1e-6) ? (d / dist) : FVector::UpVector;
+    return true;
+}
+
+// Exact reduced-mass passive two-body inelastic + Coulomb friction impulse between MPM grid node
+// (mass m_node) and rigid body (inv_mass, optional InvInertiaWorld): guarantees exact linear & angular
+// momentum conservation and strictly passive dKE <= 0 for ALL mass ratios m_node / M_body!
+template <typename InvInertiaFn>
+inline bool ApplyTwoBodyCoulombImpulse(FVector3f& v_node, double m_node,
+                                       FVector& body_lin_vel, FVector* body_ang_vel,
+                                       double body_inv_mass, const FVector& r_arm,
+                                       const FVector& n, double friction,
+                                       InvInertiaFn&& inv_inertia_world) {
+    const FVector v_col = body_ang_vel
+        ? (body_lin_vel + FVector::CrossProduct(*body_ang_vel, r_arm))
+        : body_lin_vel;
+    const FVector vn_vec(static_cast<double>(v_node.X), static_cast<double>(v_node.Y), static_cast<double>(v_node.Z));
+    const FVector v_rel = vn_vec - v_col;
+    const double vn = FVector::DotProduct(v_rel, n);
+    if (vn >= 0.0) return false;
+
+    const double inv_m_node = 1.0 / std::max(m_node, 1e-12);
+    double w_body_n = body_inv_mass;
+    if (body_ang_vel && body_inv_mass > 0.0) {
+        const FVector rn = FVector::CrossProduct(r_arm, n);
+        w_body_n += FVector::DotProduct(rn, inv_inertia_world(rn));
+    }
+    const double j_n = -vn / (inv_m_node + w_body_n);
+    FVector J = n * j_n;
+
+    const FVector vt = v_rel - n * vn;
+    const double vt_len = vt.Size();
+    const double mu = std::clamp(friction, 0.0, 2.0);
+    if (vt_len > 1e-7 && mu > 0.0) {
+        const FVector t_dir = vt / vt_len;
+        double w_body_t = body_inv_mass;
+        if (body_ang_vel && body_inv_mass > 0.0) {
+            const FVector rt = FVector::CrossProduct(r_arm, t_dir);
+            w_body_t += FVector::DotProduct(rt, inv_inertia_world(rt));
+        }
+        const double j_t = std::min(vt_len / (inv_m_node + w_body_t), mu * j_n);
+        J -= t_dir * j_t;
+    }
+
+    v_node.X += static_cast<float>(J.X * inv_m_node);
+    v_node.Y += static_cast<float>(J.Y * inv_m_node);
+    v_node.Z += static_cast<float>(J.Z * inv_m_node);
+
+    if (body_inv_mass > 0.0) {
+        body_lin_vel -= J * body_inv_mass;
+        if (body_ang_vel) {
+            *body_ang_vel -= inv_inertia_world(FVector::CrossProduct(r_arm, J));
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 // ============================================================================
@@ -80,16 +176,26 @@ void MpmComputeSvd3x3(const FMpmMat3& F, FMpmMat3& out_U, float out_sigma[3], FM
 
     double V[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
 
-    // 8 sweeps of exact Jacobi rotations -> converges to < 1e-14 on all 3x3 symmetric matrices
+    const double trace_S = S[0][0] + S[1][1] + S[2][2];
+    if (trace_S <= 1e-300 || !std::isfinite(trace_S)) {
+        out_U = FMpmMat3::Identity();
+        out_V = FMpmMat3::Identity();
+        out_sigma[0] = out_sigma[1] = out_sigma[2] = 0.0f;
+        return;
+    }
+
+    // 8 sweeps of exact scale-invariant Jacobi rotations -> converges to < 1e-14 relative error across all scales!
+    const double off_tol = 1e-15 * trace_S;
+    const double spq_tol = 1e-18 * trace_S;
     constexpr int kPairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
     for (int sweep = 0; sweep < 8; ++sweep) {
         double off = std::fabs(S[0][1]) + std::fabs(S[0][2]) + std::fabs(S[1][2]);
-        if (off < 1e-15) break;
+        if (off <= off_tol) break;
         for (int k = 0; k < 3; ++k) {
             const int p = kPairs[k][0];
             const int q = kPairs[k][1];
             const double spq = S[p][q];
-            if (std::fabs(spq) <= 1e-16) continue;
+            if (std::fabs(spq) <= spq_tol) continue;
             const double tau = (S[q][q] - S[p][p]) / (2.0 * spq);
             const double t = (tau >= 0.0)
                 ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
@@ -157,10 +263,11 @@ void MpmComputeSvd3x3(const FMpmMat3& F, FMpmMat3& out_U, float out_sigma[3], FM
         return std::sqrt(M[0][col] * M[0][col] + M[1][col] * M[1][col] + M[2][col] * M[2][col]);
     };
 
+    const double col_tol = 1e-12 * std::sqrt(trace_S);
     double U[3][3];
     // Column 0 of U
     const double n0 = colNorm(B, 0);
-    if (n0 > 1e-12) {
+    if (n0 > col_tol) {
         U[0][0] = B[0][0] / n0;
         U[1][0] = B[1][0] / n0;
         U[2][0] = B[2][0] / n0;
@@ -172,7 +279,7 @@ void MpmComputeSvd3x3(const FMpmMat3& F, FMpmMat3& out_U, float out_sigma[3], FM
     const double d01 = U[0][0] * B[0][1] + U[1][0] * B[1][1] + U[2][0] * B[2][1];
     double b1p[3] = {B[0][1] - d01 * U[0][0], B[1][1] - d01 * U[1][0], B[2][1] - d01 * U[2][0]};
     const double n1 = std::sqrt(b1p[0] * b1p[0] + b1p[1] * b1p[1] + b1p[2] * b1p[2]);
-    if (n1 > 1e-12) {
+    if (n1 > col_tol) {
         U[0][1] = b1p[0] / n1;
         U[1][1] = b1p[1] / n1;
         U[2][1] = b1p[2] / n1;
@@ -273,14 +380,25 @@ FVioMpmSolver::FVioMpmSolver(const FVioMpmSolverConfig& cfg)
     Reset();
 }
 
-void FVioMpmSolver::Reset() {
+void FVioMpmSolver::SyncGridMetrics() {
     const FVector ext = cfg_.world_max - cfg_.world_min;
-    const double dx_x = std::max(1e-3, ext.X / static_cast<double>(cfg_.nx));
-    const double dx_y = std::max(1e-3, ext.Y / static_cast<double>(cfg_.ny));
-    const double dx_z = std::max(1e-3, ext.Z / static_cast<double>(cfg_.nz));
-    dx_ = static_cast<float>((dx_x + dx_y + dx_z) / 3.0);
-    inv_dx_ = 1.0f / dx_;
-    d_inv_ = 4.0f * inv_dx_ * inv_dx_;
+    dx_x_ = static_cast<float>(std::max(1e-3, std::fabs(ext.X) / static_cast<double>(cfg_.nx)));
+    dx_y_ = static_cast<float>(std::max(1e-3, std::fabs(ext.Y) / static_cast<double>(cfg_.ny)));
+    dx_z_ = static_cast<float>(std::max(1e-3, std::fabs(ext.Z) / static_cast<double>(cfg_.nz)));
+    inv_dx_x_ = 1.0f / dx_x_;
+    inv_dx_y_ = 1.0f / dx_y_;
+    inv_dx_z_ = 1.0f / dx_z_;
+    d_inv_x_ = 4.0f * inv_dx_x_ * inv_dx_x_;
+    d_inv_y_ = 4.0f * inv_dx_y_ * inv_dx_y_;
+    d_inv_z_ = 4.0f * inv_dx_z_ * inv_dx_z_;
+    dx_ = std::cbrt(dx_x_ * dx_y_ * dx_z_);
+    dx_min_ = std::min({dx_x_, dx_y_, dx_z_});
+    built_world_min_ = cfg_.world_min;
+    built_world_max_ = cfg_.world_max;
+}
+
+void FVioMpmSolver::Reset() {
+    SyncGridMetrics();
 
     const size_t total = static_cast<size_t>(cfg_.nx) * static_cast<size_t>(cfg_.ny) * static_cast<size_t>(cfg_.nz);
     grid_mass_.assign(total, 0.0f);
@@ -319,19 +437,22 @@ void FVioMpmSolver::AddParticle(const FVioMpmParticle& p) {
 size_t FVioMpmSolver::SpawnBox(const FVector& box_min, const FVector& box_max,
                                uint16_t material_index, int particles_per_cell_axis,
                                const FVector& initial_vel, uint32_t seed) {
+    if (cfg_.world_min != built_world_min_ || cfg_.world_max != built_world_max_) SyncGridMetrics();
     const FVioMpmMaterialParams& mat = GetMaterial(material_index);
     const int ppc = std::clamp(particles_per_cell_axis, 1, 4);
-    const double step = static_cast<double>(dx_) / static_cast<double>(ppc);
-    const double part_vol = step * step * step;
+    const double step_x = static_cast<double>(dx_x_) / static_cast<double>(ppc);
+    const double step_y = static_cast<double>(dx_y_) / static_cast<double>(ppc);
+    const double step_z = static_cast<double>(dx_z_) / static_cast<double>(ppc);
+    const double part_vol = step_x * step_y * step_z;
     const double s = static_cast<double>(cfg_.world_units_per_meter);
     const double rho_sim = static_cast<double>(mat.density_kg_m3) / (s * s * s);
     const float part_mass = static_cast<float>(std::max(1e-9, rho_sim * part_vol));
 
     const FVector lo(std::min(box_min.X, box_max.X), std::min(box_min.Y, box_max.Y), std::min(box_min.Z, box_max.Z));
     const FVector hi(std::max(box_min.X, box_max.X), std::max(box_min.Y, box_max.Y), std::max(box_min.Z, box_max.Z));
-    const int nx_p = std::max(1, static_cast<int>(std::floor((hi.X - lo.X) / step)));
-    const int ny_p = std::max(1, static_cast<int>(std::floor((hi.Y - lo.Y) / step)));
-    const int nz_p = std::max(1, static_cast<int>(std::floor((hi.Z - lo.Z) / step)));
+    const int nx_p = std::max(1, static_cast<int>(std::floor((hi.X - lo.X) / step_x)));
+    const int ny_p = std::max(1, static_cast<int>(std::floor((hi.Y - lo.Y) / step_y)));
+    const int nz_p = std::max(1, static_cast<int>(std::floor((hi.Z - lo.Z) / step_z)));
 
     MpmSplitMixRng rng(seed);
     const size_t before = particles_.size();
@@ -345,9 +466,9 @@ size_t FVioMpmSolver::SpawnBox(const FVector& box_min, const FVector& box_max,
                 const float jz = (rng.NextFloat01() - 0.5f) * 0.25f;
                 FVioMpmParticle p;
                 p.pos = FVector3f(
-                    static_cast<float>(lo.X + (static_cast<double>(ix) + 0.5 + static_cast<double>(jx)) * step),
-                    static_cast<float>(lo.Y + (static_cast<double>(iy) + 0.5 + static_cast<double>(jy)) * step),
-                    static_cast<float>(lo.Z + (static_cast<double>(iz) + 0.5 + static_cast<double>(jz)) * step));
+                    static_cast<float>(lo.X + (static_cast<double>(ix) + 0.5 + static_cast<double>(jx)) * step_x),
+                    static_cast<float>(lo.Y + (static_cast<double>(iy) + 0.5 + static_cast<double>(jy)) * step_y),
+                    static_cast<float>(lo.Z + (static_cast<double>(iz) + 0.5 + static_cast<double>(jz)) * step_z));
                 p.vel = FVector3f(static_cast<float>(initial_vel.X),
                                   static_cast<float>(initial_vel.Y),
                                   static_cast<float>(initial_vel.Z));
@@ -364,30 +485,35 @@ size_t FVioMpmSolver::SpawnBox(const FVector& box_min, const FVector& box_max,
 size_t FVioMpmSolver::SpawnSphere(const FVector& center, double radius,
                                   uint16_t material_index, int particles_per_cell_axis,
                                   const FVector& initial_vel, uint32_t seed) {
+    if (cfg_.world_min != built_world_min_ || cfg_.world_max != built_world_max_) SyncGridMetrics();
     const FVioMpmMaterialParams& mat = GetMaterial(material_index);
     const int ppc = std::clamp(particles_per_cell_axis, 1, 4);
-    const double step = static_cast<double>(dx_) / static_cast<double>(ppc);
-    const double part_vol = step * step * step;
+    const double step_x = static_cast<double>(dx_x_) / static_cast<double>(ppc);
+    const double step_y = static_cast<double>(dx_y_) / static_cast<double>(ppc);
+    const double step_z = static_cast<double>(dx_z_) / static_cast<double>(ppc);
+    const double part_vol = step_x * step_y * step_z;
     const double s = static_cast<double>(cfg_.world_units_per_meter);
     const double rho_sim = static_cast<double>(mat.density_kg_m3) / (s * s * s);
     const float part_mass = static_cast<float>(std::max(1e-9, rho_sim * part_vol));
 
-    const double r = std::max(step, radius);
+    const double r = std::max(std::min({step_x, step_y, step_z}), radius);
     const double r2 = r * r;
-    const int n_side = std::max(1, static_cast<int>(std::ceil((2.0 * r) / step)));
+    const int nx_side = std::max(1, static_cast<int>(std::ceil((2.0 * r) / step_x)));
+    const int ny_side = std::max(1, static_cast<int>(std::ceil((2.0 * r) / step_y)));
+    const int nz_side = std::max(1, static_cast<int>(std::ceil((2.0 * r) / step_z)));
     const FVector lo = center - FVector(r, r, r);
 
     MpmSplitMixRng rng(seed);
     const size_t before = particles_.size();
-    for (int iz = 0; iz < n_side; ++iz) {
-        for (int iy = 0; iy < n_side; ++iy) {
-            for (int ix = 0; ix < n_side; ++ix) {
+    for (int iz = 0; iz < nz_side; ++iz) {
+        for (int iy = 0; iy < ny_side; ++iy) {
+            for (int ix = 0; ix < nx_side; ++ix) {
                 const float jx = (rng.NextFloat01() - 0.5f) * 0.25f;
                 const float jy = (rng.NextFloat01() - 0.5f) * 0.25f;
                 const float jz = (rng.NextFloat01() - 0.5f) * 0.25f;
-                const double px = lo.X + (static_cast<double>(ix) + 0.5 + static_cast<double>(jx)) * step;
-                const double py = lo.Y + (static_cast<double>(iy) + 0.5 + static_cast<double>(jy)) * step;
-                const double pz = lo.Z + (static_cast<double>(iz) + 0.5 + static_cast<double>(jz)) * step;
+                const double px = lo.X + (static_cast<double>(ix) + 0.5 + static_cast<double>(jx)) * step_x;
+                const double py = lo.Y + (static_cast<double>(iy) + 0.5 + static_cast<double>(jy)) * step_y;
+                const double pz = lo.Z + (static_cast<double>(iz) + 0.5 + static_cast<double>(jz)) * step_z;
                 const double dx = px - center.X;
                 const double dy = py - center.Y;
                 const double dz = pz - center.Z;
@@ -635,6 +761,11 @@ void FVioMpmSolver::ApplyPlasticity(FVioMpmParticle& p, const FVioMpmMaterialPar
             return;
         }
         case EVioMpmMaterial::Elastic: {
+            if (p.torn != 0u) {
+                p.F = FMpmMat3::Identity();
+                p.J = 1.0f;
+                return;
+            }
             p.J = p.F.Det();
             if (mat.tear_strain_threshold > 1e-4f) {
                 FMpmMat3 U, V;
@@ -652,11 +783,22 @@ void FVioMpmSolver::ApplyPlasticity(FVioMpmParticle& p, const FVioMpmMaterialPar
                     // Relax elastic strain proportionally to damage so torn faces separate cleanly
                     float sh[3];
                     for (int k = 0; k < 3; ++k) {
-                        sh[k] = sig[k] + p.damage * (1.0f - sig[k]);
+                        sh[k] = std::clamp(sig[k] + p.damage * (1.0f - sig[k]), 0.15f, 6.0f);
                     }
                     p.F = U * FMpmMat3::FromDiag(sh[0], sh[1], sh[2]) * V.Transpose();
                     p.J = sh[0] * sh[1] * sh[2];
                 }
+            } else if (!std::isfinite(p.J) || p.J < 0.05f || p.J > 20.0f) {
+                // Guard untorn Neo-Hookean against violent single-substep inversion/overflow
+                FMpmMat3 U, V;
+                float sig[3];
+                MpmComputeSvd3x3(p.F, U, sig, V);
+                float sh[3];
+                for (int k = 0; k < 3; ++k) {
+                    sh[k] = std::clamp(std::isfinite(sig[k]) ? sig[k] : 1.0f, 0.20f, 5.0f);
+                }
+                p.F = U * FMpmMat3::FromDiag(sh[0], sh[1], sh[2]) * V.Transpose();
+                p.J = sh[0] * sh[1] * sh[2];
             }
             return;
         }
@@ -734,9 +876,9 @@ void FVioMpmSolver::StepSubstep(float dt,
     const float max_gz = static_cast<float>(nz) - 1.5001f;
 
     for (const auto& p : particles_) {
-        const float gx = std::clamp((p.pos.X - wmin_x) * inv_dx_, 0.5f, max_gx);
-        const float gy = std::clamp((p.pos.Y - wmin_y) * inv_dx_, 0.5f, max_gy);
-        const float gz = std::clamp((p.pos.Z - wmin_z) * inv_dx_, 0.5f, max_gz);
+        const float gx = std::clamp((p.pos.X - wmin_x) * inv_dx_x_, 0.5f, max_gx);
+        const float gy = std::clamp((p.pos.Y - wmin_y) * inv_dx_y_, 0.5f, max_gy);
+        const float gz = std::clamp((p.pos.Z - wmin_z) * inv_dx_z_, 0.5f, max_gz);
         const int bx = std::clamp(static_cast<int>(std::floor(gx - 0.5f)), 0, nx - 3);
         const int by = std::clamp(static_cast<int>(std::floor(gy - 0.5f)), 0, ny - 3);
         const int bz = std::clamp(static_cast<int>(std::floor(gz - 0.5f)), 0, nz - 3);
@@ -753,13 +895,16 @@ void FVioMpmSolver::StepSubstep(float dt,
         FMpmMat3 tau;
         ComputeMaterialStress(p, mat, tau);
 
-        // Hu et al. 2018 combined affine matrix: A_p = m_p * C_p - (4 * dt * V_p^0 / dx^2) * tau_p
-        const float stress_scale = -dt * p.rest_volume * d_inv_;
+        // Hu et al. 2018 combined affine matrix with exact rectilinear D_p^{-1} = diag(4/dx_x^2, 4/dx_y^2, 4/dx_z^2):
+        // A_p = m_p * C_p - dt * V_p^0 * tau_p * D_p^{-1}
+        const float sx = -dt * p.rest_volume * d_inv_x_;
+        const float sy_s = -dt * p.rest_volume * d_inv_y_;
+        const float sz_s = -dt * p.rest_volume * d_inv_z_;
         FMpmMat3 affine;
         for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                affine.m[r][c] = p.mass * p.C.m[r][c] + stress_scale * tau.m[r][c];
-            }
+            affine.m[r][0] = p.mass * p.C.m[r][0] + sx * tau.m[r][0];
+            affine.m[r][1] = p.mass * p.C.m[r][1] + sy_s * tau.m[r][1];
+            affine.m[r][2] = p.mass * p.C.m[r][2] + sz_s * tau.m[r][2];
         }
 
         const float pm_vx = p.mass * p.vel.X;
@@ -767,10 +912,10 @@ void FVioMpmSolver::StepSubstep(float dt,
         const float pm_vz = p.mass * p.vel.Z;
 
         for (int oz = 0; oz < 3; ++oz) {
-            const float dpos_z = (static_cast<float>(oz) - fz) * dx_;
+            const float dpos_z = (static_cast<float>(oz) - fz) * dx_z_;
             const size_t z_off = static_cast<size_t>(bz + oz) * sz;
             for (int oy = 0; oy < 3; ++oy) {
-                const float dpos_y = (static_cast<float>(oy) - fy) * dx_;
+                const float dpos_y = (static_cast<float>(oy) - fy) * dx_y_;
                 const float wyz = wy[oy] * wz[oz];
                 const size_t row = z_off + static_cast<size_t>(by + oy) * sy + static_cast<size_t>(bx);
                 for (int ox = 0; ox < 3; ++ox) {
@@ -782,7 +927,7 @@ void FVioMpmSolver::StepSubstep(float dt,
                     if (grid_mass_[idx] == 0.0f) {
                         active_nodes_.push_back(static_cast<uint32_t>(idx));
                     }
-                    const float dpos_x = (static_cast<float>(ox) - fx) * dx_;
+                    const float dpos_x = (static_cast<float>(ox) - fx) * dx_x_;
                     const float ax = affine.m[0][0] * dpos_x + affine.m[0][1] * dpos_y + affine.m[0][2] * dpos_z;
                     const float ay = affine.m[1][0] * dpos_x + affine.m[1][1] * dpos_y + affine.m[1][2] * dpos_z;
                     const float az = affine.m[2][0] * dpos_x + affine.m[2][1] * dpos_y + affine.m[2][2] * dpos_z;
@@ -803,6 +948,12 @@ void FVioMpmSolver::StepSubstep(float dt,
     const float gy_dt = static_cast<float>(cfg_.gravity.Y) * dt;
     const float gz_dt = static_cast<float>(cfg_.gravity.Z) * dt;
     const float bnd_fric = std::clamp(cfg_.boundary_friction, 0.0f, 2.0f);
+    const float cell_vol = dx_x_ * dx_y_ * dx_z_;
+    const double s_unit = static_cast<double>(cfg_.world_units_per_meter);
+    const double fluid_cell_mass = fluid_sim
+        ? std::max(1e-9, (static_cast<double>(fluid_sim->Config().fluid_density_kg_m3) / (s_unit * s_unit * s_unit)) *
+                             static_cast<double>(cell_vol))
+        : 1.0;
     const int pad = 2;
 
     for (uint32_t u_idx : active_nodes_) {
@@ -818,32 +969,34 @@ void FVioMpmSolver::StepSubstep(float dt,
         const int rem = static_cast<int>(idx - static_cast<size_t>(iz) * sz);
         const int iy = rem / nx;
         const int ix = rem - iy * nx;
-        const FVector node_pos(static_cast<double>(wmin_x) + static_cast<double>(ix) * static_cast<double>(dx_),
-                               static_cast<double>(wmin_y) + static_cast<double>(iy) * static_cast<double>(dx_),
-                               static_cast<double>(wmin_z) + static_cast<double>(iz) * static_cast<double>(dx_));
+        const FVector node_pos(static_cast<double>(wmin_x) + static_cast<double>(ix) * static_cast<double>(dx_x_),
+                               static_cast<double>(wmin_y) + static_cast<double>(iy) * static_cast<double>(dx_y_),
+                               static_cast<double>(wmin_z) + static_cast<double>(iz) * static_cast<double>(dx_z_));
 
-        // Optional Fluid-to-MPM & MPM-to-Fluid Coupling
+        // Optional Fluid-to-MPM & MPM-to-Fluid Coupling (mass-consistent Newton 3rd-law drag feedback)
         if (fluid_sim) {
             const FVector vf = fluid_sim->SampleVelocityWorldCmS(node_pos);
             const FVector grad_p = fluid_sim->SamplePressureGradientWorld(node_pos);
             const float drag_a = std::clamp(cfg_.fluid_drag_coeff * dt, 0.0f, 0.75f);
-            const FVector3f v_before = v;
+            const FVector3f v_before_drag = v;
             v.X += (static_cast<float>(vf.X) - v.X) * drag_a;
             v.Y += (static_cast<float>(vf.Y) - v.Y) * drag_a;
             v.Z += (static_cast<float>(vf.Z) - v.Z) * drag_a;
+
+            // Two-way drag momentum feedback into fluid scaled by physical mass ratio m_node / (m_node + m_fluid)
+            const double mass_ratio = std::clamp(static_cast<double>(m) / (static_cast<double>(m) + fluid_cell_mass), 0.0, 0.5);
+            const FVector dv_back(static_cast<double>(v_before_drag.X - v.X) * mass_ratio,
+                                  static_cast<double>(v_before_drag.Y - v.Y) * mass_ratio,
+                                  static_cast<double>(v_before_drag.Z - v.Z) * mass_ratio);
+            if (dv_back.SizeSquared() > 1.0) {
+                fluid_sim->InjectWorldVelocityImpulse(node_pos, static_cast<double>(dx_) * 1.1, dv_back, 0.25f);
+            }
+
             // Pressure-gradient shockwave acceleration: a = -gradP * V_cell / m_node
-            const float cell_vol = dx_ * dx_ * dx_;
             const float p_scale = -cfg_.fluid_pressure_coupling * cell_vol * inv_m * dt;
             v.X += static_cast<float>(grad_p.X) * p_scale;
             v.Y += static_cast<float>(grad_p.Y) * p_scale;
             v.Z += static_cast<float>(grad_p.Z) * p_scale;
-            // Two-way momentum feedback into fluid (Newton's 3rd law)
-            const FVector dv_back(static_cast<double>(v_before.X - v.X) * 0.15,
-                                  static_cast<double>(v_before.Y - v.Y) * 0.15,
-                                  static_cast<double>(v_before.Z - v.Z) * 0.15);
-            if (dv_back.SizeSquared() > 1.0) {
-                fluid_sim->InjectWorldVelocityImpulse(node_pos, static_cast<double>(dx_) * 1.1, dv_back, 0.25f);
-            }
         }
 
         // Analytic colliders
@@ -851,62 +1004,70 @@ void FVioMpmSolver::StepSubstep(float dt,
             ApplyColliderToGridNode(node_pos, v, col);
         }
 
-        // Two-way coupling with VioPhysicsWorld rigid bodies
+        // Exact reduced-mass passive two-way coupling with VioPhysicsWorld rigid bodies
+        // (Zero Uuid7::New() calls, zero hash lookups, AABB culled, exact linear momentum conservation & dKE <= 0!)
         if (physics_world) {
+            auto zeroInertia = [](const FVector&) { return FVector::ZeroVector; };
             for (auto& kv : physics_world->Bodies()) {
                 auto& b = kv.second;
-                const FVector3f v_before = v;
-                FVioMpmCollider tmp;
-                tmp.center = b.position;
-                tmp.rotation = b.rotation;
-                tmp.velocity = b.linear_velocity;
-                tmp.friction = static_cast<float>(b.friction);
+                const double bound_r = (b.shape.kind == CollisionShapeKind::Sphere)
+                    ? b.shape.extent.X
+                    : ((b.shape.kind == CollisionShapeKind::Capsule)
+                           ? std::max(b.shape.extent.X, b.shape.extent.Z)
+                           : b.shape.extent.Size());
+                if (std::fabs(node_pos.X - b.position.X) > bound_r ||
+                    std::fabs(node_pos.Y - b.position.Y) > bound_r ||
+                    std::fabs(node_pos.Z - b.position.Z) > bound_r) {
+                    continue;
+                }
+                FVector n = FVector::UpVector;
+                bool hit = false;
                 if (b.shape.kind == CollisionShapeKind::Sphere) {
-                    tmp.type = EVioMpmColliderType::Sphere;
-                    tmp.radius = b.shape.extent.X;
+                    hit = TestSphereContact(node_pos, b.position, b.shape.extent.X, n);
+                } else if (b.shape.kind == CollisionShapeKind::Capsule) {
+                    hit = TestCapsuleContact(node_pos, b.position, b.rotation, b.shape.extent.X, b.shape.extent.Z, n);
                 } else {
-                    tmp.type = EVioMpmColliderType::Box;
-                    tmp.half_extents_or_normal = b.shape.extent;
+                    hit = TestBoxContact(node_pos, b.position, b.rotation, b.shape.extent, n);
                 }
-                ApplyColliderToGridNode(node_pos, v, tmp);
-                if (b.type == VioBodyType::Dynamic && b.inv_mass > 0.0) {
-                    const FVector dv(static_cast<double>(v.X - v_before.X),
-                                     static_cast<double>(v.Y - v_before.Y),
-                                     static_cast<double>(v.Z - v_before.Z));
-                    if (dv.SizeSquared() > 1e-10) {
-                        physics_world->AddImpulse(b.body_id, -dv * static_cast<double>(m));
-                    }
-                }
+                if (!hit) continue;
+                const double body_inv_m = (b.type == VioBodyType::Dynamic && b.inv_mass > 0.0) ? b.inv_mass : 0.0;
+                ApplyTwoBodyCoulombImpulse(v, static_cast<double>(m),
+                                           b.linear_velocity, nullptr, body_inv_m,
+                                           FVector::ZeroVector, n, b.friction, zeroInertia);
             }
         }
 
-        // Two-way coupling with VioArticulatedWorld rigid bodies
+        // Exact reduced-mass passive two-way coupling with VioArticulatedWorld rigid bodies
+        // (Includes rotational inertia tensor I^{-1}, exact linear & angular momentum conservation & dKE <= 0!)
         if (articulated_world) {
             for (auto& kv : articulated_world->Bodies()) {
                 auto& b = kv.second;
-                const FVector3f v_before = v;
-                FVioMpmCollider tmp;
-                tmp.center = b.position;
-                tmp.rotation = b.rotation;
-                const FVector rel = node_pos - b.position;
-                tmp.velocity = b.linear_velocity + FVector::CrossProduct(b.angular_velocity, rel);
-                tmp.friction = static_cast<float>(b.friction);
-                if (b.shape.type == EVioColliderType::Box) {
-                    tmp.type = EVioMpmColliderType::Box;
-                    tmp.half_extents_or_normal = b.shape.half_extents;
-                } else {
-                    tmp.type = EVioMpmColliderType::Sphere;
-                    tmp.radius = std::max(1.0, b.shape.BoundingRadius());
+                const double bound_r = std::max(1.0, b.shape.BoundingRadius());
+                if (std::fabs(node_pos.X - b.position.X) > bound_r ||
+                    std::fabs(node_pos.Y - b.position.Y) > bound_r ||
+                    std::fabs(node_pos.Z - b.position.Z) > bound_r) {
+                    continue;
                 }
-                ApplyColliderToGridNode(node_pos, v, tmp);
-                if (b.type == VioBodyType::Dynamic && b.inv_mass > 0.0) {
-                    const FVector dv(static_cast<double>(v.X - v_before.X),
-                                     static_cast<double>(v.Y - v_before.Y),
-                                     static_cast<double>(v.Z - v_before.Z));
-                    if (dv.SizeSquared() > 1e-10) {
-                        articulated_world->WakeBody(b.body_id);
-                        articulated_world->ApplyImpulse(b.body_id, -dv * static_cast<double>(m), node_pos, false);
-                    }
+                FVector n = FVector::UpVector;
+                bool hit = false;
+                if (b.shape.type == EVioColliderType::Box) {
+                    hit = TestBoxContact(node_pos, b.position, b.rotation, b.shape.half_extents, n);
+                } else if (b.shape.type == EVioColliderType::Capsule) {
+                    hit = TestCapsuleContact(node_pos, b.position, b.rotation, b.shape.radius, b.shape.half_height, n);
+                } else {
+                    hit = TestSphereContact(node_pos, b.position, bound_r, n);
+                }
+                if (!hit) continue;
+                const double body_inv_m = (b.type == VioBodyType::Dynamic && b.inv_mass > 0.0) ? b.inv_mass : 0.0;
+                const FVector r_arm = node_pos - b.position;
+                const bool applied = ApplyTwoBodyCoulombImpulse(
+                    v, static_cast<double>(m),
+                    b.linear_velocity, &b.angular_velocity, body_inv_m,
+                    r_arm, n, b.friction,
+                    [&b](const FVector& vec) { return b.InvInertiaWorld(vec); });
+                if (applied && body_inv_m > 0.0) {
+                    b.is_sleeping = false;
+                    b.sleep_timer = 0.0;
                 }
             }
         }
@@ -931,17 +1092,17 @@ void FVioMpmSolver::StepSubstep(float dt,
     // ------------------------------------------------------------------------
     // 3. G2P (Grid-to-Particle): APIC velocity + C + Advection + F & SVD Plasticity
     // ------------------------------------------------------------------------
-    const float clamp_lo_x = wmin_x + static_cast<float>(pad) * dx_;
-    const float clamp_hi_x = wmin_x + static_cast<float>(nx - pad - 1) * dx_;
-    const float clamp_lo_y = wmin_y + static_cast<float>(pad) * dx_;
-    const float clamp_hi_y = wmin_y + static_cast<float>(ny - pad - 1) * dx_;
-    const float clamp_lo_z = wmin_z + static_cast<float>(pad) * dx_;
-    const float clamp_hi_z = wmin_z + static_cast<float>(nz - pad - 1) * dx_;
+    const float clamp_lo_x = wmin_x + static_cast<float>(pad) * dx_x_;
+    const float clamp_hi_x = wmin_x + static_cast<float>(nx - pad - 1) * dx_x_;
+    const float clamp_lo_y = wmin_y + static_cast<float>(pad) * dx_y_;
+    const float clamp_hi_y = wmin_y + static_cast<float>(ny - pad - 1) * dx_y_;
+    const float clamp_lo_z = wmin_z + static_cast<float>(pad) * dx_z_;
+    const float clamp_hi_z = wmin_z + static_cast<float>(nz - pad - 1) * dx_z_;
 
     for (auto& p : particles_) {
-        const float gx = std::clamp((p.pos.X - wmin_x) * inv_dx_, 0.5f, max_gx);
-        const float gy = std::clamp((p.pos.Y - wmin_y) * inv_dx_, 0.5f, max_gy);
-        const float gz = std::clamp((p.pos.Z - wmin_z) * inv_dx_, 0.5f, max_gz);
+        const float gx = std::clamp((p.pos.X - wmin_x) * inv_dx_x_, 0.5f, max_gx);
+        const float gy = std::clamp((p.pos.Y - wmin_y) * inv_dx_y_, 0.5f, max_gy);
+        const float gz = std::clamp((p.pos.Z - wmin_z) * inv_dx_z_, 0.5f, max_gz);
         const int bx = std::clamp(static_cast<int>(std::floor(gx - 0.5f)), 0, nx - 3);
         const int by = std::clamp(static_cast<int>(std::floor(gy - 0.5f)), 0, ny - 3);
         const int bz = std::clamp(static_cast<int>(std::floor(gz - 0.5f)), 0, nz - 3);
@@ -958,10 +1119,10 @@ void FVioMpmSolver::StepSubstep(float dt,
         FMpmMat3 new_C = FMpmMat3::Zero();
 
         for (int oz = 0; oz < 3; ++oz) {
-            const float dpos_z = (static_cast<float>(oz) - fz) * dx_;
+            const float dpos_z = (static_cast<float>(oz) - fz) * dx_z_;
             const size_t z_off = static_cast<size_t>(bz + oz) * sz;
             for (int oy = 0; oy < 3; ++oy) {
-                const float dpos_y = (static_cast<float>(oy) - fy) * dx_;
+                const float dpos_y = (static_cast<float>(oy) - fy) * dx_y_;
                 const float wyz = wy[oy] * wz[oz];
                 const size_t row = z_off + static_cast<size_t>(by + oy) * sy + static_cast<size_t>(bx);
                 for (int ox = 0; ox < 3; ++ox) {
@@ -976,11 +1137,12 @@ void FVioMpmSolver::StepSubstep(float dt,
                     new_v.Y += w * vy;
                     new_v.Z += w * vz;
 
-                    const float wd = w * d_inv_;
-                    const float dpos_x = (static_cast<float>(ox) - fx) * dx_;
-                    new_C.m[0][0] += wd * vx * dpos_x; new_C.m[0][1] += wd * vx * dpos_y; new_C.m[0][2] += wd * vx * dpos_z;
-                    new_C.m[1][0] += wd * vy * dpos_x; new_C.m[1][1] += wd * vy * dpos_y; new_C.m[1][2] += wd * vy * dpos_z;
-                    new_C.m[2][0] += wd * vz * dpos_x; new_C.m[2][1] += wd * vz * dpos_y; new_C.m[2][2] += wd * vz * dpos_z;
+                    const float wdx = w * d_inv_x_ * ((static_cast<float>(ox) - fx) * dx_x_);
+                    const float wdy = w * d_inv_y_ * dpos_y;
+                    const float wdz = w * d_inv_z_ * dpos_z;
+                    new_C.m[0][0] += vx * wdx; new_C.m[0][1] += vx * wdy; new_C.m[0][2] += vx * wdz;
+                    new_C.m[1][0] += vy * wdx; new_C.m[1][1] += vy * wdy; new_C.m[1][2] += vy * wdz;
+                    new_C.m[2][0] += vz * wdx; new_C.m[2][1] += vz * wdy; new_C.m[2][2] += vz * wdz;
                 }
             }
         }
@@ -1030,6 +1192,7 @@ void FVioMpmSolver::Step(float dt,
                          VioArticulatedWorld* articulated_world,
                          FVioFluidSim3D* fluid_sim) {
     if (dt <= 0.0f || particles_.empty()) return;
+    if (cfg_.world_min != built_world_min_ || cfg_.world_max != built_world_max_) SyncGridMetrics();
     const auto t0 = std::chrono::steady_clock::now();
 
     int substeps = forced_substeps;
@@ -1050,7 +1213,7 @@ void FVioMpmSolver::Step(float dt,
             if (c_wave > max_c) max_c = c_wave;
         }
         const float max_sig = std::max(max_v, max_c * 0.65f);
-        const float dt_cfl = std::max(1e-5f, std::clamp(cfg_.cfl_factor, 0.05f, 0.8f) * dx_ / max_sig);
+        const float dt_cfl = std::max(1e-5f, std::clamp(cfg_.cfl_factor, 0.05f, 0.8f) * dx_min_ / max_sig);
         substeps = std::clamp(static_cast<int>(std::ceil(dt / dt_cfl)), 1, std::max(1, cfg_.max_substeps));
     }
 
@@ -1212,10 +1375,23 @@ void FVioMpmSolver::ExtractSurfaceMesh(std::vector<GpuVertex>& out_verts,
     const float wmin_y = static_cast<float>(cfg_.world_min.Y);
     const float wmin_z = static_cast<float>(cfg_.world_min.Z);
 
-    // Splat normalized volume fraction phi into temporary scalar field + weighted color
-    std::vector<float> phi(total, 0.0f);
-    std::vector<float> cr(total, 0.0f), cg(total, 0.0f), cb(total, 0.0f);
-    const float inv_cell_vol = 1.0f / std::max(1e-9f, dx_ * dx_ * dx_);
+    // Splat normalized volume fraction phi into reusable scratch scalar field + weighted color
+    if (surf_phi_.size() != total) {
+        surf_phi_.assign(total, 0.0f);
+        surf_cr_.assign(total, 0.0f);
+        surf_cg_.assign(total, 0.0f);
+        surf_cb_.assign(total, 0.0f);
+    } else {
+        std::fill(surf_phi_.begin(), surf_phi_.end(), 0.0f);
+        std::fill(surf_cr_.begin(), surf_cr_.end(), 0.0f);
+        std::fill(surf_cg_.begin(), surf_cg_.end(), 0.0f);
+        std::fill(surf_cb_.begin(), surf_cb_.end(), 0.0f);
+    }
+    auto& phi = surf_phi_;
+    auto& cr = surf_cr_;
+    auto& cg = surf_cg_;
+    auto& cb = surf_cb_;
+    const float inv_cell_vol = 1.0f / std::max(1e-9f, dx_x_ * dx_y_ * dx_z_);
 
     int min_x = nx - 1, max_x = 0;
     int min_y = ny - 1, max_y = 0;
@@ -1225,9 +1401,9 @@ void FVioMpmSolver::ExtractSurfaceMesh(std::vector<GpuVertex>& out_verts,
     const float max_gy = static_cast<float>(ny) - 1.5001f;
     const float max_gz = static_cast<float>(nz) - 1.5001f;
     for (const auto& p : particles_) {
-        const float gx = std::clamp((p.pos.X - wmin_x) * inv_dx_, 0.5f, max_gx);
-        const float gy = std::clamp((p.pos.Y - wmin_y) * inv_dx_, 0.5f, max_gy);
-        const float gz = std::clamp((p.pos.Z - wmin_z) * inv_dx_, 0.5f, max_gz);
+        const float gx = std::clamp((p.pos.X - wmin_x) * inv_dx_x_, 0.5f, max_gx);
+        const float gy = std::clamp((p.pos.Y - wmin_y) * inv_dx_y_, 0.5f, max_gy);
+        const float gz = std::clamp((p.pos.Z - wmin_z) * inv_dx_z_, 0.5f, max_gz);
         const int bx = std::clamp(static_cast<int>(std::floor(gx - 0.5f)), 0, nx - 3);
         const int by = std::clamp(static_cast<int>(std::floor(gy - 0.5f)), 0, ny - 3);
         const int bz = std::clamp(static_cast<int>(std::floor(gz - 0.5f)), 0, nz - 3);
@@ -1266,30 +1442,40 @@ void FVioMpmSolver::ExtractSurfaceMesh(std::vector<GpuVertex>& out_verts,
         }
     }
 
-    auto samplePhi = [&](int x, int y, int z) -> float {
-        x = std::clamp(x, 0, nx - 1);
-        y = std::clamp(y, 0, ny - 1);
-        z = std::clamp(z, 0, nz - 1);
-        return phi[static_cast<size_t>(z) * sz + static_cast<size_t>(y) * sy + static_cast<size_t>(x)];
+    auto sampleFieldTrilinear = [&](const std::vector<float>& f, float x, float y, float z) -> float {
+        x = std::clamp(x, 0.0f, static_cast<float>(nx - 1) - 1e-4f);
+        y = std::clamp(y, 0.0f, static_cast<float>(ny - 1) - 1e-4f);
+        z = std::clamp(z, 0.0f, static_cast<float>(nz - 1) - 1e-4f);
+        const int x0 = static_cast<int>(x);
+        const int y0 = static_cast<int>(y);
+        const int z0 = static_cast<int>(z);
+        const float tx = x - static_cast<float>(x0);
+        const float ty = y - static_cast<float>(y0);
+        const float tz = z - static_cast<float>(z0);
+        const float ix = 1.0f - tx, iy = 1.0f - ty, iz = 1.0f - tz;
+        const size_t b = static_cast<size_t>(z0) * sz + static_cast<size_t>(y0) * sy + static_cast<size_t>(x0);
+        return (f[b] * ix + f[b + 1u] * tx) * (iy * iz) +
+               (f[b + sy] * ix + f[b + sy + 1u] * tx) * (ty * iz) +
+               (f[b + sz] * ix + f[b + sz + 1u] * tx) * (iy * tz) +
+               (f[b + sz + sy] * ix + f[b + sz + sy + 1u] * tx) * (ty * tz);
     };
 
     auto evalNormalAndColor = [&](const FVector3f& gp, FVector3f& out_n, uint8_t out_col[4]) {
-        const int ix = std::clamp(static_cast<int>(std::floor(gp.X)), 1, nx - 2);
-        const int iy = std::clamp(static_cast<int>(std::floor(gp.Y)), 1, ny - 2);
-        const int iz = std::clamp(static_cast<int>(std::floor(gp.Z)), 1, nz - 2);
-        // Outward normal = -grad(phi)
-        const float gx = -(samplePhi(ix + 1, iy, iz) - samplePhi(ix - 1, iy, iz));
-        const float gy = -(samplePhi(ix, iy + 1, iz) - samplePhi(ix, iy - 1, iz));
-        const float gz = -(samplePhi(ix, iy, iz + 1) - samplePhi(ix, iy, iz - 1));
+        // Smooth physical outward normal = -grad_world(phi) = -(dphi/dx, dphi/dy, dphi/dz)
+        const float gx = -(sampleFieldTrilinear(phi, gp.X + 0.5f, gp.Y, gp.Z) -
+                           sampleFieldTrilinear(phi, gp.X - 0.5f, gp.Y, gp.Z)) * inv_dx_x_;
+        const float gy = -(sampleFieldTrilinear(phi, gp.X, gp.Y + 0.5f, gp.Z) -
+                           sampleFieldTrilinear(phi, gp.X, gp.Y - 0.5f, gp.Z)) * inv_dx_y_;
+        const float gz = -(sampleFieldTrilinear(phi, gp.X, gp.Y, gp.Z + 0.5f) -
+                           sampleFieldTrilinear(phi, gp.X, gp.Y, gp.Z - 0.5f)) * inv_dx_z_;
         const float len = std::sqrt(gx * gx + gy * gy + gz * gz);
         out_n = (len > 1e-6f) ? FVector3f(gx / len, gy / len, gz / len) : FVector3f(0.0f, 0.0f, 1.0f);
 
-        const size_t idx = static_cast<size_t>(iz) * sz + static_cast<size_t>(iy) * sy + static_cast<size_t>(ix);
-        const float w = phi[idx];
+        const float w = sampleFieldTrilinear(phi, gp.X, gp.Y, gp.Z);
         if (w > 1e-5f) {
-            out_col[0] = static_cast<uint8_t>(std::clamp(cr[idx] / w, 0.0f, 255.0f));
-            out_col[1] = static_cast<uint8_t>(std::clamp(cg[idx] / w, 0.0f, 255.0f));
-            out_col[2] = static_cast<uint8_t>(std::clamp(cb[idx] / w, 0.0f, 255.0f));
+            out_col[0] = static_cast<uint8_t>(std::clamp(sampleFieldTrilinear(cr, gp.X, gp.Y, gp.Z) / w, 0.0f, 255.0f));
+            out_col[1] = static_cast<uint8_t>(std::clamp(sampleFieldTrilinear(cg, gp.X, gp.Y, gp.Z) / w, 0.0f, 255.0f));
+            out_col[2] = static_cast<uint8_t>(std::clamp(sampleFieldTrilinear(cb, gp.X, gp.Y, gp.Z) / w, 0.0f, 255.0f));
         } else {
             out_col[0] = 200u; out_col[1] = 220u; out_col[2] = 240u;
         }
@@ -1298,7 +1484,7 @@ void FVioMpmSolver::ExtractSurfaceMesh(std::vector<GpuVertex>& out_verts,
 
     auto emitTri = [&](const FVector3f& g0, const FVector3f& g1, const FVector3f& g2) {
         auto toWorld = [&](const FVector3f& g) -> FVector3f {
-            return FVector3f(wmin_x + g.X * dx_, wmin_y + g.Y * dx_, wmin_z + g.Z * dx_);
+            return FVector3f(wmin_x + g.X * dx_x_, wmin_y + g.Y * dx_y_, wmin_z + g.Z * dx_z_);
         };
         FVector3f p0 = toWorld(g0);
         FVector3f p1 = toWorld(g1);

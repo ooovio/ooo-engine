@@ -54,21 +54,17 @@ FVioVirtualShadowMap::FVioVirtualShadowMap()
 
 void FVioVirtualShadowMap::FreeClipmapPages(uint32_t level) {
     if (level >= kClipmapLevels) return;
-    const size_t base = static_cast<size_t>(level) * kPagesPerClipmap;
-    for (uint32_t i = 0; i < kPagesPerClipmap; ++i) {
-        uint32_t entry = page_table_[base + i];
-        if (IsPageResident(entry)) {
-            uint32_t px = UnpackPhysX(entry);
-            uint32_t py = UnpackPhysY(entry);
-            uint32_t slot = py * kPhysicalPagesPerAxis + px;
-            if (slot < kMaxPhysicalPages && physical_pool_[slot].occupied) {
-                physical_pool_[slot].occupied = false;
-                physical_pool_[slot].last_used_frame = 0;
-                free_physical_slots_.push_back(slot);
-            }
-            ++total_invalidations_;
+    for (uint32_t slot = 0; slot < kMaxPhysicalPages; ++slot) {
+        auto& s = physical_pool_[slot];
+        if (!s.occupied || s.clipmap_level != level) continue;
+        const uint32_t flat = FlatPageIndex(level, s.virtual_x, s.virtual_y);
+        if (flat < page_table_.size()) {
+            page_table_[flat] = 0u;
         }
-        page_table_[base + i] = 0u;
+        s.occupied = false;
+        s.last_used_frame = 0;
+        free_physical_slots_.push_back(slot);
+        ++total_invalidations_;
     }
 }
 
@@ -80,43 +76,47 @@ void FVioVirtualShadowMap::ScrollClipmapPages(uint32_t level, int64_t delta_x, i
         return;
     }
 
-    const size_t base = static_cast<size_t>(level) * kPagesPerClipmap;
-    std::vector<uint32_t> next_table(kPagesPerClipmap, 0u);
+    struct MovedPage {
+        uint32_t slot;
+        uint32_t new_vx;
+        uint32_t new_vy;
+        uint32_t entry;
+    };
+    MovedPage moved[kMaxPhysicalPages];
+    uint32_t moved_count = 0u;
 
     // Coordinate mapping:
     //   +light_right corresponds to +ndc_x -> +u -> +vx, so shifting origin by +delta_x moves old pages by -delta_x.
     //   +light_up    corresponds to +ndc_y -> -v -> -vy, so shifting origin by +delta_y moves old pages by +delta_y.
-    for (uint32_t old_vy = 0; old_vy < kPagesPerAxis; ++old_vy) {
-        for (uint32_t old_vx = 0; old_vx < kPagesPerAxis; ++old_vx) {
-            const uint32_t entry = page_table_[base + old_vy * kPagesPerAxis + old_vx];
-            if (!IsPageResident(entry)) continue;
+    for (uint32_t slot = 0; slot < kMaxPhysicalPages; ++slot) {
+        auto& s = physical_pool_[slot];
+        if (!s.occupied || s.clipmap_level != level) continue;
 
-            const int64_t new_vx = static_cast<int64_t>(old_vx) - delta_x;
-            const int64_t new_vy = static_cast<int64_t>(old_vy) + delta_y;
-            const uint32_t px = UnpackPhysX(entry);
-            const uint32_t py = UnpackPhysY(entry);
-            const uint32_t slot = py * kPhysicalPagesPerAxis + px;
+        const uint32_t old_flat = FlatPageIndex(level, s.virtual_x, s.virtual_y);
+        const uint32_t entry = page_table_[old_flat];
+        page_table_[old_flat] = 0u;
 
-            if (new_vx >= 0 && new_vx < static_cast<int64_t>(kPagesPerAxis) &&
-                new_vy >= 0 && new_vy < static_cast<int64_t>(kPagesPerAxis)) {
-                next_table[static_cast<size_t>(new_vy) * kPagesPerAxis + static_cast<size_t>(new_vx)] = entry;
-                if (slot < kMaxPhysicalPages && physical_pool_[slot].occupied) {
-                    physical_pool_[slot].virtual_x = static_cast<uint32_t>(new_vx);
-                    physical_pool_[slot].virtual_y = static_cast<uint32_t>(new_vy);
-                }
-            } else {
-                // Scrolled off clipmap border -> free physical tile
-                if (slot < kMaxPhysicalPages && physical_pool_[slot].occupied) {
-                    physical_pool_[slot].occupied = false;
-                    physical_pool_[slot].last_used_frame = 0;
-                    free_physical_slots_.push_back(slot);
-                }
-                ++total_invalidations_;
-            }
+        const int64_t new_vx = static_cast<int64_t>(s.virtual_x) - delta_x;
+        const int64_t new_vy = static_cast<int64_t>(s.virtual_y) + delta_y;
+        if (IsPageResident(entry) &&
+            new_vx >= 0 && new_vx < static_cast<int64_t>(kPagesPerAxis) &&
+            new_vy >= 0 && new_vy < static_cast<int64_t>(kPagesPerAxis)) {
+            moved[moved_count++] = {slot, static_cast<uint32_t>(new_vx), static_cast<uint32_t>(new_vy), entry};
+        } else {
+            // Scrolled off clipmap border -> free physical tile
+            s.occupied = false;
+            s.last_used_frame = 0;
+            free_physical_slots_.push_back(slot);
+            ++total_invalidations_;
         }
     }
 
-    std::copy(next_table.begin(), next_table.end(), page_table_.begin() + static_cast<ptrdiff_t>(base));
+    for (uint32_t i = 0; i < moved_count; ++i) {
+        const auto& m = moved[i];
+        page_table_[FlatPageIndex(level, m.new_vx, m.new_vy)] = m.entry;
+        physical_pool_[m.slot].virtual_x = m.new_vx;
+        physical_pool_[m.slot].virtual_y = m.new_vy;
+    }
 }
 
 void FVioVirtualShadowMap::UpdateClipmaps(const FVector& camera_pos, const FVector& sun_dir) {
@@ -249,9 +249,12 @@ void FVioVirtualShadowMap::ProcessPageRequests(const std::vector<uint32_t>& requ
     out_pages_to_render.clear();
     const uint32_t total_pages = kClipmapLevels * kPagesPerClipmap;
 
-    // Clear previous frame's Requested bit across all page table entries
-    for (uint32_t& entry : page_table_) {
-        entry &= ~(kPageFlagRequested << 16u);
+    // Clear previous frame's Requested bit ONLY on resident physical pages (<= 1024 slots instead of 65536 table scan)
+    for (const auto& slot : physical_pool_) {
+        if (slot.occupied) {
+            const uint32_t flat = FlatPageIndex(slot.clipmap_level, slot.virtual_x, slot.virtual_y);
+            page_table_[flat] &= ~(kPageFlagRequested << 16u);
+        }
     }
 
     const bool is_packed_bitmask = (requested_masks.size() == total_pages / 32u);
@@ -328,8 +331,20 @@ void FVioVirtualShadowMap::ProcessPageRequests(const std::vector<uint32_t>& requ
         }
     } else {
         const uint32_t count = std::min(static_cast<uint32_t>(requested_masks.size()), total_pages);
-        for (uint32_t i = 0; i < count; ++i) {
-            if (requested_masks[i] != 0u) {
+        const uint32_t* __restrict req = requested_masks.data();
+        uint32_t i = 0u;
+        for (; i + 8u <= count; i += 8u) {
+            const uint32_t any = req[i] | req[i + 1u] | req[i + 2u] | req[i + 3u] |
+                                 req[i + 4u] | req[i + 5u] | req[i + 6u] | req[i + 7u];
+            if (any == 0u) continue;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                if (req[i + j] != 0u) {
+                    handleRequestedPage(i + j);
+                }
+            }
+        }
+        for (; i < count; ++i) {
+            if (req[i] != 0u) {
                 handleRequestedPage(i);
             }
         }
@@ -394,14 +409,13 @@ void FVioVirtualShadowMap::InvalidateRegion(const FBox& world_bounds) {
 }
 
 void FVioVirtualShadowMap::InvalidateAll() {
-    for (uint32_t lvl = 0; lvl < kClipmapLevels; ++lvl) {
-        const size_t base = static_cast<size_t>(lvl) * kPagesPerClipmap;
-        for (uint32_t i = 0; i < kPagesPerClipmap; ++i) {
-            uint32_t& entry = page_table_[base + i];
-            if (IsPageResident(entry) && !IsPageDirty(entry)) {
-                entry |= (kPageFlagDirty << 16u);
-                ++total_invalidations_;
-            }
+    for (const auto& slot : physical_pool_) {
+        if (!slot.occupied) continue;
+        const uint32_t flat = FlatPageIndex(slot.clipmap_level, slot.virtual_x, slot.virtual_y);
+        uint32_t& entry = page_table_[flat];
+        if (IsPageResident(entry) && !IsPageDirty(entry)) {
+            entry |= (kPageFlagDirty << 16u);
+            ++total_invalidations_;
         }
     }
 }
@@ -427,15 +441,15 @@ FVioVsmStats FVioVirtualShadowMap::GetStats() const {
     s.total_invalidations = total_invalidations_;
 
     uint32_t alloc_cnt = 0;
+    uint32_t clean_cnt = 0;
     for (const auto& slot : physical_pool_) {
-        if (slot.occupied) ++alloc_cnt;
+        if (slot.occupied) {
+            ++alloc_cnt;
+            const uint32_t entry = page_table_[FlatPageIndex(slot.clipmap_level, slot.virtual_x, slot.virtual_y)];
+            if (IsPageResident(entry) && !IsPageDirty(entry)) ++clean_cnt;
+        }
     }
     s.allocated_physical_pages = alloc_cnt;
-
-    uint32_t clean_cnt = 0;
-    for (uint32_t entry : page_table_) {
-        if (IsPageResident(entry) && !IsPageDirty(entry)) ++clean_cnt;
-    }
     s.cached_clean_pages = clean_cnt;
     return s;
 }

@@ -64,17 +64,46 @@ namespace ooo {
 // Shared Column-Major 4x4 Matrix Math (LH Z-up -> Clip space [0..1] Z)
 // ============================================================================
 GpuMat4 MakeModelMatrix(const FTransform& xf) {
-    const FVector s = xf.GetScale3D();
-    const FVector t = xf.GetTranslation();
-    const FQuat q = xf.GetRotation().GetNormalized();
-    const FVector ax = q.RotateVector(FVector(s.X, 0.0, 0.0));
-    const FVector ay = q.RotateVector(FVector(0.0, s.Y, 0.0));
-    const FVector az = q.RotateVector(FVector(0.0, 0.0, s.Z));
+    const FVector& s = xf.Scale3D;
+    const FVector& t = xf.Translation;
+    double qx = xf.Rotation.X;
+    double qy = xf.Rotation.Y;
+    double qz = xf.Rotation.Z;
+    double qw = xf.Rotation.W;
+    const double len2 = qx * qx + qy * qy + qz * qz + qw * qw;
+    if (len2 > 1e-16) {
+        if (std::fabs(len2 - 1.0) > 1e-6) {
+            const double inv_len = 1.0 / std::sqrt(len2);
+            qx *= inv_len;
+            qy *= inv_len;
+            qz *= inv_len;
+            qw *= inv_len;
+        }
+    } else {
+        qx = 0.0; qy = 0.0; qz = 0.0; qw = 1.0;
+    }
+
+    const double xx = qx * qx, yy = qy * qy, zz = qz * qz;
+    const double xy = qx * qy, xz = qx * qz, yz = qy * qz;
+    const double wx = qw * qx, wy = qw * qy, wz = qw * qz;
+
     GpuMat4 M{};
-    M.m[0]  = static_cast<float>(ax.X); M.m[1]  = static_cast<float>(ax.Y); M.m[2]  = static_cast<float>(ax.Z); M.m[3]  = 0.f;
-    M.m[4]  = static_cast<float>(ay.X); M.m[5]  = static_cast<float>(ay.Y); M.m[6]  = static_cast<float>(ay.Z); M.m[7]  = 0.f;
-    M.m[8]  = static_cast<float>(az.X); M.m[9]  = static_cast<float>(az.Y); M.m[10] = static_cast<float>(az.Z); M.m[11] = 0.f;
-    M.m[12] = static_cast<float>(t.X);  M.m[13] = static_cast<float>(t.Y);  M.m[14] = static_cast<float>(t.Z);  M.m[15] = 1.f;
+    M.m[0]  = static_cast<float>((1.0 - 2.0 * (yy + zz)) * s.X);
+    M.m[1]  = static_cast<float>(2.0 * (xy + wz) * s.X);
+    M.m[2]  = static_cast<float>(2.0 * (xz - wy) * s.X);
+    M.m[3]  = 0.f;
+    M.m[4]  = static_cast<float>(2.0 * (xy - wz) * s.Y);
+    M.m[5]  = static_cast<float>((1.0 - 2.0 * (xx + zz)) * s.Y);
+    M.m[6]  = static_cast<float>(2.0 * (yz + wx) * s.Y);
+    M.m[7]  = 0.f;
+    M.m[8]  = static_cast<float>(2.0 * (xz + wy) * s.Z);
+    M.m[9]  = static_cast<float>(2.0 * (yz - wx) * s.Z);
+    M.m[10] = static_cast<float>((1.0 - 2.0 * (xx + yy)) * s.Z);
+    M.m[11] = 0.f;
+    M.m[12] = static_cast<float>(t.X);
+    M.m[13] = static_cast<float>(t.Y);
+    M.m[14] = static_cast<float>(t.Z);
+    M.m[15] = 1.f;
     return M;
 }
 
@@ -531,12 +560,691 @@ struct AsyncMeshletManager {
     std::deque<AsyncMeshletJobInput> pending_queue;
     std::unordered_map<Uuid7, ActiveAsyncMeshletJob> active_jobs;
     std::deque<AsyncMeshletJobResult> ready_results;
+    std::atomic<uint32_t> ready_count{0};
+    std::unordered_set<Uuid7> scratch_live_static_meshes;
+    std::unordered_set<Uuid7> scratch_live_proc_comps;
     size_t in_flight_workers = 0;
     uint64_t next_job_token = 1;
     uint64_t world_epoch = 1;
     bool stopping = false;
     std::atomic<uint64_t> published_count{0};
     std::atomic<uint64_t> cancelled_count{0};
+};
+
+// Issue #157: Cached IConsoleVariable* lookup slot (zero per-frame string/map hashing, 100% live CVar reads).
+struct CachedCVarSlot {
+    const TCHAR* name = nullptr;
+    IConsoleVariable* ptr = nullptr;
+
+    explicit CachedCVarSlot(const TCHAR* in_name) : name(in_name) {}
+
+    inline IConsoleVariable* Resolve() {
+        if (!ptr) ptr = IConsoleManager::Get().FindConsoleVariable(name);
+        return ptr;
+    }
+    inline int GetInt(int fallback) {
+        IConsoleVariable* cv = Resolve();
+        return cv ? cv->GetInt() : fallback;
+    }
+    inline float GetFloat(float fallback) {
+        IConsoleVariable* cv = Resolve();
+        return cv ? cv->GetFloat() : fallback;
+    }
+    inline bool Enabled(int fallback = 1) {
+        return GetInt(fallback) != 0;
+    }
+};
+
+struct RendererCachedCVars {
+    CachedCVarSlot max_ml_pub{TEXT("r.VioMeshlet.MaxPublicationsPerFrame")};
+    CachedCVarSlot vio_taa{TEXT("r.VioTAA")};
+    CachedCVarSlot screen_pct{TEXT("r.ScreenPercentage")};
+    CachedCVarSlot metalfx{TEXT("r.MetalFX")};
+    CachedCVarSlot metalfx_native_aa{TEXT("r.MetalFX.NativeAA")};
+    CachedCVarSlot stream_pool_mb{TEXT("r.Streaming.PoolSizeMB")};
+    CachedCVarSlot gpu_ts_counters{TEXT("r.GpuTimestampCounters")};
+    CachedCVarSlot gpu_pass_prof{TEXT("r.GpuPassProfiling")};
+    CachedCVarSlot rt_mode{TEXT("r.RayTracing")};
+    CachedCVarSlot rt_quality{TEXT("r.RayTracing.Quality")};
+    CachedCVarSlot rt_target_ms{TEXT("r.RayTracing.TargetFrameMs")};
+    CachedCVarSlot rt_multibounce{TEXT("r.RayTracing.MultiBounce")};
+    CachedCVarSlot rt_restir{TEXT("r.RayTracing.ReSTIR")};
+    CachedCVarSlot rt_denoise{TEXT("r.RayTracing.Denoise")};
+    CachedCVarSlot vsm_mode{TEXT("r.Shadow.Virtual")};
+    CachedCVarSlot rt_sun_angle{TEXT("r.RayTracing.SoftShadows.SunAngleDeg")};
+    CachedCVarSlot rt_soft_shadows{TEXT("r.RayTracing.SoftShadows")};
+    CachedCVarSlot rt_restir_di{TEXT("r.RayTracing.ReSTIR.DI")};
+    CachedCVarSlot gtao{TEXT("r.GTAO")};
+    CachedCVarSlot vio_gi{TEXT("r.VioGI")};
+    CachedCVarSlot bloom{TEXT("r.Bloom")};
+    CachedCVarSlot vol_fog{TEXT("r.VolumetricFog")};
+    CachedCVarSlot auto_exposure{TEXT("r.AutoExposure")};
+    CachedCVarSlot vol_fog_froxels{TEXT("r.VolumetricFog.Froxels")};
+    CachedCVarSlot vol_clouds{TEXT("r.VolumetricClouds")};
+    CachedCVarSlot contact_shadows{TEXT("r.ContactShadows")};
+    CachedCVarSlot specular_aa{TEXT("r.SpecularAA")};
+    CachedCVarSlot shadow_enable{TEXT("r.Shadow.Enable")};
+    CachedCVarSlot clustered_lights{TEXT("r.ClusteredLights")};
+    CachedCVarSlot viogi_dyn_sdf{TEXT("r.VioGI.DynamicSDF")};
+    CachedCVarSlot viogi_surf_cache{TEXT("r.VioGI.SurfaceCache")};
+    CachedCVarSlot tex_gpu_compress{TEXT("r.Texture.GpuCompression")};
+    CachedCVarSlot ddc_enable{TEXT("r.DDC.Enable")};
+    CachedCVarSlot min_screen_px{TEXT("r.Primitive.MinScreenRadiusPx")};
+    CachedCVarSlot vio_meshlet{TEXT("r.VioMeshlet")};
+    CachedCVarSlot vio_meshlet_autobuild{TEXT("r.VioMeshlet.AutoBuild")};
+    CachedCVarSlot vio_meshlet_autothresh{TEXT("r.VioMeshlet.AutoThresholdTris")};
+    CachedCVarSlot rt_max_new_blas{TEXT("r.RayTracing.MaxNewBlasPerFrame")};
+    CachedCVarSlot rt_max_new_blas_tris{TEXT("r.RayTracing.MaxNewBlasTrisPerFrame")};
+    CachedCVarSlot rt_max_blas_ms{TEXT("r.RayTracing.MaxBlasBuildMs")};
+    CachedCVarSlot rt_max_tlas_insts{TEXT("r.RayTracing.MaxTlasInstances")};
+    CachedCVarSlot rt_max_blas_dist{TEXT("r.RayTracing.MaxBlasDistCm")};
+    CachedCVarSlot vio_visbuf{TEXT("r.VioVisBuf")};
+    CachedCVarSlot mip_streaming{TEXT("r.Streaming.MipStreaming")};
+    CachedCVarSlot mip_bias{TEXT("r.Streaming.MipBias")};
+    CachedCVarSlot stream_max_uploads{TEXT("r.Streaming.MaxUploadsPerFrame")};
+};
+
+// Issue #157: Compact open-addressed Uuid7 -> V hash table with backward-shift delete (zero per-node mallocs).
+template <typename V>
+class FlatUuid7Map {
+public:
+    size_t Size() const { return count_; }
+    bool Empty() const { return count_ == 0u; }
+
+    void Clear() {
+        for (auto& sl : slots_) sl.occupied = false;
+        count_ = 0u;
+    }
+
+    void Reserve(size_t expected) {
+        size_t cap = 64u;
+        const size_t min_cap = std::max<size_t>(expected * 2u + 16u, 64u);
+        while (cap < min_cap) cap <<= 1u;
+        if (cap > slots_.size()) Rehash(cap);
+    }
+
+    V* Find(const Uuid7& key) {
+        if (count_ == 0u || slots_.empty()) return nullptr;
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = static_cast<size_t>(key.Hash()) & mask;
+        while (slots_[idx].occupied) {
+            if (slots_[idx].key == key) return &slots_[idx].val;
+            idx = (idx + 1u) & mask;
+        }
+        return nullptr;
+    }
+
+    const V* Find(const Uuid7& key) const {
+        if (count_ == 0u || slots_.empty()) return nullptr;
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = static_cast<size_t>(key.Hash()) & mask;
+        while (slots_[idx].occupied) {
+            if (slots_[idx].key == key) return &slots_[idx].val;
+            idx = (idx + 1u) & mask;
+        }
+        return nullptr;
+    }
+
+    V& Upsert(const Uuid7& key, const V& val, bool* out_inserted = nullptr) {
+        if (slots_.empty()) Rehash(256u);
+        else if ((count_ + 1u) * 10u >= slots_.size() * 7u) Rehash(slots_.size() * 2u);
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = static_cast<size_t>(key.Hash()) & mask;
+        while (slots_[idx].occupied) {
+            if (slots_[idx].key == key) {
+                slots_[idx].val = val;
+                if (out_inserted) *out_inserted = false;
+                return slots_[idx].val;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        slots_[idx].key = key;
+        slots_[idx].val = val;
+        slots_[idx].occupied = true;
+        ++count_;
+        if (out_inserted) *out_inserted = true;
+        return slots_[idx].val;
+    }
+
+    bool Erase(const Uuid7& key) {
+        if (count_ == 0u || slots_.empty()) return false;
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = static_cast<size_t>(key.Hash()) & mask;
+        while (slots_[idx].occupied) {
+            if (slots_[idx].key == key) {
+                size_t hole = idx;
+                size_t cur = (hole + 1u) & mask;
+                while (slots_[cur].occupied) {
+                    const size_t ideal = static_cast<size_t>(slots_[cur].key.Hash()) & mask;
+                    const size_t dist_cur = (cur - ideal) & mask;
+                    const size_t dist_hole = (cur - hole) & mask;
+                    if (dist_cur >= dist_hole) {
+                        slots_[hole] = slots_[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1u) & mask;
+                }
+                slots_[hole].occupied = false;
+                --count_;
+                return true;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        return false;
+    }
+
+private:
+    struct Slot {
+        Uuid7 key{};
+        V val{};
+        bool occupied = false;
+    };
+
+    void Rehash(size_t new_cap) {
+        std::vector<Slot> old = std::move(slots_);
+        slots_.assign(new_cap, Slot{});
+        const size_t mask = new_cap - 1u;
+        for (const auto& sl : old) {
+            if (!sl.occupied) continue;
+            size_t idx = static_cast<size_t>(sl.key.Hash()) & mask;
+            while (slots_[idx].occupied) idx = (idx + 1u) & mask;
+            slots_[idx] = sl;
+        }
+    }
+
+    std::vector<Slot> slots_;
+    size_t count_ = 0u;
+};
+
+// Issue #157: Per-frame deduplicated texture touch + mip-demand table (replaces 2,400+ per-draw mutex locks with ~100 unique calls).
+struct FrameTexDemandEntry {
+    Uuid7 id{};
+    float max_projected_px = 0.0f;
+    float max_prio = 0.0f;
+    uint32_t gen = 0u;
+    bool touched = false;
+    bool has_demand = false;
+};
+
+class FrameTexDemandTable {
+public:
+    void Reset() {
+        if (slots_.empty()) {
+            slots_.assign(512u, FrameTexDemandEntry{});
+            gen_ = 1u;
+        } else {
+            ++gen_;
+            if (gen_ == 0u) {
+                for (auto& sl : slots_) sl.gen = 0u;
+                gen_ = 1u;
+            }
+        }
+        active_indices_.clear();
+    }
+
+    inline void Touch(const Uuid7& id) {
+        if (!id.IsValid()) return;
+        FrameTexDemandEntry& e = FindOrInsert(id);
+        e.touched = true;
+    }
+
+    inline void RecordDemand(const Uuid7& id, float projected_px, float prio) {
+        if (!id.IsValid()) return;
+        FrameTexDemandEntry& e = FindOrInsert(id);
+        if (!e.has_demand) {
+            e.has_demand = true;
+            e.max_projected_px = projected_px;
+            e.max_prio = prio;
+        } else {
+            if (projected_px > e.max_projected_px) e.max_projected_px = projected_px;
+            if (prio > e.max_prio) e.max_prio = prio;
+        }
+    }
+
+    const std::vector<uint32_t>& ActiveIndices() const { return active_indices_; }
+    const FrameTexDemandEntry& EntryAt(uint32_t idx) const { return slots_[idx]; }
+
+private:
+    inline FrameTexDemandEntry& FindOrInsert(const Uuid7& id) {
+        if ((active_indices_.size() + 1u) * 10u >= slots_.size() * 7u) {
+            Grow();
+        }
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = static_cast<size_t>(id.Hash()) & mask;
+        while (slots_[idx].gen == gen_) {
+            if (slots_[idx].id == id) return slots_[idx];
+            idx = (idx + 1u) & mask;
+        }
+        auto& sl = slots_[idx];
+        sl.id = id;
+        sl.max_projected_px = 0.0f;
+        sl.max_prio = 0.0f;
+        sl.gen = gen_;
+        sl.touched = false;
+        sl.has_demand = false;
+        active_indices_.push_back(static_cast<uint32_t>(idx));
+        return sl;
+    }
+
+    void Grow() {
+        const uint32_t old_gen = gen_;
+        std::vector<FrameTexDemandEntry> old = std::move(slots_);
+        const size_t new_cap = std::max<size_t>(old.size() * 2u, 512u);
+        slots_.assign(new_cap, FrameTexDemandEntry{});
+        gen_ = 1u;
+        active_indices_.clear();
+        const size_t mask = new_cap - 1u;
+        for (const auto& sl : old) {
+            if (sl.gen != old_gen) continue;
+            size_t idx = static_cast<size_t>(sl.id.Hash()) & mask;
+            while (slots_[idx].gen == gen_) idx = (idx + 1u) & mask;
+            slots_[idx] = sl;
+            slots_[idx].gen = gen_;
+            active_indices_.push_back(static_cast<uint32_t>(idx));
+        }
+    }
+
+    std::vector<FrameTexDemandEntry> slots_;
+    std::vector<uint32_t> active_indices_;
+    uint32_t gen_ = 1u;
+};
+
+// Issue #157: Persistent material name/shading-model classification cache (eliminates per-draw std::string lowercasing & substring scans).
+static constexpr uint8_t kMatFlagWater        = 1u << 0u;
+static constexpr uint8_t kMatFlagFoliage      = 1u << 1u;
+static constexpr uint8_t kMatFlagEmissiveName = 1u << 2u;
+
+struct CachedMatNameFlags {
+    Uuid7 obj_id;
+    const UMaterialInterface* parent = nullptr;
+    Uuid7 parent_obj_id;
+    FName name;
+    FName parent_name;
+    int shading_model = -1;
+    int parent_shading_model = -1;
+    uint8_t flags = 0u;
+};
+
+// Issue #157: Per-frame resolved material binding cache (resolves each unique UMaterialInterface* ONCE per frame).
+struct ResolvedMaterialBind {
+    float base_color[4] = {1.f, 1.f, 1.f, 1.f};
+    float material_params[4] = {0.65f, 0.f, 0.f, 0.f};
+    float material_flags[4] = {0.f, 0.f, 0.f, 1.f};
+    float extra_params[4] = {0.f, 0.f, 0.f, 0.f};
+    Uuid7 texture_id;
+    Uuid7 normal_texture_id;
+    Uuid7 roughness_texture_id;
+    Uuid7 custom_shader_id;
+    Uuid7 custom_texture_ids[RenderDrawItem::kMaxCustomMaterialTextures]{};
+    GpuCustomMaterialParams custom_mat_params{};
+    bool has_custom_mat_params = false;
+    bool translucent = false;
+    bool masked = false;
+    float opacity_mask_clip = 0.3333f;
+
+    // Lightweight offscreen shadow-only binding cache (does not trigger normal/roughness upload or custom shader compile).
+    float sh_base_color[4] = {1.f, 1.f, 1.f, 1.f};
+    float sh_roughness = 0.65f;
+    float sh_extra_params[4] = {0.f, 0.f, 0.f, 0.f};
+    Uuid7 sh_texture_id;
+    bool sh_translucent = false;
+    bool sh_masked = false;
+    float sh_opacity_mask_clip = 0.3333f;
+
+    bool has_full = false;
+    bool has_shadow_no_em = false;
+    bool has_shadow_with_em = false;
+};
+
+struct FrameMatCacheSlot {
+    const UMaterialInterface* key = nullptr;
+    uint32_t gen = 0u;
+    ResolvedMaterialBind val{};
+};
+
+class FrameMatCache {
+public:
+    void Reset() {
+        if (slots_.empty()) {
+            slots_.assign(256u, FrameMatCacheSlot{});
+            gen_ = 1u;
+        } else {
+            ++gen_;
+            if (gen_ == 0u) {
+                for (auto& sl : slots_) sl.gen = 0u;
+                gen_ = 1u;
+            }
+        }
+        count_ = 0u;
+    }
+
+    inline ResolvedMaterialBind& GetOrCreate(const UMaterialInterface* mat) {
+        if ((count_ + 1u) * 10u >= slots_.size() * 7u) {
+            Grow();
+        }
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = HashPtr(mat) & mask;
+        while (slots_[idx].gen == gen_) {
+            if (slots_[idx].key == mat) return slots_[idx].val;
+            idx = (idx + 1u) & mask;
+        }
+        auto& sl = slots_[idx];
+        sl.key = mat;
+        sl.gen = gen_;
+        sl.val.has_full = false;
+        sl.val.has_shadow_no_em = false;
+        sl.val.has_shadow_with_em = false;
+        sl.val.has_custom_mat_params = false;
+        ++count_;
+        return sl.val;
+    }
+
+private:
+    static inline size_t HashPtr(const void* p) {
+        uintptr_t v = reinterpret_cast<uintptr_t>(p);
+        v ^= v >> 16;
+        v *= 0x45d9f3bULL;
+        v ^= v >> 16;
+        return static_cast<size_t>(v);
+    }
+
+    void Grow() {
+        const uint32_t old_gen = gen_;
+        std::vector<FrameMatCacheSlot> old = std::move(slots_);
+        const size_t new_cap = std::max<size_t>(old.size() * 2u, 256u);
+        slots_.assign(new_cap, FrameMatCacheSlot{});
+        gen_ = 1u;
+        const size_t mask = new_cap - 1u;
+        for (const auto& sl : old) {
+            if (sl.gen != old_gen) continue;
+            size_t idx = HashPtr(sl.key) & mask;
+            while (slots_[idx].gen == gen_) idx = (idx + 1u) & mask;
+            slots_[idx] = sl;
+            slots_[idx].gen = gen_;
+        }
+    }
+
+    std::vector<FrameMatCacheSlot> slots_;
+    uint32_t gen_ = 1u;
+    size_t count_ = 0u;
+};
+
+// Issue #157: Per-frame StaticMesh residency & meshlet status cache (avoids redundant HasStaticMesh/HasMeshletMesh per instance).
+struct FrameStaticMeshEntry {
+    uint8_t static_state = 0u;  // 0=unchecked, 1=ready, 2=failed
+    uint8_t meshlet_state = 0u; // 0=unchecked, 1=single_ready, 2=multi_ready, 3=not_ready
+    const std::vector<MultiMatMeshletSlotEntry>* multi_entries = nullptr;
+};
+
+struct FrameStaticMeshSlot {
+    const UStaticMesh* key = nullptr;
+    uint32_t gen = 0u;
+    FrameStaticMeshEntry val{};
+};
+
+class FrameStaticMeshCache {
+public:
+    void Reset() {
+        if (slots_.empty()) {
+            slots_.assign(512u, FrameStaticMeshSlot{});
+            gen_ = 1u;
+        } else {
+            ++gen_;
+            if (gen_ == 0u) {
+                for (auto& sl : slots_) sl.gen = 0u;
+                gen_ = 1u;
+            }
+        }
+        count_ = 0u;
+    }
+
+    inline FrameStaticMeshEntry& GetOrCreate(const UStaticMesh* sm) {
+        if ((count_ + 1u) * 10u >= slots_.size() * 7u) {
+            Grow();
+        }
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = HashPtr(sm) & mask;
+        while (slots_[idx].gen == gen_) {
+            if (slots_[idx].key == sm) return slots_[idx].val;
+            idx = (idx + 1u) & mask;
+        }
+        auto& sl = slots_[idx];
+        sl.key = sm;
+        sl.gen = gen_;
+        sl.val = FrameStaticMeshEntry{};
+        ++count_;
+        return sl.val;
+    }
+
+private:
+    static inline size_t HashPtr(const void* p) {
+        uintptr_t v = reinterpret_cast<uintptr_t>(p);
+        v ^= v >> 16;
+        v *= 0x45d9f3bULL;
+        v ^= v >> 16;
+        return static_cast<size_t>(v);
+    }
+
+    void Grow() {
+        const uint32_t old_gen = gen_;
+        std::vector<FrameStaticMeshSlot> old = std::move(slots_);
+        const size_t new_cap = std::max<size_t>(old.size() * 2u, 512u);
+        slots_.assign(new_cap, FrameStaticMeshSlot{});
+        gen_ = 1u;
+        const size_t mask = new_cap - 1u;
+        for (const auto& sl : old) {
+            if (sl.gen != old_gen) continue;
+            size_t idx = HashPtr(sl.key) & mask;
+            while (slots_[idx].gen == gen_) idx = (idx + 1u) & mask;
+            slots_[idx] = sl;
+            slots_[idx].gen = gen_;
+        }
+    }
+
+    std::vector<FrameStaticMeshSlot> slots_;
+    uint32_t gen_ = 1u;
+    size_t count_ = 0u;
+};
+
+// Issue #157: Fast inheritance-accurate UClass* classifiers (replaces ~10,000+ per-frame dynamic_cast calls).
+static constexpr uint16_t kScRoleNone        = 0u;
+static constexpr uint16_t kScRoleDirLight    = 1u << 0u;
+static constexpr uint16_t kScRoleSkyLight    = 1u << 1u;
+static constexpr uint16_t kScRoleSpotLight   = 1u << 2u;
+static constexpr uint16_t kScRoleRectLight   = 1u << 3u;
+static constexpr uint16_t kScRolePointLight  = 1u << 4u;
+static constexpr uint16_t kScRoleHeightFog   = 1u << 5u;
+static constexpr uint16_t kScRoleReflCapture = 1u << 6u;
+static constexpr uint16_t kScRoleWidget      = 1u << 7u;
+static constexpr uint16_t kScRoleDecal       = 1u << 8u;
+
+static inline uint16_t ClassifySceneCompClass(const UClass* cls) {
+    static const UClass* const kSmcCls = UStaticMeshComponent::StaticClass();
+    static const UClass* const kScCls  = USceneComponent::StaticClass();
+    if (!cls || cls == kSmcCls || cls == kScCls) return kScRoleNone;
+
+    struct Entry { const UClass* cls; uint16_t mask; };
+    static Entry kLinearCache[32]{};
+    static uint32_t kLinearCount = 0u;
+    for (uint32_t i = 0u; i < kLinearCount; ++i) {
+        if (kLinearCache[i].cls == cls) return kLinearCache[i].mask;
+    }
+
+    static std::unordered_map<const UClass*, uint16_t> kOverflowCache;
+    if (kLinearCount >= 32u) {
+        auto it = kOverflowCache.find(cls);
+        if (it != kOverflowCache.end()) return it->second;
+    }
+
+    uint16_t mask = kScRoleNone;
+    if (cls->IsChildOf(UDirectionalLightComponent::StaticClass()))        mask |= kScRoleDirLight;
+    if (cls->IsChildOf(USkyLightComponent::StaticClass()))                mask |= kScRoleSkyLight;
+    if (cls->IsChildOf(USpotLightComponent::StaticClass()))               mask |= kScRoleSpotLight;
+    if (cls->IsChildOf(URectLightComponent::StaticClass()))               mask |= kScRoleRectLight;
+    if (cls->IsChildOf(UPointLightComponent::StaticClass()))              mask |= kScRolePointLight;
+    if (cls->IsChildOf(UExponentialHeightFogComponent::StaticClass()))    mask |= kScRoleHeightFog;
+    if (cls->IsChildOf(USphereReflectionCaptureComponent::StaticClass())) mask |= kScRoleReflCapture;
+    if (cls->IsChildOf(UWidgetComponent::StaticClass()))                  mask |= kScRoleWidget;
+    if (cls->IsChildOf(UDecalComponent::StaticClass()))                   mask |= kScRoleDecal;
+
+    if (kLinearCount < 32u) {
+        kLinearCache[kLinearCount++] = {cls, mask};
+    } else {
+        kOverflowCache.emplace(cls, mask);
+    }
+    return mask;
+}
+
+static inline bool IsPostProcessVolumeClass(const UClass* cls) {
+    static const UClass* const kActorCls = AActor::StaticClass();
+    static const UClass* const kPpCls    = APostProcessVolume::StaticClass();
+    if (!cls || cls == kActorCls) return false;
+    if (cls == kPpCls) return true;
+
+    struct Entry { const UClass* cls; bool is_pp; };
+    static Entry kLinearCache[32]{};
+    static uint32_t kLinearCount = 0u;
+    for (uint32_t i = 0u; i < kLinearCount; ++i) {
+        if (kLinearCache[i].cls == cls) return kLinearCache[i].is_pp;
+    }
+
+    static std::unordered_map<const UClass*, bool> kOverflowCache;
+    if (kLinearCount >= 32u) {
+        auto it = kOverflowCache.find(cls);
+        if (it != kOverflowCache.end()) return it->second;
+    }
+
+    const bool res = cls->IsChildOf(kPpCls);
+    if (kLinearCount < 32u) {
+        kLinearCache[kLinearCount++] = {cls, res};
+    } else {
+        kOverflowCache.emplace(cls, res);
+    }
+    return res;
+}
+
+static inline bool IsRvtProcPrimClass(const UClass* cls) {
+    static const UClass* const kPmcCls = UProceduralMeshComponent::StaticClass();
+    static const UClass* const kLcCls  = ULandscapeComponent::StaticClass();
+    static const UClass* const kDmCls  = UVioDynamicMeshComponent::StaticClass();
+    if (!cls || cls == kPmcCls) return false;
+    if (cls == kLcCls || cls == kDmCls) return true;
+    return cls->IsChildOf(kLcCls) || cls->IsChildOf(kDmCls);
+}
+
+struct PointShadowCand {
+    uint32_t pl_index;
+    FVector pos;
+    float radius;
+    double dist_sq;
+    bool in_frustum;
+};
+
+struct PendingSkin {
+    Uuid7 asset_id;
+    Uuid7 instance_mesh_id;
+    uint32_t vertex_count;
+    size_t bone_offset;
+    size_t prev_bone_offset;
+    bool has_prev_bones;
+    uint32_t bone_count;
+    size_t delta_offset;
+    uint32_t delta_count;
+    bool reset_motion_history;
+};
+
+struct PendingInstRef {
+    size_t draw_index;
+    size_t inst_offset;
+    uint32_t inst_count;
+};
+
+static inline uint64_t MakeDrawSortKey(float dist_sq, uint32_t idx, bool translucent) {
+    const float clamped = (dist_sq > 0.0f) ? dist_sq : 0.0f;
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &clamped, sizeof(bits));
+    bits &= 0x7FFFFFFFu;
+    if (!translucent) {
+        return (static_cast<uint64_t>(bits) << 32) | static_cast<uint64_t>(idx);
+    }
+    return (1ULL << 63) | (static_cast<uint64_t>((~bits) & 0x7FFFFFFFu) << 32) | static_cast<uint64_t>(idx);
+}
+
+struct RtDrawCandidate {
+    const RenderDrawItem* draw = nullptr;
+    float dist_cm = 0.0f;
+};
+
+// Issue #157: Fast offset-span copy/reset for RenderDrawItem (1040 B total; skips 640 B of unused
+// custom_texture_ids + custom_mat_params on standard materials while remaining 100% bit-exact).
+static_assert(std::is_trivially_copyable_v<RenderDrawItem>, "RenderDrawItem must be trivially copyable");
+static_assert(offsetof(RenderDrawItem, custom_texture_ids) + sizeof(RenderDrawItem::custom_texture_ids) <=
+              offsetof(RenderDrawItem, vertices), "Unexpected RenderDrawItem layout around custom_texture_ids");
+static_assert(offsetof(RenderDrawItem, custom_mat_params) + sizeof(RenderDrawItem::custom_mat_params) <=
+              offsetof(RenderDrawItem, has_custom_mat_params), "Unexpected RenderDrawItem layout around custom_mat_params");
+
+static inline void CopyDrawItemFast(RenderDrawItem& dst, const RenderDrawItem& src) {
+    constexpr size_t kOffCustomTex   = offsetof(RenderDrawItem, custom_texture_ids);
+    constexpr size_t kOffAfterTex    = offsetof(RenderDrawItem, vertices);
+    constexpr size_t kOffCustomParam = offsetof(RenderDrawItem, custom_mat_params);
+    constexpr size_t kOffAfterParam  = offsetof(RenderDrawItem, has_custom_mat_params);
+
+    const bool dst_had_tex = dst.custom_shader_id.IsValid();
+    const bool src_has_tex = src.custom_shader_id.IsValid();
+    const bool dst_had_par = dst.has_custom_mat_params;
+    const bool src_has_par = src.has_custom_mat_params;
+
+    auto* d = reinterpret_cast<uint8_t*>(&dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(&src);
+    std::memcpy(d, s, kOffCustomTex);
+    if (src_has_tex) {
+        std::memcpy(d + kOffCustomTex, s + kOffCustomTex, kOffAfterTex - kOffCustomTex);
+    } else if (dst_had_tex) {
+        std::memset(d + kOffCustomTex, 0, kOffAfterTex - kOffCustomTex);
+    }
+    std::memcpy(d + kOffAfterTex, s + kOffAfterTex, kOffCustomParam - kOffAfterTex);
+    if (src_has_par) {
+        std::memcpy(d + kOffCustomParam, s + kOffCustomParam, kOffAfterParam - kOffCustomParam);
+    } else if (dst_had_par) {
+        std::memset(d + kOffCustomParam, 0, kOffAfterParam - kOffCustomParam);
+    }
+    std::memcpy(d + kOffAfterParam, s + kOffAfterParam, sizeof(RenderDrawItem) - kOffAfterParam);
+}
+
+static inline void ResetDrawItemFast(RenderDrawItem& dst) {
+    static const RenderDrawItem kDefaultDrawItem{};
+    CopyDrawItemFast(dst, kDefaultDrawItem);
+}
+
+class FastDrawVector {
+public:
+    void clear() { size_ = 0u; }
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0u; }
+    size_t capacity() const { return storage_.capacity(); }
+    void reserve(size_t n) { storage_.reserve(n); }
+    RenderDrawItem& operator[](size_t i) { return storage_[i]; }
+    const RenderDrawItem& operator[](size_t i) const { return storage_[i]; }
+    RenderDrawItem& emplace_back() {
+        if (size_ == storage_.size()) {
+            storage_.emplace_back();
+            return storage_[size_++];
+        }
+        RenderDrawItem& dst = storage_[size_++];
+        ResetDrawItemFast(dst);
+        return dst;
+    }
+    void push_back(const RenderDrawItem& src) {
+        if (size_ == storage_.size()) {
+            storage_.push_back(src);
+            ++size_;
+            return;
+        }
+        CopyDrawItemFast(storage_[size_++], src);
+    }
+private:
+    std::vector<RenderDrawItem> storage_;
+    size_t size_ = 0u;
 };
 
 struct RendererCacheState {
@@ -552,8 +1260,10 @@ struct RendererCacheState {
     std::mutex async_shader_mu;
     std::vector<std::thread> async_shader_threads;
     std::vector<std::shared_ptr<std::vector<ColdPrewarmEntry>>> queued_cold_batches;
+    std::atomic<uint32_t> queued_cold_batch_count{0};
     std::unordered_set<Uuid7> in_flight_custom_shaders;
     std::vector<ReadyAsyncShader> ready_async_shaders;
+    std::atomic<uint32_t> ready_async_shader_count{0};
     std::atomic<size_t> pending_async_shaders{0};
     std::atomic<bool> shutting_down{false};
     std::unordered_set<Uuid7> rt_blas_built;
@@ -576,13 +1286,48 @@ struct RendererCacheState {
     bool pt_shadow_slot_used[4] = {false, false, false, false};
     FVector pt_shadow_slot_pos[4]{};
     float pt_shadow_slot_rad[4] = {0.f, 0.f, 0.f, 0.f};
-    std::unordered_map<Uuid7, GpuMat4> prev_comp_models;
+    FlatUuid7Map<GpuMat4> prev_comp_models;
     std::unordered_map<Uuid7, std::vector<GpuMat4>> prev_comp_bones;
     std::unordered_set<Uuid7> prev_comp_bones_moved;
     std::unordered_map<Uuid7, std::vector<MultiMatMeshletSlotEntry>> multi_mat_meshlet_keys;
-    std::unordered_map<uint32_t, Uuid7> pick_id_to_actor;
-    std::unordered_map<Uuid7, uint32_t> actor_to_pick_id;
+    Uuid7 pick_world_id;
+    std::vector<Uuid7> pick_id_to_actor_vec; // 1-indexed (index 0 = Nil)
+    FlatUuid7Map<uint32_t> actor_to_pick_id;
     FVioTextureStreamingPool streaming_pool{1024};
+    int last_synced_pool_mb = -1;
+    RendererCachedCVars cvars{};
+    std::unordered_map<const UMaterialInterface*, CachedMatNameFlags> mat_name_flags;
+    FrameMatCache frame_mat_cache;
+    FrameStaticMeshCache frame_sm_cache;
+    FrameTexDemandTable frame_tex_demands;
+    double cached_rss_mb = 0.0;
+    double cached_gpu_mb = 0.0;
+    // Reusable per-frame scratch buffers (eliminates per-frame 2MB+ heap allocs/frees & mmap page faults)
+    std::vector<APostProcessVolume*> scratch_pp_vols;
+    std::vector<GpuClusteredLight> scratch_clustered_lights;
+    std::vector<GpuClusteredLight> scratch_restir_lights;
+    std::vector<PointShadowCand> scratch_pt_shadow_cands;
+    std::vector<UWidgetComponent*> scratch_widgets;
+    std::vector<UDecalComponent*> scratch_visible_decals;
+    std::vector<GpuDecalItem> scratch_decals;
+    std::vector<GpuHudQuad> scratch_hud_quads;
+    FastDrawVector scratch_draws_unsorted;
+    std::vector<RenderDrawItem> scratch_draws;
+    std::vector<uint64_t> scratch_draw_sort_keys;
+    std::vector<PendingSkin> scratch_pending_skins;
+    std::vector<GpuSkinDispatchItem> scratch_skin_dispatches;
+    std::vector<GpuMat4> scratch_bone_pool;
+    std::vector<GpuMat4> scratch_prev_bone_pool;
+    std::vector<GpuMorphDelta> scratch_delta_pool;
+    std::vector<GpuMat4> scratch_inst_pool;
+    std::vector<PendingInstRef> scratch_inst_refs;
+    std::vector<RtDrawCandidate> scratch_rt_cands;
+    std::vector<RtInstanceDesc> scratch_rt_instances;
+    std::vector<Uuid7> scratch_blas_batch;
+    std::vector<Uuid7> scratch_blas_built;
+    std::vector<Uuid7> scratch_evicted_ids;
+    std::vector<Uuid7> scratch_trimmed_ids;
+    std::vector<FVioMipPromotionRequest> scratch_promos;
     FVioVirtualTexturePool rvt_pool{8, 8, 64};
     Uuid7 rvt_world_id;
     Uuid7 rvt_id;
@@ -648,11 +1393,16 @@ static RendererCacheState& CacheState() {
 }
 
 static void DrainReadyAsyncShaders(RendererCacheState& cs) {
+    if (cs.ready_async_shader_count.load(std::memory_order_acquire) == 0u) return;
     std::vector<ReadyAsyncShader> batch;
     {
         std::lock_guard<std::mutex> lk(cs.async_shader_mu);
-        if (cs.ready_async_shaders.empty()) return;
+        if (cs.ready_async_shaders.empty()) {
+            cs.ready_async_shader_count.store(0u, std::memory_order_release);
+            return;
+        }
         batch.swap(cs.ready_async_shaders);
+        cs.ready_async_shader_count.store(0u, std::memory_order_release);
     }
     for (auto& r : batch) {
         UMaterialInterface* mat = Cast<UMaterialInterface>(ObjectRegistry::Get().FindObjectById(r.mat_id));
@@ -685,11 +1435,16 @@ static void DrainReadyAsyncShaders(RendererCacheState& cs) {
 
 static void LaunchQueuedAsyncShaders(RendererCacheState& cs, IRHIDevice* dev) {
     if (!dev || cs.shutting_down.load(std::memory_order_acquire)) return;
+    if (cs.queued_cold_batch_count.load(std::memory_order_acquire) == 0u) return;
     std::vector<std::shared_ptr<std::vector<ColdPrewarmEntry>>> batches;
     {
         std::lock_guard<std::mutex> lk(cs.async_shader_mu);
-        if (cs.queued_cold_batches.empty()) return;
+        if (cs.queued_cold_batches.empty()) {
+            cs.queued_cold_batch_count.store(0u, std::memory_order_release);
+            return;
+        }
         batches.swap(cs.queued_cold_batches);
+        cs.queued_cold_batch_count.store(0u, std::memory_order_release);
     }
     for (auto& cold_entries : batches) {
         if (!cold_entries || cold_entries->empty()) continue;
@@ -730,6 +1485,7 @@ static void LaunchQueuedAsyncShaders(RendererCacheState& cs, IRHIDevice* dev) {
                     r.param_slots = std::move(ce.param_slots);
                     st.ready_async_shaders.push_back(std::move(r));
                 }
+                st.ready_async_shader_count.store(static_cast<uint32_t>(st.ready_async_shaders.size()), std::memory_order_release);
                 const size_t n = cold_entries->size();
                 size_t cur = st.pending_async_shaders.load(std::memory_order_acquire);
                 while (cur > 0u && !st.pending_async_shaders.compare_exchange_weak(
@@ -748,7 +1504,10 @@ static void JoinAsyncShaderThreads(RendererCacheState& cs, bool mark_shutdown) {
     std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lk(cs.async_shader_mu);
-        if (mark_shutdown) cs.queued_cold_batches.clear();
+        if (mark_shutdown) {
+            cs.queued_cold_batches.clear();
+            cs.queued_cold_batch_count.store(0u, std::memory_order_release);
+        }
         to_join.swap(cs.async_shader_threads);
     }
     for (auto& t : to_join) {
@@ -759,6 +1518,7 @@ static void JoinAsyncShaderThreads(RendererCacheState& cs, bool mark_shutdown) {
         std::lock_guard<std::mutex> lk(cs.async_shader_mu);
         cs.in_flight_custom_shaders.clear();
         cs.ready_async_shaders.clear();
+        cs.ready_async_shader_count.store(0u, std::memory_order_release);
         cs.pending_async_shaders.store(0u, std::memory_order_release);
     }
 }
@@ -943,6 +1703,7 @@ static void EnsureAsyncMeshletWorkersStarted(AsyncMeshletManager& mgr) {
                                                 ait->second.job_token == job.job_token);
                     if (still_current) {
                         mgr.ready_results.push_back(std::move(res));
+                        mgr.ready_count.store(static_cast<uint32_t>(mgr.ready_results.size()), std::memory_order_release);
                     } else {
                         if (was_cancelled || job.world_epoch != mgr.world_epoch) {
                             mgr.cancelled_count.fetch_add(1u, std::memory_order_relaxed);
@@ -993,6 +1754,7 @@ static bool EnqueueAsyncMeshletJob(AsyncMeshletManager& mgr, AsyncMeshletJobInpu
                 ++it;
             }
         }
+        mgr.ready_count.store(static_cast<uint32_t>(mgr.ready_results.size()), std::memory_order_release);
     }
 
     if (mgr.pending_queue.size() >= static_cast<size_t>(max_q)) {
@@ -1019,6 +1781,7 @@ static void CancelAllAsyncMeshletJobs(AsyncMeshletManager& mgr) {
     const size_t dropped_ready = mgr.ready_results.size();
     mgr.pending_queue.clear();
     mgr.ready_results.clear();
+    mgr.ready_count.store(0u, std::memory_order_release);
     mgr.active_jobs.clear();
     if (dropped_pending + dropped_ready > 0u) {
         mgr.cancelled_count.fetch_add(static_cast<uint64_t>(dropped_pending + dropped_ready), std::memory_order_relaxed);
@@ -1048,6 +1811,7 @@ static void CancelAsyncMeshletJobForAsset(AsyncMeshletManager& mgr, const Uuid7&
             ++it;
         }
     }
+    mgr.ready_count.store(static_cast<uint32_t>(mgr.ready_results.size()), std::memory_order_release);
 }
 
 static void StopAsyncMeshletWorkers(AsyncMeshletManager& mgr) {
@@ -1061,6 +1825,7 @@ static void StopAsyncMeshletWorkers(AsyncMeshletManager& mgr) {
         }
         mgr.pending_queue.clear();
         mgr.ready_results.clear();
+        mgr.ready_count.store(0u, std::memory_order_release);
         mgr.active_jobs.clear();
         to_join.swap(mgr.workers);
     }
@@ -1106,15 +1871,21 @@ static void DrainReadyAsyncMeshlets(RendererCacheState& cs, UWorld* world, IRHID
     }
     cs.last_world_id = world->ObjectId;
 
-    // Fast path: 0 overhead when nothing is ready
+    // Lock-free fast path: 0 mutex / 0 heap overhead when nothing is ready
+    if (mgr.ready_count.load(std::memory_order_acquire) == 0u) return;
     {
         std::lock_guard<std::mutex> lk(mgr.mu);
-        if (mgr.ready_results.empty()) return;
+        if (mgr.ready_results.empty()) {
+            mgr.ready_count.store(0u, std::memory_order_release);
+            return;
+        }
     }
 
     // Build live reference sets for the current world only when ready results exist
-    std::unordered_set<Uuid7> live_static_meshes;
-    std::unordered_set<Uuid7> live_proc_comps;
+    auto& live_static_meshes = mgr.scratch_live_static_meshes;
+    auto& live_proc_comps = mgr.scratch_live_proc_comps;
+    live_static_meshes.clear();
+    live_proc_comps.clear();
     for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
         if (!pc || !IsValid(pc)) continue;
         if (pc->PrimitiveKind == EPrimitiveKind::StaticMesh) {
@@ -1133,9 +1904,13 @@ static void DrainReadyAsyncMeshlets(RendererCacheState& cs, UWorld* world, IRHID
         uint64_t cur_epoch = 0;
         {
             std::lock_guard<std::mutex> lk(mgr.mu);
-            if (mgr.ready_results.empty()) break;
+            if (mgr.ready_results.empty()) {
+                mgr.ready_count.store(0u, std::memory_order_release);
+                break;
+            }
             res = std::move(mgr.ready_results.front());
             mgr.ready_results.pop_front();
+            mgr.ready_count.store(static_cast<uint32_t>(mgr.ready_results.size()), std::memory_order_release);
             cur_epoch = mgr.world_epoch;
             auto ait = mgr.active_jobs.find(res.asset_id);
             if (ait != mgr.active_jobs.end() && ait->second.job_token == res.job_token) {
@@ -1281,9 +2056,19 @@ bool Renderer::Initialize(int width, int height, bool headless, void* native_han
     cs.last_world_id = Uuid7::Nil();
     cs.async_meshlets.published_count.store(0u, std::memory_order_release);
     cs.async_meshlets.cancelled_count.store(0u, std::memory_order_release);
-    cs.prev_comp_models.clear();
+    cs.prev_comp_models.Clear();
     cs.prev_comp_bones.clear();
     cs.prev_comp_bones_moved.clear();
+    cs.pick_world_id = Uuid7::Nil();
+    cs.pick_id_to_actor_vec.clear();
+    cs.actor_to_pick_id.Clear();
+    cs.mat_name_flags.clear();
+    cs.frame_mat_cache.Reset();
+    cs.frame_sm_cache.Reset();
+    cs.frame_tex_demands.Reset();
+    cs.last_synced_pool_mb = -1;
+    cs.cached_rss_mb = 0.0;
+    cs.cached_gpu_mb = 0.0;
     cs.failed_custom_shaders.clear();
     cs.rt_blas_built.clear();
     cs.tex_mean_albedo.clear();
@@ -1364,9 +2149,19 @@ void Renderer::Shutdown() {
     cs.meshlet_publish_state.clear();
     cs.multi_mat_meshlet_keys.clear();
     cs.last_world_id = Uuid7::Nil();
-    cs.prev_comp_models.clear();
+    cs.prev_comp_models.Clear();
     cs.prev_comp_bones.clear();
     cs.prev_comp_bones_moved.clear();
+    cs.pick_world_id = Uuid7::Nil();
+    cs.pick_id_to_actor_vec.clear();
+    cs.actor_to_pick_id.Clear();
+    cs.mat_name_flags.clear();
+    cs.frame_mat_cache.Reset();
+    cs.frame_sm_cache.Reset();
+    cs.frame_tex_demands.Reset();
+    cs.last_synced_pool_mb = -1;
+    cs.cached_rss_mb = 0.0;
+    cs.cached_gpu_mb = 0.0;
     cs.failed_custom_shaders.clear();
     cs.rt_blas_built.clear();
     cs.tex_mean_albedo.clear();
@@ -2523,12 +3318,13 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     OOO_TRACE_SCOPE("Renderer::RenderWorld", "render");
     double t0 = FPlatformTime::Seconds();
     auto& cs = CacheState();
+    auto& cv = cs.cvars;
+    cs.frame_mat_cache.Reset();
+    cs.frame_sm_cache.Reset();
+    cs.frame_tex_demands.Reset();
     DrainReadyAsyncShaders(cs);
     {
-        int max_ml_pub = 1;
-        if (auto* cv = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VioMeshlet.MaxPublicationsPerFrame"))) {
-            max_ml_pub = std::clamp(cv->GetInt(), 1, 16);
-        }
+        const int max_ml_pub = std::clamp(cv.max_ml_pub.GetInt(1), 1, 16);
         DrainReadyAsyncMeshlets(cs, world, device_.get(), max_ml_pub);
     }
     cs.frame_counter++;
@@ -2692,18 +3488,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
         return r;
     };
-    auto cvarInt = [](const TCHAR* name, int fallback) -> int {
-        auto* cv = IConsoleManager::Get().FindConsoleVariable(name);
-        return cv ? cv->GetInt() : fallback;
-    };
-    auto cvarFloat = [](const TCHAR* name, float fallback) -> float {
-        auto* cv = IConsoleManager::Get().FindConsoleVariable(name);
-        return cv ? cv->GetFloat() : fallback;
-    };
-    auto cvarEnabled = [&](const TCHAR* name) -> bool {
-        return cvarInt(name, 1) != 0;
-    };
-
     auto normalizeQuat = [](const FQuat& q) -> FQuat {
         const double len2 = q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W;
         if (len2 <= 1e-18) return FQuat::Identity;
@@ -2724,6 +3508,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     const bool cam_moved_this_frame = !cs.has_prev_vp ||
         ((cam_pos - cs.prev_cam_pos).SizeSquared() > 1.0) ||
         (qdot < 0.999999);
+    const bool taa_enabled = cv.vio_taa.Enabled(1);
     GpuMat4 prev_proj_for_frame = proj;
     FVector prev_cam_pos_for_frame = cam_pos;
     if (camera_cut) {
@@ -2735,7 +3520,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         frame.prev_view_proj = cs.prev_view_proj;
         prev_proj_for_frame = cs.prev_proj;
         prev_cam_pos_for_frame = cs.prev_cam_pos;
-        if (cvarEnabled(TEXT("r.VioTAA"))) {
+        if (taa_enabled) {
             uint32_t hidx = static_cast<uint32_t>((cs.frame_counter % 16u) + 1u);
             const float rscale = device_ ? std::clamp(device_->GetRenderScale(), 0.25f, 1.0f) : 1.0f;
             const float rw = std::max(1.f, std::floor(static_cast<float>(width_) * rscale + 0.5f));
@@ -2752,40 +3537,43 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     }
     // Sync MetalFX / dynamic render scale & streaming VRAM budget from CVars before RT budget sizing
     {
-        int sp = std::clamp(cvarInt(TEXT("r.ScreenPercentage"), 100), 50, 100);
-        bool mfx_on = cvarInt(TEXT("r.MetalFX"), 1) != 0;
-        bool mfx_native_aa = mfx_on && (cvarInt(TEXT("r.MetalFX.NativeAA"), 0) != 0);
-        float desired_scale = (mfx_on && sp < 100) ? (static_cast<float>(sp) / 100.0f) : 1.0f;
+        const int sp = std::clamp(cv.screen_pct.GetInt(100), 50, 100);
+        const bool mfx_on = cv.metalfx.Enabled(1);
+        const bool mfx_native_aa = mfx_on && cv.metalfx_native_aa.Enabled(0);
+        const float desired_scale = (mfx_on && sp < 100) ? (static_cast<float>(sp) / 100.0f) : 1.0f;
         device_->SetRenderScale(desired_scale);
         device_->SetNativeTemporalAAEnabled(mfx_native_aa);
 
-        int pool_mb = std::max(8, cvarInt(TEXT("r.Streaming.PoolSizeMB"), 1024));
-        cs.streaming_pool.SetBudgetMB(static_cast<uint64_t>(pool_mb));
+        const int pool_mb = std::max(8, cv.stream_pool_mb.GetInt(1024));
+        if (pool_mb != cs.last_synced_pool_mb) {
+            cs.streaming_pool.SetBudgetMB(static_cast<uint64_t>(pool_mb));
+            cs.last_synced_pool_mb = pool_mb;
+        }
 
-        const int ts_cvar = cvarInt(TEXT("r.GpuTimestampCounters"), 1);
+        const int ts_cvar = cv.gpu_ts_counters.GetInt(1);
         if (ts_cvar != last_synced_ts_cvar_) {
             device_->SetGpuTimestampCountersEnabled(ts_cvar != 0);
             last_synced_ts_cvar_ = ts_cvar;
         }
-        const int prof_cvar = cvarInt(TEXT("r.GpuPassProfiling"), 0);
+        const int prof_cvar = cv.gpu_pass_prof.GetInt(0);
         if (prof_cvar != last_synced_prof_cvar_) {
             device_->SetExplicitGpuProfiling(prof_cvar != 0);
             last_synced_prof_cvar_ = prof_cvar;
         }
     }
 
-    const int rt_mode = cvarInt(TEXT("r.RayTracing"), 1);
-    const int rt_quality_override = cvarInt(TEXT("r.RayTracing.Quality"), -1);
-    const double rt_target_ms = std::max(1.0, static_cast<double>(cvarFloat(TEXT("r.RayTracing.TargetFrameMs"), 16.6f)));
+    const int rt_mode = cv.rt_mode.GetInt(1);
+    const int rt_quality_override = cv.rt_quality.GetInt(-1);
+    const double rt_target_ms = std::max(1.0, static_cast<double>(cv.rt_target_ms.GetFloat(16.6f)));
     const GpuRayTracingCapabilities rt_cap = device_->GetRayTracingCapabilities();
     const float cur_rscale = std::clamp(device_->GetRenderScale(), 0.25f, 1.0f);
     GpuRtBudgetInput rt_budget_in{};
     rt_budget_in.caps              = rt_cap;
     rt_budget_in.rt_cvar_mode      = rt_mode;
     rt_budget_in.quality_override  = rt_quality_override;
-    rt_budget_in.allow_multibounce = (cvarInt(TEXT("r.RayTracing.MultiBounce"), 1) != 0);
-    rt_budget_in.allow_restir      = (cvarInt(TEXT("r.RayTracing.ReSTIR"), 1) != 0);
-    rt_budget_in.allow_denoise     = (cvarInt(TEXT("r.RayTracing.Denoise"), 1) != 0);
+    rt_budget_in.allow_multibounce = cv.rt_multibounce.Enabled(1);
+    rt_budget_in.allow_restir      = cv.rt_restir.Enabled(1);
+    rt_budget_in.allow_denoise     = cv.rt_denoise.Enabled(1);
     rt_budget_in.render_width      = static_cast<uint32_t>(std::max(1.0f, std::floor(static_cast<float>(width_) * cur_rscale + 0.5f)));
     rt_budget_in.render_height     = static_cast<uint32_t>(std::max(1.0f, std::floor(static_cast<float>(height_) * cur_rscale + 0.5f)));
     rt_budget_in.measured_gpu_ms   = cs.smoothed_gpu_ms;
@@ -2795,7 +3583,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         cs.rt_ema_reset_countdown = 2u;
     }
 
-    const int vsm_mode = cvarInt(TEXT("r.Shadow.Virtual"), 1);
+    const int vsm_mode = cv.vsm_mode.GetInt(1);
     const bool within_auto_budget = (cs.prev_frame_tris <= 2000000u);
     const bool enable_rt_now = (rt_budget.tier != ERayTracingQualityTier::Off);
     if (enable_rt_now) {
@@ -2804,31 +3592,31 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         rt_limits.max_reflection_bounces   = rt_budget.max_reflection_bounces;
         rt_limits.gi_candidates_per_sample = rt_budget.gi_candidates_per_px;
         device_->SetRayTracingDispatchLimits(rt_limits);
-        const float sun_angle_deg = std::clamp(cvarFloat(TEXT("r.RayTracing.SoftShadows.SunAngleDeg"), 0.55f), 0.1f, 8.0f);
+        const float sun_angle_deg = std::clamp(cv.rt_sun_angle.GetFloat(0.55f), 0.1f, 8.0f);
         device_->SetRayTracingSunAngularRadius(std::tan(sun_angle_deg * 0.5f * static_cast<float>(PI / 180.0)));
     }
-    const bool enable_rt_soft_shadows = enable_rt_now && (cvarInt(TEXT("r.RayTracing.SoftShadows"), 1) != 0);
-    const bool enable_rt_restir_di    = enable_rt_now && (cvarInt(TEXT("r.RayTracing.ReSTIR.DI"), 1) != 0);
+    const bool enable_rt_soft_shadows = enable_rt_now && cv.rt_soft_shadows.Enabled(1);
+    const bool enable_rt_restir_di    = enable_rt_now && cv.rt_restir_di.Enabled(1);
     const bool enable_vsm_now = (vsm_mode >= 2) || (vsm_mode == 1 && within_auto_budget);
     uint32_t aaa_flags = 0u;
-    if (cvarEnabled(TEXT("r.GTAO")))                  aaa_flags |= 1u;
-    if (cvarEnabled(TEXT("r.VioGI")))                 aaa_flags |= 2u;
-    if (cvarEnabled(TEXT("r.Bloom")))                 aaa_flags |= 4u;
-    if (cvarEnabled(TEXT("r.VioTAA")))                aaa_flags |= 8u;
-    if (cvarEnabled(TEXT("r.VolumetricFog")))         aaa_flags |= 16u;
-    if (cvarEnabled(TEXT("r.AutoExposure")))          aaa_flags |= 32u;
+    if (cv.gtao.Enabled(1))                           aaa_flags |= 1u;
+    if (cv.vio_gi.Enabled(1))                         aaa_flags |= 2u;
+    if (cv.bloom.Enabled(1))                          aaa_flags |= 4u;
+    if (taa_enabled)                                  aaa_flags |= 8u;
+    if (cv.vol_fog.Enabled(1))                        aaa_flags |= 16u;
+    if (cv.auto_exposure.Enabled(1))                  aaa_flags |= 32u;
     if (enable_rt_now)                                aaa_flags |= 64u;
-    if (cvarInt(TEXT("r.VolumetricFog.Froxels"), 0) != 0)  aaa_flags |= 128u;
-    if (cvarInt(TEXT("r.VolumetricClouds"), 1) != 0)       aaa_flags |= 256u;
+    if (cv.vol_fog_froxels.Enabled(0))                aaa_flags |= 128u;
+    if (cv.vol_clouds.Enabled(1))                     aaa_flags |= 256u;
     if (enable_rt_now && rt_budget.multibounce_enabled)    aaa_flags |= 512u;
     if (enable_rt_now && rt_budget.denoise_enabled)        aaa_flags |= 1024u;
     if (enable_vsm_now)                               aaa_flags |= 2048u;
-    if (cvarInt(TEXT("r.ContactShadows"), 1) != 0)    aaa_flags |= 4096u;
+    if (cv.contact_shadows.Enabled(1))                aaa_flags |= 4096u;
     if (enable_rt_now && rt_budget.restir_enabled)         aaa_flags |= 8192u;
     if (enable_rt_soft_shadows)                       aaa_flags |= kRhiAaaFlagRtSoftShadows;
     if (enable_rt_restir_di)                          aaa_flags |= kRhiAaaFlagRtRestirDI;
     if (camera_cut)                                   aaa_flags |= kRhiAaaFlagCameraCut;
-    if (cvarInt(TEXT("r.SpecularAA"), 1) != 0)        aaa_flags |= kRhiAaaFlagSpecularAA;
+    if (cv.specular_aa.Enabled(1))                    aaa_flags |= kRhiAaaFlagSpecularAA;
     if (enable_rt_now && rt_budget_in.allow_multibounce && rt_budget.gi_candidates_per_px == 0u)
                                                       aaa_flags |= kRhiAaaFlagRtDiffuseFillPreserve;
     if ((aaa_flags & 8u) == 0u) {
@@ -2872,17 +3660,21 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     frame.pp_fade_color[2] = cam_fade_color.B;
     frame.pp_fade_color[3] = 1.0f;
 
-    // Blend active APostProcessVolumes by Priority and camera distance
-    std::vector<APostProcessVolume*> pp_vols;
+    // Blend active APostProcessVolumes by Priority and camera distance (fast UClass* filter, zero per-actor dynamic_cast)
+    auto& pp_vols = cs.scratch_pp_vols;
+    pp_vols.clear();
     for (AActor* act : world->Actors) {
         if (!act || act->bHidden) continue;
-        if (auto* pv = Cast<APostProcessVolume>(act)) {
+        if (IsPostProcessVolumeClass(act->GetClass())) {
+            auto* pv = static_cast<APostProcessVolume*>(act);
             if (pv->bEnabled) pp_vols.push_back(pv);
         }
     }
-    std::sort(pp_vols.begin(), pp_vols.end(), [](const APostProcessVolume* a, const APostProcessVolume* b) {
-        return a->Priority < b->Priority;
-    });
+    if (pp_vols.size() > 1u) {
+        std::sort(pp_vols.begin(), pp_vols.end(), [](const APostProcessVolume* a, const APostProcessVolume* b) {
+            return a->Priority < b->Priority;
+        });
+    }
     for (const APostProcessVolume* pv : pp_vols) {
         const float w = pv->ComputeBlendWeight(cam_pos);
         if (w <= 1e-4f) continue;
@@ -2914,25 +3706,29 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     uint32_t rl_cnt = 0;
     uint32_t local_shadow_cnt = 0;
     float best_refl_w = 0.0f;
-    const bool shadows_enabled_global = cvarEnabled(TEXT("r.Shadow.Enable"));
-    std::vector<GpuClusteredLight> clustered_lights;
-    std::vector<GpuClusteredLight> restir_lights;
-    struct PointShadowCand {
-        uint32_t pl_index;
-        FVector pos;
-        float radius;
-        double dist_sq;
-        bool in_frustum;
-    };
-    std::vector<PointShadowCand> point_shadow_cands;
+    const bool shadows_enabled_global = cv.shadow_enable.Enabled(1);
+    auto& clustered_lights = cs.scratch_clustered_lights;
+    clustered_lights.clear();
+    auto& restir_lights = cs.scratch_restir_lights;
+    restir_lights.clear();
+    auto& point_shadow_cands = cs.scratch_pt_shadow_cands;
+    point_shadow_cands.clear();
+    auto& visible_widgets = cs.scratch_widgets;
+    visible_widgets.clear();
+    auto& visible_decals = cs.scratch_visible_decals;
+    visible_decals.clear();
     bool has_any_dir_light = false, has_visible_dir_light = false;
     bool has_any_sky_light = false, has_visible_sky_light = false;
+    // Single-pass UClass*-classified scan over world->SceneComponents (collects lights, fog, reflection probes, widgets & decals; zero dynamic_cast on StaticMeshComponents)
     for (USceneComponent* sc : world->SceneComponents) {
         if (!sc) continue;
-        if (Cast<UDirectionalLightComponent>(sc)) has_any_dir_light = true;
-        else if (Cast<USkyLightComponent>(sc)) has_any_sky_light = true;
+        const uint16_t roles = ClassifySceneCompClass(sc->GetClass());
+        if (roles == kScRoleNone) continue;
+        if (roles & kScRoleDirLight) has_any_dir_light = true;
+        else if (roles & kScRoleSkyLight) has_any_sky_light = true;
         if (!IsSceneComponentEffectivelyVisible(sc)) continue;
-        if (auto* dl = Cast<UDirectionalLightComponent>(sc)) {
+        if (roles & kScRoleDirLight) {
+            auto* dl = static_cast<UDirectionalLightComponent*>(sc);
             has_visible_dir_light = true;
             sun_dir = -dl->GetComponentRotation().Vector().GetSafeNormal();
             frame.sun_dir[0] = static_cast<float>(sun_dir.X);
@@ -2942,13 +3738,15 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             frame.sun_color[0] = dl->LightColor.R;
             frame.sun_color[1] = dl->LightColor.G;
             frame.sun_color[2] = dl->LightColor.B;
-        } else if (auto* sl = Cast<USkyLightComponent>(sc)) {
+        } else if (roles & kScRoleSkyLight) {
+            auto* sl = static_cast<USkyLightComponent*>(sc);
             has_visible_sky_light = true;
             frame.sun_color[3] = sl->Intensity;
             frame.sky_color[0] = sl->LightColor.R;
             frame.sky_color[1] = sl->LightColor.G;
             frame.sky_color[2] = sl->LightColor.B;
-        } else if (auto* spot = Cast<USpotLightComponent>(sc)) {
+        } else if (roles & kScRoleSpotLight) {
+            auto* spot = static_cast<USpotLightComponent*>(sc);
             FVector p = spot->GetComponentLocation();
             FVector d = spot->GetComponentRotation().Vector().GetSafeNormal();
             float cos_outer = std::cos(spot->OuterConeAngle * static_cast<float>(PI / 180.0));
@@ -3018,7 +3816,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 }
                 sl_cnt++;
             }
-        } else if (auto* rl = Cast<URectLightComponent>(sc)) {
+        } else if (roles & kScRoleRectLight) {
+            auto* rl = static_cast<URectLightComponent*>(sc);
             FVector p = rl->GetComponentLocation();
             FVector r_ax = rl->GetRightVector().GetSafeNormal();
             FVector u_ax = rl->GetUpVector().GetSafeNormal();
@@ -3063,7 +3862,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 rrl.type_cos_inner[3] = (this_rl_idx < kMaxRenderRectLights) ? static_cast<float>(this_rl_idx) : -1.0f;
                 restir_lights.push_back(rrl);
             }
-        } else if (auto* fog = Cast<UExponentialHeightFogComponent>(sc)) {
+        } else if (roles & kScRoleHeightFog) {
+            auto* fog = static_cast<UExponentialHeightFogComponent*>(sc);
             if (fog->bEnabled) {
                 frame.fog_params[0] = fog->FogDensity * 0.022f;
                 frame.fog_params[1] = fog->FogHeightFalloff * 0.001f;
@@ -3073,7 +3873,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 frame.fog_color[1] = fog->FogInscatteringColor.G;
                 frame.fog_color[2] = fog->FogInscatteringColor.B;
             }
-        } else if (auto* rc = Cast<USphereReflectionCaptureComponent>(sc)) {
+        } else if (roles & kScRoleReflCapture) {
+            auto* rc = static_cast<USphereReflectionCaptureComponent*>(sc);
             float rw = rc->ComputeInfluenceWeight(cam_pos);
             if (rw > best_refl_w) {
                 best_refl_w = rw;
@@ -3083,7 +3884,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 frame.reflection_probe[3] = rw;
                 frame.pp_fade_color[3] = rc->Brightness;
             }
-        } else if (auto* pl = Cast<UPointLightComponent>(sc)) {
+        } else if (roles & kScRolePointLight) {
+            auto* pl = static_cast<UPointLightComponent*>(sc);
             FVector p = pl->GetComponentLocation();
             constexpr float kInvFourPi = 1.0f / (4.0f * 3.14159265f);
             constexpr float kUnitlessToCd = 16.0f / (100.0f * 100.0f); // UE5 legacy Unitless = 16 / cm^2 -> 0.0016 cd
@@ -3139,6 +3941,15 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 pl_cnt++;
             }
         }
+        if (roles & kScRoleWidget) {
+            auto* wc = static_cast<UWidgetComponent*>(sc);
+            if (wc->Widget && wc->Widget->RootWidget) {
+                visible_widgets.push_back(wc);
+            }
+        }
+        if (roles & kScRoleDecal) {
+            visible_decals.push_back(static_cast<UDecalComponent*>(sc));
+        }
     }
     if (has_any_dir_light && !has_visible_dir_light) {
         frame.sun_dir[3] = 0.0f;
@@ -3160,7 +3971,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         ps_info.near_far_cnt[2] = 0.f;
         for (int i = 0; i < 16; ++i) ps_info.light_to_slot[i] = -1;
 
-        if (!point_shadow_cands.empty() && cvarEnabled(TEXT("r.Shadow.Enable"))) {
+        if (!point_shadow_cands.empty() && shadows_enabled_global) {
             std::sort(point_shadow_cands.begin(), point_shadow_cands.end(),
                       [](const PointShadowCand& a, const PointShadowCand& b) {
                           if (a.in_frustum != b.in_frustum) return a.in_frustum;
@@ -3282,7 +4093,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
         device_->UploadPointShadowInfo(ps_info, ps_mats);
     }
-    const int cluster_mode = cvarInt(TEXT("r.ClusteredLights"), 1);
+    const int cluster_mode = cv.clustered_lights.GetInt(1);
     const bool use_clustered = ShouldUseClusteredLights(cluster_mode, static_cast<uint32_t>(clustered_lights.size()));
     if (use_clustered) {
         device_->UploadClusteredLights(clustered_lights);
@@ -3311,7 +4122,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cs.dynamic_gi_probes.clear();
             }
         }
-        if (cvarEnabled(TEXT("r.VioGI.DynamicSDF"))) {
+        if (cv.viogi_dyn_sdf.Enabled(1)) {
             auto mixHash = [](uint64_t& h, const void* ptr, size_t n) {
                 const auto* b = static_cast<const uint8_t*>(ptr);
                 for (size_t i = 0; i < n; ++i) {
@@ -3351,7 +4162,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     const float static_gi_scale = (frame.sun_color[3] <= 0.0f && frame.sun_dir[3] <= 0.0f)
         ? 0.0f
         : ((frame.sun_dir[3] <= 0.0f) ? static_sky_norm : std::max(static_sky_norm, static_sun_norm));
-    const bool surface_cache_on = cvarEnabled(TEXT("r.VioGI.SurfaceCache"));
+    const bool surface_cache_on = cv.viogi_surf_cache.Enabled(1);
     if (!surface_cache_on) {
         device_->UploadSurfaceCacheProbes(FVector::ZeroVector, FVector::ZeroVector, 0, 0, 0, {}, 0.0f);
         cs.uploaded_probe_grid_id = Uuid7::Nil();
@@ -3479,40 +4290,31 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     frame.cascade_splits[1] = kCascadeHalfExtents[1];
     frame.cascade_splits[2] = kCascadeHalfExtents[2];
     frame.cascade_splits[3] = static_cast<float>(sl_cnt);
-    frame.shadow_params[0] = cvarEnabled(TEXT("r.Shadow.Enable")) ? 1.f : 0.f;
+    frame.shadow_params[0] = shadows_enabled_global ? 1.f : 0.f;
     frame.shadow_params[1] = 0.00065f;
     frame.shadow_params[2] = 1.f / 2048.f;
     frame.shadow_params[3] = kCascadeHalfExtents[2];
     const FVector far_shadow_center = cam_pos + cam_fwd * kCascadeFwdOffsets[2];
 
-    // 3. Collect draw items & batched GPU skin dispatches via O(1) PrimitiveKind dispatch (zero dynamic_cast!)
-    std::vector<RenderDrawItem> draws;
-    draws.reserve(world->PrimitiveComponents.Num());
+    // 3. Collect draw items & batched GPU skin dispatches via O(1) PrimitiveKind dispatch (zero dynamic_cast, reusable scratch buffers!)
+    auto& draws = cs.scratch_draws_unsorted;
+    draws.clear();
+    if (draws.capacity() < static_cast<size_t>(world->PrimitiveComponents.Num()) + 64u) {
+        draws.reserve(static_cast<size_t>(world->PrimitiveComponents.Num()) * 5u / 4u + 64u);
+    }
 
-    struct PendingSkin {
-        Uuid7 asset_id;
-        Uuid7 instance_mesh_id;
-        uint32_t vertex_count;
-        size_t bone_offset;
-        size_t prev_bone_offset;
-        bool has_prev_bones;
-        uint32_t bone_count;
-        size_t delta_offset;
-        uint32_t delta_count;
-        bool reset_motion_history;
-    };
-    struct PendingInstRef {
-        size_t draw_index;
-        size_t inst_offset;
-        uint32_t inst_count;
-    };
-
-    std::vector<PendingSkin> pending_skins;
-    std::vector<GpuMat4> frame_bone_pool;
-    std::vector<GpuMat4> frame_prev_bone_pool;
-    std::vector<GpuMorphDelta> frame_delta_pool;
-    std::vector<GpuMat4> frame_inst_pool;
-    std::vector<PendingInstRef> pending_inst_refs;
+    auto& pending_skins = cs.scratch_pending_skins;
+    pending_skins.clear();
+    auto& frame_bone_pool = cs.scratch_bone_pool;
+    frame_bone_pool.clear();
+    auto& frame_prev_bone_pool = cs.scratch_prev_bone_pool;
+    frame_prev_bone_pool.clear();
+    auto& frame_delta_pool = cs.scratch_delta_pool;
+    frame_delta_pool.clear();
+    auto& frame_inst_pool = cs.scratch_inst_pool;
+    frame_inst_pool.clear();
+    auto& pending_inst_refs = cs.scratch_inst_refs;
+    pending_inst_refs.clear();
 
     uint32_t total_tris = 0;
     uint32_t skinned_cnt = 0;
@@ -3522,11 +4324,18 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     static const FName kRoughnessNames[5] = {FName(TEXT("Roughness")), FName(TEXT("Rough")), FName(TEXT("Microroughness")), FName(TEXT("BaseRoughness")), FName(TEXT("RoughnessFactor"))};
     static const FName kMetalnessNames[4] = {FName(TEXT("Metalness")), FName(TEXT("MetalFraction")), FName(TEXT("MetallicFactor")), FName(TEXT("Metallic"))};
     static const FName kOpacityNames[2]   = {FName(TEXT("Opacity")), FName(TEXT("FaceOpacity"))};
+    static const FName kEmissiveNames[3]  = {FName(TEXT("EmissiveColor")), FName(TEXT("EmissiveFactor")), FName(TEXT("Emissive"))};
+    static const FName kEmissiveStrength(TEXT("EmissiveStrength"));
     static const FName kWet(TEXT("Wet"));
     static const FName kWarmBalance(TEXT("WarmBalance"));
 
-    const bool gpu_tex_compress = cvarInt(TEXT("r.Texture.GpuCompression"), 1) != 0;
-    const bool ddc_enabled = cvarInt(TEXT("r.DDC.Enable"), 1) != 0 && DerivedDataCache::Get().IsEnabled();
+    const bool gpu_tex_compress = cv.tex_gpu_compress.Enabled(1);
+    const bool ddc_enabled = cv.ddc_enable.Enabled(1) && DerivedDataCache::Get().IsEnabled();
+    const bool vio_meshlet_enabled = cv.vio_meshlet.Enabled(1);
+    const bool vio_meshlet_autobuild = vio_meshlet_enabled && cv.vio_meshlet_autobuild.Enabled(1);
+    const uint32_t vio_meshlet_autothresh = static_cast<uint32_t>(std::max(1024, cv.vio_meshlet_autothresh.GetInt(4096)));
+    const bool supports_mesh_shaders = device_->SupportsMeshShaders();
+    bool any_custom_shader_draw = false;
     const bool profile_frame1 = (cs.frame_counter == 1u);
     double pf_tex_ms = 0.0, pf_mat_ms = 0.0, pf_proc_ms = 0.0, pf_static_ms = 0.0, pf_skin_ms = 0.0, pf_blas_ms = 0.0, pf_aaa_ms = 0.0;
     uint32_t pf_tex_hits = 0u, pf_tex_misses = 0u, pf_mat_compiled = 0u;
@@ -3534,7 +4343,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     auto uploadTexWithFormat = [&](UTexture2D* tex, bool is_srgb) -> Uuid7 {
         if (!tex) return Uuid7::Nil();
         if (tex->GpuTextureId.IsValid()) {
-            cs.streaming_pool.TouchTexture(tex->GpuTextureId, cs.frame_counter);
+            cs.frame_tex_demands.Touch(tex->GpuTextureId);
             return tex->GpuTextureId;
         }
         // Fast DDC compressed lazy-load path (0 MB CPU RGBA8 staging during project_load!)
@@ -3850,46 +4659,123 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         return uploadTexWithFormat(tex, false);
     };
 
-    auto bindMaterial = [&](UMaterialInterface* mat, RenderDrawItem& item) {
-        item.uniforms.base_color[0] = 1.f;
-        item.uniforms.base_color[1] = 1.f;
-        item.uniforms.base_color[2] = 1.f;
-        item.uniforms.base_color[3] = 1.f;
-        item.uniforms.material_params[0] = 0.65f;
-        item.uniforms.material_params[1] = 0.0f;
-        item.uniforms.material_params[2] = 0.0f;
-        item.uniforms.material_params[3] = 0.0f;
-        item.uniforms.material_flags[0] = 0.0f;
-        item.uniforms.material_flags[1] = 0.0f;
-        item.uniforms.material_flags[2] = 0.0f;
-        item.uniforms.material_flags[3] = 1.0f; // default: use vertex color when no material bound
-        item.uniforms.extra_params[0] = 0.0f;
-        item.uniforms.extra_params[1] = 0.0f;
-        item.uniforms.extra_params[2] = 0.0f;
-        item.uniforms.extra_params[3] = 0.0f;
-        item.texture_id = Uuid7::Nil();
-        item.normal_texture_id = Uuid7::Nil();
-        item.roughness_texture_id = Uuid7::Nil();
-        item.custom_shader_id = Uuid7::Nil();
-        for (uint32_t s = 0; s < RenderDrawItem::kMaxCustomMaterialTextures; ++s) {
-            item.custom_texture_ids[s] = Uuid7::Nil();
+    auto getMatNameFlags = [&](const UMaterialInterface* mat) -> uint8_t {
+        if (cs.mat_name_flags.size() > 16384u) cs.mat_name_flags.clear();
+        const UMaterialInterface* parent = mat->ParentMaterial;
+        const int cur_sm = mat->ExpressionGraph ? static_cast<int>(mat->ExpressionGraph->shading_model) : -1;
+        const int par_sm = (parent && parent->ExpressionGraph) ? static_cast<int>(parent->ExpressionGraph->shading_model) : -1;
+        auto it = cs.mat_name_flags.find(mat);
+        if (it != cs.mat_name_flags.end()) {
+            const auto& e = it->second;
+            if (e.obj_id == mat->ObjectId && e.parent == parent && e.name == mat->GetFName() &&
+                e.shading_model == cur_sm && e.parent_shading_model == par_sm &&
+                (!parent || (e.parent_obj_id == parent->ObjectId && e.parent_name == parent->GetFName()))) {
+                return e.flags;
+            }
         }
-        item.translucent = false;
-        item.masked = false;
-        item.opacity_mask_clip = 0.3333f;
-        if (!mat) return;
+        uint8_t flags = 0u;
+        if (IsWaterMaterial(mat)) flags |= kMatFlagWater;
+        if (IsFoliageMaterial(mat)) flags |= kMatFlagFoliage;
+        std::string mat_name_low = mat->GetName().Std();
+        for (char& ch : mat_name_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const bool is_emissive_name = (mat_name_low.find("emissive") != std::string::npos) &&
+                                      (mat_name_low.find("wire") == std::string::npos) &&
+                                      (mat_name_low.find("cable") == std::string::npos) &&
+                                      (mat_name_low.find("cord") == std::string::npos);
+        if (is_emissive_name) flags |= kMatFlagEmissiveName;
+        CachedMatNameFlags cached{};
+        cached.obj_id = mat->ObjectId;
+        cached.parent = parent;
+        cached.parent_obj_id = parent ? parent->ObjectId : Uuid7::Nil();
+        cached.name = mat->GetFName();
+        cached.parent_name = parent ? parent->GetFName() : FName();
+        cached.shading_model = cur_sm;
+        cached.parent_shading_model = par_sm;
+        cached.flags = flags;
+        cs.mat_name_flags[mat] = cached;
+        return flags;
+    };
+
+    auto applyResolvedMaterial = [&](const ResolvedMaterialBind& mb, RenderDrawItem& item) {
+        std::memcpy(item.uniforms.base_color, mb.base_color, sizeof(mb.base_color));
+        std::memcpy(item.uniforms.material_params, mb.material_params, sizeof(mb.material_params));
+        std::memcpy(item.uniforms.material_flags, mb.material_flags, sizeof(mb.material_flags));
+        std::memcpy(item.uniforms.extra_params, mb.extra_params, sizeof(mb.extra_params));
+        item.texture_id = mb.texture_id;
+        item.normal_texture_id = mb.normal_texture_id;
+        item.roughness_texture_id = mb.roughness_texture_id;
+        item.custom_shader_id = mb.custom_shader_id;
+        item.translucent = mb.translucent;
+        item.masked = mb.masked;
+        item.opacity_mask_clip = mb.opacity_mask_clip;
+        item.has_custom_mat_params = mb.has_custom_mat_params;
+        if (mb.custom_shader_id.IsValid()) {
+            if (!mb.translucent) any_custom_shader_draw = true;
+            for (uint32_t s = 0; s < RenderDrawItem::kMaxCustomMaterialTextures; ++s) {
+                item.custom_texture_ids[s] = mb.custom_texture_ids[s];
+            }
+            if (mb.has_custom_mat_params) {
+                item.custom_mat_params = mb.custom_mat_params;
+            }
+        }
+    };
+
+    auto bindMaterial = [&](UMaterialInterface* mat, RenderDrawItem& item) {
+        if (!mat) {
+            item.uniforms.base_color[0] = 1.f;
+            item.uniforms.base_color[1] = 1.f;
+            item.uniforms.base_color[2] = 1.f;
+            item.uniforms.base_color[3] = 1.f;
+            item.uniforms.material_params[0] = 0.65f;
+            item.uniforms.material_params[1] = 0.0f;
+            item.uniforms.material_params[2] = 0.0f;
+            item.uniforms.material_params[3] = 0.0f;
+            item.uniforms.material_flags[0] = 0.0f;
+            item.uniforms.material_flags[1] = 0.0f;
+            item.uniforms.material_flags[2] = 0.0f;
+            item.uniforms.material_flags[3] = 1.0f; // default: use vertex color when no material bound
+            item.uniforms.extra_params[0] = 0.0f;
+            item.uniforms.extra_params[1] = 0.0f;
+            item.uniforms.extra_params[2] = 0.0f;
+            item.uniforms.extra_params[3] = 0.0f;
+            item.texture_id = Uuid7::Nil();
+            item.normal_texture_id = Uuid7::Nil();
+            item.roughness_texture_id = Uuid7::Nil();
+            item.custom_shader_id = Uuid7::Nil();
+            item.translucent = false;
+            item.masked = false;
+            item.opacity_mask_clip = 0.3333f;
+            return;
+        }
+
+        ResolvedMaterialBind& mb = cs.frame_mat_cache.GetOrCreate(mat);
+        if (mb.has_full) {
+            applyResolvedMaterial(mb, item);
+            return;
+        }
+
+        mb.base_color[0] = 1.f; mb.base_color[1] = 1.f; mb.base_color[2] = 1.f; mb.base_color[3] = 1.f;
+        mb.material_params[0] = 0.65f; mb.material_params[1] = 0.0f; mb.material_params[2] = 0.0f; mb.material_params[3] = 0.0f;
+        mb.material_flags[0] = 0.0f; mb.material_flags[1] = 0.0f; mb.material_flags[2] = 0.0f; mb.material_flags[3] = 1.0f;
+        mb.extra_params[0] = 0.0f; mb.extra_params[1] = 0.0f; mb.extra_params[2] = 0.0f; mb.extra_params[3] = 0.0f;
+        mb.texture_id = Uuid7::Nil();
+        mb.normal_texture_id = Uuid7::Nil();
+        mb.roughness_texture_id = Uuid7::Nil();
+        mb.custom_shader_id = Uuid7::Nil();
+        mb.has_custom_mat_params = false;
+        for (uint32_t s = 0; s < RenderDrawItem::kMaxCustomMaterialTextures; ++s) {
+            mb.custom_texture_ids[s] = Uuid7::Nil();
+        }
+        mb.translucent = false;
+        mb.masked = false;
+        mb.opacity_mask_clip = 0.3333f;
 
         FLinearColor tint = mat->GetEffectiveBaseColorTint();
         float warm_bal = std::clamp(mat->GetEffectiveScalar(kWarmBalance, 1.0f), 0.2f, 3.0f);
-        item.uniforms.base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
-        item.uniforms.base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
-        item.uniforms.base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
+        mb.base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
+        mb.base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
+        mb.base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
 
-        static const FName kEmissiveNames[3] = {
-            FName(TEXT("EmissiveColor")),
-            FName(TEXT("EmissiveFactor")),
-            FName(TEXT("Emissive")),
-        };
         FLinearColor em(0.f, 0.f, 0.f, 0.f);
         for (int ei = 0; ei < 3; ++ei) {
             FLinearColor cand = mat->GetEffectiveVector(kEmissiveNames[ei], FLinearColor(0.f, 0.f, 0.f, 0.f));
@@ -3898,81 +4784,78 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 break;
             }
         }
-        std::string mat_name_low = mat->GetName().Std();
-        for (char& ch : mat_name_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        const bool is_emissive_name = (mat_name_low.find("emissive") != std::string::npos) &&
-                                      (mat_name_low.find("wire") == std::string::npos) &&
-                                      (mat_name_low.find("cable") == std::string::npos) &&
-                                      (mat_name_low.find("cord") == std::string::npos);
-        const bool has_bc_tex = (mat->GetEffectiveBaseColorTexture() != nullptr);
+        const uint8_t name_flags = getMatNameFlags(mat);
+        const bool is_emissive_name = (name_flags & kMatFlagEmissiveName) != 0u;
+        UTexture2D* bc_tex = mat->GetEffectiveBaseColorTexture();
+        const bool has_bc_tex = (bc_tex != nullptr);
         if ((em.R + em.G + em.B) > 0.02f) {
-            const float em_str = std::clamp(mat->GetEffectiveScalar(FName(TEXT("EmissiveStrength")), 1.0f), 0.25f, 12.0f);
+            const float em_str = std::clamp(mat->GetEffectiveScalar(kEmissiveStrength, 1.0f), 0.25f, 12.0f);
             const float max_c = std::max({em.R, em.G, em.B, 1e-4f});
             const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
             const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
             const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
             const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
-            std::memcpy(&item.uniforms.extra_params[3], &packed, 4);
+            std::memcpy(&mb.extra_params[3], &packed, 4);
             const float em_scale = has_bc_tex ? 1.15f : ((max_c >= 0.85f) ? 1.55f : 0.55f);
-            item.uniforms.extra_params[2] = std::min(max_c * em_str * em_scale, 4.5f);
+            mb.extra_params[2] = std::min(max_c * em_str * em_scale, 4.5f);
         } else if (is_emissive_name && !has_bc_tex) {
-            if (item.uniforms.base_color[0] >= 0.95f &&
-                item.uniforms.base_color[1] >= 0.95f &&
-                item.uniforms.base_color[2] >= 0.95f) {
-                item.uniforms.base_color[0] = 1.0f;
-                item.uniforms.base_color[1] = 0.72f;
-                item.uniforms.base_color[2] = 0.34f;
-                item.uniforms.extra_params[2] = 1.45f;
+            if (mb.base_color[0] >= 0.95f &&
+                mb.base_color[1] >= 0.95f &&
+                mb.base_color[2] >= 0.95f) {
+                mb.base_color[0] = 1.0f;
+                mb.base_color[1] = 0.72f;
+                mb.base_color[2] = 0.34f;
+                mb.extra_params[2] = 1.45f;
             } else {
-                item.uniforms.extra_params[2] = 1.4f;
+                mb.extra_params[2] = 1.4f;
             }
         }
 
-        bool is_water = IsWaterMaterial(mat);
+        const bool is_water = (name_flags & kMatFlagWater) != 0u;
         const EBlendMode eff_blend = mat->GetEffectiveBlendMode();
-        item.translucent = (eff_blend == BLEND_Translucent);
-        item.masked = (eff_blend == BLEND_Masked);
-        item.opacity_mask_clip = mat->GetEffectiveOpacityMaskClipValue();
-        if (item.masked) {
-            item.uniforms.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
-            item.uniforms.base_color[3] = std::clamp(tint.A, 0.f, 1.f);
+        mb.translucent = (eff_blend == BLEND_Translucent);
+        mb.masked = (eff_blend == BLEND_Masked);
+        mb.opacity_mask_clip = mat->GetEffectiveOpacityMaskClipValue();
+        if (mb.masked) {
+            mb.extra_params[0] = std::max(mb.opacity_mask_clip, 0.01f);
+            mb.base_color[3] = std::clamp(tint.A, 0.f, 1.f);
         }
-        if (item.translucent) {
+        if (mb.translucent) {
             float min_op = is_water ? 0.04f : 0.02f;
-            item.uniforms.base_color[3] = std::clamp(mat->GetEffectiveScalarAny(kOpacityNames, 2, 0.10f), min_op, 0.90f);
+            mb.base_color[3] = std::clamp(mat->GetEffectiveScalarAny(kOpacityNames, 2, 0.10f), min_op, 0.90f);
         }
-        item.uniforms.material_params[0] = mat->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
-        item.uniforms.material_params[1] = mat->GetEffectiveScalarAny(kMetalnessNames, 4, 0.0f);
-        item.uniforms.material_params[2] = mat->GetEffectiveScalar(kWet, 0.0f);
+        mb.material_params[0] = mat->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
+        mb.material_params[1] = mat->GetEffectiveScalarAny(kMetalnessNames, 4, 0.0f);
+        mb.material_params[2] = mat->GetEffectiveScalar(kWet, 0.0f);
 
-        Uuid7 albedo_id = uploadTexWithFormat(mat->GetEffectiveBaseColorTexture(), true);
+        Uuid7 albedo_id = uploadTexWithFormat(bc_tex, true);
         if (albedo_id.IsValid()) {
-            item.texture_id = albedo_id;
-            item.uniforms.material_params[3] = 1.f;
+            mb.texture_id = albedo_id;
+            mb.material_params[3] = 1.f;
         }
         Uuid7 normal_id = uploadTexIfNeeded(mat->GetEffectiveNormalTexture());
         if (normal_id.IsValid()) {
-            item.normal_texture_id = normal_id;
-            item.uniforms.material_flags[0] = 1.f;
+            mb.normal_texture_id = normal_id;
+            mb.material_flags[0] = 1.f;
         }
         Uuid7 rough_id = uploadTexIfNeeded(mat->GetEffectiveRoughnessTexture());
         if (rough_id.IsValid()) {
-            item.roughness_texture_id = rough_id;
+            mb.roughness_texture_id = rough_id;
             int mra_mode = mat->GetEffectivePackedMRA();
-            item.uniforms.material_flags[1] = (mra_mode >= 4) ? 5.f : ((mra_mode == 3) ? 4.f : ((mra_mode == 2) ? 3.f : (mra_mode == 1 ? 2.f : 1.f)));
+            mb.material_flags[1] = (mra_mode >= 4) ? 5.f : ((mra_mode == 3) ? 4.f : ((mra_mode == 2) ? 3.f : (mra_mode == 1 ? 2.f : 1.f)));
         }
         if (is_water) {
-            item.uniforms.material_flags[2] = 1.f;
-        } else if (IsFoliageMaterial(mat)) {
-            item.uniforms.material_flags[2] = 3.f;
+            mb.material_flags[2] = 1.f;
+        } else if ((name_flags & kMatFlagFoliage) != 0u) {
+            mb.material_flags[2] = 3.f;
         }
         // material_flags[3]: 0=ignore vertex color, 1=multiply vcol*tex, 2=detail-contrast modulator
         if (!mat->GetEffectiveUseVertexColor()) {
-            item.uniforms.material_flags[3] = 0.0f;
+            mb.material_flags[3] = 0.0f;
         } else if (mat->GetEffectiveIsDetailModulator()) {
-            item.uniforms.material_flags[3] = 2.0f;
+            mb.material_flags[3] = 2.0f;
         } else {
-            item.uniforms.material_flags[3] = 1.0f;
+            mb.material_flags[3] = 1.0f;
         }
         if (!mat->GetEffectiveCustomShaderId().IsValid() && !cs.failed_custom_shaders.count(mat->ObjectId)) {
             UMaterialInterface* root_m = mat;
@@ -3983,7 +4866,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 !mat->GetEffectiveUseVertexColor() &&
                 !mat->GetEffectiveIsDetailModulator()) {
                 if (ShouldCompileCustomMaterialGraph(*root_m->ExpressionGraph)) {
-                    const bool same_blend = (mat->GetEffectiveBlendMode() == root_m->GetEffectiveBlendMode());
+                    const bool same_blend = (eff_blend == root_m->GetEffectiveBlendMode());
                     const bool has_sw_perm = mat->HasStaticSwitchOverrides();
                     UMaterialInterface* compile_target = (same_blend && !has_sw_perm) ? root_m : mat;
                     bool is_in_flight = false;
@@ -4006,26 +4889,27 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 }
             }
         }
-        item.custom_shader_id = mat->GetEffectiveCustomShaderId();
-        if (item.custom_shader_id.IsValid()) {
+        mb.custom_shader_id = mat->GetEffectiveCustomShaderId();
+        if (mb.custom_shader_id.IsValid()) {
             const auto& pslots = mat->GetEffectiveCustomParamSlots();
-            item.custom_mat_params.slots[31][0] = 1.0f;
+            mb.custom_mat_params = {};
+            mb.custom_mat_params.slots[31][0] = 1.0f;
             for (const auto& ps : pslots) {
                 if (ps.Slot >= 31u) continue;
                 const FName pfn(ps.Name.c_str());
                 if (ps.bIsVector) {
                     FLinearColor def_c(ps.Defaults[0], ps.Defaults[1], ps.Defaults[2], ps.Defaults[3]);
                     FLinearColor v = mat->GetEffectiveVector(pfn, def_c);
-                    item.custom_mat_params.slots[ps.Slot][0] = v.R;
-                    item.custom_mat_params.slots[ps.Slot][1] = v.G;
-                    item.custom_mat_params.slots[ps.Slot][2] = v.B;
-                    item.custom_mat_params.slots[ps.Slot][3] = v.A;
+                    mb.custom_mat_params.slots[ps.Slot][0] = v.R;
+                    mb.custom_mat_params.slots[ps.Slot][1] = v.G;
+                    mb.custom_mat_params.slots[ps.Slot][2] = v.B;
+                    mb.custom_mat_params.slots[ps.Slot][3] = v.A;
                 } else {
                     float s = mat->GetEffectiveScalar(pfn, ps.Defaults[0]);
-                    item.custom_mat_params.slots[ps.Slot][0] = s;
+                    mb.custom_mat_params.slots[ps.Slot][0] = s;
                 }
             }
-            item.has_custom_mat_params = true;
+            mb.has_custom_mat_params = true;
             const auto& slots = mat->GetEffectiveCustomTextureSlots();
             const uint32_t ns = std::min<uint32_t>(static_cast<uint32_t>(slots.size()),
                                                    RenderDrawItem::kMaxCustomMaterialTextures);
@@ -4044,12 +4928,104 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     }
                 }
                 if (!slot_tex && s == 0) {
-                    slot_tex = mat->GetEffectiveBaseColorTexture();
+                    slot_tex = bc_tex;
                 }
                 if (slot_tex) {
-                    item.custom_texture_ids[s] = uploadTexIfNeeded(slot_tex);
+                    mb.custom_texture_ids[s] = uploadTexIfNeeded(slot_tex);
                 }
             }
+        }
+        mb.has_full = true;
+        applyResolvedMaterial(mb, item);
+    };
+
+    auto bindShadowOnlyMaterial = [&](UMaterialInterface* mat, RenderDrawItem& item, bool include_emissive) {
+        item.shadow_only = true;
+        item.translucent = false;
+        item.uniforms.base_color[0] = 1.f;
+        item.uniforms.base_color[1] = 1.f;
+        item.uniforms.base_color[2] = 1.f;
+        item.uniforms.base_color[3] = 1.f;
+        item.uniforms.material_params[0] = 0.65f;
+        if (!mat) return;
+
+        ResolvedMaterialBind& mb = cs.frame_mat_cache.GetOrCreate(mat);
+        if (include_emissive ? !mb.has_shadow_with_em : !mb.has_shadow_no_em) {
+            if (mb.has_full && !include_emissive) {
+                std::memcpy(mb.sh_base_color, mb.base_color, sizeof(mb.sh_base_color));
+                mb.sh_roughness = mb.material_params[0];
+                mb.sh_texture_id = mb.texture_id;
+                mb.sh_translucent = mb.translucent;
+                mb.sh_masked = mb.masked;
+                mb.sh_opacity_mask_clip = mb.opacity_mask_clip;
+                mb.sh_extra_params[0] = mb.extra_params[0];
+                mb.has_shadow_no_em = true;
+            } else {
+                if (!mb.has_shadow_no_em) {
+                    if (mb.has_full) {
+                        std::memcpy(mb.sh_base_color, mb.base_color, sizeof(mb.sh_base_color));
+                        mb.sh_roughness = mb.material_params[0];
+                        mb.sh_texture_id = mb.texture_id;
+                        mb.sh_translucent = mb.translucent;
+                        mb.sh_masked = mb.masked;
+                        mb.sh_opacity_mask_clip = mb.opacity_mask_clip;
+                        mb.sh_extra_params[0] = mb.extra_params[0];
+                    } else {
+                        FLinearColor tint = mat->GetEffectiveBaseColorTint();
+                        float warm_bal = std::clamp(mat->GetEffectiveScalar(kWarmBalance, 1.0f), 0.2f, 3.0f);
+                        mb.sh_base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
+                        mb.sh_base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
+                        mb.sh_base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
+                        mb.sh_base_color[3] = 1.f;
+                        mb.sh_roughness = mat->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
+                        mb.sh_texture_id = uploadTexWithFormat(mat->GetEffectiveBaseColorTexture(), true);
+                        const EBlendMode bm = mat->GetEffectiveBlendMode();
+                        mb.sh_translucent = (bm == BLEND_Translucent);
+                        mb.sh_masked = (bm == BLEND_Masked);
+                        mb.sh_opacity_mask_clip = mat->GetEffectiveOpacityMaskClipValue();
+                        mb.sh_extra_params[0] = mb.sh_masked ? std::max(mb.sh_opacity_mask_clip, 0.01f) : 0.0f;
+                        if (mb.sh_masked) mb.sh_base_color[3] = std::clamp(tint.A, 0.f, 1.f);
+                    }
+                    mb.sh_extra_params[1] = 0.0f;
+                    mb.sh_extra_params[2] = 0.0f;
+                    mb.sh_extra_params[3] = 0.0f;
+                    mb.has_shadow_no_em = true;
+                }
+                if (include_emissive) {
+                    FLinearColor em(0.f, 0.f, 0.f, 0.f);
+                    for (int ei = 0; ei < 3; ++ei) {
+                        FLinearColor cand = mat->GetEffectiveVector(kEmissiveNames[ei], FLinearColor(0.f, 0.f, 0.f, 0.f));
+                        if ((cand.R + cand.G + cand.B) > 0.02f) { em = cand; break; }
+                    }
+                    if ((em.R + em.G + em.B) > 0.02f) {
+                        const float em_str = std::clamp(mat->GetEffectiveScalar(kEmissiveStrength, 1.0f), 0.25f, 12.0f);
+                        const float max_c = std::max({em.R, em.G, em.B, 1e-4f});
+                        const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                        const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                        const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
+                        const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
+                        std::memcpy(&mb.sh_extra_params[3], &packed, 4);
+                        const float em_scale = (max_c >= 0.85f) ? 1.55f : 0.55f;
+                        mb.sh_extra_params[2] = std::min(max_c * em_str * em_scale, 4.5f);
+                    }
+                    mb.has_shadow_with_em = true;
+                }
+            }
+        }
+        std::memcpy(item.uniforms.base_color, mb.sh_base_color, sizeof(mb.sh_base_color));
+        item.uniforms.material_params[0] = mb.sh_roughness;
+        if (mb.sh_texture_id.IsValid()) {
+            item.texture_id = mb.sh_texture_id;
+            item.uniforms.material_params[3] = 1.f;
+        }
+        if (include_emissive) {
+            item.uniforms.extra_params[2] = mb.sh_extra_params[2];
+            item.uniforms.extra_params[3] = mb.sh_extra_params[3];
+        }
+        if (mb.sh_masked) {
+            item.masked = true;
+            item.opacity_mask_clip = mb.sh_opacity_mask_clip;
+            item.uniforms.extra_params[0] = mb.sh_extra_params[0];
         }
     };
 
@@ -4065,7 +5041,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         item.cast_shadow = bCastShadow && !item.translucent;
     };
 
-    const float min_screen_px = std::max(0.0f, cvarFloat(TEXT("r.Primitive.MinScreenRadiusPx"), 6.0f));
+    const float min_screen_px = std::max(0.0f, cv.min_screen_px.GetFloat(6.0f));
     const double fov_y_rad_cull = 2.0 * std::atan(std::tan(fov * 0.5 * (PI / 180.0)) / std::max(0.1, static_cast<double>(aspect)));
     const double proj_scale_y_cull = (0.5 * static_cast<double>(height_)) / std::max(1e-4, std::tan(fov_y_rad_cull * 0.5));
     auto isTooSmallOnScreen = [&](const FBoxSphereBounds& b) -> bool {
@@ -4111,12 +5087,25 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         pf_mat_ms += (FPlatformTime::Seconds() - t_pw0) * 1000.0;
     }
 
-    cs.pick_id_to_actor.clear();
-    cs.actor_to_pick_id.clear();
-    uint32_t next_pick_id = 1u;
-    if (cs.prev_comp_models.size() > 8192u) cs.prev_comp_models.clear();
+    // Persistent per-world pick ID table (zero per-frame hash-map malloc/free, stable pick IDs across frames for VSM caching)
+    if (cs.pick_world_id != world->ObjectId || cs.pick_id_to_actor_vec.size() > 65536u) {
+        cs.pick_world_id = world->ObjectId;
+        cs.pick_id_to_actor_vec.clear();
+        cs.pick_id_to_actor_vec.push_back(Uuid7::Nil()); // 1-indexed
+        cs.actor_to_pick_id.Clear();
+    }
+    if (cs.prev_comp_models.Size() > 8192u) cs.prev_comp_models.Clear();
+
+    bool any_rvt_proc_prim = false;
+    uint64_t rvt_proc_hash = 14695981039346656037ULL;
 
     for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
+        if (!pc) continue;
+        if (pc->PrimitiveKind == EPrimitiveKind::ProceduralMesh && IsRvtProcPrimClass(pc->GetClass())) {
+            any_rvt_proc_prim = true;
+            rvt_proc_hash ^= pc->ObjectId.Hash();
+            rvt_proc_hash *= 1099511628211ULL;
+        }
         if (!IsSceneComponentEffectivelyVisible(pc)) continue;
 
         const auto* groom_nb = (pc->PrimitiveKind == EPrimitiveKind::Groom) ? static_cast<const UVioGroomComponent*>(pc) : nullptr;
@@ -4131,13 +5120,12 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         const Uuid7 owner_actor_id = pc->GetOwner() ? pc->GetOwner()->ObjectId : pc->ObjectId;
         uint32_t actor_pick = 0u;
         if (owner_actor_id.IsValid()) {
-            auto pit = cs.actor_to_pick_id.find(owner_actor_id);
-            if (pit != cs.actor_to_pick_id.end()) {
-                actor_pick = pit->second;
+            if (const uint32_t* existing_pid = cs.actor_to_pick_id.Find(owner_actor_id)) {
+                actor_pick = *existing_pid;
             } else {
-                actor_pick = next_pick_id++;
-                cs.actor_to_pick_id[owner_actor_id] = actor_pick;
-                cs.pick_id_to_actor[actor_pick] = owner_actor_id;
+                actor_pick = static_cast<uint32_t>(cs.pick_id_to_actor_vec.size());
+                cs.pick_id_to_actor_vec.push_back(owner_actor_id);
+                cs.actor_to_pick_id.Upsert(owner_actor_id, actor_pick);
             }
         }
 
@@ -4273,10 +5261,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     // Async DDC-cached Meshlet LOD DAG for dense single-section procedural/dynamic meshes (>= 4096 tris)
                     // Off the render thread: first visibility displays full indexed triangles immediately; worker builds & caches ("proc_meshlet_v2").
                     bool use_proc_meshlet = false;
-                    if (cvarEnabled(TEXT("r.VioMeshlet")) && cvarInt(TEXT("r.VioMeshlet.AutoBuild"), 1) != 0 &&
-                        device_->SupportsMeshShaders()) {
-                        const uint32_t auto_thresh = static_cast<uint32_t>(std::max(1024, cvarInt(TEXT("r.VioMeshlet.AutoThresholdTris"), 4096)));
-                        if (sec_icount / 3u >= auto_thresh) {
+                    if (vio_meshlet_autobuild && supports_mesh_shaders) {
+                        if (sec_icount / 3u >= vio_meshlet_autothresh) {
                             auto pub_it = cs.meshlet_publish_state.find(key);
                             if (pub_it != cs.meshlet_publish_state.end() &&
                                 pub_it->second.revision == rev &&
@@ -4396,8 +5382,13 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 const bool has_override_col_auto = !smc->LODData.IsEmpty() && smc->LODData[0].OverrideVertexColors != nullptr;
                 auto& lod0_auto = sm->GetRenderData()->LODResources[0];
                 const uint64_t sm_rev = std::max<uint64_t>(1u, sm->GeometryRevision);
+                FrameStaticMeshEntry* sm_cache = has_override_col_auto ? nullptr : &cs.frame_sm_cache.GetOrCreate(sm);
                 auto ensureParentStaticMeshUploaded = [&]() {
-                    if (device_->HasStaticMesh(sm->ObjectId, sm_rev)) return;
+                    if (sm_cache && sm_cache->static_state == 1u) return;
+                    if (device_->HasStaticMesh(sm->ObjectId, sm_rev)) {
+                        if (sm_cache) sm_cache->static_state = 1u;
+                        return;
+                    }
                     if (lod0_auto.HasCompleteRenderCpuBuffers()) {
                         const int32 nv0 = lod0_auto.Positions.Num();
                         cs.tmp_verts.resize(static_cast<size_t>(nv0));
@@ -4417,9 +5408,11 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
                         }
                         if (device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv0),
-                                                      lod0_auto.Indices.GetData(), static_cast<uint32_t>(lod0_auto.Indices.Num()), sm_rev) &&
-                            nv0 >= 256 && (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty())) {
-                            lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
+                                                      lod0_auto.Indices.GetData(), static_cast<uint32_t>(lod0_auto.Indices.Num()), sm_rev)) {
+                            if (sm_cache) sm_cache->static_state = 1u;
+                            if (nv0 >= 256 && (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty())) {
+                                lod0_auto.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
+                            }
                         }
                     } else if (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty()) {
                         ParsedUAsset streamed;
@@ -4441,14 +5434,16 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                 FColor c = i < streamed.mesh.colors.size() ? streamed.mesh.colors[i] : FColor::White;
                                 g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
                             }
-                            device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv0),
-                                                      streamed.mesh.indices.data(), static_cast<uint32_t>(streamed.mesh.indices.size()), sm_rev);
+                            if (device_->UploadStaticMesh(sm->ObjectId, cs.tmp_verts.data(), static_cast<uint32_t>(nv0),
+                                                          streamed.mesh.indices.data(), static_cast<uint32_t>(streamed.mesh.indices.size()), sm_rev)) {
+                                if (sm_cache) sm_cache->static_state = 1u;
+                            }
                         }
                     }
                 };
 
-                if (in_view && !has_override_col_auto && sm->MeshletData && !sm->MeshletData->meshlets.empty() && cvarEnabled(TEXT("r.VioMeshlet"))) {
-                    if (device_->SupportsMeshShaders()) {
+                if (in_view && !has_override_col_auto && sm->MeshletData && !sm->MeshletData->meshlets.empty() && vio_meshlet_enabled) {
+                    if (supports_mesh_shaders) {
                         ensureParentStaticMeshUploaded();
                         if (lod0_auto.Sections.Num() > 1) {
                             auto mmit = cs.multi_mat_meshlet_keys.find(sm->ObjectId);
@@ -4476,7 +5471,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             if (mmit != cs.multi_mat_meshlet_keys.end() && !mmit->second.empty()) {
                                 const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
                                 for (const auto& entry : mmit->second) {
-                                    RenderDrawItem item{};
+                                    RenderDrawItem& item = draws.emplace_back();
                                     item.mesh_id = sm->ObjectId;
                                     item.meshlet_id = entry.meshlet_id;
                                     item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
@@ -4488,7 +5483,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                     bindMaterial(smc->GetMaterial(static_cast<int32>(entry.material_slot)), item);
                                     computeDistAndShadow(pc, item);
                                     total_tris += item.index_count / 3u;
-                                    draws.push_back(item);
                                 }
                                 break;
                             }
@@ -4500,7 +5494,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             } else {
                                 cs.meshlet_publish_state[sm->ObjectId] = PublishedMeshletState{sm_rev, sm->MeshletDdcKey, false};
                             }
-                            RenderDrawItem item{};
+                            RenderDrawItem& item = draws.emplace_back();
                             item.mesh_id = sm->ObjectId;
                             item.vertex_count = static_cast<uint32_t>(sm->MeshletData->lod_positions.size());
                             item.first_index = 0;
@@ -4511,7 +5505,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             bindMaterial(smc->GetMaterial(0), item);
                             computeDistAndShadow(pc, item);
                             total_tris += item.index_count / 3u;
-                            draws.push_back(item);
                             break;
                         }
                     } else {
@@ -4584,133 +5577,137 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 //    NEVER builds or writes DDC synchronously on the render path!
                 //    First visibility shows the full indexed triangle stream; worker builds & caches in background;
                 //    GPU publication is budgeted (1/frame) with liveness & revision validation.
-                if (in_view && !has_override_col_auto && cvarEnabled(TEXT("r.VioMeshlet")) &&
-                    cvarInt(TEXT("r.VioMeshlet.AutoBuild"), 1) != 0 && device_->SupportsMeshShaders()) {
+                if (in_view && !has_override_col_auto && vio_meshlet_autobuild && supports_mesh_shaders) {
                     const uint32_t auto_tris = static_cast<uint32_t>(lod0_auto.GetNumTriangles());
-                    const uint32_t auto_thresh = static_cast<uint32_t>(std::max(1024, cvarInt(TEXT("r.VioMeshlet.AutoThresholdTris"), 4096)));
-                    if (auto_tris >= auto_thresh) {
+                    if (auto_tris >= vio_meshlet_autothresh) {
                         const bool is_multi = (lod0_auto.Sections.Num() > 1);
-                        auto pub_it = cs.meshlet_publish_state.find(sm->ObjectId);
-                        bool published_and_resident = false;
-                        if (pub_it != cs.meshlet_publish_state.end() &&
-                            pub_it->second.revision == sm_rev &&
-                            !pub_it->second.failed) {
-                            if (is_multi) {
-                                auto mmit = cs.multi_mat_meshlet_keys.find(sm->ObjectId);
-                                if (mmit != cs.multi_mat_meshlet_keys.end() && !mmit->second.empty()) {
-                                    published_and_resident = true;
-                                    for (const auto& entry : mmit->second) {
-                                        if (!device_->HasMeshletMesh(entry.meshlet_id)) {
-                                            published_and_resident = false;
-                                            break;
+                        if (sm_cache->meshlet_state == 0u) {
+                            auto pub_it = cs.meshlet_publish_state.find(sm->ObjectId);
+                            bool published_and_resident = false;
+                            const std::vector<MultiMatMeshletSlotEntry>* m_entries = nullptr;
+                            if (pub_it != cs.meshlet_publish_state.end() &&
+                                pub_it->second.revision == sm_rev &&
+                                !pub_it->second.failed) {
+                                if (is_multi) {
+                                    auto mmit = cs.multi_mat_meshlet_keys.find(sm->ObjectId);
+                                    if (mmit != cs.multi_mat_meshlet_keys.end() && !mmit->second.empty()) {
+                                        published_and_resident = true;
+                                        for (const auto& entry : mmit->second) {
+                                            if (!device_->HasMeshletMesh(entry.meshlet_id)) {
+                                                published_and_resident = false;
+                                                break;
+                                            }
+                                        }
+                                        if (published_and_resident) m_entries = &mmit->second;
+                                    }
+                                } else {
+                                    published_and_resident = device_->HasMeshletMesh(sm->ObjectId);
+                                }
+                            }
+                            if (published_and_resident) {
+                                ensureParentStaticMeshUploaded();
+                                sm_cache->meshlet_state = is_multi ? 2u : 1u;
+                                sm_cache->multi_entries = m_entries;
+                            } else {
+                                sm_cache->meshlet_state = 3u;
+                                // Not yet published (or revision changed / GPU buffer evicted): enqueue immutable snapshot!
+                                const bool already_failed_this_rev = (pub_it != cs.meshlet_publish_state.end() &&
+                                                                      pub_it->second.revision == sm_rev &&
+                                                                      pub_it->second.failed);
+                                if (!already_failed_this_rev) {
+                                    if (pub_it != cs.meshlet_publish_state.end()) {
+                                        // Stale revision or evicted from GPU cache: reset stale entries before re-enqueueing
+                                        ReleaseMultiMatSlotMeshlets(cs, device_.get(), sm->ObjectId);
+                                        cs.meshlet_publish_state.erase(pub_it);
+                                    }
+                                    const bool has_complete_cpu_auto = lod0_auto.HasCompleteRenderCpuBuffers();
+                                    const bool can_reload_auto = !sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty();
+                                    if (has_complete_cpu_auto || can_reload_auto) {
+                                        // Fast deduplication check before copying immutable vertex buffers
+                                        bool should_snapshot = false;
+                                        {
+                                            std::lock_guard<std::mutex> lk(cs.async_meshlets.mu);
+                                            auto ait = cs.async_meshlets.active_jobs.find(sm->ObjectId);
+                                            should_snapshot = (ait == cs.async_meshlets.active_jobs.end() ||
+                                                               ait->second.revision != sm_rev ||
+                                                               ait->second.world_epoch != cs.async_meshlets.world_epoch);
+                                        }
+                                        if (should_snapshot) {
+                                            AsyncMeshletJobInput job;
+                                            job.asset_id = sm->ObjectId;
+                                            job.world_id = world->ObjectId;
+                                            job.revision = sm_rev;
+                                            job.is_procedural = false;
+                                            job.is_multi_material = is_multi;
+                                            job.ddc_enabled = ddc_enabled;
+                                            if (is_multi) {
+                                                for (int32 si = 0; si < lod0_auto.Sections.Num(); ++si) {
+                                                    const auto& s = lod0_auto.Sections[si];
+                                                    if (s.IndexCount >= 3u) {
+                                                        job.sections.push_back({static_cast<uint32_t>(si), s.FirstIndex, s.IndexCount});
+                                                        job.section_mat_slots.push_back(s.MaterialIndex);
+                                                    }
+                                                }
+                                            }
+                                            if (has_complete_cpu_auto) {
+                                                const int32 nv0 = lod0_auto.Positions.Num();
+                                                job.positions.assign(lod0_auto.Positions.GetData(), lod0_auto.Positions.GetData() + nv0);
+                                                if (!lod0_auto.Normals.IsEmpty()) {
+                                                    job.normals.assign(lod0_auto.Normals.GetData(), lod0_auto.Normals.GetData() + lod0_auto.Normals.Num());
+                                                }
+                                                if (!lod0_auto.UVs.IsEmpty()) {
+                                                    job.uvs.assign(lod0_auto.UVs.GetData(), lod0_auto.UVs.GetData() + lod0_auto.UVs.Num());
+                                                }
+                                                const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
+                                                if (static_cast<int32>(cbuf.GetNumVertices()) >= nv0) {
+                                                    job.colors.resize(static_cast<size_t>(nv0));
+                                                    for (int32 ci = 0; ci < nv0; ++ci) {
+                                                        job.colors[static_cast<size_t>(ci)] = cbuf.VertexColor(static_cast<uint32>(ci));
+                                                    }
+                                                }
+                                                job.indices.assign(lod0_auto.Indices.GetData(), lod0_auto.Indices.GetData() + lod0_auto.Indices.Num());
+                                            } else {
+                                                job.ddc_mesh_key = sm->DdcMeshKey;
+                                                job.source_disk_path = sm->SourceDiskPath;
+                                            }
+                                            EnqueueAsyncMeshletJob(cs.async_meshlets, std::move(job));
                                         }
                                     }
                                 }
-                            } else {
-                                published_and_resident = device_->HasMeshletMesh(sm->ObjectId);
                             }
                         }
 
-                        if (published_and_resident) {
-                            ensureParentStaticMeshUploaded();
-                            if (is_multi) {
-                                const auto& entries = cs.multi_mat_meshlet_keys[sm->ObjectId];
-                                const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
-                                for (const auto& entry : entries) {
-                                    RenderDrawItem item{};
-                                    item.mesh_id = sm->ObjectId;
-                                    item.meshlet_id = entry.meshlet_id;
-                                    item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
-                                    item.first_index = entry.first_index;
-                                    item.index_count = entry.index_count;
-                                    item.uniforms.model = model;
-                                    item.geometry_revision = sm_rev;
-                                    item.use_meshlet_shader = true;
-                                    bindMaterial(smc->GetMaterial(static_cast<int32>(entry.material_slot)), item);
-                                    computeDistAndShadow(pc, item);
-                                    total_tris += item.index_count / 3u;
-                                    draws.push_back(item);
-                                }
-                            } else {
-                                RenderDrawItem item{};
+                        if (sm_cache->meshlet_state == 2u && sm_cache->multi_entries) {
+                            const GpuMat4 model = MakeModelMatrix(smc->GetComponentTransform());
+                            const uint32_t nv_ml = static_cast<uint32_t>(lod0_auto.GetNumVertices());
+                            for (const auto& entry : *sm_cache->multi_entries) {
+                                RenderDrawItem& item = draws.emplace_back();
                                 item.mesh_id = sm->ObjectId;
-                                item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
-                                item.first_index = 0;
-                                item.index_count = static_cast<uint32_t>(lod0_auto.GetNumTriangles() * 3);
-                                item.uniforms.model = MakeModelMatrix(smc->GetComponentTransform());
+                                item.meshlet_id = entry.meshlet_id;
+                                item.vertex_count = nv_ml;
+                                item.first_index = entry.first_index;
+                                item.index_count = entry.index_count;
+                                item.uniforms.model = model;
                                 item.geometry_revision = sm_rev;
                                 item.use_meshlet_shader = true;
-                                bindMaterial(smc->GetMaterial(0), item);
+                                bindMaterial(smc->GetMaterial(static_cast<int32>(entry.material_slot)), item);
                                 computeDistAndShadow(pc, item);
                                 total_tris += item.index_count / 3u;
-                                draws.push_back(item);
                             }
                             break;
-                        }
-
-                        // Not yet published (or revision changed / GPU buffer evicted): enqueue immutable snapshot!
-                        const bool already_failed_this_rev = (pub_it != cs.meshlet_publish_state.end() &&
-                                                              pub_it->second.revision == sm_rev &&
-                                                              pub_it->second.failed);
-                        if (!already_failed_this_rev) {
-                            if (pub_it != cs.meshlet_publish_state.end()) {
-                                // Stale revision or evicted from GPU cache: reset stale entries before re-enqueueing
-                                ReleaseMultiMatSlotMeshlets(cs, device_.get(), sm->ObjectId);
-                                cs.meshlet_publish_state.erase(pub_it);
-                            }
-                            const bool has_complete_cpu_auto = lod0_auto.HasCompleteRenderCpuBuffers();
-                            const bool can_reload_auto = !sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty();
-                            if (has_complete_cpu_auto || can_reload_auto) {
-                                // Fast deduplication check before copying immutable vertex buffers
-                                bool should_snapshot = false;
-                                {
-                                    std::lock_guard<std::mutex> lk(cs.async_meshlets.mu);
-                                    auto ait = cs.async_meshlets.active_jobs.find(sm->ObjectId);
-                                    should_snapshot = (ait == cs.async_meshlets.active_jobs.end() ||
-                                                       ait->second.revision != sm_rev ||
-                                                       ait->second.world_epoch != cs.async_meshlets.world_epoch);
-                                }
-                                if (should_snapshot) {
-                                    AsyncMeshletJobInput job;
-                                    job.asset_id = sm->ObjectId;
-                                    job.world_id = world->ObjectId;
-                                    job.revision = sm_rev;
-                                    job.is_procedural = false;
-                                    job.is_multi_material = is_multi;
-                                    job.ddc_enabled = ddc_enabled;
-                                    if (is_multi) {
-                                        for (int32 si = 0; si < lod0_auto.Sections.Num(); ++si) {
-                                            const auto& s = lod0_auto.Sections[si];
-                                            if (s.IndexCount >= 3u) {
-                                                job.sections.push_back({static_cast<uint32_t>(si), s.FirstIndex, s.IndexCount});
-                                                job.section_mat_slots.push_back(s.MaterialIndex);
-                                            }
-                                        }
-                                    }
-                                    if (has_complete_cpu_auto) {
-                                        const int32 nv0 = lod0_auto.Positions.Num();
-                                        job.positions.assign(lod0_auto.Positions.GetData(), lod0_auto.Positions.GetData() + nv0);
-                                        if (!lod0_auto.Normals.IsEmpty()) {
-                                            job.normals.assign(lod0_auto.Normals.GetData(), lod0_auto.Normals.GetData() + lod0_auto.Normals.Num());
-                                        }
-                                        if (!lod0_auto.UVs.IsEmpty()) {
-                                            job.uvs.assign(lod0_auto.UVs.GetData(), lod0_auto.UVs.GetData() + lod0_auto.UVs.Num());
-                                        }
-                                        const auto& cbuf = lod0_auto.VertexBuffers.ColorVertexBuffer;
-                                        if (static_cast<int32>(cbuf.GetNumVertices()) >= nv0) {
-                                            job.colors.resize(static_cast<size_t>(nv0));
-                                            for (int32 ci = 0; ci < nv0; ++ci) {
-                                                job.colors[static_cast<size_t>(ci)] = cbuf.VertexColor(static_cast<uint32>(ci));
-                                            }
-                                        }
-                                        job.indices.assign(lod0_auto.Indices.GetData(), lod0_auto.Indices.GetData() + lod0_auto.Indices.Num());
-                                    } else {
-                                        job.ddc_mesh_key = sm->DdcMeshKey;
-                                        job.source_disk_path = sm->SourceDiskPath;
-                                    }
-                                    EnqueueAsyncMeshletJob(cs.async_meshlets, std::move(job));
-                                }
-                            }
+                        } else if (sm_cache->meshlet_state == 1u) {
+                            RenderDrawItem& item = draws.emplace_back();
+                            item.mesh_id = sm->ObjectId;
+                            item.vertex_count = static_cast<uint32_t>(lod0_auto.GetNumVertices());
+                            item.first_index = 0;
+                            item.index_count = static_cast<uint32_t>(lod0_auto.GetNumTriangles() * 3);
+                            item.uniforms.model = MakeModelMatrix(smc->GetComponentTransform());
+                            item.geometry_revision = sm_rev;
+                            item.use_meshlet_shader = true;
+                            bindMaterial(smc->GetMaterial(0), item);
+                            computeDistAndShadow(pc, item);
+                            total_tris += item.index_count / 3u;
+                            break;
                         }
                         // Fall through to regular indexed path so first visibility displays the complete triangle stream immediately!
                     }
@@ -4721,88 +5718,96 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 const uint32_t lod_icount = static_cast<uint32_t>(lod.GetNumTriangles() * 3);
                 if (lod_vcount == 0 || lod_icount < 3) break;
 
-                bool has_override_col = !smc->LODData.IsEmpty() && smc->LODData[0].OverrideVertexColors != nullptr;
-                Uuid7 key = has_override_col ? smc->ObjectId : sm->ObjectId;
-                uint64_t& rev = cs.static_revisions[key];
-                if (!has_override_col) {
-                    rev = sm_rev;
-                } else {
-                    if (rev == 0) rev = 1;
-                    if (smc->bRenderStateDirty) rev++;
-                }
-                if (!device_->HasStaticMesh(key, rev)) {
-                    const double t_sm0 = profile_frame1 ? FPlatformTime::Seconds() : 0.0;
-                    if (!lod.HasCompleteRenderCpuBuffers()) {
-                        if (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty()) {
-                            ParsedUAsset streamed;
-                            if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed) &&
-                                !streamed.mesh.positions.empty() && streamed.mesh.indices.size() >= 3u) {
-                                const size_t nv_s = streamed.mesh.positions.size();
-                                cs.tmp_verts.resize(nv_s);
-                                const auto* colBuf = has_override_col ? smc->LODData[0].OverrideVertexColors : nullptr;
-                                for (size_t i = 0; i < nv_s; ++i) {
-                                    auto& g = cs.tmp_verts[i];
-                                    g.pos[0] = streamed.mesh.positions[i].X; g.pos[1] = streamed.mesh.positions[i].Y; g.pos[2] = streamed.mesh.positions[i].Z;
-                                    g.u = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].X : 0.f;
-                                    g.v = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].Y : 0.f;
-                                    const float nx_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].X : 0.f;
-                                    const float ny_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].Y : 0.f;
-                                    const float nz_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].Z : 1.f;
-                                    g.normal[0] = PackSNorm16(nx_v); g.normal[1] = PackSNorm16(ny_v); g.normal[2] = PackSNorm16(nz_v);
-                                    g.normal[3] = i < streamed.mesh.tangents.size()
+                const bool has_override_col = has_override_col_auto;
+                const Uuid7 key = has_override_col ? smc->ObjectId : sm->ObjectId;
+                uint64_t rev = sm_rev;
+                bool static_ready = (sm_cache && sm_cache->static_state == 1u);
+                if (!static_ready) {
+                    if (sm_cache && sm_cache->static_state == 2u) break;
+                    if (has_override_col) {
+                        uint64_t& stored_rev = cs.static_revisions[key];
+                        if (stored_rev == 0) stored_rev = 1;
+                        if (smc->bRenderStateDirty) stored_rev++;
+                        rev = stored_rev;
+                    }
+                    if (!device_->HasStaticMesh(key, rev)) {
+                        const double t_sm0 = profile_frame1 ? FPlatformTime::Seconds() : 0.0;
+                        if (!lod.HasCompleteRenderCpuBuffers()) {
+                            if (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty()) {
+                                ParsedUAsset streamed;
+                                if (LoadMeshFromDdcOrDisk(sm->DdcMeshKey, sm->SourceDiskPath, streamed) &&
+                                    !streamed.mesh.positions.empty() && streamed.mesh.indices.size() >= 3u) {
+                                    const size_t nv_s = streamed.mesh.positions.size();
+                                    cs.tmp_verts.resize(nv_s);
+                                    const auto* colBuf = has_override_col ? smc->LODData[0].OverrideVertexColors : nullptr;
+                                    for (size_t i = 0; i < nv_s; ++i) {
+                                        auto& g = cs.tmp_verts[i];
+                                        g.pos[0] = streamed.mesh.positions[i].X; g.pos[1] = streamed.mesh.positions[i].Y; g.pos[2] = streamed.mesh.positions[i].Z;
+                                        g.u = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].X : 0.f;
+                                        g.v = i < streamed.mesh.uvs.size() ? streamed.mesh.uvs[i].Y : 0.f;
+                                        const float nx_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].X : 0.f;
+                                        const float ny_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].Y : 0.f;
+                                        const float nz_v = i < streamed.mesh.normals.size() ? streamed.mesh.normals[i].Z : 1.f;
+                                        g.normal[0] = PackSNorm16(nx_v); g.normal[1] = PackSNorm16(ny_v); g.normal[2] = PackSNorm16(nz_v);
+                                        g.normal[3] = i < streamed.mesh.tangents.size()
+                                            ? PackTangentAngleSNorm16(nx_v, ny_v, nz_v,
+                                                                      streamed.mesh.tangents[i].X, streamed.mesh.tangents[i].Y, streamed.mesh.tangents[i].Z, 1.f)
+                                            : 0;
+                                        FColor c = (colBuf && static_cast<size_t>(colBuf->GetNumVertices()) > i)
+                                            ? colBuf->VertexColor(static_cast<uint32>(i))
+                                            : (i < streamed.mesh.colors.size() ? streamed.mesh.colors[i] : FColor::White);
+                                        g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
+                                    }
+                                    device_->UploadStaticMesh(key, cs.tmp_verts.data(), static_cast<uint32_t>(nv_s),
+                                                              streamed.mesh.indices.data(), static_cast<uint32_t>(streamed.mesh.indices.size()), rev);
+                                }
+                            }
+                            if (!device_->HasStaticMesh(key, rev)) {
+                                if (sm_cache) sm_cache->static_state = 2u;
+                                break;
+                            }
+                        } else {
+                            const int32 nv = lod.Positions.Num();
+                            cs.tmp_verts.resize(static_cast<size_t>(nv));
+                            const auto* colBuf = has_override_col ? smc->LODData[0].OverrideVertexColors
+                                                                  : &lod.VertexBuffers.ColorVertexBuffer;
+                            auto packStaticRange = [&](size_t i0, size_t i1) {
+                                for (size_t ui = i0; ui < i1; ++ui) {
+                                    const int32 i = static_cast<int32>(ui);
+                                    auto& g = cs.tmp_verts[ui];
+                                    g.pos[0] = lod.Positions[i].X; g.pos[1] = lod.Positions[i].Y; g.pos[2] = lod.Positions[i].Z;
+                                    g.u = lod.UVs.IsValidIndex(i) ? lod.UVs[i].X : 0.f;
+                                    const float nx_v = lod.Normals.IsValidIndex(i) ? lod.Normals[i].X : 0.f;
+                                    const float ny_v = lod.Normals.IsValidIndex(i) ? lod.Normals[i].Y : 0.f;
+                                    const float nz_v = lod.Normals.IsValidIndex(i) ? lod.Normals[i].Z : 1.f;
+                                    g.normal[0] = PackSNorm16(nx_v);
+                                    g.normal[1] = PackSNorm16(ny_v);
+                                    g.normal[2] = PackSNorm16(nz_v);
+                                    g.normal[3] = lod.Tangents.IsValidIndex(i)
                                         ? PackTangentAngleSNorm16(nx_v, ny_v, nz_v,
-                                                                  streamed.mesh.tangents[i].X, streamed.mesh.tangents[i].Y, streamed.mesh.tangents[i].Z, 1.f)
+                                                                  lod.Tangents[i].X, lod.Tangents[i].Y, lod.Tangents[i].Z, 1.f)
                                         : 0;
-                                    FColor c = (colBuf && static_cast<size_t>(colBuf->GetNumVertices()) > i)
-                                        ? colBuf->VertexColor(static_cast<uint32>(i))
-                                        : (i < streamed.mesh.colors.size() ? streamed.mesh.colors[i] : FColor::White);
+                                    g.v = lod.UVs.IsValidIndex(i) ? lod.UVs[i].Y : 0.f;
+                                    FColor c = (colBuf && static_cast<int32>(colBuf->GetNumVertices()) > i)
+                                        ? colBuf->VertexColor(static_cast<uint32>(i)) : FColor::White;
                                     g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
                                 }
-                                device_->UploadStaticMesh(key, cs.tmp_verts.data(), static_cast<uint32_t>(nv_s),
-                                                          streamed.mesh.indices.data(), static_cast<uint32_t>(streamed.mesh.indices.size()), rev);
+                            };
+                            if (nv >= 8192) {
+                                JobSystem::Get().ParallelFor(static_cast<size_t>(nv), 4096u, packStaticRange);
+                            } else {
+                                packStaticRange(0u, static_cast<size_t>(nv));
+                            }
+                            if (device_->UploadStaticMesh(key, cs.tmp_verts.data(), static_cast<uint32_t>(nv),
+                                                          lod.Indices.GetData(), static_cast<uint32_t>(lod.Indices.Num()), rev) &&
+                                !has_override_col && nv >= 256 &&
+                                (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty())) {
+                                lod.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
                             }
                         }
-                        if (!device_->HasStaticMesh(key, rev)) break;
-                    } else {
-                        const int32 nv = lod.Positions.Num();
-                        cs.tmp_verts.resize(static_cast<size_t>(nv));
-                        const auto* colBuf = has_override_col ? smc->LODData[0].OverrideVertexColors
-                                                              : &lod.VertexBuffers.ColorVertexBuffer;
-                        auto packStaticRange = [&](size_t i0, size_t i1) {
-                            for (size_t ui = i0; ui < i1; ++ui) {
-                                const int32 i = static_cast<int32>(ui);
-                                auto& g = cs.tmp_verts[ui];
-                                g.pos[0] = lod.Positions[i].X; g.pos[1] = lod.Positions[i].Y; g.pos[2] = lod.Positions[i].Z;
-                                g.u = lod.UVs.IsValidIndex(i) ? lod.UVs[i].X : 0.f;
-                                const float nx_v = lod.Normals.IsValidIndex(i) ? lod.Normals[i].X : 0.f;
-                                const float ny_v = lod.Normals.IsValidIndex(i) ? lod.Normals[i].Y : 0.f;
-                                const float nz_v = lod.Normals.IsValidIndex(i) ? lod.Normals[i].Z : 1.f;
-                                g.normal[0] = PackSNorm16(nx_v);
-                                g.normal[1] = PackSNorm16(ny_v);
-                                g.normal[2] = PackSNorm16(nz_v);
-                                g.normal[3] = lod.Tangents.IsValidIndex(i)
-                                    ? PackTangentAngleSNorm16(nx_v, ny_v, nz_v,
-                                                              lod.Tangents[i].X, lod.Tangents[i].Y, lod.Tangents[i].Z, 1.f)
-                                    : 0;
-                                g.v = lod.UVs.IsValidIndex(i) ? lod.UVs[i].Y : 0.f;
-                                FColor c = (colBuf && static_cast<int32>(colBuf->GetNumVertices()) > i)
-                                    ? colBuf->VertexColor(static_cast<uint32>(i)) : FColor::White;
-                                g.color[0] = c.R; g.color[1] = c.G; g.color[2] = c.B; g.color[3] = c.A;
-                            }
-                        };
-                        if (nv >= 8192) {
-                            JobSystem::Get().ParallelFor(static_cast<size_t>(nv), 4096u, packStaticRange);
-                        } else {
-                            packStaticRange(0u, static_cast<size_t>(nv));
-                        }
-                        if (device_->UploadStaticMesh(key, cs.tmp_verts.data(), static_cast<uint32_t>(nv),
-                                                      lod.Indices.GetData(), static_cast<uint32_t>(lod.Indices.Num()), rev) &&
-                            !has_override_col && nv >= 256 &&
-                            (!sm->DdcMeshKey.empty() || !sm->SourceDiskPath.empty())) {
-                            lod.ReleaseRenderCpuBuffers(!sm->bAnyCollidingInstance || sm->CollisionBVH != nullptr);
-                        }
+                        if (profile_frame1) pf_static_ms += (FPlatformTime::Seconds() - t_sm0) * 1000.0;
                     }
-                    if (profile_frame1) pf_static_ms += (FPlatformTime::Seconds() - t_sm0) * 1000.0;
+                    if (sm_cache) sm_cache->static_state = 1u;
                 }
                 smc->bRenderStateDirty = false;
 
@@ -4827,41 +5832,15 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                             if (sec.IndexCount < 3) continue;
                             UMaterialInterface* smat = smc->GetMaterial(static_cast<int32>(sec.MaterialIndex));
                             if (smat && smat->GetEffectiveBlendMode() == BLEND_Translucent) continue;
-                            RenderDrawItem item{};
+                            RenderDrawItem& item = draws.emplace_back();
                             item.mesh_id = key;
                             item.vertex_count = lod_vcount;
                             item.first_index = sec.FirstIndex;
                             item.index_count = sec.IndexCount;
                             item.uniforms.model = model;
                             item.geometry_revision = rev;
-                            item.shadow_only = true;
-                            item.translucent = false;
-                            item.uniforms.base_color[0] = 1.f;
-                            item.uniforms.base_color[1] = 1.f;
-                            item.uniforms.base_color[2] = 1.f;
-                            item.uniforms.base_color[3] = 1.f;
-                            item.uniforms.material_params[0] = 0.65f;
-                            if (smat) {
-                                FLinearColor tint = smat->GetEffectiveBaseColorTint();
-                                float warm_bal = std::clamp(smat->GetEffectiveScalar(kWarmBalance, 1.0f), 0.2f, 3.0f);
-                                item.uniforms.base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
-                                item.uniforms.base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
-                                item.uniforms.base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
-                                item.uniforms.material_params[0] = smat->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
-                                Uuid7 albedo_id = uploadTexWithFormat(smat->GetEffectiveBaseColorTexture(), true);
-                                if (albedo_id.IsValid()) {
-                                    item.texture_id = albedo_id;
-                                    item.uniforms.material_params[3] = 1.f;
-                                }
-                                if (smat->GetEffectiveBlendMode() == BLEND_Masked) {
-                                    item.masked = true;
-                                    item.opacity_mask_clip = smat->GetEffectiveOpacityMaskClipValue();
-                                    item.uniforms.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
-                                    item.uniforms.base_color[3] = std::clamp(tint.A, 0.f, 1.f);
-                                }
-                            }
+                            bindShadowOnlyMaterial(smat, item, false);
                             computeDistAndShadow(pc, item);
-                            draws.push_back(item);
                         }
                         break;
                     }
@@ -4869,68 +5848,21 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     if (m0 && m0->GetEffectiveBlendMode() == BLEND_Translucent) {
                         break;
                     }
-                    RenderDrawItem item{};
+                    RenderDrawItem& item = draws.emplace_back();
                     item.mesh_id = key;
                     item.vertex_count = lod_vcount;
                     item.first_index = 0;
                     item.index_count = lod_icount;
                     item.uniforms.model = model;
                     item.geometry_revision = rev;
-                    item.shadow_only = true;
-                    item.translucent = false;
-                    item.uniforms.base_color[0] = 1.f;
-                    item.uniforms.base_color[1] = 1.f;
-                    item.uniforms.base_color[2] = 1.f;
-                    item.uniforms.base_color[3] = 1.f;
-                    item.uniforms.material_params[0] = 0.65f;
-                    if (m0) {
-                        FLinearColor tint = m0->GetEffectiveBaseColorTint();
-                        float warm_bal = std::clamp(m0->GetEffectiveScalar(kWarmBalance, 1.0f), 0.2f, 3.0f);
-                        item.uniforms.base_color[0] = std::clamp(tint.R * warm_bal, 0.f, 3.5f);
-                        item.uniforms.base_color[1] = std::clamp(tint.G * warm_bal, 0.f, 3.5f);
-                        item.uniforms.base_color[2] = std::clamp(tint.B * warm_bal, 0.f, 3.5f);
-                        item.uniforms.material_params[0] = m0->GetEffectiveScalarAny(kRoughnessNames, 5, 0.65f);
-                        Uuid7 albedo_id = uploadTexWithFormat(m0->GetEffectiveBaseColorTexture(), true);
-                        if (albedo_id.IsValid()) {
-                            item.texture_id = albedo_id;
-                            item.uniforms.material_params[3] = 1.f;
-                        }
-                        static const FName kOffEmNames[3] = {
-                            FName(TEXT("EmissiveColor")),
-                            FName(TEXT("EmissiveFactor")),
-                            FName(TEXT("Emissive")),
-                        };
-                        FLinearColor em(0.f, 0.f, 0.f, 0.f);
-                        for (int ei = 0; ei < 3; ++ei) {
-                            FLinearColor cand = m0->GetEffectiveVector(kOffEmNames[ei], FLinearColor(0.f, 0.f, 0.f, 0.f));
-                            if ((cand.R + cand.G + cand.B) > 0.02f) { em = cand; break; }
-                        }
-                        if ((em.R + em.G + em.B) > 0.02f) {
-                            const float em_str = std::clamp(m0->GetEffectiveScalar(FName(TEXT("EmissiveStrength")), 1.0f), 0.25f, 12.0f);
-                            const float max_c = std::max({em.R, em.G, em.B, 1e-4f});
-                            const uint32_t r8 = static_cast<uint32_t>(std::clamp(em.R / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                            const uint32_t g8 = static_cast<uint32_t>(std::clamp(em.G / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                            const uint32_t b8 = static_cast<uint32_t>(std::clamp(em.B / max_c, 0.f, 1.f) * 255.0f + 0.5f);
-                            const uint32_t packed = 0x3F000000u | (r8 << 16) | (g8 << 8) | b8;
-                            std::memcpy(&item.uniforms.extra_params[3], &packed, 4);
-                            const float em_scale = (max_c >= 0.85f) ? 1.55f : 0.55f;
-                            item.uniforms.extra_params[2] = std::min(max_c * em_str * em_scale, 4.5f);
-                        }
-                        if (m0->GetEffectiveBlendMode() == BLEND_Masked) {
-                            item.masked = true;
-                            item.opacity_mask_clip = m0->GetEffectiveOpacityMaskClipValue();
-                            item.uniforms.extra_params[0] = std::max(item.opacity_mask_clip, 0.01f);
-                            item.uniforms.base_color[3] = std::clamp(tint.A, 0.f, 1.f);
-                        }
-                    }
+                    bindShadowOnlyMaterial(m0, item, true);
                     computeDistAndShadow(pc, item);
-                    draws.push_back(item);
                     break;
                 }
                 if (!lod.Sections.IsEmpty()) {
                     for (const auto& sec : lod.Sections) {
                         if (sec.IndexCount < 3) continue;
-                        RenderDrawItem item{};
+                        RenderDrawItem& item = draws.emplace_back();
                         item.mesh_id = key;
                         item.vertex_count = lod_vcount;
                         item.first_index = sec.FirstIndex;
@@ -4940,10 +5872,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                         bindMaterial(smc->GetMaterial(static_cast<int32>(sec.MaterialIndex)), item);
                         computeDistAndShadow(pc, item);
                         total_tris += item.index_count / 3;
-                        draws.push_back(item);
                     }
                 } else {
-                    RenderDrawItem item{};
+                    RenderDrawItem& item = draws.emplace_back();
                     item.mesh_id = key;
                     item.vertex_count = lod_vcount;
                     item.first_index = 0;
@@ -4953,7 +5884,6 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     bindMaterial(smc->GetMaterial(0), item);
                     computeDistAndShadow(pc, item);
                     total_tris += item.index_count / 3;
-                    draws.push_back(item);
                 }
                 break;
             }
@@ -5698,10 +6628,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         // a deforming mesh, so large static scenes avoid rasterizing static geometry into the
         // per-object motion-vector pass (TAA/upscalers reproject static depth analytically).
         if (draws.size() > draw_start_idx) {
-            auto prev_it = cs.prev_comp_models.find(pc->ObjectId);
-            const bool had_prev = (prev_it != cs.prev_comp_models.end());
+            GpuMat4* prev_ptr = cs.prev_comp_models.Find(pc->ObjectId);
+            const bool had_prev = (prev_ptr != nullptr);
             const GpuMat4& cur_m = draws[draw_start_idx].uniforms.model;
-            const GpuMat4 prev_m = had_prev ? prev_it->second : cur_m;
+            const GpuMat4 prev_m = had_prev ? *prev_ptr : cur_m;
             bool transform_moved = false;
             if (had_prev) {
                 for (int k = 0; k < 16; ++k) {
@@ -5721,9 +6651,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 draws[di].has_prev_model = has_object_motion || draws[di].has_skinned_prev_pos;
             }
             if (had_prev) {
-                prev_it->second = cur_m;
+                if (transform_moved) *prev_ptr = cur_m;
             } else {
-                cs.prev_comp_models.emplace(pc->ObjectId, cur_m);
+                cs.prev_comp_models.Upsert(pc->ObjectId, cur_m);
             }
         }
     }
@@ -5793,7 +6723,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             const bool asset_swapped = (bait != cs.skinned_bound_asset.end() && bait->second != csi.asset_id);
             if (asset_swapped) {
                 cs.skinned_inst_ready.erase(csi.instance_id);
-                cs.prev_comp_models.erase(csi.instance_id);
+                cs.prev_comp_models.Erase(csi.instance_id);
             }
             cs.skinned_bound_asset[csi.instance_id] = csi.asset_id;
 
@@ -5837,9 +6767,9 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             const FVector wcenter = has_pt ? wbox.GetCenter() : csi.world_transform.GetLocation();
             const double wradius = has_pt ? std::max(1.0, wbox.GetExtent().Size()) : 50.0;
 
-            auto pm_it = cs.prev_comp_models.find(csi.instance_id);
-            const GpuMat4 prev_model = (!reset_motion && pm_it != cs.prev_comp_models.end()) ? pm_it->second : model;
-            cs.prev_comp_models[csi.instance_id] = model;
+            const GpuMat4* pm_ptr = cs.prev_comp_models.Find(csi.instance_id);
+            const GpuMat4 prev_model = (!reset_motion && pm_ptr) ? *pm_ptr : model;
+            cs.prev_comp_models.Upsert(csi.instance_id, model);
 
             RenderDrawItem item{};
             item.mesh_id = csi.instance_id;
@@ -5877,7 +6807,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
     }
 
-    std::vector<GpuSkinDispatchItem> skin_dispatches;
+    auto& skin_dispatches = cs.scratch_skin_dispatches;
+    skin_dispatches.clear();
     skin_dispatches.reserve(pending_skins.size());
     for (const auto& ps : pending_skins) {
         GpuSkinDispatchItem sd{};
@@ -5893,15 +6824,24 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         skin_dispatches.push_back(sd);
     }
 
-    // Sort opaque front-to-back (Early-Z) and translucent back-to-front
-    std::sort(draws.begin(), draws.end(), [](const RenderDrawItem& a, const RenderDrawItem& b) {
-        if (a.translucent != b.translucent) return !a.translucent;
-        if (!a.translucent) return a.camera_dist_sq < b.camera_dist_sq;
-        return a.camera_dist_sq > b.camera_dist_sq;
-    });
+    // Issue #157: Sort packed 8-byte uint64 keys branchlessly in L1 cache and scatter non-custom spans ONCE
+    // (eliminates ~15 MB/frame of in-place 1-KB swaps and 2 MB/frame heap alloc/free page faults).
+    const size_t draw_count = draws.size();
+    auto& sort_keys = cs.scratch_draw_sort_keys;
+    sort_keys.resize(draw_count);
+    for (size_t i = 0; i < draw_count; ++i) {
+        sort_keys[i] = MakeDrawSortKey(draws[i].camera_dist_sq, static_cast<uint32_t>(i), draws[i].translucent);
+    }
+    std::sort(sort_keys.begin(), sort_keys.end());
+    auto& sorted_draws = cs.scratch_draws;
+    sorted_draws.resize(draw_count);
+    for (size_t i = 0; i < draw_count; ++i) {
+        CopyDrawItemFast(sorted_draws[i], draws[static_cast<uint32_t>(sort_keys[i])]);
+    }
 
     // 4. Collect 2D HUD Canvas + VioUI Retained Widget Quads
-    std::vector<GpuHudQuad> hud_quads;
+    auto& hud_quads = cs.scratch_hud_quads;
+    hud_quads.clear();
     if (hud) {
         if (!hud->Canvas) hud->Canvas = NewObject<UCanvas>(hud);
         hud->Canvas->SizeX = width_;
@@ -5917,11 +6857,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     }
     PrepareUIViewportTextures(uploadTexIfNeeded);
     EmitUIViewportQuads(width_, height_, active_pc, hud_quads);
-    // Project visible UWidgetComponents into post-TAA UI overlay
-    for (USceneComponent* sc : world->SceneComponents) {
-        if (!IsSceneComponentEffectivelyVisible(sc)) continue;
-        auto* wc = Cast<UWidgetComponent>(sc);
-        if (!wc || !wc->Widget || !wc->Widget->RootWidget) continue;
+    // Project visible UWidgetComponents (collected in single SceneComponents pass) into post-TAA UI overlay
+    for (UWidgetComponent* wc : visible_widgets) {
         float wx = 0.f, wy = 0.f;
         float ww = static_cast<float>(wc->DrawSize.X);
         float wh = static_cast<float>(wc->DrawSize.Y);
@@ -5950,18 +6887,14 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
     }
 
-    // 4b. Collect Deferred Decals (sorted by SortOrder)
-    std::vector<UDecalComponent*> visible_decals;
-    for (USceneComponent* sc : world->SceneComponents) {
-        if (!IsSceneComponentEffectivelyVisible(sc)) continue;
-        if (auto* dc = Cast<UDecalComponent>(sc)) {
-            visible_decals.push_back(dc);
-        }
+    // 4b. Collect Deferred Decals (collected in single SceneComponents pass, sorted by SortOrder)
+    if (visible_decals.size() > 1u) {
+        std::sort(visible_decals.begin(), visible_decals.end(), [](const UDecalComponent* a, const UDecalComponent* b) {
+            return a->SortOrder < b->SortOrder;
+        });
     }
-    std::sort(visible_decals.begin(), visible_decals.end(), [](const UDecalComponent* a, const UDecalComponent* b) {
-        return a->SortOrder < b->SortOrder;
-    });
-    std::vector<GpuDecalItem> decals;
+    auto& decals = cs.scratch_decals;
+    decals.clear();
     decals.reserve(visible_decals.size());
     for (UDecalComponent* dc : visible_decals) {
         FTransform xf = dc->GetComponentTransform();
@@ -5996,7 +6929,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     {
         uint32_t emissive_added = 0u;
         const size_t base_light_cnt = restir_lights.size();
-        for (const auto& d : draws) {
+        for (const auto& d : sorted_draws) {
             if (emissive_added >= 16u || restir_lights.size() >= kMaxRenderClusteredLights) break;
             if (d.translucent || d.shadow_only || d.masked || d.bound_radius < 2.0f || d.bound_radius > 30.0f) continue;
             if (d.uniforms.extra_params[2] < 2.0f) continue;
@@ -6053,8 +6986,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     if ((aaa_flags & 64u) != 0u && device_->SupportsRayTracingApi()) {
         const double t_bl0 = FPlatformTime::Seconds();
         const bool high_poly_scene = (cs.prev_frame_tris > 2000000u);
-        const uint32_t cfg_max_new_blas = static_cast<uint32_t>(std::max(1, cvarInt(TEXT("r.RayTracing.MaxNewBlasPerFrame"), 8)));
-        const bool throttle_rt_stream = (!profile_frame1 && draws.size() > 64u && skin_dispatches.empty() && rt_mode < 2);
+        const uint32_t cfg_max_new_blas = static_cast<uint32_t>(std::max(1, cv.rt_max_new_blas.GetInt(8)));
+        const bool throttle_rt_stream = (!profile_frame1 && sorted_draws.size() > 64u && skin_dispatches.empty() && rt_mode < 2);
         const bool drain_blas_backlog = throttle_rt_stream && cs.rt_blas_backlog;
         const uint32_t max_new_blas = (rt_mode >= 2) ? 4096u
             : (profile_frame1 ? 1024u
@@ -6063,20 +6996,16 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             : (high_poly_scene ? std::min<uint32_t>(cfg_max_new_blas, 4u) : cfg_max_new_blas))));
         const uint32_t max_new_blas_tris = (rt_mode >= 2) ? UINT32_MAX
             : (profile_frame1 ? 3000000u
-            : static_cast<uint32_t>(std::max(10000, cvarInt(TEXT("r.RayTracing.MaxNewBlasTrisPerFrame"), 120000))));
+            : static_cast<uint32_t>(std::max(10000, cv.rt_max_new_blas_tris.GetInt(120000))));
         const double max_blas_ms = (rt_mode >= 2) ? 1000.0
             : (profile_frame1 ? 50.0
             : (throttle_rt_stream ? 1.5
-            : static_cast<double>(std::max(0.25f, cvarFloat(TEXT("r.RayTracing.MaxBlasBuildMs"), 4.0f)))));
+            : static_cast<double>(std::max(0.25f, cv.rt_max_blas_ms.GetFloat(4.0f)))));
         const uint32_t max_tlas_insts = (rt_mode >= 2) ? 4096u
-            : static_cast<uint32_t>(std::clamp(cvarInt(TEXT("r.RayTracing.MaxTlasInstances"), 1536), 16, 4096));
+            : static_cast<uint32_t>(std::clamp(cv.rt_max_tlas_insts.GetInt(1536), 16, 4096));
         const float max_blas_dist_cm = (rt_mode >= 2) ? 1.0e9f
-            : std::max(500.0f, cvarFloat(TEXT("r.RayTracing.MaxBlasDistCm"), 18000.0f));
+            : std::max(500.0f, cv.rt_max_blas_dist.GetFloat(18000.0f));
 
-        struct RtDrawCandidate {
-            const RenderDrawItem* draw = nullptr;
-            float dist_cm = 0.0f;
-        };
         const bool skip_rt_rebuild = device_->HasRayTracingTLAS() && throttle_rt_stream &&
                                      !drain_blas_backlog && max_new_blas == 0u && skin_dispatches.empty() &&
                                      ((cs.frame_counter % 240u) != 0u);
@@ -6087,9 +7016,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             cs.rt_stats.tlas_instances = cs.last_rt_tlas_instances;
             cs.rt_stats.rt_active = device_->HasRayTracingTLAS() && (cs.last_rt_tlas_instances > 0u);
         } else {
-            std::vector<RtDrawCandidate> rt_cands;
-            rt_cands.reserve(draws.size());
-            for (const auto& d : draws) {
+            auto& rt_cands = cs.scratch_rt_cands;
+            rt_cands.clear();
+            rt_cands.reserve(sorted_draws.size());
+            for (const auto& d : sorted_draws) {
                 if (d.translucent || !d.mesh_id.IsValid()) continue;
                 if (d.masked && d.uniforms.base_color[3] < d.uniforms.extra_params[0]) continue;
                 const float dx = d.bound_origin[0] - frame.camera_pos[0];
@@ -6106,7 +7036,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             // Collect unbuilt BLASes within budget and build as a single batch (eliminates per-BLAS GPU stalls on DX12/Metal)
             bool unbuilt_remaining = false;
             if (max_new_blas > 0u) {
-                std::vector<Uuid7> blas_batch;
+                auto& blas_batch = cs.scratch_blas_batch;
+                blas_batch.clear();
                 std::unordered_set<Uuid7> batch_seen;
                 blas_batch.reserve(std::min<size_t>(rt_cands.size(), max_new_blas));
                 uint32_t planned_tris = 0u;
@@ -6123,7 +7054,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     planned_tris += d.index_count / 3u;
                 }
                 if (!blas_batch.empty()) {
-                    std::vector<Uuid7> built_ids;
+                    auto& built_ids = cs.scratch_blas_built;
+                    built_ids.clear();
                     built_ids.reserve(blas_batch.size());
                     device_->BuildRayTracingBLASBatch(blas_batch, max_blas_ms, &built_ids);
                     for (const auto& bid : built_ids) {
@@ -6137,7 +7069,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                 cs.rt_blas_backlog = unbuilt_remaining && (new_blas_this_frame > 0u);
             }
 
-            std::vector<RtInstanceDesc> rt_instances;
+            auto& rt_instances = cs.scratch_rt_instances;
+            rt_instances.clear();
             rt_instances.reserve(std::min<size_t>(rt_cands.size(), max_tlas_insts));
             uint64_t rt_hash = 14695981039346656037ULL;
             for (const auto& cand : rt_cands) {
@@ -6257,7 +7190,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
             const bool tlas_needed = !device_->HasRayTracingTLAS()
                 || new_blas_this_frame > 0u
                 || !skin_dispatches.empty()
-                || (draws.size() <= 64u && cs.last_rt_hash != rt_hash)
+                || (sorted_draws.size() <= 64u && cs.last_rt_hash != rt_hash)
                 || ((cs.frame_counter % 240u) == 0u && cs.last_rt_hash != rt_hash);
             if (!rt_instances.empty() && tlas_needed) {
                 if (device_->BuildRayTracingTLAS(rt_instances)) {
@@ -6279,27 +7212,20 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         MaterialParameterCollectionRegistry::Get().BuildGpuUniformSnapshot(mpc_u.slots);
         device_->UploadMpcUniforms(mpc_u);
 
-        // Live GPU Runtime Virtual Texturing (RVT): bake terrain/island surface color into a tiled physical atlas + page table
-        bool any_rvt_material = false;
+        // Live GPU Runtime Virtual Texturing (RVT): fast-skip when scene has zero RVT materials or landscapes/dynamic meshes
+        const bool any_rvt_material = any_rvt_proc_prim || any_custom_shader_draw;
         float rvt_min_x = 1e9f, rvt_min_y = 1e9f, rvt_max_x = -1e9f, rvt_max_y = -1e9f;
-        uint64_t rvt_hash = 14695981039346656037ULL;
-        for (const auto& d : draws) {
-            if (d.translucent) continue;
-            if (d.custom_shader_id.IsValid()) any_rvt_material = true;
-            const float cx = d.bound_origin[0];
-            const float cy = d.bound_origin[1];
-            const float r = std::max(d.bound_radius, 50.f);
-            rvt_min_x = std::min(rvt_min_x, cx - r);
-            rvt_min_y = std::min(rvt_min_y, cy - r);
-            rvt_max_x = std::max(rvt_max_x, cx + r);
-            rvt_max_y = std::max(rvt_max_y, cy + r);
-        }
-        for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
-            if (!pc) continue;
-            if (Cast<ULandscapeComponent>(pc) || Cast<UVioDynamicMeshComponent>(pc) || Cast<UDecalComponent>(pc)) {
-                any_rvt_material = true;
-                rvt_hash ^= pc->ObjectId.Hash();
-                rvt_hash *= 1099511628211ULL;
+        const uint64_t rvt_hash = rvt_proc_hash;
+        if (any_rvt_material) {
+            for (const auto& d : sorted_draws) {
+                if (d.translucent) continue;
+                const float cx = d.bound_origin[0];
+                const float cy = d.bound_origin[1];
+                const float r = std::max(d.bound_radius, 50.f);
+                rvt_min_x = std::min(rvt_min_x, cx - r);
+                rvt_min_y = std::min(rvt_min_y, cy - r);
+                rvt_max_x = std::max(rvt_max_x, cx + r);
+                rvt_max_y = std::max(rvt_max_y, cy + r);
             }
         }
         if (any_rvt_material && rvt_max_x > rvt_min_x) {
@@ -6403,7 +7329,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                     }
                 }
                 // Fill any sparse cells from draws (ground static meshes / terrain actors)
-                for (const auto& d : draws) {
+                for (const auto& d : sorted_draws) {
                     const float cx = d.uniforms.model.m[12];
                     const float cy = d.uniforms.model.m[13];
                     const float cz = d.uniforms.model.m[14];
@@ -6511,10 +7437,10 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     }
 
     // Execute Full Hybrid AAA Render Frame (Skinning + 3-Cascade CSM + HDR MRT + Decals + GTAO + VioGI + Hardware RT + Froxel Fog + Bloom + VioTAA/MetalFX + HUD)
-    device_->SetVisibilityBufferEnabled(cvarInt(TEXT("r.VioVisBuf"), 0) != 0);
+    device_->SetVisibilityBufferEnabled(cv.vio_visbuf.Enabled(0));
     cs.prev_frame_tris = total_tris;
     const double t_aaa0 = profile_frame1 ? FPlatformTime::Seconds() : 0.0;
-    bool ok = device_->RenderFrameAAA(frame, skin_dispatches, draws, decals, hud_quads, drawable_layer);
+    bool ok = device_->RenderFrameAAA(frame, skin_dispatches, sorted_draws, decals, hud_quads, drawable_layer);
     if (profile_frame1) {
         pf_aaa_ms = (FPlatformTime::Seconds() - t_aaa0) * 1000.0;
         const uint64_t freed_bytes = TrimCpuStagingMemory(world);
@@ -6536,24 +7462,15 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     cs.prev_cam_quat = cam_q_norm;
     cs.has_prev_vp = true;
 
-    // 5b. Phase 4B: Demand-driven GPU mip-residency streaming (record projected pixel demand, trim under budget, promote close textures)
+    // 5b. Phase 4B: Demand-driven GPU mip-residency streaming (deduplicated per-frame demand + touch -> ~15x fewer mutex locks & log2 calls)
     {
-        const bool mip_streaming_on = cvarInt(TEXT("r.Streaming.MipStreaming"), 1) != 0;
-        const int mip_bias = std::clamp(cvarInt(TEXT("r.Streaming.MipBias"), 0), -4, 6);
-        const uint32_t max_uploads = static_cast<uint32_t>(std::clamp(cvarInt(TEXT("r.Streaming.MaxUploadsPerFrame"), 8), 0, 64));
+        const bool mip_streaming_on = cv.mip_streaming.Enabled(1);
+        const int mip_bias = std::clamp(cv.mip_bias.GetInt(0), -4, 6);
+        const uint32_t max_uploads = static_cast<uint32_t>(std::clamp(cv.stream_max_uploads.GetInt(8), 0, 64));
         const float proj_y_scale = std::max(std::fabs(proj.m[5]) * 0.5f * static_cast<float>(height_), 1.0f);
 
         if (mip_streaming_on) {
-            auto recordDrawTexDemand = [&](const Uuid7& tid, float projected_px, float prio) {
-                if (!tid.IsValid()) return;
-                auto mit = cs.tex_stream_assets.find(tid);
-                if (mit == cs.tex_stream_assets.end()) return;
-                const auto& m = mit->second;
-                const int desired_mip = FVioTextureStreamingPool::ComputeDesiredTopMipFromScreenSize(
-                    projected_px, m.full_w, m.full_h, m.full_mips, mip_bias);
-                cs.streaming_pool.RecordTextureDemand(tid, desired_mip, prio, cs.frame_counter);
-            };
-            for (const auto& item : draws) {
+            for (const auto& item : sorted_draws) {
                 if (item.shadow_only) continue;
                 const float r = std::max(item.bound_radius, 50.0f);
                 const float dx = item.bound_origin[0] - static_cast<float>(cam_pos.X);
@@ -6567,17 +7484,39 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
                                        dz * static_cast<float>(cam_fwd.Z)) * inv_cd;
                 const float projected_px = (2.0f * r * proj_y_scale) / dist;
                 const float prio = FVioTextureStreamingPool::ComputeViewConePriority(dist, cos_ang, r);
-                recordDrawTexDemand(item.texture_id, projected_px, prio);
-                recordDrawTexDemand(item.normal_texture_id, projected_px, prio);
-                recordDrawTexDemand(item.roughness_texture_id, projected_px, prio);
-                for (uint32_t ci = 0u; ci < RenderDrawItem::kMaxCustomMaterialTextures; ++ci) {
-                    recordDrawTexDemand(item.custom_texture_ids[ci], projected_px, prio);
+                cs.frame_tex_demands.RecordDemand(item.texture_id, projected_px, prio);
+                cs.frame_tex_demands.RecordDemand(item.normal_texture_id, projected_px, prio);
+                cs.frame_tex_demands.RecordDemand(item.roughness_texture_id, projected_px, prio);
+                if (item.custom_shader_id.IsValid()) {
+                    for (uint32_t ci = 0u; ci < RenderDrawItem::kMaxCustomMaterialTextures; ++ci) {
+                        cs.frame_tex_demands.RecordDemand(item.custom_texture_ids[ci], projected_px, prio);
+                    }
                 }
             }
         }
 
-        std::vector<Uuid7> evicted_ids;
-        std::vector<Uuid7> trimmed_ids;
+        // Flush deduplicated per-frame touches & demands (1 call per unique texture instead of 1 per draw*slot)
+        for (const uint32_t slot_idx : cs.frame_tex_demands.ActiveIndices()) {
+            const auto& e = cs.frame_tex_demands.EntryAt(slot_idx);
+            if (mip_streaming_on && e.has_demand) {
+                auto mit = cs.tex_stream_assets.find(e.id);
+                if (mit != cs.tex_stream_assets.end()) {
+                    const auto& m = mit->second;
+                    const int desired_mip = FVioTextureStreamingPool::ComputeDesiredTopMipFromScreenSize(
+                        e.max_projected_px, m.full_w, m.full_h, m.full_mips, mip_bias);
+                    cs.streaming_pool.RecordTextureDemand(e.id, desired_mip, e.max_prio, cs.frame_counter);
+                    continue;
+                }
+            }
+            if (e.touched) {
+                cs.streaming_pool.TouchTexture(e.id, cs.frame_counter);
+            }
+        }
+
+        auto& evicted_ids = cs.scratch_evicted_ids;
+        evicted_ids.clear();
+        auto& trimmed_ids = cs.scratch_trimmed_ids;
+        trimmed_ids.clear();
         cs.streaming_pool.EnforceBudgetWithMipTrimming(
             device_.get(), cs.frame_counter, mip_streaming_on, 8u, &evicted_ids, &trimmed_ids);
         for (const Uuid7& eid : evicted_ids) {
@@ -6595,7 +7534,8 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         if (mip_streaming_on && max_uploads > 0u && trimmed_ids.empty()) {
             const auto st_now = cs.streaming_pool.GetStats();
             if (st_now.trimmed_texture_count > 0u) {
-                std::vector<FVioMipPromotionRequest> promos;
+                auto& promos = cs.scratch_promos;
+                promos.clear();
                 cs.streaming_pool.PlanMipPromotions(cs.frame_counter, max_uploads, promos);
                 for (const auto& req : promos) {
                     auto mit = cs.tex_stream_assets.find(req.texture_id);
@@ -6749,10 +7689,12 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     }
 
     // 6. Fulfill any pending FScreenshotRequest
+    bool screenshot_taken = false;
     while (FScreenshotRequest::HasPendingRequest()) {
         FString path = FScreenshotRequest::ConsumePendingRequest();
         if (!path.IsEmpty()) {
             bool saved = device_->SaveLastFramePNG(path.Std());
+            screenshot_taken = true;
             Telemetry::Get().EmitEvent("screenshot",
                 "{\"path\":\"" + Telemetry::EscapeJson(path.Std()) + "\",\"ok\":" + (saved ? "true" : "false") + "}");
         }
@@ -6857,7 +7799,7 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
         }
     }
     uint32_t visible_draws = 0;
-    for (const auto& d : draws) {
+    for (const auto& d : sorted_draws) {
         if (!d.shadow_only) ++visible_draws;
     }
     out_metrics.draw_calls = visible_draws;
@@ -6867,8 +7809,13 @@ bool Renderer::RenderWorld(UWorld* world, AHUD* hud, void* drawable_layer, Frame
     out_metrics.skinned_culled = skinned_culled;
     out_metrics.raycasts = static_cast<uint32_t>(world->RaycastCountThisFrame);
     out_metrics.overlaps = static_cast<uint32_t>(world->OverlapCountThisFrame);
-    out_metrics.rss_mb = GetProcessRSSMB();
-    out_metrics.gpu_mb = static_cast<double>(device_->AllocatedGpuBytes()) / (1024.0 * 1024.0);
+    // Issue #157: Refresh OS RSS syscall & VRAM walk on frame 1, every 15 frames (aligning with 30-frame JSON telemetry), and capture frames.
+    if (profile_frame1 || cs.cached_rss_mb <= 0.0 || screenshot_taken || ((cs.frame_counter - 1u) % 15u) == 0u) {
+        cs.cached_rss_mb = GetProcessRSSMB();
+        cs.cached_gpu_mb = static_cast<double>(device_->AllocatedGpuBytes()) / (1024.0 * 1024.0);
+    }
+    out_metrics.rss_mb = cs.cached_rss_mb;
+    out_metrics.gpu_mb = cs.cached_gpu_mb;
     {
         auto& tel = Telemetry::Get();
         tel.RecordTraceCounter("RSS_MB", out_metrics.rss_mb);
@@ -7209,6 +8156,7 @@ uint32_t Renderer::PrewarmWorldMaterials(UWorld* world, bool allow_async_req) {
         }
         cs.pending_async_shaders.fetch_add(cold_entries->size(), std::memory_order_acq_rel);
         cs.queued_cold_batches.push_back(std::move(cold_entries));
+        cs.queued_cold_batch_count.store(static_cast<uint32_t>(cs.queued_cold_batches.size()), std::memory_order_release);
     }
 
     return warmed;
@@ -7263,7 +8211,7 @@ void Renderer::EvictMesh(const Uuid7& mesh_id) {
     custom_skinned_asset_revs_.erase(mesh_id);
     cs.skinned_bound_asset.erase(mesh_id);
     cs.skinned_inst_ready.erase(mesh_id);
-    cs.prev_comp_models.erase(mesh_id);
+    cs.prev_comp_models.Erase(mesh_id);
 }
 
 uint64_t Renderer::TrimCpuStagingMemory(UWorld* world) {
@@ -7463,13 +8411,20 @@ GpuRtStats Renderer::GetLastRtStats() const {
 
 Uuid7 Renderer::LookupActorIdByPickId(uint32_t pick_id) const {
     if (pick_id == 0u) return Uuid7::Nil();
-    const auto& m = CacheState().pick_id_to_actor;
-    auto it = m.find(pick_id);
-    return (it != m.end()) ? it->second : Uuid7::Nil();
+    const auto& v = CacheState().pick_id_to_actor_vec;
+    return (pick_id < v.size()) ? v[pick_id] : Uuid7::Nil();
 }
 
 std::unordered_map<uint32_t, Uuid7> Renderer::GetLastPickIdMap() const {
-    return CacheState().pick_id_to_actor;
+    const auto& v = CacheState().pick_id_to_actor_vec;
+    std::unordered_map<uint32_t, Uuid7> out;
+    out.reserve(v.size());
+    for (size_t i = 1u; i < v.size(); ++i) {
+        if (v[i].IsValid()) {
+            out.emplace(static_cast<uint32_t>(i), v[i]);
+        }
+    }
+    return out;
 }
 
 } // namespace ooo

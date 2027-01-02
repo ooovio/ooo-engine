@@ -4,8 +4,12 @@
 #include "ooo/vio_mass_ecs.h"
 #include "ooo/vio_sim_ext.h"
 
+#include "ue/Camera/CameraActor.h"
 #include "ue/Components/StaticMeshComponent.h"
 #include "ue/Engine/World.h"
+#include "ue/GameFramework/GameModeBase.h"
+#include "ue/GameFramework/HUD.h"
+#include "ue/GameFramework/Pawn.h"
 #include "ue/Materials/MaterialInterface.h"
 
 #include <algorithm>
@@ -27,28 +31,175 @@ constexpr float kDegToRadF    = 3.14159265358979323846f / 180.0f;
 // Row 1: [ax.y, ay.y, az.y, t.y]
 // Row 2: [ax.z, ay.z, az.z, t.z]
 inline void WriteRowMajor3x4(const FTransform& xf, float out[12]) {
-    const FVector s = xf.GetScale3D();
-    const FVector t = xf.GetTranslation();
-    const FQuat q = xf.GetRotation().GetNormalized();
+    const FVector& s = xf.Scale3D;
+    const FVector& t = xf.Translation;
+    double qx = xf.Rotation.X;
+    double qy = xf.Rotation.Y;
+    double qz = xf.Rotation.Z;
+    double qw = xf.Rotation.W;
+    const double len2 = qx * qx + qy * qy + qz * qz + qw * qw;
+    if (len2 > 1e-16) {
+        if (std::fabs(len2 - 1.0) > 1e-6) {
+            const double inv_len = 1.0 / std::sqrt(len2);
+            qx *= inv_len;
+            qy *= inv_len;
+            qz *= inv_len;
+            qw *= inv_len;
+        }
+    } else {
+        qx = 0.0; qy = 0.0; qz = 0.0; qw = 1.0;
+    }
 
-    const FVector ax = q.RotateVector(FVector(s.X, 0.0, 0.0));
-    const FVector ay = q.RotateVector(FVector(0.0, s.Y, 0.0));
-    const FVector az = q.RotateVector(FVector(0.0, 0.0, s.Z));
+    const double xx = qx * qx, yy = qy * qy, zz = qz * qz;
+    const double xy = qx * qy, xz = qx * qz, yz = qy * qz;
+    const double wx = qw * qx, wy = qw * qy, wz = qw * qz;
 
-    out[0]  = static_cast<float>(ax.X);
-    out[1]  = static_cast<float>(ay.X);
-    out[2]  = static_cast<float>(az.X);
+    out[0]  = static_cast<float>((1.0 - 2.0 * (yy + zz)) * s.X);
+    out[1]  = static_cast<float>(2.0 * (xy - wz) * s.Y);
+    out[2]  = static_cast<float>(2.0 * (xz + wy) * s.Z);
     out[3]  = static_cast<float>(t.X);
 
-    out[4]  = static_cast<float>(ax.Y);
-    out[5]  = static_cast<float>(ay.Y);
-    out[6]  = static_cast<float>(az.Y);
+    out[4]  = static_cast<float>(2.0 * (xy + wz) * s.X);
+    out[5]  = static_cast<float>((1.0 - 2.0 * (xx + zz)) * s.Y);
+    out[6]  = static_cast<float>(2.0 * (yz - wx) * s.Z);
     out[7]  = static_cast<float>(t.Y);
 
-    out[8]  = static_cast<float>(ax.Z);
-    out[9]  = static_cast<float>(ay.Z);
-    out[10] = static_cast<float>(az.Z);
+    out[8]  = static_cast<float>(2.0 * (xz - wy) * s.X);
+    out[9]  = static_cast<float>(2.0 * (yz + wx) * s.Y);
+    out[10] = static_cast<float>((1.0 - 2.0 * (xx + yy)) * s.Z);
     out[11] = static_cast<float>(t.Z);
+}
+
+// Reusable per-frame open-addressed pointer set with generation-stamped O(1) clear (0 per-frame heap allocs).
+class FlatPtrEpochSet {
+public:
+    void Reset(size_t expected_count) {
+        size_t want = 64u;
+        const size_t min_cap = std::max<size_t>(expected_count * 2u + 16u, 64u);
+        while (want < min_cap) want <<= 1u;
+        if (slots_.size() < want) {
+            slots_.assign(want, Slot{});
+            gen_ = 1u;
+        } else {
+            ++gen_;
+            if (gen_ == 0u) {
+                for (auto& sl : slots_) sl.gen = 0u;
+                gen_ = 1u;
+            }
+        }
+        count_ = 0u;
+    }
+
+    inline void Insert(const void* ptr) {
+        if ((count_ + 1u) * 10u >= slots_.size() * 7u) {
+            Grow();
+        }
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = HashPtr(ptr) & mask;
+        while (slots_[idx].gen == gen_) {
+            if (slots_[idx].ptr == ptr) return;
+            idx = (idx + 1u) & mask;
+        }
+        slots_[idx].ptr = ptr;
+        slots_[idx].gen = gen_;
+        ++count_;
+    }
+
+    inline bool Contains(const void* ptr) const {
+        if (slots_.empty() || count_ == 0u) return false;
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = HashPtr(ptr) & mask;
+        while (slots_[idx].gen == gen_) {
+            if (slots_[idx].ptr == ptr) return true;
+            idx = (idx + 1u) & mask;
+        }
+        return false;
+    }
+
+private:
+    struct Slot {
+        const void* ptr = nullptr;
+        uint32_t gen = 0u;
+    };
+
+    static inline size_t HashPtr(const void* p) {
+        uintptr_t v = reinterpret_cast<uintptr_t>(p);
+        v ^= v >> 16;
+        v *= 0x45d9f3bULL;
+        v ^= v >> 16;
+        return static_cast<size_t>(v);
+    }
+
+    void Grow() {
+        std::vector<Slot> old = std::move(slots_);
+        const size_t new_cap = std::max<size_t>(old.size() * 2u, 64u);
+        slots_.assign(new_cap, Slot{});
+        const uint32_t old_gen = gen_;
+        gen_ = 1u;
+        const size_t mask = new_cap - 1u;
+        for (const auto& sl : old) {
+            if (sl.gen != old_gen) continue;
+            size_t idx = HashPtr(sl.ptr) & mask;
+            while (slots_[idx].gen == gen_) idx = (idx + 1u) & mask;
+            slots_[idx].ptr = sl.ptr;
+            slots_[idx].gen = gen_;
+        }
+    }
+
+    std::vector<Slot> slots_;
+    uint32_t gen_ = 1u;
+    size_t count_ = 0u;
+};
+
+// Non-renderable framework actors (cameras, controllers, HUD, game modes) have no primitive geometry;
+// excluding them from Step 2 avoids spurious per-frame dirty uploads (and DX12 GPU sync stalls) during camera flythroughs.
+inline bool IsNonRenderableFrameworkActorClass(const UClass* cls) {
+    static const UClass* const kCamCls = ACameraActor::StaticClass();
+    static const UClass* const kCtrlCls = AController::StaticClass();
+    static const UClass* const kHudCls = AHUD::StaticClass();
+    static const UClass* const kGmCls = AGameModeBase::StaticClass();
+    static const UClass* const kActorCls = AActor::StaticClass();
+    if (!cls || cls == kActorCls) return false;
+    if (cls == kCamCls || cls == kCtrlCls || cls == kHudCls || cls == kGmCls) return true;
+    struct Entry { const UClass* cls; bool skip; };
+    static Entry kCache[32]{};
+    static uint32_t kCount = 0u;
+    for (uint32_t i = 0u; i < kCount; ++i) {
+        if (kCache[i].cls == cls) return kCache[i].skip;
+    }
+    const bool skip = cls->IsChildOf(kCamCls) || cls->IsChildOf(kCtrlCls) ||
+                      cls->IsChildOf(kHudCls) || cls->IsChildOf(kGmCls);
+    if (kCount < 32u) kCache[kCount++] = {cls, skip};
+    return skip;
+}
+
+// Per-slot unchanged-static fast-path cache for SyncFromWorld (invalidated on any direct API mutation or scene switch).
+struct GpuScenePrimFastCache {
+    Uuid7 scene_id{};
+    uint64_t expected_prev_epoch = 0u;
+    struct Entry {
+        Uuid7 entity_id{};
+        Uuid7 pick_key{};
+        Uuid7 mat0_id{};
+        Uuid7 mesh_id{};
+        FTransform rel_xf = FTransform::Identity;
+        float bx = 0.f, by = 0.f, bz = 0.f, br = 0.f;
+        uint32_t flags = 0u;
+        uint32_t slot = UINT32_MAX;
+    };
+    std::vector<Entry> prims;
+    std::vector<Entry> actors;
+};
+
+static GpuScenePrimFastCache& ThreadFastCache() {
+    thread_local GpuScenePrimFastCache cache;
+    return cache;
+}
+
+inline bool TransformsBitEqual(const FTransform& a, const FTransform& b) {
+    return a.Translation.X == b.Translation.X && a.Translation.Y == b.Translation.Y && a.Translation.Z == b.Translation.Z &&
+           a.Rotation.X == b.Rotation.X && a.Rotation.Y == b.Rotation.Y && a.Rotation.Z == b.Rotation.Z && a.Rotation.W == b.Rotation.W &&
+           a.Scale3D.X == b.Scale3D.X && a.Scale3D.Y == b.Scale3D.Y && a.Scale3D.Z == b.Scale3D.Z;
 }
 
 // Fast-path 3x4 row-major affine matrix for Yaw-only Mass ECS entities (Z-up rotation + uniform scale + translation).
@@ -148,6 +299,8 @@ void FVioGpuSceneBuffer::Clear() {
     dirty_count_ = 0u;
     dirty_uploaded_last_frame_ = 0u;
     last_sync_ms_ = 0.0;
+    auto& fc = ThreadFastCache();
+    if (fc.scene_id == scene_id_) fc.scene_id = Uuid7::Nil();
 }
 
 uint32_t FVioGpuSceneBuffer::AllocateSlot() {
@@ -206,6 +359,7 @@ uint32_t FVioGpuSceneBuffer::UpsertInstance(const Uuid7& entity_id,
     if (!entity_id.IsValid()) {
         return UINT32_MAX;
     }
+    if (auto& fc = ThreadFastCache(); fc.scene_id == scene_id_) fc.scene_id = Uuid7::Nil();
 
     const uint32_t effective_flags = flags | kFlagActive;
     const float bx = static_cast<float>(bounds_center.X);
@@ -271,6 +425,7 @@ uint32_t FVioGpuSceneBuffer::UpsertInstance(const Uuid7& entity_id,
 }
 
 bool FVioGpuSceneBuffer::UpdateTransform(const Uuid7& entity_id, const FTransform& world_xf) {
+    if (auto& fc = ThreadFastCache(); fc.scene_id == scene_id_) fc.scene_id = Uuid7::Nil();
     auto it = entity_to_slot_.find(entity_id);
     if (it == entity_to_slot_.end()) {
         return false;
@@ -303,6 +458,7 @@ bool FVioGpuSceneBuffer::UpdateTransform(const Uuid7& entity_id, const FTransfor
 }
 
 bool FVioGpuSceneBuffer::RemoveInstance(const Uuid7& entity_id) {
+    if (auto& fc = ThreadFastCache(); fc.scene_id == scene_id_) fc.scene_id = Uuid7::Nil();
     auto it = entity_to_slot_.find(entity_id);
     if (it == entity_to_slot_.end()) {
         return false;
@@ -441,8 +597,8 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
                           uint32_t mat_id,
                           uint32_t mesh_bucket,
                           uint32_t pick_id,
-                          uint32_t flags) {
-        if (!eid.IsValid()) return;
+                          uint32_t flags) -> uint32_t {
+        if (!eid.IsValid()) return UINT32_MAX;
 
         float new_mat[12];
         WriteRowMajor3x4(world_xf, new_mat);
@@ -479,7 +635,7 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
             ++active_instances_;
             MarkDirty(slot);
             ++changed_count;
-            return;
+            return slot;
         }
 
         const uint32_t slot = it->second;
@@ -520,29 +676,82 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
             MarkDirty(slot);
             ++changed_count;
         }
+        return slot;
     };
 
-    std::unordered_set<Uuid7> actors_with_primitives;
-    actors_with_primitives.reserve(static_cast<size_t>(world->PrimitiveComponents.Num()));
+    thread_local FlatPtrEpochSet actors_with_primitives;
+    actors_with_primitives.Reset(static_cast<size_t>(world->PrimitiveComponents.Num()));
+
+    auto& fc = ThreadFastCache();
+    const bool fc_valid = (fc.scene_id == scene_id_ && fc.expected_prev_epoch == (epoch - 1u));
+    const size_t num_prims = static_cast<size_t>(world->PrimitiveComponents.Num());
+    const size_t num_actors = static_cast<size_t>(world->Actors.Num());
+    if (!fc_valid) {
+        fc.prims.assign(num_prims, GpuScenePrimFastCache::Entry{});
+        fc.actors.assign(num_actors, GpuScenePrimFastCache::Entry{});
+    } else {
+        if (fc.prims.size() != num_prims) fc.prims.resize(num_prims);
+        if (fc.actors.size() != num_actors) fc.actors.resize(num_actors);
+    }
 
     // 1. Sync all live UPrimitiveComponents keyed by component ObjectId (UUIDv7)
-    for (UPrimitiveComponent* pc : world->PrimitiveComponents) {
-        if (!pc || pc->IsGarbage() || !pc->ObjectId.IsValid()) continue;
+    for (size_t pi = 0u; pi < num_prims; ++pi) {
+        UPrimitiveComponent* pc = world->PrimitiveComponents[static_cast<int32>(pi)];
+        if (!pc || pc->IsGarbage() || !pc->ObjectId.IsValid()) {
+            fc.prims[pi].slot = UINT32_MAX;
+            continue;
+        }
 
         AActor* owner = pc->GetOwner();
         if (!owner) {
             owner = Cast<AActor>(pc->GetOuter());
         }
         if (owner && (owner->IsGarbage() || owner->IsActorBeingDestroyed())) {
+            fc.prims[pi].slot = UINT32_MAX;
             continue;
         }
 
-        if (owner && owner->ObjectId.IsValid()) {
-            actors_with_primitives.insert(owner->ObjectId);
+        if (owner) {
+            actors_with_primitives.Insert(owner);
+        }
+
+        const Uuid7 pick_key = (owner && owner->ObjectId.IsValid()) ? owner->ObjectId : pc->ObjectId;
+        const bool is_visible = pc->IsVisible() && (!owner || !owner->IsHidden());
+        const uint32_t flags = kFlagActive | (is_visible ? kFlagVisible : 0u);
+
+        // O(1) unchanged primitive fast-path (works for BOTH attached and unattached primitives whenever bWorldTransformDirty == false!)
+        if (fc_valid && !pc->bWorldTransformDirty &&
+            pc->PrimitiveKind != EPrimitiveKind::Groom &&
+            pc->PrimitiveKind != EPrimitiveKind::ProceduralMesh &&
+            pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0) {
+            auto& ce = fc.prims[pi];
+            if (ce.slot < slot_entity_ids_.size() &&
+                ce.entity_id == pc->ObjectId &&
+                slot_entity_ids_[ce.slot] == pc->ObjectId &&
+                slot_world_epoch_[ce.slot] == (epoch - 1u) &&
+                ce.flags == flags &&
+                ce.pick_key == pick_key &&
+                TransformsBitEqual(pc->CachedWorldTransform, ce.rel_xf) &&
+                static_cast<float>(pc->Bounds.Origin.X) == ce.bx &&
+                static_cast<float>(pc->Bounds.Origin.Y) == ce.by &&
+                static_cast<float>(pc->Bounds.Origin.Z) == ce.bz &&
+                static_cast<float>(pc->Bounds.SphereRadius) == ce.br) {
+                UMaterialInterface* mat0 = pc->GetMaterial(0);
+                const Uuid7 m0_id = (mat0 && mat0->ObjectId.IsValid()) ? mat0->ObjectId : Uuid7::Nil();
+                Uuid7 sm_id = Uuid7::Nil();
+                if (pc->PrimitiveKind == EPrimitiveKind::StaticMesh) {
+                    const auto* smc = static_cast<const UStaticMeshComponent*>(pc);
+                    if (smc->StaticMesh && smc->StaticMesh->ObjectId.IsValid()) sm_id = smc->StaticMesh->ObjectId;
+                }
+                if (m0_id == ce.mat0_id && sm_id == ce.mesh_id) {
+                    slot_world_epoch_[ce.slot] = epoch;
+                    continue;
+                }
+            }
         }
 
         const FTransform world_xf = pc->GetComponentTransform();
-        const auto* groom_pc = (pc->PrimitiveKind == EPrimitiveKind::Groom) ? Cast<UVioGroomComponent>(pc) : nullptr;
+        const auto* groom_pc = (pc->PrimitiveKind == EPrimitiveKind::Groom) ? static_cast<const UVioGroomComponent*>(pc) : nullptr;
         const auto* cloth_pc = (pc->PrimitiveKind == EPrimitiveKind::ProceduralMesh) ? Cast<UVioClothComponent>(pc) : nullptr;
         const bool pending_gpu_sim = (groom_pc && groom_pc->bGpuStatePendingSync) || (cloth_pc && cloth_pc->bGpuStatePendingSync);
         if (!pending_gpu_sim && (!pc->bBoundsValid || (groom_pc && groom_pc->AreBoundsStaleForRadiusSpace()))) {
@@ -577,32 +786,77 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
         }
 
         uint32_t mat_id = 0u;
+        Uuid7 m0_id = Uuid7::Nil();
         if (UMaterialInterface* mat = pc->GetMaterial(0); mat && mat->ObjectId.IsValid()) {
-            mat_id = HashUuidToU32(mat->ObjectId);
+            m0_id = mat->ObjectId;
+            mat_id = HashUuidToU32(m0_id);
         }
 
         uint32_t mesh_bucket = static_cast<uint32_t>(pc->PrimitiveKind);
+        Uuid7 sm_id = Uuid7::Nil();
         if (pc->PrimitiveKind == EPrimitiveKind::StaticMesh) {
-            if (auto* smc = Cast<UStaticMeshComponent>(pc); smc && smc->StaticMesh && smc->StaticMesh->ObjectId.IsValid()) {
-                mesh_bucket = HashUuidToU32(smc->StaticMesh->ObjectId);
+            const auto* smc = static_cast<const UStaticMeshComponent*>(pc);
+            if (smc->StaticMesh && smc->StaticMesh->ObjectId.IsValid()) {
+                sm_id = smc->StaticMesh->ObjectId;
+                mesh_bucket = HashUuidToU32(sm_id);
             }
         }
 
-        const Uuid7 pick_key = (owner && owner->ObjectId.IsValid()) ? owner->ObjectId : pc->ObjectId;
         const uint32_t pick_id = GetOrAssignPickId(pick_key);
-        const bool is_visible = pc->IsVisible() && (!owner || !owner->IsHidden());
-        const uint32_t flags = kFlagActive | (is_visible ? kFlagVisible : 0u);
-
-        sync_entry(pc->ObjectId, world_xf, bx, by, bz, br, mat_id, mesh_bucket, pick_id, flags);
+        const uint32_t slot = sync_entry(pc->ObjectId, world_xf, bx, by, bz, br, mat_id, mesh_bucket, pick_id, flags);
+        if (!pc->bWorldTransformDirty &&
+            pc->PrimitiveKind != EPrimitiveKind::Groom &&
+            pc->PrimitiveKind != EPrimitiveKind::ProceduralMesh &&
+            pc->bBoundsValid && pc->Bounds.SphereRadius > 0.0) {
+            auto& ce = fc.prims[pi];
+            ce.entity_id = pc->ObjectId;
+            ce.pick_key = pick_key;
+            ce.mat0_id = m0_id;
+            ce.mesh_id = sm_id;
+            ce.rel_xf = world_xf;
+            ce.bx = bx; ce.by = by; ce.bz = bz; ce.br = br;
+            ce.flags = flags;
+            ce.slot = slot;
+        } else {
+            fc.prims[pi].slot = UINT32_MAX;
+        }
     }
 
     // 2. Sync live AActors without registered UPrimitiveComponents keyed by actor ObjectId (UUIDv7)
-    for (AActor* actor : world->Actors) {
+    for (size_t ai = 0u; ai < num_actors; ++ai) {
+        AActor* actor = world->Actors[static_cast<int32>(ai)];
         if (!actor || actor->IsGarbage() || actor->IsActorBeingDestroyed() || !actor->ObjectId.IsValid()) {
+            fc.actors[ai].slot = UINT32_MAX;
             continue;
         }
-        if (actors_with_primitives.find(actor->ObjectId) != actors_with_primitives.end()) {
+        if (actors_with_primitives.Contains(actor)) {
+            fc.actors[ai].slot = UINT32_MAX;
             continue;
+        }
+        if (IsNonRenderableFrameworkActorClass(actor->GetClass())) {
+            fc.actors[ai].slot = UINT32_MAX;
+            continue;
+        }
+
+        const bool is_visible = !actor->IsHidden() && (!actor->RootComponent || actor->RootComponent->IsVisible());
+        const uint32_t flags = kFlagActive | (is_visible ? kFlagVisible : 0u);
+        if (fc_valid && actor->RootComponent && !actor->RootComponent->bWorldTransformDirty) {
+            auto& ce = fc.actors[ai];
+            const bool has_rb = actor->RootComponent->bBoundsValid && actor->RootComponent->Bounds.SphereRadius > 0.0;
+            const float bx_c = has_rb ? static_cast<float>(actor->RootComponent->Bounds.Origin.X) : static_cast<float>(actor->RootComponent->CachedWorldTransform.Translation.X);
+            const float by_c = has_rb ? static_cast<float>(actor->RootComponent->Bounds.Origin.Y) : static_cast<float>(actor->RootComponent->CachedWorldTransform.Translation.Y);
+            const float bz_c = has_rb ? static_cast<float>(actor->RootComponent->Bounds.Origin.Z) : static_cast<float>(actor->RootComponent->CachedWorldTransform.Translation.Z);
+            if (ce.slot < slot_entity_ids_.size() &&
+                ce.entity_id == actor->ObjectId &&
+                slot_entity_ids_[ce.slot] == actor->ObjectId &&
+                slot_world_epoch_[ce.slot] == (epoch - 1u) &&
+                ce.flags == flags &&
+                TransformsBitEqual(actor->RootComponent->CachedWorldTransform, ce.rel_xf) &&
+                bx_c == ce.bx && by_c == ce.by && bz_c == ce.bz &&
+                (!has_rb || static_cast<float>(actor->RootComponent->Bounds.SphereRadius) == ce.br)) {
+                slot_world_epoch_[ce.slot] = epoch;
+                continue;
+            }
         }
 
         const FTransform world_xf = actor->GetActorTransform();
@@ -619,31 +873,72 @@ uint32_t FVioGpuSceneBuffer::SyncFromWorld(UWorld* world) {
         }
 
         const uint32_t pick_id = GetOrAssignPickId(actor->ObjectId);
-        const bool is_visible = !actor->IsHidden() && (!actor->RootComponent || actor->RootComponent->IsVisible());
-        const uint32_t flags = kFlagActive | (is_visible ? kFlagVisible : 0u);
-
-        sync_entry(actor->ObjectId, world_xf, bx, by, bz, br, 0u, 0u, pick_id, flags);
+        const uint32_t slot = sync_entry(actor->ObjectId, world_xf, bx, by, bz, br, 0u, 0u, pick_id, flags);
+        if (actor->RootComponent && !actor->RootComponent->bWorldTransformDirty) {
+            auto& ce = fc.actors[ai];
+            ce.entity_id = actor->ObjectId;
+            ce.rel_xf = world_xf;
+            ce.bx = bx; ce.by = by; ce.bz = bz; ce.br = br;
+            ce.flags = flags;
+            ce.slot = slot;
+        } else {
+            fc.actors[ai].slot = UINT32_MAX;
+        }
     }
 
     // 3. Remove any previously tracked world entities that were destroyed or unregistered
-    size_t i = 0;
-    while (i < world_tracked_ids_.size()) {
-        const Uuid7 id = world_tracked_ids_[i];
-        auto it = entity_to_slot_.find(id);
-        if (it == entity_to_slot_.end()) {
-            world_tracked_ids_[i] = world_tracked_ids_.back();
-            world_tracked_ids_.pop_back();
-            continue;
+    bool any_removed_for_fc = false;
+    if (slot_world_epoch_.size() <= world_tracked_ids_.size() * 4u + 256u) {
+        const size_t n_slots = slot_world_epoch_.size();
+        const uint64_t* __restrict epochs = slot_world_epoch_.data();
+        for (size_t slot = 0; slot < n_slots; ++slot) {
+            const uint64_t e = epochs[slot];
+            if (e != 0u && e != epoch) {
+                const Uuid7 id = slot_entity_ids_[slot];
+                RemoveInstance(id);
+                ++changed_count;
+                any_removed_for_fc = true;
+            }
         }
-        const uint32_t slot = it->second;
-        if (slot_world_epoch_[slot] != epoch) {
-            RemoveInstance(id);
-            ++changed_count;
-            world_tracked_ids_[i] = world_tracked_ids_.back();
-            world_tracked_ids_.pop_back();
-            continue;
+        if (any_removed_for_fc) {
+            size_t i = 0;
+            while (i < world_tracked_ids_.size()) {
+                auto it = entity_to_slot_.find(world_tracked_ids_[i]);
+                if (it == entity_to_slot_.end() || slot_world_epoch_[it->second] != epoch) {
+                    world_tracked_ids_[i] = world_tracked_ids_.back();
+                    world_tracked_ids_.pop_back();
+                } else {
+                    ++i;
+                }
+            }
         }
-        ++i;
+    } else {
+        size_t i = 0;
+        while (i < world_tracked_ids_.size()) {
+            const Uuid7 id = world_tracked_ids_[i];
+            auto it = entity_to_slot_.find(id);
+            if (it == entity_to_slot_.end()) {
+                world_tracked_ids_[i] = world_tracked_ids_.back();
+                world_tracked_ids_.pop_back();
+                continue;
+            }
+            const uint32_t slot = it->second;
+            if (slot_world_epoch_[slot] != epoch) {
+                RemoveInstance(id);
+                ++changed_count;
+                any_removed_for_fc = true;
+                world_tracked_ids_[i] = world_tracked_ids_.back();
+                world_tracked_ids_.pop_back();
+                continue;
+            }
+            ++i;
+        }
+    }
+    if (!any_removed_for_fc) {
+        fc.scene_id = scene_id_;
+        fc.expected_prev_epoch = epoch;
+    } else {
+        fc.scene_id = Uuid7::Nil();
     }
 
     const auto t1 = std::chrono::steady_clock::now();
